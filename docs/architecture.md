@@ -1,0 +1,98 @@
+# Architecture & Developer Guide
+
+This document describes `sought`'s workspace architecture, filesystem abstraction, asynchronous file operations, external application launcher, multi-window UI model, and dev build configuration.
+
+See also:
+- [Configuration](configuration.md) — `config.toml` schema, persistence, and adding new options
+- [OS Icon Retrieval](icons.md) — cross-platform icon lookup, MIME detection, and caching
+
+---
+
+## 1. Workspace Structure
+
+`sought` is organized as a multi-crate Cargo workspace (`resolver = "2"`, Rust Edition 2024) so core domain logic remains independent of the GUI toolkit and future backends (e.g. `sought-remote`, `sought-packer`) can be added as sibling crates:
+
+| Crate | Path | Responsibility |
+| --- | --- | --- |
+| `sought-fs` | `crates/sought-fs` | `FileSystem` trait, `LocalFs`, `FileEntry`, sorting, wildcard filtering, MIME sniffing, formatting (`humansize`, `timeago`, `unix_mode`), and background copy/move (`ops`). Zero GUI dependencies. |
+| `sought-config` | `crates/sought-config` | TOML configuration schema, `ConfigStore` persistence trait, unknown-key validation. |
+| `sought-theme` | `crates/sought-theme` | Toolkit-agnostic `AppPalette`, KDE `kdeglobals`/`.colors` parsing (`rust-ini`), and `dark-light` fallback. |
+| `sought-ui` | `crates/sought-ui` | `iced` 0.14 multi-window desktop binary (`sought`), panels, menus, dialogs, context menu, icons, and external launcher. |
+
+### Dev Build Profile
+
+Root `Cargo.toml` sets:
+
+```toml
+[profile.dev.package."*"]
+opt-level = 2
+```
+
+GUI rendering crates (`iced`, `wgpu`, `tiny-skia`, `cosmic-text`, `resvg`) have significant per-frame overhead at `opt-level = 0`. Compiling third-party dependencies at `opt-level = 2` keeps dev UI responsiveness near release speed while keeping incremental rebuilds of `sought-*` crates fast.
+
+---
+
+## 2. Filesystem Abstraction (`crates/sought-fs`)
+
+### The `FileSystem` Trait
+
+Every panel owns an `Arc<dyn FileSystem>` (`crates/sought-fs/src/lib.rs`). Implementing a new backend (for example, SFTP, S3, or archive browsing) requires implementing `FileSystem: Send + Sync`:
+
+- **Listing & metadata**: `read_directory`, `exists`, `is_dir`, `file_size`.
+- **Mutations & streams**: `create_dir`, `create_file`, `open_read`, `create_write`, `remove_file`, `remove_dir_all`.
+- **Optional hooks**:
+  - `try_rename(&self, src, dest) -> Result<bool, String>`: fast intra-FS move (e.g. `std::fs::rename`). Return `Ok(true)` if handled, or `Ok(false)` to fall back to streaming copy + delete (used by `LocalFs` on cross-device `EXDEV` errors).
+  - `canonicalize(&self, path) -> Option<PathBuf>`: resolves symlinks/relative paths for intra-FS self-descendant safety checks.
+
+`MockFs` in `crates/sought-fs/src/lib.rs` and `crates/sought-fs/src/ops.rs` demonstrates implementing `FileSystem` in memory for deterministic unit tests.
+
+### Asynchronous File Operations (`crates/sought-fs/src/ops.rs`)
+
+`start_copy` and `start_move` spawn a background `std::thread` and return a lightweight, cloneable `FileOperation` handle immediately so the UI never blocks.
+
+Key design guarantees:
+1. **Intra-FS vs. Inter-FS detection**: Compares `Arc::ptr_eq(&src_fs, &dst_fs)`.
+   - When moving within the same `FileSystem` instance, `ops` attempts `try_rename` first. If it returns `Ok(false)` (e.g. cross-device move), it falls back transparently to streaming copy + source removal.
+   - When copying or transferring across two different `FileSystem` instances, files are streamed in **64 KiB chunks** (`open_read` → `create_write`).
+2. **Pre-scan & live progress**: Before streaming, `ops` walks sources via `read_directory` to compute `files_total` and `bytes_total`. `FileOperation::progress()` returns a snapshot (`FileOpProgress`) with `current_item`, `files_done`, `files_total`, `bytes_done`, `bytes_total`, and `FileOpState`.
+3. **Safety guards**:
+   - **No silent overwrites**: If a destination path already exists (`dst_fs.exists(&dest)`), the operation fails cleanly with a descriptive error.
+   - **Self-descendant guard**: For intra-FS directory operations, canonicalized source and destination paths are checked so a directory cannot be copied or moved into itself or one of its descendants.
+4. **Cancellation**: Calling `FileOperation::cancel()` sets an `Arc<AtomicBool>` checked on every 64 KiB chunk. On cancellation, any partially written destination file is removed, source files are preserved on move, and the state transitions to `FileOpState::Cancelled`.
+
+---
+
+## 3. External Application & Terminal Launcher (`crates/sought-ui/src/launcher.rs`)
+
+All external tools are spawned detached with `stdin`/`stdout`/`stderr` redirected to `Stdio::null()` so child processes never block or pollute `sought`:
+
+| Function | Trigger | Resolution Order |
+| --- | --- | --- |
+| `view_file` | `F3` | Cross-platform OS default via `open::that_detached` (`xdg-open` on Linux, `open` on macOS, ShellExecute on Windows). |
+| `open_with` | Context menu → `Open with...` | Splits user command string into program + args and appends the target path. |
+| `edit_file` | `F4`, `Shift+F4` | `$VISUAL` → `$EDITOR` → platform fallback (`kate` → `kwrite` → `open::that_detached` on Linux; `notepad` on Windows; `open -t` on macOS). |
+| `open_terminal` | `F9` | Linux: `$TERMINAL` → `konsole` → `x-terminal-emulator` → `alacritty` → `kitty` → `wezterm` → `gnome-terminal` → `xterm` (with `.current_dir(cwd)`). Windows: `wt -d <cwd>` → `cmd /C start cmd`. macOS: `open -a Terminal <cwd>`. |
+
+**TUI editor wrapping**: If `$VISUAL` or `$EDITOR` resolves to a terminal-based editor (`vi`, `vim`, `nvim`, `nano`, `hx`, `helix`, `micro`, `emacs`, `joe`, `ne`), `edit_file` automatically launches it inside the first available terminal emulator (`<terminal> -e <editor> <path>`) on Linux so it opens visibly rather than silently exiting.
+
+---
+
+## 4. Multi-Window `iced::daemon` Architecture (`crates/sought-ui`)
+
+`crates/sought-ui/src/main.rs` uses `iced::daemon` rather than single-window `iced::application` so secondary dialogs and utilities open as real, native OS windows managed by the window manager:
+
+- **`main_window: window::Id`**: Opened maximized on startup.
+- **`about_window: Option<window::Id>`**: Singleton About window (`Help → About`).
+- **`options_window: Option<window::Id>`**: Singleton Options window (`Configuration → Options`).
+- **`properties_window: Option<(window::Id, FileEntry)>`**: Entry metadata window (context menu → `Properties`).
+- **`dialog: Option<(window::Id, Dialog)>`**: Active prompt/confirmation window (`CreateDir`, `CreateFile`, `Copy`, `Move`, `OpenWith`, `Delete`).
+- **`active_op: Option<(window::Id, FileOperation, FileOpProgress)>`**: Live progress window with a **Cancel** button; closing the window cancels the background operation.
+
+`Sought::title(window)`, `Sought::view(window)`, and `Message::WindowClosed(id)` dispatch by `window::Id`. Closing `main_window` exits the daemon (`iced::exit()`); closing any secondary window cleans up only its own state.
+
+### Event Subscriptions & Idle Overhead
+
+`Sought::subscription()` avoids unnecessary background timers when idle:
+- `time::every(50ms)` (`PollActiveOp`) is subscribed **only** while `active_op.is_some()`.
+- `time::every(33ms)` (`RightHoldTick`) and right-button release listeners are subscribed **only** while a right-click hold/drag is active (`right_drag.is_some()`).
+- Column resize drag listeners are subscribed **only** while `col_resize.is_some()`.

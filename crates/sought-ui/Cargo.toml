@@ -7,9 +7,35 @@ edition.workspace = true
 name = "sought"
 path = "src/main.rs"
 
+[features]
+default = []
+papirus-icons = []
+
 [dependencies]
+sought-config = { path = "../sought-config" }
 sought-fs = { path = "../sought-fs" }
 sought-theme = { path = "../sought-theme" }
-iced = { version = "0.14", features = ["svg"] }
+iced = { version = "0.14", features = ["svg", "image", "smol"] }
 freedesktop-icons = "0.4"
 dirs = "6"
+open = "5"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSGeometry"] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSWorkspace",
+    "NSImage",
+    "NSBitmapImageRep",
+    "NSImageRep",
+    "NSGraphicsContext",
+    "NSGraphics",
+] }

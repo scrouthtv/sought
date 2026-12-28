@@ -1,0 +1,130 @@
+use iced::widget::image;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
+};
+use windows_sys::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON};
+use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+
+struct GdiObjectGuard(HBITMAP);
+
+impl Drop for GdiObjectGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                DeleteObject(self.0 as _);
+            }
+        }
+    }
+}
+
+/// Extract the native Windows Shell icon (including Windows 11 special folders like
+/// Documents, Downloads, OneDrive, and file associations) as a 32-bit RGBA `image::Handle`.
+pub fn extract_shell_icon(path: &Path) -> Option<image::Handle> {
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let mut shfi: SHFILEINFOW = std::mem::zeroed();
+        let res = SHGetFileInfoW(
+            wide.as_ptr(),
+            0,
+            &mut shfi,
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_SMALLICON,
+        );
+        if res == 0 || shfi.hIcon.is_null() {
+            return None;
+        }
+
+        let h_icon = shfi.hIcon;
+        let mut info: ICONINFO = std::mem::zeroed();
+        if GetIconInfo(h_icon, &mut info) == 0 {
+            DestroyIcon(h_icon);
+            return None;
+        }
+        let _mask_guard = GdiObjectGuard(info.hbmMask);
+        let _color_guard = GdiObjectGuard(info.hbmColor);
+
+        let target_bmp = if info.hbmColor.is_null() {
+            info.hbmMask
+        } else {
+            info.hbmColor
+        };
+
+        let mut bmp: BITMAP = std::mem::zeroed();
+        if GetObjectW(
+            target_bmp as _,
+            std::mem::size_of::<BITMAP>() as i32,
+            &mut bmp as *mut _ as *mut _,
+        ) == 0
+        {
+            DestroyIcon(h_icon);
+            return None;
+        }
+
+        let width = bmp.bmWidth;
+        let height = if info.hbmColor.is_null() {
+            (bmp.bmHeight / 2).abs()
+        } else {
+            bmp.bmHeight.abs()
+        };
+        if width <= 0 || height <= 0 {
+            DestroyIcon(h_icon);
+            return None;
+        }
+
+        let pixel_count = (width * height) as usize;
+        let mut bgra = vec![0u8; pixel_count * 4];
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB as u32,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [std::mem::zeroed(); 1],
+        };
+
+        let hdc = CreateCompatibleDC(std::ptr::null_mut());
+        if hdc.is_null() {
+            DestroyIcon(h_icon);
+            return None;
+        }
+
+        let ok = GetDIBits(
+            hdc,
+            target_bmp,
+            0,
+            height as u32,
+            bgra.as_mut_ptr().cast(),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        DeleteDC(hdc);
+        DestroyIcon(h_icon);
+
+        if ok == 0 {
+            return None;
+        }
+
+        // Convert BGRA -> RGBA.
+        for chunk in bgra.chunks_exact_mut(4) {
+            chunk.swap(0, 2);
+        }
+
+        Some(image::Handle::from_rgba(width as u32, height as u32, bgra))
+    }
+}

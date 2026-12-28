@@ -34,16 +34,62 @@ pub fn format_size(bytes: u64) -> String {
         .replace("EiB", "E")
 }
 
-/// Format a modification timestamp relative to `now` (e.g. `"2 days ago"`).
+struct ShortEnglish;
+
+impl timeago::Language for ShortEnglish {
+    fn clone_boxed(&self) -> timeago::BoxedLanguage {
+        Box::new(ShortEnglish)
+    }
+
+    fn too_low(&self) -> &'static str {
+        "just now"
+    }
+
+    fn too_high(&self) -> &'static str {
+        "old"
+    }
+
+    fn ago(&self) -> &'static str {
+        "ago"
+    }
+
+    fn get_word(&self, tu: timeago::TimeUnit, _x: u64) -> &'static str {
+        use timeago::TimeUnit::*;
+        match tu {
+            Nanoseconds => "ns",
+            Microseconds => "us",
+            Milliseconds => "ms",
+            Seconds => "s",
+            Minutes => "m",
+            Hours => "h",
+            Days => "d",
+            Weeks => "w",
+            Months => "mo",
+            Years => "y",
+        }
+    }
+
+    fn place_ago_before(&self) -> bool {
+        false
+    }
+}
+
+/// Format a modification timestamp relative to `now` in compact form (e.g. `"6d ago"`, `"1y ago"`).
 pub fn format_relative_date(modified: SystemTime, now: SystemTime) -> String {
     match now.duration_since(modified) {
         Ok(elapsed) => {
             if elapsed.as_secs() < 10 {
                 "just now".to_string()
             } else {
-                let mut formatter = timeago::Formatter::new();
+                let mut formatter = timeago::Formatter::with_language(ShortEnglish);
                 formatter.num_items(1);
-                formatter.convert(elapsed)
+                let raw = formatter.convert(elapsed);
+                if let Some((num_unit, rest)) = raw.split_once(' ') {
+                    if let Some((unit, ago)) = rest.split_once(' ') {
+                        return format!("{num_unit}{unit} {ago}");
+                    }
+                }
+                raw
             }
         }
         Err(_) => "in future".to_string(),
@@ -148,11 +194,15 @@ mod tests {
         assert_eq!(format_relative_date(now - Duration::from_secs(2), now), "just now");
         assert_eq!(
             format_relative_date(now - Duration::from_secs(3 * 60), now),
-            "3 minutes ago"
+            "3m ago"
         );
         assert_eq!(
-            format_relative_date(now - Duration::from_secs(2 * 24 * 3600), now),
-            "2 days ago"
+            format_relative_date(now - Duration::from_secs(6 * 24 * 3600), now),
+            "6d ago"
+        );
+        assert_eq!(
+            format_relative_date(now - Duration::from_secs(400 * 24 * 3600), now),
+            "1y ago"
         );
         assert_eq!(
             format_relative_date(now + Duration::from_secs(60), now),

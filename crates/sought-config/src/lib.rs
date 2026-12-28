@@ -1,0 +1,554 @@
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+/// Top-level application configuration. Each field maps to a top-level TOML table.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub color: ColorConfig,
+    pub file_browsing: FileBrowsingConfig,
+    pub file_operations: FileOperationsConfig,
+}
+
+/// `[color]` configuration section (currently reserved).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColorConfig {}
+
+/// Case-sensitivity mode for live quick filtering.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickFilterCase {
+    /// Always match case-sensitively.
+    Sensitive,
+    /// Always match case-insensitively (default).
+    #[default]
+    Insensitive,
+    /// Case-insensitive while the filter is all lowercase; case-sensitive once any uppercase letter is typed.
+    Smart,
+}
+
+impl QuickFilterCase {
+    /// All selectable modes in display order.
+    pub const ALL: &'static [Self] = &[Self::Insensitive, Self::Sensitive, Self::Smart];
+
+    /// Resolve whether `pattern` should be matched case-sensitively under this mode.
+    pub fn is_case_sensitive(self, pattern: &str) -> bool {
+        match self {
+            Self::Sensitive => true,
+            Self::Insensitive => false,
+            Self::Smart => pattern.chars().any(|c| c.is_uppercase()),
+        }
+    }
+}
+
+impl fmt::Display for QuickFilterCase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sensitive => f.write_str("Case-sensitive"),
+            Self::Insensitive => f.write_str("Case-insensitive"),
+            Self::Smart => f.write_str("Smart (sensitive if uppercase)"),
+        }
+    }
+}
+
+/// Modifier shortcut combined with `[a-z]` to start quick filtering in the active panel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickFilterShortcut {
+    /// `Ctrl+Alt + letter` (default).
+    #[default]
+    CtrlAlt,
+    /// `Alt + letter`.
+    Alt,
+    /// Disable the keyboard trigger.
+    None,
+}
+
+impl QuickFilterShortcut {
+    /// All selectable shortcuts in display order.
+    pub const ALL: &'static [Self] = &[Self::CtrlAlt, Self::Alt, Self::None];
+}
+
+impl fmt::Display for QuickFilterShortcut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CtrlAlt => f.write_str("Ctrl+Alt + letter"),
+            Self::Alt => f.write_str("Alt + letter"),
+            Self::None => f.write_str("None (disabled)"),
+        }
+    }
+}
+
+/// Minimum allowed width (in logical pixels) for a fixed-width file list column.
+pub const MIN_COLUMN_WIDTH: u32 = 24;
+/// Maximum allowed width (in logical pixels) for a fixed-width file list column.
+pub const MAX_COLUMN_WIDTH: u32 = 400;
+
+/// Non-expanding columns whose fixed width can be customized (`Name` always fills remaining space).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResizableColumn {
+    Icon,
+    Ext,
+    Size,
+    Date,
+    Attr,
+}
+
+impl ResizableColumn {
+    /// All resizable columns in display order.
+    pub const ALL: &'static [Self] = &[Self::Icon, Self::Ext, Self::Size, Self::Date, Self::Attr];
+
+    /// Human-readable column header label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Icon => "Icon",
+            Self::Ext => "Ext",
+            Self::Size => "Size",
+            Self::Date => "Date",
+            Self::Attr => "Attr",
+        }
+    }
+}
+
+/// Persisted widths (in logical pixels) for each non-expanding file panel column.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColumnWidthsConfig {
+    pub icon: u32,
+    pub ext: u32,
+    pub size: u32,
+    pub date: u32,
+    pub attr: u32,
+}
+
+impl Default for ColumnWidthsConfig {
+    fn default() -> Self {
+        Self {
+            icon: 26,
+            ext: 72,
+            size: 76,
+            date: 74,
+            attr: 94,
+        }
+    }
+}
+
+impl ColumnWidthsConfig {
+    pub fn get(&self, col: ResizableColumn) -> u32 {
+        match col {
+            ResizableColumn::Icon => self.icon,
+            ResizableColumn::Ext => self.ext,
+            ResizableColumn::Size => self.size,
+            ResizableColumn::Date => self.date,
+            ResizableColumn::Attr => self.attr,
+        }
+    }
+
+    pub fn set(&mut self, col: ResizableColumn, width: u32) {
+        let clamped = width.clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
+        match col {
+            ResizableColumn::Icon => self.icon = clamped,
+            ResizableColumn::Ext => self.ext = clamped,
+            ResizableColumn::Size => self.size = clamped,
+            ResizableColumn::Date => self.date = clamped,
+            ResizableColumn::Attr => self.attr = clamped,
+        }
+    }
+}
+
+/// `[file_browsing]` configuration section.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileBrowsingConfig {
+    pub open_folder_on_single_click: bool,
+    pub quick_filter_case_sensitivity: QuickFilterCase,
+    pub quick_filter_shortcut: QuickFilterShortcut,
+    pub column_widths: ColumnWidthsConfig,
+}
+
+/// `[file_operations]` configuration section (currently reserved).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileOperationsConfig {}
+
+/// Result of parsing a configuration document, including any non-fatal warnings
+/// (such as unknown keys).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedConfig {
+    pub config: Config,
+    pub warnings: Vec<String>,
+}
+
+/// Abstract configuration persistence backend (allows mock stores in unit tests).
+pub trait ConfigStore {
+    fn load(&self) -> Result<Option<LoadedConfig>, String>;
+    fn save(&self, config: &Config) -> Result<(), String>;
+}
+
+/// In-memory fallback store used when no OS config directory is available.
+#[derive(Debug, Default)]
+pub struct NullConfigStore;
+
+impl ConfigStore for NullConfigStore {
+    fn load(&self) -> Result<Option<LoadedConfig>, String> {
+        Ok(None)
+    }
+
+    fn save(&self, _config: &Config) -> Result<(), String> {
+        Err("No platform configuration directory available".to_string())
+    }
+}
+
+/// Persistent TOML file store located at `<config_dir>/sought/config.toml`.
+#[derive(Debug, Clone)]
+pub struct TomlFileStore {
+    path: PathBuf,
+}
+
+impl TomlFileStore {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    /// Resolve the default cross-platform configuration path:
+    /// - Linux: `$XDG_CONFIG_HOME/sought/config.toml` (`~/.config/sought/config.toml`)
+    /// - macOS: `~/Library/Application Support/sought/config.toml`
+    /// - Windows: `%APPDATA%\sought\config.toml`
+    pub fn default_path() -> Option<PathBuf> {
+        dirs::config_dir().map(|dir| dir.join("sought").join("config.toml"))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl ConfigStore for TomlFileStore {
+    fn load(&self) -> Result<Option<LoadedConfig>, String> {
+        let content = match fs::read_to_string(&self.path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(format!(
+                    "Failed to read config '{}': {err}",
+                    self.path.display()
+                ));
+            }
+        };
+
+        let loaded = parse_config_toml(&content)
+            .map_err(|err| format!("Failed to parse config '{}': {err}", self.path.display()))?;
+
+        for warning in &loaded.warnings {
+            eprintln!("Warning ({}): {warning}", self.path.display());
+        }
+
+        Ok(Some(loaded))
+    }
+
+    fn save(&self, config: &Config) -> Result<(), String> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                format!(
+                    "Failed to create config directory '{}': {err}",
+                    parent.display()
+                )
+            })?;
+        }
+
+        let content = toml::to_string_pretty(config)
+            .map_err(|err| format!("Failed to serialize config: {err}"))?;
+
+        fs::write(&self.path, content)
+            .map_err(|err| format!("Failed to write config '{}': {err}", self.path.display()))
+    }
+}
+
+/// Parse TOML text into `Config`, collecting warnings for any unknown sections or keys
+/// while still applying all recognized settings and defaults for missing keys.
+pub fn parse_config_toml(content: &str) -> Result<LoadedConfig, String> {
+    let table: toml::Table =
+        toml::from_str(content).map_err(|err| format!("Invalid TOML: {err}"))?;
+
+    let warnings = collect_unknown_keys(&table);
+
+    let config: Config = table
+        .try_into()
+        .map_err(|err: toml::de::Error| format!("Invalid config value: {err}"))?;
+
+    Ok(LoadedConfig { config, warnings })
+}
+
+fn collect_unknown_keys(root: &toml::Table) -> Vec<String> {
+    let mut warnings = Vec::new();
+
+    for (key, value) in root {
+        match key.as_str() {
+            "color" => check_section_keys("color", value, &[], &mut warnings),
+            "file_browsing" => {
+                check_section_keys(
+                    "file_browsing",
+                    value,
+                    &[
+                        "open_folder_on_single_click",
+                        "quick_filter_case_sensitivity",
+                        "quick_filter_shortcut",
+                        "column_widths",
+                    ],
+                    &mut warnings,
+                );
+                if let Some(col_widths) = value.as_table().and_then(|t| t.get("column_widths")) {
+                    check_section_keys(
+                        "file_browsing.column_widths",
+                        col_widths,
+                        &["icon", "ext", "size", "date", "attr"],
+                        &mut warnings,
+                    );
+                }
+            }
+            "file_operations" => check_section_keys("file_operations", value, &[], &mut warnings),
+            other => warnings.push(format!("Unknown configuration key '{other}'")),
+        }
+    }
+
+    warnings
+}
+
+fn check_section_keys(
+    section: &str,
+    value: &toml::Value,
+    known_keys: &[&str],
+    warnings: &mut Vec<String>,
+) {
+    if let Some(table) = value.as_table() {
+        for key in table.keys() {
+            if !known_keys.contains(&key.as_str()) {
+                warnings.push(format!("Unknown configuration key '{section}.{key}'"));
+            }
+        }
+    }
+}
+
+/// Load the configuration from `store`, creating and saving default values immediately
+/// if the config file does not exist yet.
+///
+/// If loading fails (e.g. corrupt TOML), returns `Config::default()` together with the
+/// error message without overwriting the existing file.
+pub fn load_or_init(store: &dyn ConfigStore) -> (Config, Vec<String>, Option<String>) {
+    match store.load() {
+        Ok(Some(loaded)) => (loaded.config, loaded.warnings, None),
+        Ok(None) => {
+            let defaults = Config::default();
+            let save_err = store.save(&defaults).err();
+            (defaults, Vec::new(), save_err)
+        }
+        Err(err) => (Config::default(), Vec::new(), Some(err)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    struct MockConfigStore {
+        load_result: Result<Option<LoadedConfig>, String>,
+        saved: RefCell<Vec<Config>>,
+    }
+
+    impl MockConfigStore {
+        fn missing() -> Self {
+            Self {
+                load_result: Ok(None),
+                saved: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn existing(config: Config, warnings: Vec<String>) -> Self {
+            Self {
+                load_result: Ok(Some(LoadedConfig { config, warnings })),
+                saved: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn corrupt(err: &str) -> Self {
+            Self {
+                load_result: Err(err.to_string()),
+                saved: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ConfigStore for MockConfigStore {
+        fn load(&self) -> Result<Option<LoadedConfig>, String> {
+            self.load_result.clone()
+        }
+
+        fn save(&self, config: &Config) -> Result<(), String> {
+            self.saved.borrow_mut().push(config.clone());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn round_trip_toml_contains_top_level_category_tables() {
+        let mut config = Config::default();
+        config.file_browsing.open_folder_on_single_click = true;
+        config.file_browsing.quick_filter_case_sensitivity = QuickFilterCase::Smart;
+        config.file_browsing.quick_filter_shortcut = QuickFilterShortcut::Alt;
+        config.file_browsing.column_widths.ext = 110;
+        config.file_browsing.column_widths.attr = 120;
+
+        let toml_text = toml::to_string_pretty(&config).expect("serialize config");
+        assert!(toml_text.contains("[color]"));
+        assert!(toml_text.contains("[file_browsing]"));
+        assert!(toml_text.contains("[file_browsing.column_widths]"));
+        assert!(toml_text.contains("[file_operations]"));
+        assert!(toml_text.contains("open_folder_on_single_click = true"));
+        assert!(toml_text.contains("quick_filter_case_sensitivity = \"smart\""));
+        assert!(toml_text.contains("quick_filter_shortcut = \"alt\""));
+        assert!(toml_text.contains("ext = 110"));
+        assert!(toml_text.contains("attr = 120"));
+
+        let loaded = parse_config_toml(&toml_text).expect("parse config");
+        assert_eq!(loaded.config, config);
+        assert!(loaded.warnings.is_empty());
+    }
+
+    #[test]
+    fn quick_filter_case_smart_rules() {
+        assert!(!QuickFilterCase::Insensitive.is_case_sensitive("Doc"));
+        assert!(QuickFilterCase::Sensitive.is_case_sensitive("doc"));
+        assert!(!QuickFilterCase::Smart.is_case_sensitive("doc"));
+        assert!(QuickFilterCase::Smart.is_case_sensitive("Doc"));
+        assert!(QuickFilterCase::Smart.is_case_sensitive("DOC"));
+    }
+
+    #[test]
+    fn partial_toml_uses_defaults() {
+        let loaded = parse_config_toml("[file_browsing]\n").expect("parse partial");
+        assert!(!loaded.config.file_browsing.open_folder_on_single_click);
+        assert_eq!(
+            loaded.config.file_browsing.quick_filter_case_sensitivity,
+            QuickFilterCase::Insensitive
+        );
+        assert_eq!(
+            loaded.config.file_browsing.quick_filter_shortcut,
+            QuickFilterShortcut::CtrlAlt
+        );
+        assert_eq!(
+            loaded.config.file_browsing.column_widths,
+            ColumnWidthsConfig::default()
+        );
+        assert!(loaded.warnings.is_empty());
+    }
+
+    #[test]
+    fn column_widths_clamp_and_warn_on_unknown_keys() {
+        let mut widths = ColumnWidthsConfig::default();
+        widths.set(ResizableColumn::Ext, 5);
+        assert_eq!(widths.get(ResizableColumn::Ext), MIN_COLUMN_WIDTH);
+        widths.set(ResizableColumn::Ext, 999);
+        assert_eq!(widths.get(ResizableColumn::Ext), MAX_COLUMN_WIDTH);
+
+        let raw = "[file_browsing.column_widths]\next = 88\nunknown_col = 50\n";
+        let loaded = parse_config_toml(raw).expect("parse column widths");
+        assert_eq!(loaded.config.file_browsing.column_widths.ext, 88);
+        assert_eq!(loaded.config.file_browsing.column_widths.size, 76);
+        assert_eq!(loaded.warnings.len(), 1);
+        assert!(loaded.warnings[0].contains("file_browsing.column_widths.unknown_col"));
+    }
+
+    #[test]
+    fn unknown_keys_produce_warnings_without_failing_load() {
+        let raw = r#"
+extra_top = 123
+
+[color]
+theme = "breeze"
+
+[file_browsing]
+open_folder_on_single_click = true
+bogus_flag = false
+
+[file_operations]
+confirm_delete = true
+"#;
+
+        let loaded = parse_config_toml(raw).expect("unknown keys should not error");
+        assert!(loaded.config.file_browsing.open_folder_on_single_click);
+        assert_eq!(loaded.warnings.len(), 4);
+        assert!(loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("extra_top")));
+        assert!(loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("color.theme")));
+        assert!(loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("file_browsing.bogus_flag")));
+        assert!(loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("file_operations.confirm_delete")));
+    }
+
+    #[test]
+    fn load_or_init_saves_defaults_when_missing() {
+        let store = MockConfigStore::missing();
+        let (cfg, warnings, err) = load_or_init(&store);
+        assert_eq!(cfg, Config::default());
+        assert!(warnings.is_empty());
+        assert!(err.is_none());
+        assert_eq!(store.saved.borrow().len(), 1);
+    }
+
+    #[test]
+    fn load_or_init_does_not_overwrite_existing_or_corrupt() {
+        let mut custom = Config::default();
+        custom.file_browsing.open_folder_on_single_click = true;
+        let existing_store = MockConfigStore::existing(custom.clone(), vec!["warn".into()]);
+        let (cfg, warnings, err) = load_or_init(&existing_store);
+        assert_eq!(cfg, custom);
+        assert_eq!(warnings, vec!["warn"]);
+        assert!(err.is_none());
+        assert!(existing_store.saved.borrow().is_empty());
+
+        let corrupt_store = MockConfigStore::corrupt("bad toml");
+        let (cfg, warnings, err) = load_or_init(&corrupt_store);
+        assert_eq!(cfg, Config::default());
+        assert!(warnings.is_empty());
+        assert_eq!(err.as_deref(), Some("bad toml"));
+        assert!(corrupt_store.saved.borrow().is_empty());
+    }
+
+    #[test]
+    fn toml_file_store_write_and_reload() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sought-config-test-{}",
+            std::process::id()
+        ));
+        let path = temp_dir.join("sought").join("config.toml");
+        let _ = fs::remove_dir_all(&temp_dir);
+
+        let store = TomlFileStore::new(path.clone());
+        assert!(store.load().unwrap().is_none());
+
+        let mut cfg = Config::default();
+        cfg.file_browsing.open_folder_on_single_click = true;
+        store.save(&cfg).expect("save config");
+
+        let loaded = store.load().unwrap().expect("config should exist");
+        assert_eq!(loaded.config, cfg);
+        assert!(loaded.warnings.is_empty());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+}

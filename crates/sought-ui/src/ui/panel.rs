@@ -1,77 +1,209 @@
-use crate::app::{Message, PanelState, Side};
+use crate::app::{Message, PanelState, Side, FILTER_INPUT_ID};
 use crate::icons::IconSet;
 use crate::theme::{
-    col_header_style, divider_style, panel_frame_style, panel_header_style, row_button_style,
-    to_color,
+    col_header_style, console_input_style, divider_style, flat_button_style, menu_dropdown_style,
+    panel_frame_style, panel_header_style, row_button_style, to_color,
 };
 use iced::alignment::{Horizontal, Vertical};
-use iced::widget::{button, column, container, mouse_area, row, scrollable, svg, text, Space};
-use iced::{Element, Length, Padding};
-use sought_fs::EntryKind;
+use iced::widget::{
+    button, column, container, mouse_area, row, scrollable, stack, text, text_input, Space,
+};
+use iced::{mouse, Element, Length, Padding};
+use sought_config::{ColumnWidthsConfig, ResizableColumn};
+use sought_fs::{EntryKind, SortKey, SortOrder, SortSpec};
 use sought_theme::AppPalette;
+use std::path::{Component, Path, PathBuf};
 
+/// Fixed height (in logical pixels) of each file row, used for exact keyboard scroll offsets.
 pub const ROW_HEIGHT: f32 = 24.0;
-const ICON_COL_W: f32 = 26.0;
-const EXT_COL_W: f32 = 72.0;
-const SIZE_COL_W: f32 = 76.0;
-const DATE_COL_W: f32 = 116.0;
-const ATTR_COL_W: f32 = 94.0;
+const SEP_W: f32 = 7.0;
 const FONT_SIZE: f32 = 13.0;
 
+fn breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
+    let mut crumbs = Vec::new();
+    let mut accum = PathBuf::new();
+
+    for comp in path.components() {
+        accum.push(comp.as_os_str());
+        let label = match comp {
+            Component::Prefix(p) => p.as_os_str().to_string_lossy().into_owned(),
+            Component::RootDir => std::path::MAIN_SEPARATOR.to_string(),
+            Component::CurDir => ".".to_string(),
+            Component::ParentDir => "..".to_string(),
+            Component::Normal(n) => n.to_string_lossy().into_owned(),
+        };
+        crumbs.push((label, accum.clone()));
+    }
+
+    if crumbs.is_empty() {
+        let s = path.to_string_lossy().into_owned();
+        crumbs.push((s, path.to_path_buf()));
+    }
+
+    crumbs
+}
+
+fn col_header_button<'a>(
+    label: &'a str,
+    key: SortKey,
+    sort: SortSpec,
+    side: Side,
+    width: Length,
+    align: Horizontal,
+    palette: AppPalette,
+) -> Element<'a, Message> {
+    let caption = if sort.key == key {
+        let arrow = match sort.order {
+            SortOrder::Asc => "▲",
+            SortOrder::Desc => "▼",
+        };
+        format!("{label} {arrow}")
+    } else {
+        label.to_string()
+    };
+
+    button(
+        text(caption)
+            .size(FONT_SIZE - 1.0)
+            .width(Length::Fill)
+            .align_x(align)
+            .wrapping(text::Wrapping::None),
+    )
+    .width(width)
+    .padding(Padding::from([2, 2]))
+    .style(flat_button_style(palette))
+    .on_press(Message::SortColumnClicked(side, key))
+    .into()
+}
+
+/// Draggable 1 px vertical divider with a wider hit target for resizing a column.
+///
+/// `dir` is `+1.0` when dragging right expands `col` (e.g. `Icon` on the left of `Name`),
+/// or `-1.0` when dragging left expands `col` (columns to the right of `Name`).
+fn col_separator<'a>(
+    col: ResizableColumn,
+    dir: f32,
+    palette: AppPalette,
+) -> Element<'a, Message> {
+    let line = container(Space::new().width(1).height(16))
+        .style(divider_style(palette));
+    let hit = container(line)
+        .width(SEP_W)
+        .height(22)
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center);
+
+    mouse_area(hit)
+        .on_press(Message::ColumnResizeStart(col, dir))
+        .interaction(mouse::Interaction::ResizingHorizontally)
+        .into()
+}
+
+/// Render a single tabular file browsing panel (breadcrumbs, sortable & resizable column
+/// headers, scrollable row list with optional bottom quick-filter overlay, and status footer).
 pub fn view_panel<'a>(
     side: Side,
     panel: &'a PanelState,
     active: bool,
     palette: AppPalette,
     icons: &'a IconSet,
+    widths: &'a ColumnWidthsConfig,
 ) -> Element<'a, Message> {
-    let path_label = text(panel.cwd.to_string_lossy().into_owned())
-        .size(FONT_SIZE)
-        .wrapping(text::Wrapping::None);
+    let icon_w = widths.icon as f32;
+    let ext_w = widths.ext as f32;
+    let size_w = widths.size as f32;
+    let date_w = widths.date as f32;
+    let attr_w = widths.attr as f32;
+    let crumbs = breadcrumbs(&panel.cwd);
+    let mut crumb_row = row![].spacing(1).align_y(Vertical::Center);
+    for (idx, (label, target)) in crumbs.into_iter().enumerate() {
+        if idx > 1 {
+            crumb_row = crumb_row.push(
+                text(std::path::MAIN_SEPARATOR.to_string())
+                    .size(FONT_SIZE - 1.0)
+                    .color(to_color(palette.muted_fg)),
+            );
+        }
+        crumb_row = crumb_row.push(
+            button(
+                text(label)
+                    .size(FONT_SIZE)
+                    .wrapping(text::Wrapping::None),
+            )
+            .padding(Padding::from([2, 4]))
+            .style(flat_button_style(palette))
+            .on_press(Message::BreadcrumbClicked(side, target)),
+        );
+    }
 
-    let path_bar = container(path_label)
+    let path_bar = container(crumb_row)
         .width(Length::Fill)
-        .padding(Padding::from([5, 8]))
+        .padding(Padding::from([3, 6]))
         .style(panel_header_style(palette, active));
 
     let col_headers = container(
         row![
-            Space::new().width(ICON_COL_W),
-            text("Name")
-                .size(FONT_SIZE - 1.0)
-                .width(Length::Fill)
-                .align_x(Horizontal::Left)
-                .wrapping(text::Wrapping::None),
-            text("Date")
-                .size(FONT_SIZE - 1.0)
-                .width(DATE_COL_W)
-                .align_x(Horizontal::Right)
-                .wrapping(text::Wrapping::None),
-            text("Ext")
-                .size(FONT_SIZE - 1.0)
-                .width(EXT_COL_W)
-                .align_x(Horizontal::Left)
-                .wrapping(text::Wrapping::None),
-            text("Size")
-                .size(FONT_SIZE - 1.0)
-                .width(SIZE_COL_W)
-                .align_x(Horizontal::Right)
-                .wrapping(text::Wrapping::None),
-            text("Attr")
-                .size(FONT_SIZE - 1.0)
-                .width(ATTR_COL_W)
-                .align_x(Horizontal::Left)
-                .wrapping(text::Wrapping::None),
+            Space::new().width(icon_w),
+            col_separator(ResizableColumn::Icon, 1.0, palette),
+            col_header_button(
+                "Name",
+                SortKey::Name,
+                panel.sort,
+                side,
+                Length::Fill,
+                Horizontal::Left,
+                palette,
+            ),
+            col_separator(ResizableColumn::Ext, -1.0, palette),
+            col_header_button(
+                "Ext",
+                SortKey::Ext,
+                panel.sort,
+                side,
+                Length::Fixed(ext_w),
+                Horizontal::Left,
+                palette,
+            ),
+            col_separator(ResizableColumn::Size, -1.0, palette),
+            col_header_button(
+                "Size",
+                SortKey::Size,
+                panel.sort,
+                side,
+                Length::Fixed(size_w),
+                Horizontal::Right,
+                palette,
+            ),
+            col_separator(ResizableColumn::Date, -1.0, palette),
+            col_header_button(
+                "Date",
+                SortKey::Date,
+                panel.sort,
+                side,
+                Length::Fixed(date_w),
+                Horizontal::Right,
+                palette,
+            ),
+            col_separator(ResizableColumn::Attr, -1.0, palette),
+            col_header_button(
+                "Attr",
+                SortKey::Attr,
+                panel.sort,
+                side,
+                Length::Fixed(attr_w),
+                Horizontal::Left,
+                palette,
+            ),
         ]
-        .spacing(6)
+        .spacing(0)
         .align_y(Vertical::Center),
     )
     .width(Length::Fill)
-    .padding(Padding::from([4, 6]))
+    .padding(Padding::from([2, 6]))
     .style(col_header_style(palette));
 
-    let divider = container(Space::new().width(Length::Fill).height(1))
-        .style(divider_style(palette));
+    let divider =
+        container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette));
 
     let mut rows = column![].spacing(0).width(Length::Fill);
 
@@ -88,48 +220,70 @@ pub fn view_panel<'a>(
     }
 
     for (idx, entry) in panel.entries.iter().enumerate() {
-        let icon_handle = match entry.kind {
-            EntryKind::Parent => icons.parent.clone(),
-            EntryKind::Dir => icons.folder.clone(),
-            EntryKind::File => icons.file.clone(),
-            EntryKind::SymlinkDir | EntryKind::SymlinkFile => icons.symlink.clone(),
-        };
+        let base_icon = icons.icon_for(entry).view(16.0);
+        let icon_widget: Element<'_, Message> =
+            if matches!(entry.kind, EntryKind::SymlinkDir | EntryKind::SymlinkFile) {
+                let badge = container(icons.symlink_badge.view(9.0))
+                    .width(18)
+                    .height(18)
+                    .align_x(Horizontal::Right)
+                    .align_y(Vertical::Bottom);
+                stack![
+                    container(base_icon)
+                        .width(18)
+                        .height(18)
+                        .align_x(Horizontal::Center)
+                        .align_y(Vertical::Center),
+                    badge,
+                ]
+                .into()
+            } else {
+                base_icon
+            };
 
         let is_selected = idx == panel.cursor;
+        let is_marked = panel.marked.contains(&entry.path);
         let is_alt = idx % 2 == 1;
 
         let line = row![
-            container(svg(icon_handle).width(16).height(16))
-                .width(ICON_COL_W)
+            container(icon_widget)
+                .width(icon_w)
+                .height(Length::Fill)
                 .align_x(Horizontal::Center)
                 .align_y(Vertical::Center),
+            Space::new().width(SEP_W),
             text(entry.name.as_str())
                 .size(FONT_SIZE)
                 .width(Length::Fill)
                 .align_x(Horizontal::Left)
                 .wrapping(text::Wrapping::None),
-            text(entry.date_text.as_str())
-                .size(FONT_SIZE)
-                .width(DATE_COL_W)
-                .align_x(Horizontal::Right)
-                .wrapping(text::Wrapping::None),
+            Space::new().width(SEP_W),
             text(entry.ext.as_str())
                 .size(FONT_SIZE)
-                .width(EXT_COL_W)
+                .width(ext_w)
                 .align_x(Horizontal::Left)
                 .wrapping(text::Wrapping::None),
+            Space::new().width(SEP_W),
             text(entry.size_text.as_str())
                 .size(FONT_SIZE)
-                .width(SIZE_COL_W)
+                .width(size_w)
                 .align_x(Horizontal::Right)
                 .wrapping(text::Wrapping::None),
+            Space::new().width(SEP_W),
+            text(entry.date_text.as_str())
+                .size(FONT_SIZE)
+                .width(date_w)
+                .align_x(Horizontal::Right)
+                .wrapping(text::Wrapping::None),
+            Space::new().width(SEP_W),
             text(entry.attr_text.as_str())
                 .size(FONT_SIZE)
-                .width(ATTR_COL_W)
+                .width(attr_w)
                 .align_x(Horizontal::Left)
                 .wrapping(text::Wrapping::None),
         ]
-        .spacing(6)
+        .spacing(0)
+        .height(Length::Fill)
         .align_y(Vertical::Center);
 
         let row_btn = button(line)
@@ -137,9 +291,20 @@ pub fn view_panel<'a>(
             .height(ROW_HEIGHT)
             .padding(Padding::from([0, 6]))
             .on_press(Message::RowClicked(side, idx))
-            .style(row_button_style(palette, is_selected, active, is_alt));
+            .style(row_button_style(
+                palette,
+                is_selected,
+                is_marked,
+                active,
+                is_alt,
+            ));
 
-        rows = rows.push(row_btn);
+        let row_interactive = mouse_area(row_btn)
+            .on_right_press(Message::RowRightClicked(side, idx))
+            .on_right_release(Message::RightDragEnded)
+            .on_enter(Message::RowHovered(side, idx));
+
+        rows = rows.push(row_interactive);
     }
 
     let list = scrollable(rows)
@@ -148,7 +313,54 @@ pub fn view_panel<'a>(
         .height(Length::Fill)
         .on_scroll(move |viewport| Message::PanelScrolled(side, viewport));
 
-    let status_text = format!("{} items", panel.entries.len());
+    let list_area: Element<'a, Message> = if active && panel.filter_active {
+        let count_label = format!("{}/{}", panel.filtered_count(), panel.total_count());
+        let filter_bar = container(
+            row![
+                text("Filter:")
+                    .size(FONT_SIZE - 1.0)
+                    .color(to_color(palette.muted_fg)),
+                text_input("Type to filter (* wildcard)...", &panel.filter)
+                    .id(FILTER_INPUT_ID)
+                    .on_input(Message::FilterChanged)
+                    .size(FONT_SIZE)
+                    .padding(Padding::from([3, 6]))
+                    .style(console_input_style(palette)),
+                text(count_label)
+                    .size(FONT_SIZE - 1.5)
+                    .color(to_color(palette.muted_fg)),
+                button(text("×").size(FONT_SIZE))
+                    .padding(Padding::from([2, 6]))
+                    .style(flat_button_style(palette))
+                    .on_press(Message::FilterClose),
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center),
+        )
+        .width(Length::Fill)
+        .padding(Padding::from([4, 6]))
+        .style(menu_dropdown_style(palette));
+
+        let overlay = container(filter_bar)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_y(Vertical::Bottom)
+            .padding(Padding::from([0, 6]));
+
+        stack![list, overlay].into()
+    } else {
+        list.into()
+    };
+
+    let status_text = if panel.marked.is_empty() {
+        format!("{} items", panel.entries.len())
+    } else {
+        format!(
+            "{} marked / {} items",
+            panel.marked.len(),
+            panel.entries.len()
+        )
+    };
     let footer = container(
         text(status_text)
             .size(FONT_SIZE - 1.5)
@@ -163,7 +375,7 @@ pub fn view_panel<'a>(
         divider,
         col_headers,
         container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)),
-        list,
+        list_area,
         container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)),
         footer,
     ]

@@ -100,16 +100,30 @@ pub fn divider_style(palette: AppPalette) -> impl Fn(&Theme) -> container::Style
 pub fn row_button_style(
     palette: AppPalette,
     selected: bool,
+    marked: bool,
     active_panel: bool,
     alt: bool,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
+        let marked_fg = if palette.is_dark {
+            Color::from_rgb8(246, 185, 59)
+        } else {
+            Color::from_rgb8(184, 72, 0)
+        };
+
         let bg = if selected {
             if active_panel {
                 to_color(palette.selection_bg)
             } else {
                 to_color_alpha(palette.selection_bg, if palette.is_dark { 0.30 } else { 0.20 })
             }
+        } else if marked {
+            Color::from_rgba(
+                marked_fg.r,
+                marked_fg.g,
+                marked_fg.b,
+                if palette.is_dark { 0.14 } else { 0.10 },
+            )
         } else if matches!(status, button::Status::Hovered) {
             to_color_alpha(palette.accent, if palette.is_dark { 0.16 } else { 0.10 })
         } else if alt {
@@ -119,7 +133,13 @@ pub fn row_button_style(
         };
 
         let text_color = if selected && active_panel {
-            to_color(palette.selection_fg)
+            if marked {
+                marked_fg
+            } else {
+                to_color(palette.selection_fg)
+            }
+        } else if marked {
+            marked_fg
         } else {
             to_color(palette.view_fg)
         };

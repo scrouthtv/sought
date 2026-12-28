@@ -1,26 +1,41 @@
-use crate::app::{Message, CONSOLE_INPUT_ID};
+use crate::app::{Dialog, Message, TopMenu, CONSOLE_INPUT_ID, DIALOG_INPUT_ID};
 use crate::icons::IconSet;
 use crate::theme::{
     console_input_style, divider_style, flat_button_style, menu_dropdown_style, to_color,
     toolbar_style,
 };
-use iced::alignment::Vertical;
+use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
-    button, column, container, mouse_area, row, svg, text, text_input, tooltip, Space,
+    button, column, container, mouse_area, progress_bar, row, text, text_input, tooltip, Space,
 };
 use iced::{Element, Length, Padding};
+use sought_fs::{format_size, FileOpKind, FileOpProgress};
 use sought_theme::AppPalette;
 
 pub fn view_menu_bar<'a>(palette: AppPalette) -> Element<'a, Message> {
+    let mark_btn = button(text("Mark").size(13))
+        .padding(Padding::from([4, 10]))
+        .style(flat_button_style(palette))
+        .on_press(Message::ToggleMenu(TopMenu::Mark));
+
+    let config_btn = button(text("Configuration").size(13))
+        .padding(Padding::from([4, 10]))
+        .style(flat_button_style(palette))
+        .on_press(Message::ToggleMenu(TopMenu::Configuration));
+
     let help_btn = button(text("Help").size(13))
         .padding(Padding::from([4, 10]))
         .style(flat_button_style(palette))
-        .on_press(Message::ToggleHelpMenu);
+        .on_press(Message::ToggleMenu(TopMenu::Help));
 
-    let bar = container(row![help_btn, Space::new().width(Length::Fill)].align_y(Vertical::Center))
-        .width(Length::Fill)
-        .padding(Padding::from([2, 6]))
-        .style(toolbar_style(palette));
+    let bar = container(
+        row![mark_btn, config_btn, help_btn, Space::new().width(Length::Fill)]
+            .spacing(2)
+            .align_y(Vertical::Center),
+    )
+    .width(Length::Fill)
+    .padding(Padding::from([2, 6]))
+    .style(toolbar_style(palette));
 
     column![
         bar,
@@ -30,14 +45,10 @@ pub fn view_menu_bar<'a>(palette: AppPalette) -> Element<'a, Message> {
 }
 
 pub fn view_icon_bar<'a>(palette: AppPalette, icons: &'a IconSet) -> Element<'a, Message> {
-    let reload_btn = button(
-        svg(icons.reload.clone())
-            .width(18)
-            .height(18),
-    )
-    .padding(Padding::from([5, 7]))
-    .style(flat_button_style(palette))
-    .on_press(Message::ReloadActive);
+    let reload_btn = button(icons.reload.view(18.0))
+        .padding(Padding::from([5, 7]))
+        .style(flat_button_style(palette))
+        .on_press(Message::ReloadActive);
 
     let reload_with_tip = tooltip(
         reload_btn,
@@ -98,18 +109,52 @@ pub fn view_console_bar<'a>(
     .into()
 }
 
-pub fn view_help_dropdown<'a>(palette: AppPalette) -> Element<'a, Message> {
-    let about_item = button(text("About").size(13))
-        .width(140)
-        .padding(Padding::from([6, 12]))
-        .style(flat_button_style(palette))
-        .on_press(Message::OpenAbout);
+fn menu_item_row<'a>(
+    label: &'a str,
+    shortcut: &'a str,
+    width: f32,
+    palette: AppPalette,
+    on_press: Message,
+) -> Element<'a, Message> {
+    button(
+        row![
+            text(label).size(13).width(Length::Fill),
+            text(shortcut)
+                .size(12)
+                .color(to_color(palette.muted_fg))
+                .align_x(Horizontal::Right),
+        ]
+        .spacing(12)
+        .align_y(Vertical::Center),
+    )
+    .width(width)
+    .padding(Padding::from([6, 12]))
+    .style(flat_button_style(palette))
+    .on_press(on_press)
+    .into()
+}
 
-    let menu = container(column![about_item])
-        .padding(2)
-        .style(menu_dropdown_style(palette));
+pub fn view_mark_dropdown<'a>(palette: AppPalette) -> Element<'a, Message> {
+    let items = column![
+        menu_item_row("Select All", "Ctrl+A", 280.0, palette, Message::SelectAll),
+        menu_item_row(
+            "Select None",
+            "Ctrl+Shift+A",
+            280.0,
+            palette,
+            Message::SelectNone
+        ),
+        menu_item_row(
+            "Select all with same extension",
+            "Ctrl+Num+",
+            280.0,
+            palette,
+            Message::SelectSameExtension
+        ),
+    ];
 
-    // Position right beneath the Help button in the top-left corner.
+    let menu = container(items).padding(2).style(menu_dropdown_style(palette));
+
     let overlay = container(menu)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -120,9 +165,47 @@ pub fn view_help_dropdown<'a>(palette: AppPalette) -> Element<'a, Message> {
             bottom: 0.0,
         });
 
-    mouse_area(overlay)
-        .on_press(Message::CloseHelpMenu)
-        .into()
+    mouse_area(overlay).on_press(Message::CloseMenus).into()
+}
+
+pub fn view_configuration_dropdown<'a>(palette: AppPalette) -> Element<'a, Message> {
+    let options_item = menu_item_row("Options", "", 160.0, palette, Message::OpenOptions);
+
+    let menu = container(column![options_item])
+        .padding(2)
+        .style(menu_dropdown_style(palette));
+
+    let overlay = container(menu)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(Padding {
+            top: 28.0,
+            left: 58.0,
+            right: 0.0,
+            bottom: 0.0,
+        });
+
+    mouse_area(overlay).on_press(Message::CloseMenus).into()
+}
+
+pub fn view_help_dropdown<'a>(palette: AppPalette) -> Element<'a, Message> {
+    let about_item = menu_item_row("About", "", 140.0, palette, Message::OpenAbout);
+
+    let menu = container(column![about_item])
+        .padding(2)
+        .style(menu_dropdown_style(palette));
+
+    let overlay = container(menu)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(Padding {
+            top: 28.0,
+            left: 162.0,
+            right: 0.0,
+            bottom: 0.0,
+        });
+
+    mouse_area(overlay).on_press(Message::CloseMenus).into()
 }
 
 pub fn view_about_window<'a>(palette: AppPalette) -> Element<'a, Message> {
@@ -150,6 +233,178 @@ pub fn view_about_window<'a>(palette: AppPalette) -> Element<'a, Message> {
     .width(Length::Fill)
     .height(Length::Fill)
     .padding(20)
+    .style(toolbar_style(palette))
+    .into()
+}
+
+pub fn view_dialog_window<'a>(dialog: &'a Dialog, palette: AppPalette) -> Element<'a, Message> {
+    if let Dialog::Delete { targets } = dialog {
+        let prompt = if targets.len() == 1 {
+            let name = targets[0]
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| targets[0].to_string_lossy().into_owned());
+            format!("Delete '{name}'?")
+        } else {
+            format!("Delete {} item(s)?", targets.len())
+        };
+
+        return container(
+            column![
+                text(prompt).size(13),
+                text("This action cannot be undone.")
+                    .size(12)
+                    .color(to_color(palette.muted_fg)),
+                Space::new().height(Length::Fill),
+                row![
+                    Space::new().width(Length::Fill),
+                    button(text("Cancel").size(13))
+                        .padding(Padding::from([6, 16]))
+                        .style(flat_button_style(palette))
+                        .on_press(Message::DialogCancel),
+                    button(text("Delete").size(13))
+                        .padding(Padding::from([6, 16]))
+                        .style(flat_button_style(palette))
+                        .on_press(Message::DialogConfirm),
+                ]
+                .spacing(8),
+            ]
+            .spacing(10)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(18)
+        .style(toolbar_style(palette))
+        .into();
+    }
+
+    let (label, placeholder, value, confirm_label) = match dialog {
+        Dialog::CreateDir { input } => (
+            "Enter new folder name:".to_string(),
+            "Folder name",
+            input.as_str(),
+            "Create",
+        ),
+        Dialog::CreateFile { input } => (
+            "Enter new file name:".to_string(),
+            "File name",
+            input.as_str(),
+            "Create & Edit",
+        ),
+        Dialog::Copy { sources, dest } => (
+            format!("Copy {} item(s) to:", sources.len()),
+            "Destination directory",
+            dest.as_str(),
+            "Copy",
+        ),
+        Dialog::Move { sources, dest } => (
+            format!("Move {} item(s) to:", sources.len()),
+            "Destination directory",
+            dest.as_str(),
+            "Move",
+        ),
+        Dialog::OpenWith { path, app } => {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            (
+                format!("Open '{name}' with:"),
+                "Application command (e.g. kate, code, gimp)",
+                app.as_str(),
+                "Open",
+            )
+        }
+        Dialog::Delete { .. } => unreachable!(),
+    };
+
+    let input = text_input(placeholder, value)
+        .id(DIALOG_INPUT_ID)
+        .on_input(Message::DialogInputChanged)
+        .on_submit(Message::DialogConfirm)
+        .size(13)
+        .padding(Padding::from([6, 8]))
+        .style(console_input_style(palette));
+
+    container(
+        column![
+            text(label).size(13),
+            input,
+            Space::new().height(Length::Fill),
+            row![
+                Space::new().width(Length::Fill),
+                button(text("Cancel").size(13))
+                    .padding(Padding::from([6, 16]))
+                    .style(flat_button_style(palette))
+                    .on_press(Message::DialogCancel),
+                button(text(confirm_label).size(13))
+                    .padding(Padding::from([6, 16]))
+                    .style(flat_button_style(palette))
+                    .on_press(Message::DialogConfirm),
+            ]
+            .spacing(8),
+        ]
+        .spacing(10)
+        .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .padding(18)
+    .style(toolbar_style(palette))
+    .into()
+}
+
+pub fn view_progress_window<'a>(
+    prog: &'a FileOpProgress,
+    palette: AppPalette,
+) -> Element<'a, Message> {
+    let verb = match prog.kind {
+        FileOpKind::Copy => "Copying",
+        FileOpKind::Move => "Moving",
+    };
+    let current = if prog.current_item.is_empty() {
+        "Preparing...".to_string()
+    } else {
+        prog.current_item.clone()
+    };
+    let files_line = format!("Files: {} / {}", prog.files_done, prog.files_total);
+    let bytes_line = if prog.bytes_total > 0 {
+        format!(
+            "Size: {} / {}",
+            format_size(prog.bytes_done),
+            format_size(prog.bytes_total)
+        )
+    } else {
+        String::new()
+    };
+
+    container(
+        column![
+            text(format!("{verb}: {current}"))
+                .size(13)
+                .wrapping(text::Wrapping::None),
+            progress_bar(0.0..=1.0, prog.fraction()),
+            row![
+                text(files_line).size(12).color(to_color(palette.muted_fg)),
+                Space::new().width(Length::Fill),
+                text(bytes_line).size(12).color(to_color(palette.muted_fg)),
+            ],
+            Space::new().height(Length::Fill),
+            row![
+                Space::new().width(Length::Fill),
+                button(text("Cancel").size(13))
+                    .padding(Padding::from([6, 16]))
+                    .style(flat_button_style(palette))
+                    .on_press(Message::CancelActiveOp),
+            ],
+        ]
+        .spacing(10)
+        .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .padding(18)
     .style(toolbar_style(palette))
     .into()
 }

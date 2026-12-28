@@ -1,8 +1,10 @@
 use crate::format::{format_attr, format_relative_date, format_size, split_name_ext};
+use crate::mime::detect_mime;
 use crate::{EntryKind, FileEntry, FileSystem, sort_entries};
 
-use std::fs;
-use std::path::Path;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// Standard local OS filesystem implementation.
@@ -72,6 +74,9 @@ impl FileSystem for LocalFs {
                 .map(format_attr)
                 .unwrap_or_else(|| "??????????".to_string());
 
+            let is_executable = is_file_executable(target_meta.as_ref());
+            let mime_type = detect_mime(&entry_path, &raw_name, kind.is_dir_like(), is_executable);
+
             entries.push(FileEntry {
                 name,
                 ext,
@@ -82,10 +87,102 @@ impl FileSystem for LocalFs {
                 date_text,
                 attr_text,
                 modified,
+                mime_type,
             });
         }
 
         sort_entries(&mut entries);
         Ok(entries)
     }
+
+    fn exists(&self, path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok()
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
+    }
+
+    fn file_size(&self, path: &Path) -> Result<u64, String> {
+        fs::metadata(path)
+            .map(|m| m.len())
+            .map_err(|err| format!("Cannot stat '{}': {err}", path.display()))
+    }
+
+    fn create_dir(&self, path: &Path) -> Result<(), String> {
+        fs::create_dir(path)
+            .map_err(|err| format!("Cannot create folder '{}': {err}", path.display()))
+    }
+
+    fn create_file(&self, path: &Path) -> Result<(), String> {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map(|_| ())
+            .map_err(|err| format!("Cannot create file '{}': {err}", path.display()))
+    }
+
+    fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, String> {
+        let file = File::open(path)
+            .map_err(|err| format!("Cannot open '{}' for reading: {err}", path.display()))?;
+        Ok(Box::new(file))
+    }
+
+    fn create_write(&self, path: &Path) -> Result<Box<dyn Write + Send>, String> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|err| format!("Cannot create '{}' for writing: {err}", path.display()))?;
+        Ok(Box::new(file))
+    }
+
+    fn remove_file(&self, path: &Path) -> Result<(), String> {
+        fs::remove_file(path)
+            .map_err(|err| format!("Cannot remove file '{}': {err}", path.display()))
+    }
+
+    fn remove_dir_all(&self, path: &Path) -> Result<(), String> {
+        fs::remove_dir_all(path)
+            .map_err(|err| format!("Cannot remove folder '{}': {err}", path.display()))
+    }
+
+    fn try_rename(&self, src: &Path, dest: &Path) -> Result<bool, String> {
+        match fs::rename(src, dest) {
+            Ok(()) => Ok(true),
+            Err(err) => {
+                // EXDEV (cross-device link): fall back to streaming copy + delete.
+                #[cfg(unix)]
+                if err.raw_os_error() == Some(18) {
+                    return Ok(false);
+                }
+                #[cfg(windows)]
+                if err.raw_os_error() == Some(17) {
+                    return Ok(false);
+                }
+                Err(format!(
+                    "Cannot move '{}' to '{}': {err}",
+                    src.display(),
+                    dest.display()
+                ))
+            }
+        }
+    }
+
+    fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
+        fs::canonicalize(path).ok()
+    }
+}
+
+#[cfg(unix)]
+fn is_file_executable(meta: Option<&fs::Metadata>) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_file_executable(_meta: Option<&fs::Metadata>) -> bool {
+    false
 }

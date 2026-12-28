@@ -1,0 +1,197 @@
+# Configuration
+
+`sought` stores user settings in a human-readable TOML file managed by the `sought-config` crate.
+
+---
+
+## 1. The Configuration File
+
+### Location
+
+The file path is resolved via `dirs::config_dir()` (`TomlFileStore::default_path()`):
+
+| Platform | Path |
+| --- | --- |
+| **Linux** | `$XDG_CONFIG_HOME/sought/config.toml` (defaults to `~/.config/sought/config.toml`) |
+| **macOS** | `~/Library/Application Support/sought/config.toml` |
+| **Windows** | `%APPDATA%\sought\config.toml` |
+
+### Lifecycle & Error Handling
+
+- **First launch**: If `config.toml` does not exist yet, `sought` automatically creates parent directories and writes the default configuration file.
+- **Changes via UI**: Changes made in `Configuration → Options` apply immediately and are persisted straight back to `config.toml`.
+- **Missing keys**: Every configuration struct uses `#[serde(default)]`. Omitting a section or key is valid and falls back to its default value.
+- **Unknown keys**: Unknown top-level tables or section keys do **not** prevent loading. `sought` emits warnings to `stderr` and displays a warning summary in the bottom bar of the **Options** window.
+- **Corrupt / invalid TOML**: If the file cannot be parsed or read, `sought` falls back to default values in memory, reports the error in the **Options** window, and does **not** overwrite the existing file.
+
+### Schema & Available Options
+
+Each configuration category is a top-level TOML table:
+
+```toml
+[color]
+
+[file_browsing]
+open_folder_on_single_click = false
+quick_filter_case_sensitivity = "insensitive"
+quick_filter_shortcut = "ctrl_alt"
+
+[file_browsing.column_widths]
+icon = 26
+ext = 72
+size = 76
+date = 74
+attr = 94
+
+[file_operations]
+```
+
+#### `[color]`
+Currently reserved (no options yet).
+
+#### `[file_browsing]`
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `open_folder_on_single_click` | `bool` | `false` | When `true`, clicking a folder or `..` once enters it immediately, and the cursor follows mouse hover in the active panel. When `false`, double-click is required to open folders. |
+| `quick_filter_case_sensitivity` | `"insensitive"` \| `"sensitive"` \| `"smart"` | `"insensitive"` | Controls quick-filter matching. `"smart"` is case-insensitive when the filter text is all lowercase and case-sensitive as soon as any uppercase character is typed. |
+| `quick_filter_shortcut` | `"ctrl_alt"` \| `"alt"` \| `"none"` | `"ctrl_alt"` | Modifier shortcut combined with `[a-z]` to start quick filtering in the active panel. `"none"` disables the keyboard trigger. |
+
+#### `[file_browsing.column_widths]`
+Fixed widths (in logical pixels, clamped to `24..=400`) for each non-expanding column. `Name` always fills the remaining space. Can be adjusted by dragging column header separators or in **Configuration → Options → File Browsing**.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `icon` | `u32` | `26` | Width of the icon column. |
+| `ext` | `u32` | `72` | Width of the extension column. |
+| `size` | `u32` | `76` | Width of the size column. |
+| `date` | `u32` | `74` | Width of the date column. |
+| `attr` | `u32` | `94` | Width of the attributes column. |
+
+#### `[file_operations]`
+Currently reserved (no options yet).
+
+---
+
+## 2. Implementing New Configuration Options in Rust
+
+Configuration is split between two crates:
+- **`crates/sought-config`**: data structures, TOML serialization/deserialization, unknown-key validation, and the `ConfigStore` persistence trait.
+- **`crates/sought-ui`**: the **Options** window (`src/ui/options.rs`) and runtime wiring (`src/app.rs`).
+
+### Adding an Option to an Existing Category
+
+Example: adding `show_hidden_files: bool` (default `true`) to `[file_browsing]`.
+
+#### Step 1: Add the field in `crates/sought-config/src/lib.rs`
+
+Update the category struct and implement `Default` if the default differs from Rust's built-in `Default` (e.g. `true` for a `bool`, or a non-empty `String`):
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileBrowsingConfig {
+    pub open_folder_on_single_click: bool,
+    pub show_hidden_files: bool,
+}
+
+impl Default for FileBrowsingConfig {
+    fn default() -> Self {
+        Self {
+            open_folder_on_single_click: false,
+            show_hidden_files: true,
+        }
+    }
+}
+```
+
+#### Step 2: Register the key for unknown-key validation
+
+In `collect_unknown_keys()` inside `crates/sought-config/src/lib.rs`, add the new key name to the section's known-keys slice:
+
+```rust
+"file_browsing" => check_section_keys(
+    "file_browsing",
+    value,
+    &["open_folder_on_single_click", "show_hidden_files"],
+    &mut warnings,
+),
+```
+
+> If you skip this step, valid configs containing the new key will emit an `"Unknown configuration key"` warning.
+
+#### Step 3: Add a message and handler in `crates/sought-ui/src/app.rs`
+
+1. Add a variant to `Message`:
+   ```rust
+   SetShowHiddenFiles(bool),
+   ```
+2. Handle it in `Sought::update` (applying immediately and saving via `config_store`):
+   ```rust
+   Message::SetShowHiddenFiles(enabled) => {
+       self.config.file_browsing.show_hidden_files = enabled;
+       self.config_error = self.config_store.save(&self.config).err();
+       Task::none()
+   }
+   ```
+3. Read `self.config.file_browsing.show_hidden_files` wherever the behavior is needed.
+
+#### Step 4: Expose the control in `crates/sought-ui/src/ui/options.rs`
+
+In `view_options_window`, add the widget inside the matching `CategoryId` arm:
+
+```rust
+CategoryId::FileBrowsing => column![
+    checkbox(config.file_browsing.open_folder_on_single_click)
+        .label("Open folders with single-click")
+        .on_toggle(Message::SetOpenFolderOnSingleClick)
+        .size(16)
+        .text_size(13),
+    checkbox(config.file_browsing.show_hidden_files)
+        .label("Show hidden files")
+        .on_toggle(Message::SetShowHiddenFiles)
+        .size(16)
+        .text_size(13),
+]
+.spacing(10)
+.into(),
+```
+
+#### Step 5: Add unit tests
+
+In `crates/sought-config/src/lib.rs`, update or add tests covering:
+- Round-trip TOML serialization/deserialization.
+- Default fallback when the new key is omitted.
+- No warning emitted when the new key is present.
+
+Run:
+```bash
+cargo test -p sought-config --offline
+```
+
+---
+
+### Adding a New Category (or Subcategory)
+
+1. **`crates/sought-config/src/lib.rs`**:
+   - Define a new `#[serde(default)]` struct (e.g. `pub struct TerminalConfig { ... }`).
+   - Add it as a field on `Config` (the field name becomes the top-level TOML table name).
+   - Add a matching arm in `collect_unknown_keys()`.
+2. **`crates/sought-ui/src/ui/options.rs`**:
+   - Add a variant to `CategoryId` and its display label in `CategoryId::title`.
+   - Insert a `CategoryNode` into `CATEGORY_TREE` (either at the top level or inside a parent node's `children` slice for a nested subcategory).
+   - Render its controls in the `match selected` block of `view_options_window`.
+
+---
+
+### Testing with a Mock Store
+
+`ConfigStore` abstracts disk I/O so startup and persistence logic can be tested without touching `~/.config`:
+
+```rust
+pub trait ConfigStore {
+    fn load(&self) -> Result<Option<LoadedConfig>, String>;
+    fn save(&self, config: &Config) -> Result<(), String>;
+}
+```
+
+Pass a custom `ConfigStore` implementation to `load_or_init(&store)` (see `MockConfigStore` in `crates/sought-config/src/lib.rs`).
