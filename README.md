@@ -22,9 +22,8 @@
 
 ## Building & Running
 
-Make sure to run in release mode for performance reasons:
 ```bash
-cargo run -r -p sought-ui
+cargo run -p sought-ui
 ```
 
 The app tries to retrieve file icons from the OS first.
