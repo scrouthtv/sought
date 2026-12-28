@@ -188,8 +188,6 @@ impl FileSystem for MockFs {
                 } else {
                     EntryKind::File
                 };
-                let is_exec = meta.is_some_and(|m| m.is_executable);
-                let sample = &bytes[..bytes.len().min(512)];
                 entries.push(FileEntry {
                     name: stem,
                     ext,
@@ -200,7 +198,8 @@ impl FileSystem for MockFs {
                     date_text: meta.map(|m| m.date_text.clone()).unwrap_or_default(),
                     attr_text: meta.map(|m| m.attr_text.clone()).unwrap_or_default(),
                     modified: meta.and_then(|m| m.modified),
-                    mime_type: detect_mime_from_bytes(&name, Some(sample), false, is_exec),
+                    // Match LocalFs: MIME detection runs asynchronously in the UI layer.
+                    mime_type: None,
                 });
             }
         }

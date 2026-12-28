@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::io::ErrorKind;
+use sought_fs::{FileSystem, LocalFs};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -74,14 +74,27 @@ impl SessionStore for MemorySessionStore {
 }
 
 /// Persistent TOML session store located at `<config_dir>/sought/session.toml`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TomlSessionStore {
     path: PathBuf,
+    fs: Arc<dyn FileSystem>,
+}
+
+impl fmt::Debug for TomlSessionStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TomlSessionStore")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TomlSessionStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self::with_fs(path, Arc::new(LocalFs))
+    }
+
+    pub fn with_fs(path: PathBuf, fs: Arc<dyn FileSystem>) -> Self {
+        Self { path, fs }
     }
 
     /// Resolve the default cross-platform session path alongside `config.toml`:
@@ -99,15 +112,8 @@ impl TomlSessionStore {
 
 impl SessionStore for TomlSessionStore {
     fn load(&self) -> Result<Option<SessionState>, String> {
-        let content = match fs::read_to_string(&self.path) {
-            Ok(content) => content,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(err) => {
-                return Err(format!(
-                    "Failed to read session '{}': {err}",
-                    self.path.display()
-                ));
-            }
+        let Some(content) = crate::read_to_string_opt(self.fs.as_ref(), &self.path)? else {
+            return Ok(None);
         };
 
         let session: SessionState = toml::from_str(&content)
@@ -118,7 +124,7 @@ impl SessionStore for TomlSessionStore {
 
     fn save(&self, session: &SessionState) -> Result<(), String> {
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
+            crate::ensure_parent_dirs(self.fs.as_ref(), parent).map_err(|err| {
                 format!(
                     "Failed to create session directory '{}': {err}",
                     parent.display()
@@ -129,7 +135,7 @@ impl SessionStore for TomlSessionStore {
         let content = toml::to_string_pretty(session)
             .map_err(|err| format!("Failed to serialize session: {err}"))?;
 
-        crate::atomic_write(&self.path, content.as_bytes())
+        crate::atomic_write(self.fs.as_ref(), &self.path, content.as_bytes())
             .map_err(|err| format!("Failed to write session '{}': {err}", self.path.display()))
     }
 }
@@ -169,14 +175,10 @@ mod tests {
 
     #[test]
     fn toml_session_store_write_and_reload() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "sought-session-test-{}",
-            std::process::id()
-        ));
-        let path = temp_dir.join("sought").join("session.toml");
-        let _ = fs::remove_dir_all(&temp_dir);
+        let mock_fs = Arc::new(sought_fs::MockFs::new(true));
+        let path = PathBuf::from("/mock/sought/session.toml");
 
-        let store = TomlSessionStore::new(path);
+        let store = TomlSessionStore::with_fs(path.clone(), mock_fs.clone());
         assert!(store.load().unwrap().is_none());
 
         let session = SessionState {
@@ -191,23 +193,24 @@ mod tests {
         };
         store.save(&session).expect("save session");
 
+        let raw = mock_fs
+            .read_file_bytes(&path)
+            .expect("session bytes should exist in mock fs");
+        let parsed: SessionState =
+            toml::from_str(&String::from_utf8(raw).unwrap()).expect("valid session toml");
+        assert_eq!(parsed, session);
+
         let loaded = store.load().unwrap().expect("session should exist");
         assert_eq!(loaded, session);
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
     fn toml_session_store_overwrite_is_clean_and_leaves_no_tmp_files() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "sought-session-atomic-test-{}",
-            std::process::id()
-        ));
-        let dir = temp_dir.join("sought");
+        let mock_fs = Arc::new(sought_fs::MockFs::new(true));
+        let dir = PathBuf::from("/mock/sought");
         let path = dir.join("session.toml");
-        let _ = fs::remove_dir_all(&temp_dir);
 
-        let store = TomlSessionStore::new(path);
+        let store = TomlSessionStore::with_fs(path.clone(), mock_fs.clone());
 
         let first = SessionState {
             left: PanelSession {
@@ -233,15 +236,23 @@ mod tests {
         };
         store.save(&second).expect("overwrite session");
 
+        let raw = mock_fs
+            .read_file_bytes(&path)
+            .expect("overwritten session bytes should exist in mock fs");
+        let parsed: SessionState =
+            toml::from_str(&String::from_utf8(raw).unwrap()).expect("valid session toml");
+        assert_eq!(parsed, second);
+
         let loaded = store.load().unwrap().expect("session should exist");
         assert_eq!(loaded, second);
 
-        let entries: Vec<_> = fs::read_dir(&dir)
-            .expect("read session dir")
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        let entries: Vec<_> = mock_fs
+            .read_directory(&dir)
+            .expect("read mock session dir")
+            .into_iter()
+            .filter(|e| e.kind != sought_fs::EntryKind::Parent)
+            .map(|e| e.display_file_name())
             .collect();
         assert_eq!(entries, vec!["session.toml".to_string()]);
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

@@ -560,11 +560,11 @@ mod tests {
 
     #[test]
     fn warm_cache_populates_mime_icons() {
-        let mut icons = IconSet::load(None, true);
+        let mut icons = IconSet::embedded(true);
         let entry = FileEntry {
             name: "report".into(),
             ext: "pdf".into(),
-            path: PathBuf::from("/tmp/report.pdf"),
+            path: PathBuf::from("/mock/report.pdf"),
             kind: EntryKind::File,
             size_bytes: Some(1024),
             size_text: "1K".into(),
@@ -576,6 +576,17 @@ mod tests {
 
         icons.warm_cache(std::slice::from_ref(&entry));
         assert!(icons.mime_cache.contains_key("application/pdf"));
-        let _ = icons.icon_for(&entry, true);
+        let _ = icons.icon_for(&entry, false);
+    }
+
+    #[test]
+    fn resolver_populates_mime_icons_offline() {
+        let mut icons = IconSet::embedded(true);
+        let mut resolver = icons.resolver();
+        let resolved = resolver.resolve_mimes(&["application/pdf".to_string()]);
+        assert_eq!(resolved.mime_icons.len(), 1);
+
+        icons.apply_resolved(resolved);
+        assert!(icons.mime_cache.contains_key("application/pdf"));
     }
 }

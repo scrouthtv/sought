@@ -586,26 +586,20 @@ fn stale_directory_load_and_mime_updates_are_ignored() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn async_local_mime_sniffing_populates_extensionless_script() {
-    use sought_fs::{FileSystem, LocalFs};
+fn async_mime_sniffing_populates_extensionless_script() {
+    use sought_fs::{FileSystem, MockFs};
     use sought_theme::AppPalette;
     use sought_ui::app::{AppDeps, Sought};
     use sought_ui::icons::IconSet;
     use sought_ui::launcher::MockLauncher;
     use std::sync::Arc;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("sought-async-mime-{nonce}"));
-    std::fs::create_dir_all(&dir).unwrap();
-    let script = dir.join("myscript");
-    std::fs::write(&script, b"#!/bin/sh\necho hi\n").unwrap();
+    let dir = PathBuf::from("/mock/scripts");
+    let mock_fs = Arc::new(MockFs::new(true));
+    mock_fs.add_file(dir.join("myscript"), b"#!/bin/sh\necho hi\n".as_slice());
 
-    // 1. LocalFs::read_directory itself does NOT run MIME detection synchronously.
-    let raw_entries = LocalFs.read_directory(&dir).unwrap();
+    // 1. MockFs::read_directory itself does NOT run MIME detection synchronously.
+    let raw_entries = mock_fs.read_directory(&dir).unwrap();
     let raw_script = raw_entries
         .iter()
         .find(|e| e.display_file_name() == "myscript")
@@ -613,7 +607,7 @@ fn async_local_mime_sniffing_populates_extensionless_script() {
     assert_eq!(raw_script.mime_type, None);
 
     // 2. Sought loads the directory and resolves MIME types asynchronously via background Tasks.
-    let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+    let fs: Arc<dyn FileSystem> = mock_fs.clone();
     let (app, init_task) = Sought::with_deps(AppDeps {
         left_fs: Arc::clone(&fs),
         right_fs: fs,
@@ -630,7 +624,7 @@ fn async_local_mime_sniffing_populates_extensionless_script() {
 
     let mut h = TestHarness {
         app,
-        fs: Arc::new(sought_fs::MockFs::new(true)),
+        fs: mock_fs,
         config_store: MemoryConfigStore::new(),
         session_store: MemorySessionStore::new(),
         launcher: MockLauncher::new(),
@@ -653,8 +647,6 @@ fn async_local_mime_sniffing_populates_extensionless_script() {
         "expected async sniffed shell script mime, got {:?}",
         loaded_script.mime_type
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

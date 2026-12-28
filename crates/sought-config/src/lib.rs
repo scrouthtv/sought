@@ -5,9 +5,9 @@ pub use session::{
 };
 
 use serde::{Deserialize, Serialize};
+use sought_fs::{FileSystem, LocalFs};
 use std::fmt;
-use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -248,14 +248,27 @@ impl ConfigStore for MemoryConfigStore {
 }
 
 /// Persistent TOML file store located at `<config_dir>/sought/config.toml`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TomlFileStore {
     path: PathBuf,
+    fs: Arc<dyn FileSystem>,
+}
+
+impl fmt::Debug for TomlFileStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TomlFileStore")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TomlFileStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self::with_fs(path, Arc::new(LocalFs))
+    }
+
+    pub fn with_fs(path: PathBuf, fs: Arc<dyn FileSystem>) -> Self {
+        Self { path, fs }
     }
 
     /// Resolve the default cross-platform configuration path:
@@ -273,15 +286,8 @@ impl TomlFileStore {
 
 impl ConfigStore for TomlFileStore {
     fn load(&self) -> Result<Option<LoadedConfig>, String> {
-        let content = match fs::read_to_string(&self.path) {
-            Ok(content) => content,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(err) => {
-                return Err(format!(
-                    "Failed to read config '{}': {err}",
-                    self.path.display()
-                ));
-            }
+        let Some(content) = read_to_string_opt(self.fs.as_ref(), &self.path)? else {
+            return Ok(None);
         };
 
         let loaded = parse_config_toml(&content)
@@ -296,7 +302,7 @@ impl ConfigStore for TomlFileStore {
 
     fn save(&self, config: &Config) -> Result<(), String> {
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
+            ensure_parent_dirs(self.fs.as_ref(), parent).map_err(|err| {
                 format!(
                     "Failed to create config directory '{}': {err}",
                     parent.display()
@@ -307,15 +313,49 @@ impl ConfigStore for TomlFileStore {
         let content = toml::to_string_pretty(config)
             .map_err(|err| format!("Failed to serialize config: {err}"))?;
 
-        atomic_write(&self.path, content.as_bytes())
+        atomic_write(self.fs.as_ref(), &self.path, content.as_bytes())
             .map_err(|err| format!("Failed to write config '{}': {err}", self.path.display()))
     }
+}
+
+pub(crate) fn ensure_parent_dirs(fs: &dyn FileSystem, dir: &Path) -> Result<(), String> {
+    if dir.as_os_str().is_empty() || fs.exists(dir) {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut cur = dir;
+    while !cur.as_os_str().is_empty() && !fs.exists(cur) {
+        missing.push(cur);
+        match cur.parent() {
+            Some(p) if p != cur => cur = p,
+            _ => break,
+        }
+    }
+    for ancestor in missing.into_iter().rev() {
+        fs.create_dir(ancestor)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn read_to_string_opt(
+    fs: &dyn FileSystem,
+    path: &Path,
+) -> Result<Option<String>, String> {
+    if !fs.exists(path) {
+        return Ok(None);
+    }
+    let mut reader = fs.open_read(path)?;
+    let mut content = String::new();
+    reader
+        .read_to_string(&mut content)
+        .map_err(|err| format!("Failed to read '{}': {err}", path.display()))?;
+    Ok(Some(content))
 }
 
 /// Atomically write `content` to `path` via a uniquely named sibling temp file,
 /// flushing and renaming it into place so interrupted or concurrent writes never
 /// leave a torn target file.
-pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
+pub(crate) fn atomic_write(fs: &dyn FileSystem, path: &Path, content: &[u8]) -> Result<(), String> {
     static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
     let parent = match path.parent() {
@@ -331,26 +371,40 @@ pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
     let (mut tmp_file, tmp_path) = loop {
         let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        if fs.exists(&candidate) {
+            continue;
+        }
+        match fs.create_write(&candidate) {
             Ok(file) => break (file, candidate),
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
+            Err(err) => {
+                if fs.exists(&candidate) {
+                    continue;
+                }
+                return Err(err);
+            }
         }
     };
 
     let result = (|| {
-        tmp_file.write_all(content)?;
-        tmp_file.flush()?;
+        tmp_file
+            .write_all(content)
+            .map_err(|err| format!("Failed to write temp file '{}': {err}", tmp_path.display()))?;
+        tmp_file
+            .flush()
+            .map_err(|err| format!("Failed to flush temp file '{}': {err}", tmp_path.display()))?;
         drop(tmp_file);
-        fs::rename(&tmp_path, path)
+        let renamed = fs.try_rename(&tmp_path, path)?;
+        if !renamed {
+            return Err(format!(
+                "Filesystem backend does not support atomic rename to '{}'",
+                path.display()
+            ));
+        }
+        Ok(())
     })();
 
     if result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = fs.remove_file(&tmp_path);
     }
 
     result
@@ -618,38 +672,35 @@ confirm_delete = true
 
     #[test]
     fn toml_file_store_write_and_reload() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "sought-config-test-{}",
-            std::process::id()
-        ));
-        let path = temp_dir.join("sought").join("config.toml");
-        let _ = fs::remove_dir_all(&temp_dir);
+        let mock_fs = Arc::new(sought_fs::MockFs::new(true));
+        let path = PathBuf::from("/mock/sought/config.toml");
 
-        let store = TomlFileStore::new(path.clone());
+        let store = TomlFileStore::with_fs(path.clone(), mock_fs.clone());
         assert!(store.load().unwrap().is_none());
 
         let mut cfg = Config::default();
         cfg.file_browsing.open_folder_on_single_click = true;
         store.save(&cfg).expect("save config");
 
+        let raw = mock_fs
+            .read_file_bytes(&path)
+            .expect("config bytes should exist in mock fs");
+        let parsed = parse_config_toml(&String::from_utf8(raw).unwrap()).expect("valid toml");
+        assert_eq!(parsed.config, cfg);
+        assert!(parsed.warnings.is_empty());
+
         let loaded = store.load().unwrap().expect("config should exist");
         assert_eq!(loaded.config, cfg);
         assert!(loaded.warnings.is_empty());
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
     fn toml_file_store_overwrite_is_clean_and_leaves_no_tmp_files() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "sought-config-atomic-test-{}",
-            std::process::id()
-        ));
-        let dir = temp_dir.join("sought");
+        let mock_fs = Arc::new(sought_fs::MockFs::new(true));
+        let dir = PathBuf::from("/mock/sought");
         let path = dir.join("config.toml");
-        let _ = fs::remove_dir_all(&temp_dir);
 
-        let store = TomlFileStore::new(path);
+        let store = TomlFileStore::with_fs(path.clone(), mock_fs.clone());
 
         let mut first = Config::default();
         first.file_browsing.open_folder_on_single_click = true;
@@ -661,16 +712,24 @@ confirm_delete = true
         second.file_browsing.column_widths.ext = 222;
         store.save(&second).expect("overwrite config");
 
+        let raw = mock_fs
+            .read_file_bytes(&path)
+            .expect("overwritten config bytes should exist in mock fs");
+        let parsed = parse_config_toml(&String::from_utf8(raw).unwrap()).expect("valid toml");
+        assert_eq!(parsed.config, second);
+        assert!(parsed.warnings.is_empty());
+
         let loaded = store.load().unwrap().expect("config should exist");
         assert_eq!(loaded.config, second);
         assert!(loaded.warnings.is_empty());
 
-        let entries: Vec<_> = fs::read_dir(&dir)
-            .expect("read config dir")
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        let entries: Vec<_> = mock_fs
+            .read_directory(&dir)
+            .expect("read mock config dir")
+            .into_iter()
+            .filter(|e| e.kind != sought_fs::EntryKind::Parent)
+            .map(|e| e.display_file_name())
             .collect();
         assert_eq!(entries, vec!["config.toml".to_string()]);
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
