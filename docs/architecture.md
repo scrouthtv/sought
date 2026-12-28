@@ -4,6 +4,7 @@ This document describes `sought`'s workspace architecture, filesystem abstractio
 
 See also:
 - [Configuration](configuration.md) — `config.toml` schema, persistence, and adding new options
+- [Context Menu](context-menu.md) — right-click hold trigger, overlay rendering, and adding menu options
 - [OS Icon Retrieval](icons.md) — cross-platform icon lookup, MIME detection, and caching
 
 ---
@@ -96,3 +97,14 @@ All external tools are spawned detached with `stdin`/`stdout`/`stderr` redirecte
 - `time::every(50ms)` (`PollActiveOp`) is subscribed **only** while `active_op.is_some()`.
 - `time::every(33ms)` (`RightHoldTick`) and right-button release listeners are subscribed **only** while a right-click hold/drag is active (`right_drag.is_some()`).
 - Column resize drag listeners are subscribed **only** while `col_resize.is_some()`.
+
+### Keyboard Shortcuts & Modifier Matching
+
+> [!WARNING]
+> **Always match the full modifier state in `Sought::handle_key`** (`crates/sought-ui/src/app.rs`).
+>
+> Checking only positive modifiers (e.g. `modifiers.control()` without excluding `alt`, `shift`, and `logo`) or matching `Key::Named(...)` without checking `modifiers.is_empty()` causes subtle shortcut collisions:
+> - Broad `Ctrl+<key>` checks can intercept `Ctrl+Alt+<letter>` quick-filter triggers or `Ctrl+Shift+<key>` variants.
+> - Unchecked `match key` arms (such as `Tab`, `F4`, `Home`, `End`, `Enter`) will fire on OS/WM chords like `Alt+Tab`, `Alt+F4`, or text-selection chords like `Shift+Home`.
+>
+> Prefer exact modifier equality (e.g. `modifiers == Modifiers::CTRL`, `modifiers == (Modifiers::CTRL | Modifiers::SHIFT)`, `modifiers.is_empty()`) or an explicit helper for every new keybinding, and explicitly allow `Shift` only where intended (such as case-sensitive quick filter triggers).
