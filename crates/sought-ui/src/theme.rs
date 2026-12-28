@@ -40,16 +40,27 @@ pub fn toolbar_style(palette: AppPalette) -> impl Fn(&Theme) -> container::Style
 pub fn panel_frame_style(
     palette: AppPalette,
     active: bool,
+    is_drop_target: bool,
 ) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
-        background: Some(Background::Color(to_color(palette.view_bg))),
+        background: Some(Background::Color(if is_drop_target {
+            to_color_alpha(palette.accent, if palette.is_dark { 0.08 } else { 0.06 })
+        } else {
+            to_color(palette.view_bg)
+        })),
         border: Border {
-            color: if active {
+            color: if is_drop_target || active {
                 to_color(palette.accent)
             } else {
                 to_color(palette.border)
             },
-            width: if active { 2.0 } else { 1.0 },
+            width: if is_drop_target {
+                2.5
+            } else if active {
+                2.0
+            } else {
+                1.0
+            },
             radius: 2.0.into(),
         },
         text_color: Some(to_color(palette.view_fg)),
@@ -90,9 +101,12 @@ pub fn tab_item_style(
     palette: AppPalette,
     is_active_tab: bool,
     is_active_panel: bool,
+    is_drag_hovered: bool,
 ) -> impl Fn(&Theme) -> container::Style {
     move |_| {
-        let bg = if is_active_tab {
+        let bg = if is_drag_hovered {
+            to_color_alpha(palette.accent, if palette.is_dark { 0.35 } else { 0.22 })
+        } else if is_active_tab {
             if is_active_panel {
                 to_color_alpha(palette.selection_bg, if palette.is_dark { 0.42 } else { 0.26 })
             } else {
@@ -101,7 +115,7 @@ pub fn tab_item_style(
         } else {
             to_color_alpha(palette.button_bg, if palette.is_dark { 0.45 } else { 0.55 })
         };
-        let border_color = if is_active_tab && is_active_panel {
+        let border_color = if is_drag_hovered || (is_active_tab && is_active_panel) {
             to_color(palette.accent)
         } else {
             to_color(palette.border)
@@ -110,10 +124,10 @@ pub fn tab_item_style(
             background: Some(Background::Color(bg)),
             border: Border {
                 color: border_color,
-                width: 1.0,
+                width: if is_drag_hovered { 1.5 } else { 1.0 },
                 radius: 3.0.into(),
             },
-            text_color: Some(if is_active_tab {
+            text_color: Some(if is_active_tab || is_drag_hovered {
                 to_color(palette.window_fg)
             } else {
                 to_color(palette.muted_fg)
@@ -140,6 +154,73 @@ pub fn divider_style(palette: AppPalette) -> impl Fn(&Theme) -> container::Style
     move |_| container::Style {
         background: Some(Background::Color(to_color(palette.border))),
         ..Default::default()
+    }
+}
+
+pub fn row_container_style(
+    palette: AppPalette,
+    selected: bool,
+    marked: bool,
+    active_panel: bool,
+    alt: bool,
+    is_drop_target: bool,
+) -> impl Fn(&Theme) -> container::Style {
+    move |_| {
+        let marked_fg = if palette.is_dark {
+            Color::from_rgb8(246, 185, 59)
+        } else {
+            Color::from_rgb8(184, 72, 0)
+        };
+
+        let bg = if is_drop_target {
+            to_color_alpha(palette.accent, if palette.is_dark { 0.30 } else { 0.20 })
+        } else if selected {
+            if active_panel {
+                to_color(palette.selection_bg)
+            } else {
+                to_color_alpha(palette.selection_bg, if palette.is_dark { 0.30 } else { 0.20 })
+            }
+        } else if marked {
+            Color::from_rgba(
+                marked_fg.r,
+                marked_fg.g,
+                marked_fg.b,
+                if palette.is_dark { 0.14 } else { 0.10 },
+            )
+        } else if alt {
+            to_color(palette.view_alt_bg)
+        } else {
+            to_color(palette.view_bg)
+        };
+
+        let text_color = if is_drop_target {
+            to_color(palette.view_fg)
+        } else if selected && active_panel {
+            if marked {
+                marked_fg
+            } else {
+                to_color(palette.selection_fg)
+            }
+        } else if marked {
+            marked_fg
+        } else {
+            to_color(palette.view_fg)
+        };
+
+        container::Style {
+            background: Some(Background::Color(bg)),
+            text_color: Some(text_color),
+            border: if is_drop_target {
+                Border {
+                    color: to_color(palette.accent),
+                    width: 1.5,
+                    radius: 2.0.into(),
+                }
+            } else {
+                Border::default()
+            },
+            ..Default::default()
+        }
     }
 }
 
@@ -216,6 +297,32 @@ pub fn flat_button_style(palette: AppPalette) -> impl Fn(&Theme, button::Status)
             border: Border {
                 color: Color::TRANSPARENT,
                 width: 0.0,
+                radius: 3.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+pub fn dialog_button_style(palette: AppPalette) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let (bg, border_color) = match status {
+            button::Status::Hovered => (
+                to_color_alpha(palette.accent, if palette.is_dark { 0.28 } else { 0.18 }),
+                to_color(palette.accent),
+            ),
+            button::Status::Pressed => (
+                to_color_alpha(palette.accent, if palette.is_dark { 0.42 } else { 0.30 }),
+                to_color(palette.accent),
+            ),
+            _ => (to_color(palette.button_bg), to_color(palette.border)),
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: to_color(palette.button_fg),
+            border: Border {
+                color: border_color,
+                width: 1.0,
                 radius: 3.0.into(),
             },
             ..Default::default()

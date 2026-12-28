@@ -5,6 +5,7 @@ This document describes `sought`'s workspace architecture, filesystem abstractio
 See also:
 - [Configuration](configuration.md) — `config.toml` schema, persistence, and adding new options
 - [Context Menu](context-menu.md) — right-click hold trigger, overlay rendering, and adding menu options
+- [Drag and Drop](drag-and-drop.md) — in-app and cross-platform (Wayland, X11, Windows, macOS) DnD architecture
 - [OS Icon Retrieval](icons.md) — cross-platform icon lookup, MIME detection, and caching
 
 ---

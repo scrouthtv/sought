@@ -47,6 +47,59 @@ pub fn view_hold_indicator<'a>(
         .into()
 }
 
+/// Floating drag badge shown next to the cursor during an active in-app drag.
+pub fn view_drag_badge<'a>(
+    pos: Point,
+    label: &'a str,
+    is_move: bool,
+    valid_target: bool,
+    window_size: Size,
+    palette: AppPalette,
+) -> Element<'a, Message> {
+    let badge_w = 180.0;
+    let badge_h = 28.0;
+    let offset_x = 28.0;
+    let offset_y = 36.0;
+    let left = (pos.x + offset_x).clamp(4.0, (window_size.width - badge_w - 4.0).max(4.0));
+    let top = (pos.y + offset_y).clamp(4.0, (window_size.height - badge_h - 4.0).max(4.0));
+
+    let action_label = if is_move { "Move" } else { "Copy" };
+    let action_color = if is_move {
+        iced::Color::from_rgb8(246, 116, 0)
+    } else if valid_target {
+        to_color(palette.accent)
+    } else {
+        to_color(palette.muted_fg)
+    };
+
+    let pill = container(
+        row![
+            text(action_label).size(12).color(action_color),
+            text(label)
+                .size(12)
+                .wrapping(text::Wrapping::None)
+                .color(to_color(palette.window_fg)),
+        ]
+        .spacing(6)
+        .align_y(Vertical::Center),
+    )
+    .max_width(badge_w)
+    .clip(true)
+    .padding(Padding::from([5, 8]))
+    .style(menu_dropdown_style(palette));
+
+    container(pill)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(Padding {
+            top,
+            left,
+            right: 0.0,
+            bottom: 0.0,
+        })
+        .into()
+}
+
 fn context_item<'a>(
     label: &'a str,
     palette: AppPalette,

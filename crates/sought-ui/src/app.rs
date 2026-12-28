@@ -1,15 +1,17 @@
+use crate::dnd::{DndPlatform, ExternalDragOutcome, ExternalInboundEvent, SystemDndPlatform};
 use crate::icons::{IconSet, ResolvedIcons, APP_ICON_PNG};
 use crate::launcher::{Launcher, SystemLauncher};
 use crate::theme::build_iced_theme;
 use crate::ui::chrome::{
-    view_about_window, view_configuration_dropdown, view_console_bar, view_dialog_window,
-    view_help_dropdown, view_icon_bar, view_mark_dropdown, view_menu_bar, view_progress_window,
+    view_about_window, view_configuration_dropdown, view_conflict_window, view_console_bar,
+    view_dialog_window, view_help_dropdown, view_icon_bar, view_mark_dropdown, view_menu_bar,
+    view_progress_window,
 };
 use crate::ui::context_menu::{
-    view_context_menu, view_hold_indicator, view_properties_window,
+    view_context_menu, view_drag_badge, view_hold_indicator, view_properties_window,
 };
 use crate::ui::options::{view_options_window, CategoryId};
-use crate::ui::panel::{view_panel, ROW_HEIGHT};
+use crate::ui::panel::{view_panel, DragViewState, ROW_HEIGHT};
 use iced::keyboard::key::{Code, Named, Physical};
 use iced::keyboard::{self, Key, Location, Modifiers};
 use iced::widget::operation::{self, AbsoluteOffset};
@@ -25,9 +27,10 @@ use sought_config::{
     TomlFileStore, TomlSessionStore,
 };
 use sought_fs::{
-    detect_mime, detect_mime_from_bytes, matches_filter_with_case, sort_entries_by, start_copy,
-    start_move, EntryKind, FileEntry, FileOpKind, FileOpProgress, FileOpState, FileOperation,
-    FileSystem, LocalFs, SortKey, SortOrder, SortSpec,
+    detect_mime, detect_mime_from_bytes, matches_filter_with_case, sort_entries_by,
+    start_copy_interactive, start_move_interactive, ConflictResolution, EntryKind, FileEntry,
+    FileOpKind, FileOpProgress, FileOpState, FileOperation, FileSystem, LocalFs, SortKey,
+    SortOrder, SortSpec,
 };
 use sought_theme::{detect_theme, AppPalette};
 use std::collections::{HashMap, HashSet};
@@ -69,6 +72,9 @@ pub const FILTER_INPUT_ID: &str = "sought-filter-input";
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
 const RIGHT_HOLD_DURATION: Duration = Duration::from_secs(1);
 const RIGHT_HOLD_TICK: Duration = Duration::from_millis(33);
+const DRAG_THRESHOLD_PX: f32 = 6.0;
+const TAB_HOVER_DWELL: Duration = Duration::from_millis(350);
+const TAB_HOVER_TICK: Duration = Duration::from_millis(50);
 const SCROLL_LOOKAHEAD_ROWS: f32 = 3.0;
 const CHROME_HEIGHT_ESTIMATE: f32 = 150.0;
 
@@ -115,6 +121,58 @@ struct RightDragState {
     started_at: Instant,
     hold_progress: f32,
     moved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DropTarget {
+    Row {
+        side: Side,
+        idx: usize,
+        dest_dir: PathBuf,
+    },
+    Panel {
+        side: Side,
+        dest_dir: PathBuf,
+    },
+}
+
+impl DropTarget {
+    pub fn dest_dir(&self) -> &PathBuf {
+        match self {
+            Self::Row { dest_dir, .. } | Self::Panel { dest_dir, .. } => dest_dir,
+        }
+    }
+
+    pub fn side(&self) -> Side {
+        match self {
+            Self::Row { side, .. } | Self::Panel { side, .. } => *side,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DragCandidate {
+    pub side: Side,
+    pub idx: usize,
+    pub origin: Point,
+}
+
+#[derive(Clone)]
+pub struct ActiveDrag {
+    pub source_side: Side,
+    pub source_fs: Arc<dyn FileSystem>,
+    pub sources: Vec<PathBuf>,
+    pub label: String,
+    pub hover_target: Option<DropTarget>,
+    pub hovered_tab: Option<(Side, usize, Instant)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternalHoverState {
+    pub paths: Vec<PathBuf>,
+    pub label: String,
+    pub target_side: Side,
+    pub pos: Option<Point>,
 }
 
 #[derive(Debug, Clone)]
@@ -636,9 +694,21 @@ impl TabGroup {
 #[derive(Debug, Clone)]
 pub enum Message {
     RowClicked(Side, usize),
+    RowLeftPressed(Side, usize),
+    LeftPointerReleased,
     RowMiddleClicked(Side, usize),
     RowRightClicked(Side, usize),
     RowHovered(Side, usize),
+    RowHoverLeft(Side, usize),
+    PanelBodyHovered(Side),
+    PanelBodyHoverLeft(Side),
+    TabDragHover(Side, usize),
+    TabDragLeave(Side, usize),
+    DragTabHoverTick,
+    DragCursorLeftWindow,
+    ExternalDragFinished(ExternalDragOutcome),
+    ExternalInbound(ExternalInboundEvent),
+    ModifiersChanged(Modifiers),
     RightDragEnded,
     RightHoldTick,
     CursorMoved(Point),
@@ -687,6 +757,7 @@ pub enum Message {
     DialogConfirm,
     DialogCancel,
     PollActiveOp,
+    ResolveConflict(ConflictResolution),
     CancelActiveOp,
     ReloadActive,
     KeyPressed(Key, Physical, Location, Modifiers),
@@ -749,6 +820,7 @@ pub struct Sought {
     config_store: Arc<dyn ConfigStore>,
     session_store: Arc<dyn SessionStore>,
     launcher: Arc<dyn Launcher>,
+    dnd: Arc<dyn DndPlatform>,
     config: Config,
     config_warnings: Vec<String>,
     config_error: Option<String>,
@@ -765,6 +837,12 @@ pub struct Sought {
     icons: IconSet,
     last_click: Option<(Side, usize, Instant)>,
     right_drag: Option<RightDragState>,
+    drag_candidate: Option<DragCandidate>,
+    active_drag: Option<ActiveDrag>,
+    external_hover: Option<ExternalHoverState>,
+    pending_external_drops: Vec<PathBuf>,
+    pending_external_drop_side: Option<Side>,
+    modifiers: Modifiers,
     context_menu: Option<ContextMenuState>,
     last_cursor_pos: Point,
     col_resize: Option<ColResizeState>,
@@ -782,6 +860,7 @@ pub struct AppDeps {
     pub config_store: Arc<dyn ConfigStore>,
     pub session_store: Arc<dyn SessionStore>,
     pub launcher: Arc<dyn Launcher>,
+    pub dnd: Arc<dyn DndPlatform>,
     pub palette: AppPalette,
     pub icons: IconSet,
     pub window_size: Size,
@@ -830,6 +909,7 @@ impl Sought {
             config_store: deps.config_store,
             session_store: deps.session_store,
             launcher: deps.launcher,
+            dnd: deps.dnd,
             config,
             config_warnings,
             config_error,
@@ -846,6 +926,12 @@ impl Sought {
             icons: deps.icons,
             last_click: None,
             right_drag: None,
+            drag_candidate: None,
+            active_drag: None,
+            external_hover: None,
+            pending_external_drops: Vec::new(),
+            pending_external_drop_side: None,
+            modifiers: Modifiers::empty(),
             context_menu: None,
             last_cursor_pos: Point::ORIGIN,
             col_resize: None,
@@ -883,6 +969,8 @@ impl Sought {
             ..base_window_settings()
         });
 
+        let dnd: Arc<dyn DndPlatform> = Arc::new(SystemDndPlatform::new());
+        let dnd_attach = Arc::clone(&dnd);
         let (app, initial_loads) = Self::from_deps(
             AppDeps {
                 left_fs,
@@ -892,6 +980,7 @@ impl Sought {
                 config_store,
                 session_store,
                 launcher: Arc::new(SystemLauncher),
+                dnd,
                 palette,
                 icons,
                 window_size: Size::new(1280.0, 768.0),
@@ -899,7 +988,27 @@ impl Sought {
             main_window,
         );
 
-        (app, Task::batch([open_main.discard(), initial_loads]))
+        let attach_task = window::run(main_window, move |w| {
+            let Ok(display) = w.display_handle() else {
+                return None;
+            };
+            let Ok(handle) = w.window_handle() else {
+                return None;
+            };
+            dnd_attach.attach_window(display.as_raw(), handle.as_raw())
+        })
+        .then(|maybe_rx| {
+            if let Some(rx) = maybe_rx {
+                Task::stream(rx).map(Message::ExternalInbound)
+            } else {
+                Task::none()
+            }
+        });
+
+        (
+            app,
+            Task::batch([open_main.discard(), initial_loads, attach_task]),
+        )
     }
 
     pub fn main_window_id(&self) -> window::Id {
@@ -946,6 +1055,14 @@ impl Sought {
         self.context_menu.as_ref()
     }
 
+    pub fn active_drag(&self) -> Option<&ActiveDrag> {
+        self.active_drag.as_ref()
+    }
+
+    pub fn external_hover(&self) -> Option<&ExternalHoverState> {
+        self.external_hover.as_ref()
+    }
+
     pub fn open_menu(&self) -> Option<TopMenu> {
         self.open_menu
     }
@@ -977,6 +1094,9 @@ impl Sought {
         }
         if let Some((id, _, prog)) = &self.active_op {
             if window == *id {
+                if prog.conflict.is_some() {
+                    return "File conflict".to_string();
+                }
                 return match prog.kind {
                     FileOpKind::Copy => "Copying...",
                     FileOpKind::Move => "Moving...",
@@ -1021,9 +1141,56 @@ impl Sought {
             _ => None,
         });
 
-        let mut subs = vec![keys, resizes, closes, cursor, touchpad_scroll];
+        let mod_changes = keyboard::listen().filter_map(|event| match event {
+            keyboard::Event::ModifiersChanged(mods) => Some(Message::ModifiersChanged(mods)),
+            _ => None,
+        });
+        let ext_drops = event::listen_with(|evt, _status, _id| match evt {
+            Event::Window(window::Event::FileHovered(path)) => {
+                Some(Message::ExternalInbound(ExternalInboundEvent::Hovered {
+                    paths: vec![path],
+                    pos: None,
+                }))
+            }
+            Event::Window(window::Event::FilesHoveredLeft) => {
+                Some(Message::ExternalInbound(ExternalInboundEvent::Left))
+            }
+            Event::Window(window::Event::FileDropped(path)) => {
+                Some(Message::ExternalInbound(ExternalInboundEvent::Dropped {
+                    paths: vec![path],
+                    pos: None,
+                }))
+            }
+            _ => None,
+        });
+
+        let mut subs = vec![
+            keys,
+            mod_changes,
+            resizes,
+            closes,
+            cursor,
+            touchpad_scroll,
+            ext_drops,
+        ];
         if self.active_op.is_some() {
             subs.push(time::every(Duration::from_millis(50)).map(|_| Message::PollActiveOp));
+        }
+        if self.drag_candidate.is_some() || self.active_drag.is_some() {
+            subs.push(event::listen_with(|evt, _status, _id| match evt {
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                    Some(Message::LeftPointerReleased)
+                }
+                Event::Mouse(mouse::Event::CursorLeft) => Some(Message::DragCursorLeftWindow),
+                _ => None,
+            }));
+        }
+        if self
+            .active_drag
+            .as_ref()
+            .is_some_and(|d| d.hovered_tab.is_some())
+        {
+            subs.push(time::every(TAB_HOVER_TICK).map(|_| Message::DragTabHoverTick));
         }
         if let Some(drag) = self.right_drag {
             subs.push(event::listen_with(|evt, _status, _id| match evt {
@@ -1378,15 +1545,26 @@ impl Sought {
     }
 
     fn start_file_op(&mut self, kind: FileOpKind, sources: Vec<PathBuf>, dest_dir: PathBuf) -> Task<Message> {
+        let src_fs = Arc::clone(&self.active_panel().fs);
+        let dst_fs = Arc::clone(&self.inactive_panel().fs);
+        self.start_file_op_between(src_fs, dst_fs, kind, sources, dest_dir)
+    }
+
+    fn start_file_op_between(
+        &mut self,
+        src_fs: Arc<dyn FileSystem>,
+        dst_fs: Arc<dyn FileSystem>,
+        kind: FileOpKind,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+    ) -> Task<Message> {
         if sources.is_empty() || self.active_op.is_some() {
             return Task::none();
         }
 
-        let src_fs = Arc::clone(&self.active_panel().fs);
-        let dst_fs = Arc::clone(&self.inactive_panel().fs);
         let op = match kind {
-            FileOpKind::Copy => start_copy(src_fs, dst_fs, sources, dest_dir),
-            FileOpKind::Move => start_move(src_fs, dst_fs, sources, dest_dir),
+            FileOpKind::Copy => start_copy_interactive(src_fs, dst_fs, sources, dest_dir),
+            FileOpKind::Move => start_move_interactive(src_fs, dst_fs, sources, dest_dir),
         };
         let initial_progress = op.progress();
 
@@ -1398,6 +1576,91 @@ impl Sought {
         });
         self.active_op = Some((id, op, initial_progress));
         open_task.discard()
+    }
+
+    fn handoff_outbound_drag(&mut self) -> Task<Message> {
+        let Some(drag) = self.active_drag.take() else {
+            return Task::none();
+        };
+        let dnd = Arc::clone(&self.dnd);
+        let paths = drag.sources;
+        let prefer_move = self.modifiers.shift();
+        window::run(self.main_window, move |w| {
+            let (Ok(display), Ok(handle)) = (w.display_handle(), w.window_handle()) else {
+                return None;
+            };
+            Some(dnd.start_outbound_drag(
+                display.as_raw(),
+                handle.as_raw(),
+                paths,
+                prefer_move,
+            ))
+        })
+        .then(|maybe_rx| {
+            if let Some(rx) = maybe_rx {
+                Task::future(async move {
+                    Message::ExternalDragFinished(
+                        rx.await.unwrap_or(ExternalDragOutcome::Cancelled),
+                    )
+                })
+            } else {
+                Task::none()
+            }
+        })
+    }
+
+    fn is_valid_drop_target(sources: &[PathBuf], dest_dir: &PathBuf) -> bool {
+        if sources.is_empty() {
+            return false;
+        }
+        // Reject dropping an item onto itself or into the directory it already lives in.
+        for src in sources {
+            if src == dest_dir {
+                return false;
+            }
+            if dest_dir.starts_with(src) {
+                return false;
+            }
+        }
+        !sources.iter().all(|src| src.parent() == Some(dest_dir.as_path()))
+    }
+
+    fn handle_row_click(&mut self, side: Side, idx: usize) -> Task<Message> {
+        self.active = side;
+        self.console_focused = false;
+        self.open_menu = None;
+
+        let is_dir_like = {
+            let panel = self.active_panel_mut();
+            if idx < panel.entries.len() {
+                panel.cursor = idx;
+            }
+            panel
+                .entries
+                .get(panel.cursor)
+                .map(|e| e.kind.is_dir_like())
+                .unwrap_or(false)
+        };
+
+        if self.config.file_browsing.open_folder_on_single_click && is_dir_like {
+            self.last_click = None;
+            return self.enter_selected();
+        }
+
+        let now = Instant::now();
+        let is_double_click = self
+            .last_click
+            .map(|(s, i, t)| s == side && i == idx && now.duration_since(t) <= DOUBLE_CLICK_WINDOW)
+            .unwrap_or(false);
+
+        if is_double_click {
+            self.last_click = None;
+            return self.enter_selected();
+        } else {
+            self.last_click = Some((side, idx, now));
+        }
+
+        Task::none()
     }
 
     fn confirm_dialog(&mut self) -> Task<Message> {
@@ -1533,41 +1796,227 @@ impl Sought {
                     Task::none()
                 }
             }
-            Message::RowClicked(side, idx) => {
+            Message::RowClicked(side, idx) => self.handle_row_click(side, idx),
+            Message::RowLeftPressed(side, idx) => {
                 self.active = side;
                 self.console_focused = false;
                 self.open_menu = None;
+                self.context_menu = None;
 
-                let is_dir_like = {
-                    let panel = self.active_panel_mut();
-                    if idx < panel.entries.len() {
-                        panel.cursor = idx;
+                let panel = self.active_panel_mut();
+                if idx < panel.entries.len() {
+                    panel.cursor = idx;
+                }
+                self.drag_candidate = Some(DragCandidate {
+                    side,
+                    idx,
+                    origin: self.last_cursor_pos,
+                });
+                Task::none()
+            }
+            Message::LeftPointerReleased => {
+                if let Some(candidate) = self.drag_candidate.take() {
+                    return self.handle_row_click(candidate.side, candidate.idx);
+                }
+                if let Some(drag) = self.active_drag.take() {
+                    if let Some(target) = drag.hover_target {
+                        let dest_dir = target.dest_dir().clone();
+                        if Self::is_valid_drop_target(&drag.sources, &dest_dir) {
+                            let dst_fs = Arc::clone(&self.panel_tabs(target.side()).active_tab().fs);
+                            let kind = if self.modifiers.shift() {
+                                FileOpKind::Move
+                            } else {
+                                FileOpKind::Copy
+                            };
+                            return self.start_file_op_between(
+                                drag.source_fs,
+                                dst_fs,
+                                kind,
+                                drag.sources,
+                                dest_dir,
+                            );
+                        }
                     }
-                    panel
-                        .entries
-                        .get(panel.cursor)
-                        .map(|e| e.kind.is_dir_like())
-                        .unwrap_or(false)
-                };
-
-                if self.config.file_browsing.open_folder_on_single_click && is_dir_like {
-                    self.last_click = None;
-                    return self.enter_selected();
                 }
-
-                let now = Instant::now();
-                let is_double_click = self
-                    .last_click
-                    .map(|(s, i, t)| s == side && i == idx && now.duration_since(t) <= DOUBLE_CLICK_WINDOW)
-                    .unwrap_or(false);
-
-                if is_double_click {
-                    self.last_click = None;
-                    return self.enter_selected();
-                } else {
-                    self.last_click = Some((side, idx, now));
+                Task::none()
+            }
+            Message::RowHoverLeft(side, idx) => {
+                if let Some(drag) = &mut self.active_drag {
+                    if matches!(&drag.hover_target, Some(DropTarget::Row { side: s, idx: i, .. }) if *s == side && *i == idx)
+                    {
+                        drag.hover_target = None;
+                    }
                 }
-
+                Task::none()
+            }
+            Message::PanelBodyHovered(side) => {
+                if let Some(source_side) = self.active_drag.as_ref().map(|d| d.source_side) {
+                    if side != source_side {
+                        let dest_dir = self.panel_tabs(side).active_tab().cwd.clone();
+                        if let Some(drag) = &mut self.active_drag {
+                            if !matches!(&drag.hover_target, Some(DropTarget::Row { side: s, .. }) if *s == side)
+                            {
+                                drag.hover_target = Some(DropTarget::Panel { side, dest_dir });
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::PanelBodyHoverLeft(side) => {
+                if let Some(drag) = &mut self.active_drag {
+                    if matches!(&drag.hover_target, Some(DropTarget::Panel { side: s, .. }) if *s == side)
+                    {
+                        drag.hover_target = None;
+                    }
+                }
+                Task::none()
+            }
+            Message::TabDragHover(side, idx) => {
+                let is_active_tab = self.panel_tabs(side).active == idx;
+                if !is_active_tab {
+                    if let Some(drag) = &mut self.active_drag {
+                        let already_same =
+                            matches!(drag.hovered_tab, Some((s, i, _)) if s == side && i == idx);
+                        if !already_same {
+                            drag.hovered_tab = Some((side, idx, Instant::now()));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::TabDragLeave(side, idx) => {
+                if let Some(drag) = &mut self.active_drag {
+                    if matches!(drag.hovered_tab, Some((s, i, _)) if s == side && i == idx) {
+                        drag.hovered_tab = None;
+                    }
+                }
+                Task::none()
+            }
+            Message::DragTabHoverTick => {
+                let switch_to = self.active_drag.as_ref().and_then(|d| {
+                    let (side, idx, started) = d.hovered_tab?;
+                    if started.elapsed() >= TAB_HOVER_DWELL {
+                        Some((side, idx))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((side, idx)) = switch_to {
+                    if let Some(drag) = &mut self.active_drag {
+                        drag.hovered_tab = None;
+                        drag.hover_target = None;
+                    }
+                    let changed = self.panel_tabs_mut(side).select(idx);
+                    if changed {
+                        let tab = self.panel_tabs(side).active_tab();
+                        let tab_id = tab.id;
+                        let target = tab.cwd.clone();
+                        return self.start_load_tab(
+                            side,
+                            tab_id,
+                            target,
+                            LoadMode::Reload {
+                                select_name: None,
+                                scroll_into_view: false,
+                                preserve_error: false,
+                            },
+                        );
+                    }
+                }
+                Task::none()
+            }
+            Message::DragCursorLeftWindow => self.handoff_outbound_drag(),
+            Message::ExternalDragFinished(outcome) => {
+                if matches!(outcome, ExternalDragOutcome::Moved) {
+                    return self.reload_all_tabs(false);
+                }
+                Task::none()
+            }
+            Message::ExternalInbound(evt) => match evt {
+                ExternalInboundEvent::Hovered { paths, pos } => {
+                    let target_side = match pos {
+                        Some(p) if p.x >= self.window_width * 0.5 => Side::Right,
+                        Some(_) => Side::Left,
+                        None => self.active,
+                    };
+                    if let Some(hover) = &mut self.external_hover {
+                        for p in paths {
+                            if !hover.paths.contains(&p) {
+                                hover.paths.push(p);
+                            }
+                        }
+                        hover.label = format_external_hover_label(&hover.paths);
+                        if pos.is_some() {
+                            hover.pos = pos;
+                            hover.target_side = target_side;
+                        }
+                    } else {
+                        let label = format_external_hover_label(&paths);
+                        self.external_hover = Some(ExternalHoverState {
+                            paths,
+                            label,
+                            target_side,
+                            pos,
+                        });
+                    }
+                    Task::none()
+                }
+                ExternalInboundEvent::Motion { pos } => {
+                    if let Some(hover) = &mut self.external_hover {
+                        hover.pos = Some(pos);
+                        hover.target_side = if pos.x >= self.window_width * 0.5 {
+                            Side::Right
+                        } else {
+                            Side::Left
+                        };
+                    }
+                    Task::none()
+                }
+                ExternalInboundEvent::PathsResolved { paths } => {
+                    if let Some(hover) = &mut self.external_hover {
+                        hover.label = format_external_hover_label(&paths);
+                        hover.paths = paths;
+                    }
+                    Task::none()
+                }
+                ExternalInboundEvent::Left => {
+                    self.external_hover = None;
+                    Task::none()
+                }
+                ExternalInboundEvent::Dropped { paths, pos } => {
+                    self.external_hover = None;
+                    let target_side = match pos {
+                        Some(p) if p.x >= self.window_width * 0.5 => Side::Right,
+                        Some(_) => Side::Left,
+                        None => self.active,
+                    };
+                    let was_empty = self.pending_external_drops.is_empty();
+                    self.pending_external_drops.extend(paths);
+                    self.pending_external_drop_side = Some(target_side);
+                    if was_empty && !self.pending_external_drops.is_empty() {
+                        let dropped = std::mem::take(&mut self.pending_external_drops);
+                        let side = self.pending_external_drop_side.take().unwrap_or(self.active);
+                        let dest_dir = self.panel_tabs(side).active_tab().cwd.clone();
+                        let dst_fs = Arc::clone(&self.panel_tabs(side).active_tab().fs);
+                        let kind = if self.modifiers.shift() {
+                            FileOpKind::Move
+                        } else {
+                            FileOpKind::Copy
+                        };
+                        return self.start_file_op_between(
+                            Arc::new(LocalFs),
+                            dst_fs,
+                            kind,
+                            dropped,
+                            dest_dir,
+                        );
+                    }
+                    Task::none()
+                }
+            },
+            Message::ModifiersChanged(mods) => {
+                self.modifiers = mods;
                 Task::none()
             }
             Message::RowMiddleClicked(side, idx) => {
@@ -1606,6 +2055,32 @@ impl Sought {
                 Task::none()
             }
             Message::RowHovered(side, idx) => {
+                if let Some(source_side) = self.active_drag.as_ref().map(|d| d.source_side) {
+                    let target = {
+                        let panel = self.panel_tabs(side).active_tab();
+                        panel.entries.get(idx).and_then(|entry| {
+                            if entry.kind.is_dir_like() {
+                                Some(DropTarget::Row {
+                                    side,
+                                    idx,
+                                    dest_dir: entry.path.clone(),
+                                })
+                            } else if side != source_side {
+                                Some(DropTarget::Panel {
+                                    side,
+                                    dest_dir: panel.cwd.clone(),
+                                })
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    if let Some(drag) = &mut self.active_drag {
+                        drag.hover_target = target;
+                    }
+                    return Task::none();
+                }
+
                 if let Some(mut drag) = self.right_drag {
                     if drag.side != side {
                         return Task::none();
@@ -1646,6 +2121,61 @@ impl Sought {
             }
             Message::CursorMoved(position) => {
                 self.last_cursor_pos = position;
+                if self.active_drag.is_some() {
+                    // On Wayland, holding the mouse button creates an implicit grab so the
+                    // compositor keeps sending motion events outside the window bounds instead
+                    // of `CursorLeft`. Detect crossing the window boundary here so outbound
+                    // OS drag handoff triggers reliably across all compositors.
+                    let outside = position.x <= 0.0
+                        || position.y <= 0.0
+                        || (self.window_width > 0.0 && position.x >= self.window_width - 1.0)
+                        || (self.window_height > 0.0 && position.y >= self.window_height - 1.0);
+                    if outside {
+                        return self.handoff_outbound_drag();
+                    }
+                    return Task::none();
+                }
+                if let Some(candidate) = self.drag_candidate {
+                    let dx = position.x - candidate.origin.x;
+                    let dy = position.y - candidate.origin.y;
+                    if (dx * dx + dy * dy).sqrt() >= DRAG_THRESHOLD_PX {
+                        self.drag_candidate = None;
+                        let panel = self.panel_tabs(candidate.side).active_tab();
+                        if let Some(entry) = panel.entries.get(candidate.idx) {
+                            if entry.kind != EntryKind::Parent {
+                                let (sources, label) = if panel.marked.contains(&entry.path) {
+                                    let list: Vec<PathBuf> = panel
+                                        .entries
+                                        .iter()
+                                        .filter(|e| {
+                                            e.kind != EntryKind::Parent
+                                                && panel.marked.contains(&e.path)
+                                        })
+                                        .map(|e| e.path.clone())
+                                        .collect();
+                                    let lbl = if list.len() == 1 {
+                                        entry.display_file_name()
+                                    } else {
+                                        format!("{} items", list.len())
+                                    };
+                                    (list, lbl)
+                                } else {
+                                    (vec![entry.path.clone()], entry.display_file_name())
+                                };
+                                if !sources.is_empty() {
+                                    self.active_drag = Some(ActiveDrag {
+                                        source_side: candidate.side,
+                                        source_fs: Arc::clone(&panel.fs),
+                                        sources,
+                                        label,
+                                        hover_target: None,
+                                        hovered_tab: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
                 Task::none()
             }
             Message::TouchpadScrolled(id, delta_y) => {
@@ -2061,12 +2591,13 @@ impl Sought {
             Message::DialogConfirm => self.confirm_dialog(),
             Message::DialogCancel => self.close_dialog(),
             Message::PollActiveOp => {
-                let Some((win_id, op, _)) = self.active_op.as_mut() else {
+                let Some((win_id, op, prev)) = self.active_op.as_ref() else {
                     return Task::none();
                 };
+                let old_id = *win_id;
+                let had_conflict = prev.conflict.is_some();
                 let prog = op.progress();
                 if prog.is_finished() {
-                    let close_id = *win_id;
                     self.active_op = None;
                     let has_err = matches!(prog.state, FileOpState::Failed(_));
                     match prog.state {
@@ -2079,11 +2610,55 @@ impl Sought {
                         FileOpState::Cancelled | FileOpState::Running => {}
                     }
                     let reload_task = self.reload_all_tabs(has_err);
-                    return Task::batch([window::close(close_id), reload_task]);
+                    return Task::batch([window::close(old_id), reload_task]);
+                }
+
+                let mut tasks = Vec::new();
+                if prog.conflict.is_some() && !had_conflict {
+                    if let Some(conflict) = &prog.conflict {
+                        let entries = [conflict.src.clone(), conflict.dst.clone()];
+                        self.icons.warm_cache(&entries);
+                    }
+                    let op_clone = op.clone();
+                    let (new_id, open_task) = window::open(window::Settings {
+                        size: Size::new(560.0, 290.0),
+                        resizable: false,
+                        position: window::Position::Centered,
+                        ..base_window_settings()
+                    });
+                    self.active_op = Some((new_id, op_clone, prog));
+                    tasks.push(window::close(old_id));
+                    tasks.push(open_task.discard());
+                } else if prog.conflict.is_none() && had_conflict {
+                    let op_clone = op.clone();
+                    let (new_id, open_task) = window::open(window::Settings {
+                        size: Size::new(440.0, 160.0),
+                        resizable: false,
+                        position: window::Position::Centered,
+                        ..base_window_settings()
+                    });
+                    self.active_op = Some((new_id, op_clone, prog));
+                    tasks.push(window::close(old_id));
+                    tasks.push(open_task.discard());
                 } else if let Some((_, _, cached)) = &mut self.active_op {
                     *cached = prog;
                 }
-                Task::none()
+                Task::batch(tasks)
+            }
+            Message::ResolveConflict(resolution) => {
+                let Some((old_id, op, mut cached)) = self.active_op.take() else {
+                    return Task::none();
+                };
+                op.resolve_conflict(resolution);
+                cached.conflict = None;
+                let (new_id, open_task) = window::open(window::Settings {
+                    size: Size::new(440.0, 160.0),
+                    resizable: false,
+                    position: window::Position::Centered,
+                    ..base_window_settings()
+                });
+                self.active_op = Some((new_id, op, cached));
+                Task::batch([window::close(old_id), open_task.discard()])
             }
             Message::CancelActiveOp => {
                 if let Some((_, op, _)) = &self.active_op {
@@ -2302,9 +2877,19 @@ impl Sought {
         location: Location,
         modifiers: Modifiers,
     ) -> Task<Message> {
+        self.modifiers = modifiers;
         if matches!(key, Key::Named(Named::Escape)) && modifiers.is_empty() {
+            if self.active_drag.take().is_some() || self.drag_candidate.take().is_some() {
+                return Task::none();
+            }
             if self.dialog.is_some() {
                 return self.close_dialog();
+            }
+            if let Some((_, op, prog)) = &self.active_op {
+                if prog.conflict.is_some() {
+                    op.cancel();
+                    return Task::none();
+                }
             }
             if let Some(id) = self.about_window.take() {
                 return window::close(id);
@@ -2672,6 +3257,9 @@ impl Sought {
         }
         if let Some((id, _, prog)) = &self.active_op {
             if window == *id {
+                if let Some(conflict) = &prog.conflict {
+                    return view_conflict_window(conflict, self.palette, &self.icons);
+                }
                 return view_progress_window(prog, self.palette);
             }
         }
@@ -2680,6 +3268,32 @@ impl Sought {
         let icon_bar = view_icon_bar(self.palette, &self.icons);
 
         let widths = &self.config.file_browsing.column_widths;
+        let drag_view_for = |side: Side| {
+            let hovered_row_target = self.active_drag.as_ref().and_then(|d| match &d.hover_target {
+                Some(DropTarget::Row { side: s, idx, dest_dir })
+                    if *s == side && Self::is_valid_drop_target(&d.sources, dest_dir) =>
+                {
+                    Some(*idx)
+                }
+                _ => None,
+            });
+            let is_panel_drop_target = self.active_drag.as_ref().is_some_and(|d| {
+                matches!(&d.hover_target, Some(DropTarget::Panel { side: s, dest_dir }) if *s == side && Self::is_valid_drop_target(&d.sources, dest_dir))
+            }) || self
+                .external_hover
+                .as_ref()
+                .is_some_and(|h| h.target_side == side);
+            let hovered_tab = self.active_drag.as_ref().and_then(|d| match d.hovered_tab {
+                Some((s, idx, _)) if s == side => Some(idx),
+                _ => None,
+            });
+            DragViewState {
+                is_dragging: self.active_drag.is_some(),
+                hovered_row_target,
+                is_panel_drop_target,
+                hovered_tab,
+            }
+        };
         let left_panel = view_panel(
             Side::Left,
             &self.left,
@@ -2687,6 +3301,7 @@ impl Sought {
             self.palette,
             &self.icons,
             widths,
+            drag_view_for(Side::Left),
         );
         let right_panel = view_panel(
             Side::Right,
@@ -2695,6 +3310,7 @@ impl Sought {
             self.palette,
             &self.icons,
             widths,
+            drag_view_for(Side::Right),
         );
 
         let panels = row![left_panel, right_panel]
@@ -2725,6 +3341,43 @@ impl Sought {
 
         if let Some(menu) = &self.context_menu {
             stack![with_menu, view_context_menu(menu, win_size, self.palette)].into()
+        } else if let Some(drag) = &self.active_drag {
+            let valid_target = drag
+                .hover_target
+                .as_ref()
+                .is_some_and(|t| Self::is_valid_drop_target(&drag.sources, t.dest_dir()));
+            stack![
+                with_menu,
+                view_drag_badge(
+                    self.last_cursor_pos,
+                    &drag.label,
+                    self.modifiers.shift(),
+                    valid_target,
+                    win_size,
+                    self.palette,
+                )
+            ]
+            .into()
+        } else if let Some(hover) = &self.external_hover {
+            let badge_pos = hover.pos.unwrap_or_else(|| {
+                let x = match hover.target_side {
+                    Side::Left => (win_size.width * 0.25 - 90.0).max(8.0),
+                    Side::Right => (win_size.width * 0.75 - 90.0).max(8.0),
+                };
+                Point::new(x, 96.0)
+            });
+            stack![
+                with_menu,
+                view_drag_badge(
+                    badge_pos,
+                    &hover.label,
+                    self.modifiers.shift(),
+                    true,
+                    win_size,
+                    self.palette,
+                )
+            ]
+            .into()
         } else if let Some(drag) = self.right_drag {
             if !drag.moved && drag.hold_progress > 0.0 {
                 stack![
@@ -2743,6 +3396,17 @@ impl Sought {
         } else {
             with_menu
         }
+    }
+}
+
+fn format_external_hover_label(paths: &[PathBuf]) -> String {
+    match paths {
+        [] => "files".to_string(),
+        [single] => single
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| single.to_string_lossy().into_owned()),
+        many => format!("{} items", many.len()),
     }
 }
 

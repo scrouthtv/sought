@@ -7,6 +7,7 @@ use sought_config::{Config, MemoryConfigStore, MemorySessionStore};
 use sought_fs::{FileSystem, MockFs, MockMeta};
 use sought_theme::AppPalette;
 use sought_ui::app::{AppDeps, Message, Side, Sought};
+use sought_ui::dnd::NoopDndPlatform;
 use sought_ui::icons::IconSet;
 use sought_ui::launcher::{LaunchEvent, MockLauncher};
 use std::path::{Path, PathBuf};
@@ -55,6 +56,7 @@ impl TestHarness {
             config_store: Arc::new(config_store.clone()),
             session_store: Arc::new(session_store.clone()),
             launcher: Arc::new(launcher.clone()),
+            dnd: Arc::new(NoopDndPlatform),
             palette: AppPalette::default_dark(),
             icons: IconSet::embedded(true),
             window_size: TEST_WINDOW_SIZE,

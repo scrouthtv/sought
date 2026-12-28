@@ -330,4 +330,57 @@ impl FileSystem for MockFs {
         }
         Err(format!("missing source: {}", src.display()))
     }
+
+    fn stat_entry(&self, path: &Path) -> Result<FileEntry, String> {
+        let state = self.state.lock().unwrap();
+        let raw_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let meta = state.meta.get(path);
+        let is_symlink = meta.is_some_and(|m| m.is_symlink);
+
+        if state.dirs.contains(path) {
+            let kind = if is_symlink {
+                EntryKind::SymlinkDir
+            } else {
+                EntryKind::Dir
+            };
+            let (name, ext) = split_name_ext(&raw_name, true);
+            return Ok(FileEntry {
+                name,
+                ext,
+                path: path.to_path_buf(),
+                kind,
+                size_bytes: None,
+                size_text: "<DIR>".to_string(),
+                date_text: meta.map(|m| m.date_text.clone()).unwrap_or_default(),
+                attr_text: meta.map(|m| m.attr_text.clone()).unwrap_or_default(),
+                modified: meta.and_then(|m| m.modified),
+                mime_type: None,
+            });
+        }
+        if let Some(bytes) = state.files.get(path) {
+            let kind = if is_symlink {
+                EntryKind::SymlinkFile
+            } else {
+                EntryKind::File
+            };
+            let (name, ext) = split_name_ext(&raw_name, false);
+            let len = bytes.len() as u64;
+            return Ok(FileEntry {
+                name,
+                ext,
+                path: path.to_path_buf(),
+                kind,
+                size_bytes: Some(len),
+                size_text: format_size(len),
+                date_text: meta.map(|m| m.date_text.clone()).unwrap_or_default(),
+                attr_text: meta.map(|m| m.attr_text.clone()).unwrap_or_default(),
+                modified: meta.and_then(|m| m.modified),
+                mime_type: None,
+            });
+        }
+        Err(format!("missing entry: {}", path.display()))
+    }
 }

@@ -16,6 +16,7 @@ sought-config = { path = "../sought-config" }
 sought-fs = { path = "../sought-fs" }
 sought-theme = { path = "../sought-theme" }
 iced = { version = "0.14", features = ["svg", "image", "smol"] }
+raw-window-handle = "0.6"
 freedesktop-icons = "0.4"
 dirs = "6"
 open = "5"
@@ -24,17 +25,31 @@ open = "5"
 iced_runtime = "0.14"
 iced_test = "0.14"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+x11rb = "0.13"
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSGeometry"] }
+objc2-foundation = { version = "0.3", features = [
+    "NSString",
+    "NSGeometry",
+    "NSArray",
+    "NSURL",
+] }
 objc2-app-kit = { version = "0.3", features = [
     "NSWorkspace",
     "NSImage",
@@ -42,4 +57,11 @@ objc2-app-kit = { version = "0.3", features = [
     "NSImageRep",
     "NSGraphicsContext",
     "NSGraphics",
+    "NSDragging",
+    "NSDraggingItem",
+    "NSDraggingSession",
+    "NSEvent",
+    "NSView",
+    "NSApplication",
+    "NSPasteboard",
 ] }

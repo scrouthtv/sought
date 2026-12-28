@@ -4094,14 +4094,19 @@ dependencies = [
  "iced",
  "iced_runtime",
  "iced_test",
+ "libc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "open",
+ "raw-window-handle",
  "sought-config",
  "sought-fs",
  "sought-theme",
+ "wayland-backend",
+ "wayland-client",
  "windows-sys 0.59.0",
+ "x11rb",
 ]
 
 [[package]]

@@ -1,3 +1,5 @@
+use iced::keyboard::key::{Named, Physical};
+use iced::keyboard::{Key, Location, Modifiers};
 use iced::futures::StreamExt;
 use iced::{Settings, Size, Task};
 use iced_test::simulator::Simulator;
@@ -5,6 +7,7 @@ use sought_config::{MemoryConfigStore, MemorySessionStore, PanelSession, Session
 use sought_fs::{FileSystem, MockFs, MockMeta};
 use sought_theme::AppPalette;
 use sought_ui::app::{AppDeps, Message, Side, Sought};
+use sought_ui::dnd::NoopDndPlatform;
 use sought_ui::icons::IconSet;
 use sought_ui::launcher::MockLauncher;
 use std::fs;
@@ -13,6 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 const SCREENSHOT_SIZE: Size = Size::new(1280.0, 768.0);
+const CONFLICT_DIALOG_SIZE: Size = Size::new(560.0, 290.0);
 
 fn main() {
     let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -27,6 +31,14 @@ fn main() {
     capture_main_screen(
         AppPalette::default_light(),
         &out_dir.join("main-light.png"),
+    );
+    capture_conflict_dialog(
+        AppPalette::default_dark(),
+        &out_dir.join("conflict-dark.png"),
+    );
+    capture_conflict_dialog(
+        AppPalette::default_light(),
+        &out_dir.join("conflict-light.png"),
     );
 
     println!(
@@ -64,6 +76,7 @@ fn capture_main_screen(palette: AppPalette, output_path: &Path) {
         config_store: Arc::new(MemoryConfigStore::new()),
         session_store: Arc::new(MemorySessionStore::with_session(session)),
         launcher: Arc::new(MockLauncher::new()),
+        dnd: Arc::new(NoopDndPlatform),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,
@@ -100,7 +113,84 @@ fn capture_main_screen(palette: AppPalette, output_path: &Path) {
     let snapshot = ui
         .snapshot(&theme)
         .expect("render main screen snapshot");
+    save_snapshot(snapshot, output_path);
+}
 
+fn capture_conflict_dialog(palette: AppPalette, output_path: &Path) {
+    let fs = build_showcase_fs();
+    let base = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    // Add a conflicting `README.md` in the right panel with different size and date.
+    fs.add_file_with_meta(
+        "/home/alex/Documents/README.md",
+        vec![0u8; 1_240],
+        MockMeta {
+            date_text: "2h ago".to_string(),
+            attr_text: "-rw-r--r--".to_string(),
+            modified: Some(base + Duration::from_secs(500)),
+            is_symlink: false,
+            is_executable: false,
+        },
+    );
+    let fs_dyn: Arc<dyn FileSystem> = Arc::new(fs);
+
+    let (mut app, init_task) = Sought::with_deps(AppDeps {
+        left_fs: Arc::clone(&fs_dyn),
+        right_fs: fs_dyn,
+        left_start: PathBuf::from("/home/alex/projects/sought"),
+        right_start: PathBuf::from("/home/alex/Documents"),
+        config_store: Arc::new(MemoryConfigStore::new()),
+        session_store: Arc::new(MemorySessionStore::new()),
+        launcher: Arc::new(MockLauncher::new()),
+        dnd: Arc::new(NoopDndPlatform),
+        palette,
+        icons: IconSet::embedded(palette.is_dark),
+        window_size: SCREENSHOT_SIZE,
+    });
+    drain_task(&mut app, init_task);
+
+    // Select `README.md` and trigger F5 Copy -> Confirm to hit the conflict dialog.
+    let left_entries = app.left_tabs().active_tab().entries.clone();
+    let readme_idx = left_entries
+        .iter()
+        .position(|e| e.display_file_name() == "README.md")
+        .expect("README.md should exist");
+    let _ = app.update(Message::RowClicked(Side::Left, readme_idx));
+    let _ = app.update(Message::KeyPressed(
+        Key::Named(Named::F5),
+        Physical::Unidentified(iced::keyboard::key::NativeCode::Unidentified),
+        Location::Standard,
+        Modifiers::empty(),
+    ));
+    let _ = app.update(Message::DialogConfirm);
+
+    let mut conflict_win = None;
+    for _ in 0..200 {
+        let _ = app.update(Message::PollActiveOp);
+        if let Some(id) = app.active_op_window() {
+            if app.title(id) == "File conflict" {
+                conflict_win = Some(id);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let conflict_id = conflict_win.expect("conflict window should open");
+    let theme = app.theme(conflict_id);
+    let mut ui = Simulator::with_size(
+        Settings::default(),
+        CONFLICT_DIALOG_SIZE,
+        app.view(conflict_id),
+    );
+    let snapshot = ui
+        .snapshot(&theme)
+        .expect("render conflict dialog snapshot");
+    drop(ui);
+    save_snapshot(snapshot, output_path);
+
+    let _ = app.update(Message::CancelActiveOp);
+}
+
+fn save_snapshot(snapshot: iced_test::simulator::Snapshot, output_path: &Path) {
     // `Snapshot::matches_image` writes `<stem>-<renderer>.png` when the target does not exist.
     // Stage into a unique temporary prefix in the output directory, then rename to `output_path`.
     let parent = output_path.parent().expect("output path has parent");

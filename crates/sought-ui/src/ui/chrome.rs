@@ -1,15 +1,17 @@
 use crate::app::{Dialog, Message, TopMenu, CONSOLE_INPUT_ID, DIALOG_INPUT_ID};
 use crate::icons::IconSet;
 use crate::theme::{
-    console_input_style, divider_style, flat_button_style, menu_dropdown_style, to_color,
-    toolbar_style,
+    console_input_style, dialog_button_style, divider_style, flat_button_style,
+    menu_dropdown_style, to_color, toolbar_style,
 };
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
     button, column, container, mouse_area, progress_bar, row, text, text_input, tooltip, Space,
 };
 use iced::{Element, Length, Padding};
-use sought_fs::{format_size, FileOpKind, FileOpProgress};
+use sought_fs::{
+    format_size, ConflictResolution, FileConflict, FileEntry, FileOpKind, FileOpProgress,
+};
 use sought_theme::AppPalette;
 
 pub fn view_menu_bar<'a>(palette: AppPalette) -> Element<'a, Message> {
@@ -352,6 +354,111 @@ pub fn view_dialog_window<'a>(dialog: &'a Dialog, palette: AppPalette) -> Elemen
                     .padding(Padding::from([6, 16]))
                     .style(flat_button_style(palette))
                     .on_press(Message::DialogConfirm),
+            ]
+            .spacing(8),
+        ]
+        .spacing(10)
+        .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .padding(18)
+    .style(toolbar_style(palette))
+    .into()
+}
+
+fn conflict_entry_card<'a>(
+    heading: &'a str,
+    entry: &'a FileEntry,
+    palette: AppPalette,
+    icons: &'a IconSet,
+) -> Element<'a, Message> {
+    let name = entry.display_file_name();
+    let date = if entry.date_text.is_empty() {
+        "Unknown date"
+    } else {
+        entry.date_text.as_str()
+    };
+    let size = if entry.size_text.is_empty() {
+        "-"
+    } else {
+        entry.size_text.as_str()
+    };
+
+    container(
+        column![
+            text(heading)
+                .size(11)
+                .color(to_color(palette.muted_fg)),
+            row![
+                icons.icon_for(entry).view(28.0),
+                column![
+                    text(name)
+                        .size(13)
+                        .wrapping(text::Wrapping::None),
+                    text(format!("Modified: {date}"))
+                        .size(11)
+                        .color(to_color(palette.muted_fg)),
+                    text(format!("Size: {size}"))
+                        .size(11)
+                        .color(to_color(palette.muted_fg)),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+            ]
+            .spacing(10)
+            .align_y(Vertical::Center),
+        ]
+        .spacing(6),
+    )
+    .width(Length::Fill)
+    .padding(Padding::from([10, 12]))
+    .style(menu_dropdown_style(palette))
+    .into()
+}
+
+/// Interactive window shown when a copy/move operation encounters an existing destination path.
+pub fn view_conflict_window<'a>(
+    conflict: &'a FileConflict,
+    palette: AppPalette,
+    icons: &'a IconSet,
+) -> Element<'a, Message> {
+    let verb = match conflict.kind {
+        FileOpKind::Copy => "copying",
+        FileOpKind::Move => "moving",
+    };
+
+    let btn = |label: &'static str, res: ConflictResolution| {
+        button(text(label).size(13))
+            .padding(Padding::from([6, 14]))
+            .style(dialog_button_style(palette))
+            .on_press(Message::ResolveConflict(res))
+    };
+
+    container(
+        column![
+            text(format!(
+                "An item with the same name already exists when {verb}:"
+            ))
+            .size(13),
+            row![
+                conflict_entry_card("Existing file", &conflict.dst, palette, icons),
+                conflict_entry_card("File to add", &conflict.src, palette, icons),
+            ]
+            .spacing(10)
+            .width(Length::Fill),
+            Space::new().height(Length::Fill),
+            row![
+                btn("Overwrite", ConflictResolution::Overwrite),
+                btn("Overwrite All", ConflictResolution::OverwriteAll),
+                btn("Auto-Rename", ConflictResolution::AutoRename),
+            ]
+            .spacing(8),
+            row![
+                btn("Skip", ConflictResolution::Skip),
+                btn("Skip All", ConflictResolution::SkipAll),
+                Space::new().width(Length::Fill),
+                btn("Cancel", ConflictResolution::Cancel),
             ]
             .spacing(8),
         ]

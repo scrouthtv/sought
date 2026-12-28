@@ -11,7 +11,10 @@ pub use format::{format_attr, format_relative_date, format_size, split_name_ext}
 pub use local::LocalFs;
 pub use mime::{detect_mime, detect_mime_from_bytes, icon_candidates_for_mime};
 pub use mock::{MockFs, MockMeta};
-pub use ops::{start_copy, start_move, FileOpKind, FileOpProgress, FileOpState, FileOperation};
+pub use ops::{
+    auto_rename_path, start_copy, start_copy_interactive, start_move, start_move_interactive,
+    ConflictResolution, FileConflict, FileOpKind, FileOpProgress, FileOpState, FileOperation,
+};
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -122,6 +125,37 @@ pub trait FileSystem: Send + Sync {
     /// MIME sniffing can safely inspect regular files on disk).
     fn is_local(&self) -> bool {
         false
+    }
+
+    /// Returns a [`FileEntry`] describing a single path (used by conflict dialogs).
+    fn stat_entry(&self, path: &Path) -> Result<FileEntry, String> {
+        let raw_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let is_dir = self.is_dir(path);
+        let kind = if is_dir { EntryKind::Dir } else { EntryKind::File };
+        let (name, ext) = split_name_ext(&raw_name, is_dir);
+        let (size_bytes, size_text) = if is_dir {
+            (None, "<DIR>".to_string())
+        } else {
+            match self.file_size(path) {
+                Ok(bytes) => (Some(bytes), format_size(bytes)),
+                Err(_) => (None, "?".to_string()),
+            }
+        };
+        Ok(FileEntry {
+            name,
+            ext,
+            path: path.to_path_buf(),
+            kind,
+            size_bytes,
+            size_text,
+            date_text: String::new(),
+            attr_text: String::new(),
+            modified: None,
+            mime_type: None,
+        })
     }
 }
 

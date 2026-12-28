@@ -175,4 +175,55 @@ impl FileSystem for LocalFs {
     fn is_local(&self) -> bool {
         true
     }
+
+    fn stat_entry(&self, path: &Path) -> Result<FileEntry, String> {
+        let sym_meta = fs::symlink_metadata(path)
+            .map_err(|err| format!("Cannot stat '{}': {err}", path.display()))?;
+        let is_symlink = sym_meta.file_type().is_symlink();
+        let target_meta = if is_symlink {
+            fs::metadata(path).ok()
+        } else {
+            Some(sym_meta.clone())
+        };
+        let is_dir = target_meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let kind = match (is_symlink, is_dir) {
+            (true, true) => EntryKind::SymlinkDir,
+            (true, false) => EntryKind::SymlinkFile,
+            (false, true) => EntryKind::Dir,
+            (false, false) => EntryKind::File,
+        };
+        let raw_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let (name, ext) = split_name_ext(&raw_name, kind.is_dir_like());
+        let (size_bytes, size_text) = if kind.is_dir_like() {
+            (None, "<DIR>".to_string())
+        } else if let Some(bytes) = target_meta.as_ref().map(|m| m.len()) {
+            (Some(bytes), format_size(bytes))
+        } else {
+            (None, "?".to_string())
+        };
+        let modified = target_meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .or_else(|| sym_meta.modified().ok());
+        let date_text = modified
+            .map(|m| format_relative_date(m, SystemTime::now()))
+            .unwrap_or_default();
+        let attr_text = format_attr(&sym_meta);
+
+        Ok(FileEntry {
+            name,
+            ext,
+            path: path.to_path_buf(),
+            kind,
+            size_bytes,
+            size_text,
+            date_text,
+            attr_text,
+            modified,
+            mime_type: None,
+        })
+    }
 }

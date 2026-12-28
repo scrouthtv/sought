@@ -1,8 +1,8 @@
-use crate::{EntryKind, FileSystem};
+use crate::{split_name_ext, EntryKind, FileEntry, FileSystem};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 const CHUNK_SIZE: usize = 64 * 1024;
@@ -23,6 +23,76 @@ pub enum FileOpState {
     Failed(String),
 }
 
+/// User choice when a copy/move destination path already exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictResolution {
+    /// Replace the existing destination entry with the incoming one.
+    Overwrite,
+    /// Replace this and all subsequent conflicting entries.
+    OverwriteAll,
+    /// Leave the existing entry untouched and skip this incoming entry.
+    Skip,
+    /// Leave this and all subsequent conflicting entries untouched.
+    SkipAll,
+    /// Rename the incoming entry using ` (1)`, ` (2)`, ... suffix numbering.
+    AutoRename,
+    /// Abort the entire file operation.
+    Cancel,
+}
+
+/// Information about a single destination collision awaiting user resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileConflict {
+    pub kind: FileOpKind,
+    pub src: FileEntry,
+    pub dst: FileEntry,
+}
+
+#[derive(Default)]
+struct ConflictSlot {
+    resolution: Option<ConflictResolution>,
+}
+
+/// Increment or append a ` (N)` suffix to a filename stem.
+///
+/// Examples: `"report"` -> `"report (1)"`, `"report (1)"` -> `"report (2)"`.
+fn increment_name_stem(stem: &str) -> String {
+    if let Some(open_idx) = stem.rfind(" (") {
+        if stem.ends_with(')') {
+            let num_str = &stem[open_idx + 2..stem.len() - 1];
+            if !num_str.is_empty() && num_str.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(n) = num_str.parse::<u64>() {
+                    return format!("{} ({})", &stem[..open_idx], n + 1);
+                }
+            }
+        }
+    }
+    format!("{stem} (1)")
+}
+
+/// Compute the next non-existing destination path using ` (1)`, ` (2)`, ... suffix numbering.
+pub fn auto_rename_path(dst_fs: &dyn FileSystem, dest: &Path, is_dir: bool) -> PathBuf {
+    let parent = dest.parent().unwrap_or_else(|| Path::new(""));
+    let raw_name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (mut stem, ext) = split_name_ext(&raw_name, is_dir);
+
+    loop {
+        stem = increment_name_stem(&stem);
+        let new_name = if ext.is_empty() {
+            stem.clone()
+        } else {
+            format!("{stem}.{ext}")
+        };
+        let candidate = parent.join(new_name);
+        if !dst_fs.exists(&candidate) {
+            return candidate;
+        }
+    }
+}
+
 /// Point-in-time progress snapshot reported by [`FileOperation::progress`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileOpProgress {
@@ -33,6 +103,7 @@ pub struct FileOpProgress {
     pub bytes_done: u64,
     pub bytes_total: u64,
     pub state: FileOpState,
+    pub conflict: Option<FileConflict>,
 }
 
 impl FileOpProgress {
@@ -58,6 +129,7 @@ impl FileOpProgress {
 pub struct FileOperation {
     progress: Arc<Mutex<FileOpProgress>>,
     cancelled: Arc<AtomicBool>,
+    conflict_sync: Arc<(Mutex<ConflictSlot>, Condvar)>,
     handle: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
 }
 
@@ -67,9 +139,27 @@ impl FileOperation {
         self.progress.lock().unwrap().clone()
     }
 
-    /// Request cooperative cancellation; checked between files and on every 64 KiB chunk.
+    /// Resolve a pending file conflict reported in [`FileOpProgress::conflict`].
+    pub fn resolve_conflict(&self, resolution: ConflictResolution) {
+        if resolution == ConflictResolution::Cancel {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
+        let (lock, cvar) = &*self.conflict_sync;
+        let mut slot = lock.lock().unwrap();
+        slot.resolution = Some(resolution);
+        {
+            let mut guard = self.progress.lock().unwrap();
+            guard.conflict = None;
+        }
+        cvar.notify_all();
+    }
+
+    /// Request cooperative cancellation; checked between files, on every 64 KiB chunk,
+    /// and immediately wakes any paused conflict prompt.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        let (_, cvar) = &*self.conflict_sync;
+        cvar.notify_all();
     }
 
     /// Returns `true` if the background thread has reached a terminal [`FileOpState`].
@@ -96,7 +186,17 @@ pub fn start_copy(
     sources: Vec<PathBuf>,
     dest_dir: PathBuf,
 ) -> FileOperation {
-    spawn_op(FileOpKind::Copy, src_fs, dst_fs, sources, dest_dir)
+    spawn_op(FileOpKind::Copy, src_fs, dst_fs, sources, dest_dir, false)
+}
+
+/// Start a non-blocking copy that pauses and reports [`FileOpProgress::conflict`] on collisions.
+pub fn start_copy_interactive(
+    src_fs: Arc<dyn FileSystem>,
+    dst_fs: Arc<dyn FileSystem>,
+    sources: Vec<PathBuf>,
+    dest_dir: PathBuf,
+) -> FileOperation {
+    spawn_op(FileOpKind::Copy, src_fs, dst_fs, sources, dest_dir, true)
 }
 
 /// Start a non-blocking move of `sources` from `src_fs` into `dest_dir` on `dst_fs`.
@@ -109,7 +209,17 @@ pub fn start_move(
     sources: Vec<PathBuf>,
     dest_dir: PathBuf,
 ) -> FileOperation {
-    spawn_op(FileOpKind::Move, src_fs, dst_fs, sources, dest_dir)
+    spawn_op(FileOpKind::Move, src_fs, dst_fs, sources, dest_dir, false)
+}
+
+/// Start a non-blocking move that pauses and reports [`FileOpProgress::conflict`] on collisions.
+pub fn start_move_interactive(
+    src_fs: Arc<dyn FileSystem>,
+    dst_fs: Arc<dyn FileSystem>,
+    sources: Vec<PathBuf>,
+    dest_dir: PathBuf,
+) -> FileOperation {
+    spawn_op(FileOpKind::Move, src_fs, dst_fs, sources, dest_dir, true)
 }
 
 fn spawn_op(
@@ -118,6 +228,7 @@ fn spawn_op(
     dst_fs: Arc<dyn FileSystem>,
     sources: Vec<PathBuf>,
     dest_dir: PathBuf,
+    interactive: bool,
 ) -> FileOperation {
     let progress = Arc::new(Mutex::new(FileOpProgress {
         kind,
@@ -127,14 +238,26 @@ fn spawn_op(
         bytes_done: 0,
         bytes_total: 0,
         state: FileOpState::Running,
+        conflict: None,
     }));
     let cancelled = Arc::new(AtomicBool::new(false));
+    let conflict_sync = Arc::new((Mutex::new(ConflictSlot::default()), Condvar::new()));
 
     let p = Arc::clone(&progress);
     let c = Arc::clone(&cancelled);
+    let cs = Arc::clone(&conflict_sync);
     let handle = thread::spawn(move || {
-        let result = run_operation(kind, src_fs, dst_fs, sources, dest_dir, &p, &c);
+        let mut ctx = OpContext {
+            kind,
+            interactive,
+            policy: None,
+            progress: &p,
+            cancelled: &c,
+            conflict_sync: &cs,
+        };
+        let result = run_operation(src_fs, dst_fs, sources, dest_dir, &mut ctx);
         let mut guard = p.lock().unwrap();
+        guard.conflict = None;
         guard.state = match result {
             Ok(()) if c.load(Ordering::SeqCst) => FileOpState::Cancelled,
             Ok(()) => FileOpState::Completed,
@@ -146,18 +269,90 @@ fn spawn_op(
     FileOperation {
         progress,
         cancelled,
+        conflict_sync,
         handle: Arc::new(Mutex::new(Some(handle))),
     }
 }
 
-fn run_operation(
+struct OpContext<'a> {
     kind: FileOpKind,
+    interactive: bool,
+    policy: Option<ConflictResolution>,
+    progress: &'a Arc<Mutex<FileOpProgress>>,
+    cancelled: &'a AtomicBool,
+    conflict_sync: &'a Arc<(Mutex<ConflictSlot>, Condvar)>,
+}
+
+impl OpContext<'_> {
+    fn resolve_conflict(
+        &mut self,
+        src_fs: &dyn FileSystem,
+        dst_fs: &dyn FileSystem,
+        src: &Path,
+        dest: &Path,
+    ) -> Result<ConflictResolution, String> {
+        if !self.interactive {
+            return Err(format!("Destination already exists: '{}'", dest.display()));
+        }
+
+        if let Some(policy) = self.policy {
+            return Ok(policy);
+        }
+
+        let src_entry = src_fs.stat_entry(src)?;
+        let dst_entry = dst_fs.stat_entry(dest)?;
+        let conflict = FileConflict {
+            kind: self.kind,
+            src: src_entry,
+            dst: dst_entry,
+        };
+
+        let (lock, cvar) = &**self.conflict_sync;
+        let mut slot = lock.lock().unwrap();
+        slot.resolution = None;
+        {
+            let mut guard = self.progress.lock().unwrap();
+            guard.conflict = Some(conflict);
+        }
+
+        loop {
+            if self.cancelled.load(Ordering::SeqCst) {
+                let mut guard = self.progress.lock().unwrap();
+                guard.conflict = None;
+                return Ok(ConflictResolution::Cancel);
+            }
+            if let Some(res) = slot.resolution.take() {
+                return Ok(match res {
+                    ConflictResolution::OverwriteAll => {
+                        self.policy = Some(ConflictResolution::Overwrite);
+                        ConflictResolution::Overwrite
+                    }
+                    ConflictResolution::SkipAll => {
+                        self.policy = Some(ConflictResolution::Skip);
+                        ConflictResolution::Skip
+                    }
+                    other => other,
+                });
+            }
+            slot = cvar.wait(slot).unwrap();
+        }
+    }
+}
+
+fn remove_existing(dst_fs: &dyn FileSystem, path: &Path) -> Result<(), String> {
+    if dst_fs.is_dir(path) {
+        dst_fs.remove_dir_all(path)
+    } else {
+        dst_fs.remove_file(path)
+    }
+}
+
+fn run_operation(
     src_fs: Arc<dyn FileSystem>,
     dst_fs: Arc<dyn FileSystem>,
     sources: Vec<PathBuf>,
     dest_dir: PathBuf,
-    progress: &Arc<Mutex<FileOpProgress>>,
-    cancelled: &AtomicBool,
+    ctx: &mut OpContext<'_>,
 ) -> Result<(), String> {
     if !dst_fs.is_dir(&dest_dir) {
         return Err(format!(
@@ -166,23 +361,41 @@ fn run_operation(
         ));
     }
 
+    let kind = ctx.kind;
     let intra_fs = Arc::ptr_eq(&src_fs, &dst_fs);
-    let mut streaming_sources = Vec::new();
+    let mut streaming_sources: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
 
     for src in sources {
-        if cancelled.load(Ordering::SeqCst) {
+        if ctx.cancelled.load(Ordering::SeqCst) {
             return Ok(());
         }
         let name = src
             .file_name()
             .ok_or_else(|| format!("Invalid source path: '{}'", src.display()))?;
-        let dest = dest_dir.join(name);
+        let mut dest = dest_dir.join(name);
+        let src_is_dir = src_fs.is_dir(&src);
+        let mut overwrite_existing = false;
 
         if dst_fs.exists(&dest) {
-            return Err(format!("Destination already exists: '{}'", dest.display()));
+            let dst_is_dir = dst_fs.is_dir(&dest);
+            // If both are directories in interactive mode, merge recursively so each file conflict is handled.
+            if ctx.interactive && src_is_dir && dst_is_dir {
+                streaming_sources.push((src, dest, true));
+                continue;
+            }
+            match ctx.resolve_conflict(src_fs.as_ref(), dst_fs.as_ref(), &src, &dest)? {
+                ConflictResolution::Cancel => return Ok(()),
+                ConflictResolution::Skip | ConflictResolution::SkipAll => continue,
+                ConflictResolution::AutoRename => {
+                    dest = auto_rename_path(dst_fs.as_ref(), &dest, src_is_dir);
+                }
+                ConflictResolution::Overwrite | ConflictResolution::OverwriteAll => {
+                    overwrite_existing = true;
+                }
+            }
         }
 
-        if intra_fs && src_fs.is_dir(&src) && is_same_or_descendant(src_fs.as_ref(), &src, &dest_dir) {
+        if intra_fs && src_is_dir && is_same_or_descendant(src_fs.as_ref(), &src, &dest_dir) {
             return Err(format!(
                 "Cannot {} folder '{}' into itself or a subfolder",
                 match kind {
@@ -195,18 +408,21 @@ fn run_operation(
 
         // Intra-FS fast move via rename.
         if kind == FileOpKind::Move && intra_fs {
+            if overwrite_existing && dst_fs.exists(&dest) {
+                remove_existing(dst_fs.as_ref(), &dest)?;
+            }
             {
-                let mut guard = progress.lock().unwrap();
+                let mut guard = ctx.progress.lock().unwrap();
                 guard.current_item = name.to_string_lossy().into_owned();
             }
             if src_fs.try_rename(&src, &dest)? {
-                let mut guard = progress.lock().unwrap();
+                let mut guard = ctx.progress.lock().unwrap();
                 guard.files_done += 1;
                 continue;
             }
         }
 
-        streaming_sources.push((src, dest));
+        streaming_sources.push((src, dest, overwrite_existing));
     }
 
     if streaming_sources.is_empty() {
@@ -214,33 +430,50 @@ fn run_operation(
     }
 
     // Pre-scan streaming items to compute total files and bytes.
-    let mut files_total = progress.lock().unwrap().files_done;
+    let mut files_total = ctx.progress.lock().unwrap().files_done;
     let mut bytes_total = 0u64;
-    for (src, _) in &streaming_sources {
-        if cancelled.load(Ordering::SeqCst) {
+    for (src, _, _) in &streaming_sources {
+        if ctx.cancelled.load(Ordering::SeqCst) {
             return Ok(());
         }
         scan_totals(src_fs.as_ref(), src, &mut files_total, &mut bytes_total)?;
     }
 
     {
-        let mut guard = progress.lock().unwrap();
+        let mut guard = ctx.progress.lock().unwrap();
         guard.files_total = files_total;
         guard.bytes_total = bytes_total;
     }
 
-    for (src, dest) in streaming_sources {
-        if cancelled.load(Ordering::SeqCst) {
+    for (src, dest, already_resolved_overwrite) in streaming_sources {
+        if ctx.cancelled.load(Ordering::SeqCst) {
             return Ok(());
         }
         if src_fs.is_dir(&src) {
-            copy_dir_recursive(src_fs.as_ref(), dst_fs.as_ref(), &src, &dest, progress, cancelled)?;
-            if kind == FileOpKind::Move && !cancelled.load(Ordering::SeqCst) {
+            let mut skipped_any = false;
+            copy_dir_recursive(
+                src_fs.as_ref(),
+                dst_fs.as_ref(),
+                &src,
+                &dest,
+                ctx,
+                &mut skipped_any,
+            )?;
+            if kind == FileOpKind::Move && !skipped_any && !ctx.cancelled.load(Ordering::SeqCst) {
                 src_fs.remove_dir_all(&src)?;
             }
         } else {
-            copy_single_file(src_fs.as_ref(), dst_fs.as_ref(), &src, &dest, progress, cancelled)?;
-            if kind == FileOpKind::Move && !cancelled.load(Ordering::SeqCst) {
+            let mut skipped = false;
+            copy_single_file(
+                src_fs.as_ref(),
+                dst_fs.as_ref(),
+                &src,
+                &dest,
+                already_resolved_overwrite,
+                ctx,
+                &mut skipped,
+            )?;
+            if kind == FileOpKind::Move && !skipped && !ctx.cancelled.load(Ordering::SeqCst) {
                 src_fs.remove_file(&src)?;
             }
         }
@@ -283,27 +516,53 @@ fn copy_dir_recursive(
     dst_fs: &dyn FileSystem,
     src: &Path,
     dest: &Path,
-    progress: &Arc<Mutex<FileOpProgress>>,
-    cancelled: &AtomicBool,
+    ctx: &mut OpContext<'_>,
+    skipped_any: &mut bool,
 ) -> Result<(), String> {
-    if dst_fs.exists(dest) {
-        return Err(format!("Destination already exists: '{}'", dest.display()));
+    let mut target_dir = dest.to_path_buf();
+    if dst_fs.exists(&target_dir) {
+        if !dst_fs.is_dir(&target_dir) {
+            match ctx.resolve_conflict(src_fs, dst_fs, src, &target_dir)? {
+                ConflictResolution::Cancel => return Ok(()),
+                ConflictResolution::Skip | ConflictResolution::SkipAll => {
+                    *skipped_any = true;
+                    return Ok(());
+                }
+                ConflictResolution::AutoRename => {
+                    target_dir = auto_rename_path(dst_fs, &target_dir, true);
+                    dst_fs.create_dir(&target_dir)?;
+                }
+                ConflictResolution::Overwrite | ConflictResolution::OverwriteAll => {
+                    remove_existing(dst_fs, &target_dir)?;
+                    dst_fs.create_dir(&target_dir)?;
+                }
+            }
+        }
+    } else {
+        dst_fs.create_dir(&target_dir)?;
     }
-    dst_fs.create_dir(dest)?;
 
     let entries = src_fs.read_directory(src)?;
     for entry in entries {
-        if cancelled.load(Ordering::SeqCst) {
+        if ctx.cancelled.load(Ordering::SeqCst) {
             return Ok(());
         }
         if entry.kind == EntryKind::Parent {
             continue;
         }
-        let child_dest = dest.join(entry.display_file_name());
+        let child_dest = target_dir.join(entry.display_file_name());
         if entry.kind.is_dir_like() {
-            copy_dir_recursive(src_fs, dst_fs, &entry.path, &child_dest, progress, cancelled)?;
+            copy_dir_recursive(src_fs, dst_fs, &entry.path, &child_dest, ctx, skipped_any)?;
         } else {
-            copy_single_file(src_fs, dst_fs, &entry.path, &child_dest, progress, cancelled)?;
+            copy_single_file(
+                src_fs,
+                dst_fs,
+                &entry.path,
+                &child_dest,
+                false,
+                ctx,
+                skipped_any,
+            )?;
         }
     }
 
@@ -315,15 +574,33 @@ fn copy_single_file(
     dst_fs: &dyn FileSystem,
     src: &Path,
     dest: &Path,
-    progress: &Arc<Mutex<FileOpProgress>>,
-    cancelled: &AtomicBool,
+    already_resolved_overwrite: bool,
+    ctx: &mut OpContext<'_>,
+    skipped: &mut bool,
 ) -> Result<(), String> {
-    if dst_fs.exists(dest) {
-        return Err(format!("Destination already exists: '{}'", dest.display()));
+    let mut target = dest.to_path_buf();
+    if dst_fs.exists(&target) {
+        if already_resolved_overwrite {
+            remove_existing(dst_fs, &target)?;
+        } else {
+            match ctx.resolve_conflict(src_fs, dst_fs, src, &target)? {
+                ConflictResolution::Cancel => return Ok(()),
+                ConflictResolution::Skip | ConflictResolution::SkipAll => {
+                    *skipped = true;
+                    return Ok(());
+                }
+                ConflictResolution::AutoRename => {
+                    target = auto_rename_path(dst_fs, &target, false);
+                }
+                ConflictResolution::Overwrite | ConflictResolution::OverwriteAll => {
+                    remove_existing(dst_fs, &target)?;
+                }
+            }
+        }
     }
 
     {
-        let mut guard = progress.lock().unwrap();
+        let mut guard = ctx.progress.lock().unwrap();
         guard.current_item = src
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -331,13 +608,13 @@ fn copy_single_file(
     }
 
     let mut reader = src_fs.open_read(src)?;
-    let mut writer = dst_fs.create_write(dest)?;
+    let mut writer = dst_fs.create_write(&target)?;
     let mut buf = vec![0u8; CHUNK_SIZE];
 
     loop {
-        if cancelled.load(Ordering::SeqCst) {
+        if ctx.cancelled.load(Ordering::SeqCst) {
             drop(writer);
-            let _ = dst_fs.remove_file(dest);
+            let _ = dst_fs.remove_file(&target);
             return Ok(());
         }
         let n = reader
@@ -348,17 +625,17 @@ fn copy_single_file(
         }
         writer
             .write_all(&buf[..n])
-            .map_err(|err| format!("Write failed for '{}': {err}", dest.display()))?;
+            .map_err(|err| format!("Write failed for '{}': {err}", target.display()))?;
 
-        let mut guard = progress.lock().unwrap();
+        let mut guard = ctx.progress.lock().unwrap();
         guard.bytes_done += n as u64;
     }
 
     writer
         .flush()
-        .map_err(|err| format!("Flush failed for '{}': {err}", dest.display()))?;
+        .map_err(|err| format!("Flush failed for '{}': {err}", target.display()))?;
 
-    let mut guard = progress.lock().unwrap();
+    let mut guard = ctx.progress.lock().unwrap();
     guard.files_done += 1;
     Ok(())
 }
@@ -501,5 +778,136 @@ mod tests {
         assert!(matches!(collision.state, FileOpState::Failed(_)));
 
         let _ = fs.remove_dir_all(&base);
+    }
+
+    fn wait_for_conflict(op: &FileOperation) -> FileConflict {
+        let start = std::time::Instant::now();
+        loop {
+            let p = op.progress();
+            if let Some(c) = p.conflict {
+                return c;
+            }
+            if p.is_finished() {
+                panic!("operation finished unexpectedly: {:?}", p.state);
+            }
+            if start.elapsed() > std::time::Duration::from_secs(2) {
+                panic!("timed out waiting for conflict");
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn auto_rename_increments_and_skips_existing() {
+        let fs = MockFs::new(true);
+        fs.add_file("/dst/report.txt", b"0".as_slice());
+        assert_eq!(
+            auto_rename_path(&fs, Path::new("/dst/report.txt"), false),
+            PathBuf::from("/dst/report (1).txt")
+        );
+
+        fs.add_file("/dst/report (1).txt", b"1".as_slice());
+        assert_eq!(
+            auto_rename_path(&fs, Path::new("/dst/report.txt"), false),
+            PathBuf::from("/dst/report (2).txt")
+        );
+        assert_eq!(
+            auto_rename_path(&fs, Path::new("/dst/report (1).txt"), false),
+            PathBuf::from("/dst/report (2).txt")
+        );
+
+        fs.add_file("/dst/README", b"r".as_slice());
+        assert_eq!(
+            auto_rename_path(&fs, Path::new("/dst/README"), false),
+            PathBuf::from("/dst/README (1)")
+        );
+
+        fs.add_dir("/dst/my.folder");
+        assert_eq!(
+            auto_rename_path(&fs, Path::new("/dst/my.folder"), true),
+            PathBuf::from("/dst/my.folder (1)")
+        );
+    }
+
+    #[test]
+    fn interactive_copy_overwrite_skip_autorename_and_cancel() {
+        let fs = Arc::new(MockFs::new(true));
+        fs.add_file("/src/a.txt", b"new-a".as_slice());
+        fs.add_file("/src/b.txt", b"new-b".as_slice());
+        fs.add_file("/src/c.txt", b"new-c".as_slice());
+        fs.add_file("/dst/a.txt", b"old-a".as_slice());
+        fs.add_file("/dst/b.txt", b"old-b".as_slice());
+        fs.add_file("/dst/c.txt", b"old-c".as_slice());
+
+        let op = start_copy_interactive(
+            fs.clone(),
+            fs.clone(),
+            vec![
+                PathBuf::from("/src/a.txt"),
+                PathBuf::from("/src/b.txt"),
+                PathBuf::from("/src/c.txt"),
+            ],
+            PathBuf::from("/dst"),
+        );
+
+        let c1 = wait_for_conflict(&op);
+        assert_eq!(c1.src.display_file_name(), "a.txt");
+        op.resolve_conflict(ConflictResolution::Overwrite);
+
+        let c2 = wait_for_conflict(&op);
+        assert_eq!(c2.src.display_file_name(), "b.txt");
+        op.resolve_conflict(ConflictResolution::Skip);
+
+        let c3 = wait_for_conflict(&op);
+        assert_eq!(c3.src.display_file_name(), "c.txt");
+        op.resolve_conflict(ConflictResolution::AutoRename);
+
+        let final_prog = op.wait();
+        assert_eq!(final_prog.state, FileOpState::Completed);
+        assert_eq!(fs.read_file_bytes(Path::new("/dst/a.txt")).as_deref(), Some(b"new-a".as_slice()));
+        assert_eq!(fs.read_file_bytes(Path::new("/dst/b.txt")).as_deref(), Some(b"old-b".as_slice()));
+        assert_eq!(fs.read_file_bytes(Path::new("/dst/c.txt")).as_deref(), Some(b"old-c".as_slice()));
+        assert_eq!(fs.read_file_bytes(Path::new("/dst/c (1).txt")).as_deref(), Some(b"new-c".as_slice()));
+
+        // OverwriteAll applies to all remaining conflicts without prompting again.
+        fs.add_file("/src/d.txt", b"new-d".as_slice());
+        fs.add_file("/dst/d.txt", b"old-d".as_slice());
+        let op2 = start_copy_interactive(
+            fs.clone(),
+            fs.clone(),
+            vec![PathBuf::from("/src/b.txt"), PathBuf::from("/src/d.txt")],
+            PathBuf::from("/dst"),
+        );
+        let _ = wait_for_conflict(&op2);
+        op2.resolve_conflict(ConflictResolution::OverwriteAll);
+        assert_eq!(op2.wait().state, FileOpState::Completed);
+        assert_eq!(fs.read_file_bytes(Path::new("/dst/b.txt")).as_deref(), Some(b"new-b".as_slice()));
+        assert_eq!(fs.read_file_bytes(Path::new("/dst/d.txt")).as_deref(), Some(b"new-d".as_slice()));
+
+        // SkipAll leaves everything untouched.
+        fs.add_file("/src/e.txt", b"new-e".as_slice());
+        fs.add_file("/dst/e.txt", b"old-e".as_slice());
+        let op3 = start_copy_interactive(
+            fs.clone(),
+            fs.clone(),
+            vec![PathBuf::from("/src/c.txt"), PathBuf::from("/src/e.txt")],
+            PathBuf::from("/dst"),
+        );
+        let _ = wait_for_conflict(&op3);
+        op3.resolve_conflict(ConflictResolution::SkipAll);
+        assert_eq!(op3.wait().state, FileOpState::Completed);
+        assert_eq!(fs.read_file_bytes(Path::new("/dst/c.txt")).as_deref(), Some(b"old-c".as_slice()));
+        assert_eq!(fs.read_file_bytes(Path::new("/dst/e.txt")).as_deref(), Some(b"old-e".as_slice()));
+
+        // Cancel aborts cleanly.
+        let op4 = start_copy_interactive(
+            fs.clone(),
+            fs.clone(),
+            vec![PathBuf::from("/src/e.txt")],
+            PathBuf::from("/dst"),
+        );
+        let _ = wait_for_conflict(&op4);
+        op4.resolve_conflict(ConflictResolution::Cancel);
+        assert_eq!(op4.wait().state, FileOpState::Cancelled);
     }
 }

@@ -2,7 +2,7 @@ use crate::app::{Message, Side, TabGroup, FILTER_INPUT_ID};
 use crate::icons::IconSet;
 use crate::theme::{
     col_header_style, console_input_style, divider_style, flat_button_style, menu_dropdown_style,
-    panel_frame_style, panel_header_style, row_button_style, tab_bar_style, tab_item_style,
+    panel_frame_style, panel_header_style, row_container_style, tab_bar_style, tab_item_style,
     to_color,
 };
 use iced::alignment::{Horizontal, Vertical};
@@ -41,11 +41,21 @@ pub fn tab_title(path: &Path, max_chars: usize) -> String {
     }
 }
 
+/// Visual drag-and-drop highlight state passed to [`view_panel`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DragViewState {
+    pub is_dragging: bool,
+    pub hovered_row_target: Option<usize>,
+    pub is_panel_drop_target: bool,
+    pub hovered_tab: Option<usize>,
+}
+
 fn view_tab_bar<'a>(
     side: Side,
     tab_group: &'a TabGroup,
     active_panel: bool,
     palette: AppPalette,
+    hovered_tab: Option<usize>,
 ) -> Element<'a, Message> {
     let show_close = tab_group.tabs.len() > 1;
     let mut tabs_row = row![].spacing(4).align_y(Vertical::Center);
@@ -80,9 +90,17 @@ fn view_tab_bar<'a>(
             .max_width(TAB_MAX_WIDTH)
             .clip(true)
             .padding(Padding::from([1, 3]))
-            .style(tab_item_style(palette, is_active_tab, active_panel));
+            .style(tab_item_style(
+                palette,
+                is_active_tab,
+                active_panel,
+                hovered_tab == Some(idx),
+            ));
 
-        let tab_interactive = mouse_area(tab_box).on_middle_press(Message::TabClose(side, idx));
+        let tab_interactive = mouse_area(tab_box)
+            .on_middle_press(Message::TabClose(side, idx))
+            .on_enter(Message::TabDragHover(side, idx))
+            .on_exit(Message::TabDragLeave(side, idx));
         tabs_row = tabs_row.push(tab_interactive);
     }
 
@@ -195,9 +213,10 @@ pub fn view_panel<'a>(
     palette: AppPalette,
     icons: &'a IconSet,
     widths: &'a ColumnWidthsConfig,
+    drag_view: DragViewState,
 ) -> Element<'a, Message> {
     let panel = tab_group.active_tab();
-    let tab_bar = view_tab_bar(side, tab_group, active, palette);
+    let tab_bar = view_tab_bar(side, tab_group, active, palette, drag_view.hovered_tab);
     let icon_w = widths.icon as f32;
     let ext_w = widths.ext as f32;
     let size_w = widths.size as f32;
@@ -397,24 +416,27 @@ pub fn view_panel<'a>(
         .height(Length::Fill)
         .align_y(Vertical::Center);
 
-        let row_btn = button(line)
+        let is_drop_target = drag_view.hovered_row_target == Some(idx);
+        let row_box = container(line)
             .width(Length::Fill)
             .height(ROW_HEIGHT)
             .padding(Padding::from([0, 6]))
-            .on_press(Message::RowClicked(side, idx))
-            .style(row_button_style(
+            .style(row_container_style(
                 palette,
                 is_selected,
                 is_marked,
                 active,
                 is_alt,
+                is_drop_target,
             ));
 
-        let row_interactive = mouse_area(row_btn)
+        let row_interactive = mouse_area(row_box)
+            .on_press(Message::RowLeftPressed(side, idx))
             .on_right_press(Message::RowRightClicked(side, idx))
             .on_right_release(Message::RightDragEnded)
             .on_middle_press(Message::RowMiddleClicked(side, idx))
-            .on_enter(Message::RowHovered(side, idx));
+            .on_enter(Message::RowHovered(side, idx))
+            .on_exit(Message::RowHoverLeft(side, idx));
 
         rows = rows.push(row_interactive);
     }
@@ -427,11 +449,15 @@ pub fn view_panel<'a>(
         );
     }
 
-    let list = scrollable(rows)
-        .id(panel.scroll_id.clone())
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .on_scroll(move |viewport| Message::PanelScrolled(side, viewport));
+    let list = mouse_area(
+        scrollable(rows)
+            .id(panel.scroll_id.clone())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .on_scroll(move |viewport| Message::PanelScrolled(side, viewport)),
+    )
+    .on_enter(Message::PanelBodyHovered(side))
+    .on_exit(Message::PanelBodyHoverLeft(side));
 
     let list_area: Element<'a, Message> = if active && panel.filter_active {
         let count_label = format!("{}/{}", panel.filtered_count(), panel.total_count());
@@ -510,7 +536,11 @@ pub fn view_panel<'a>(
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(2)
-        .style(panel_frame_style(palette, active));
+        .style(panel_frame_style(
+            palette,
+            active,
+            drag_view.is_panel_drop_target,
+        ));
 
     mouse_area(framed)
         .on_press(Message::PanelFocused(side))
