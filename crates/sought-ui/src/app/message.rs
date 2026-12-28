@@ -1,0 +1,160 @@
+use crate::dnd::{ExternalDragOutcome, ExternalInboundEvent};
+use crate::icons::ResolvedIcons;
+use crate::ui::options::CategoryId;
+use iced::keyboard::key::Physical;
+use iced::keyboard::{Key, Location, Modifiers};
+use iced::widget::scrollable;
+use iced::{window, Point};
+use sought_config::{QuickFilterCase, QuickFilterShortcut, ResizableColumn};
+use sought_fs::{ConflictResolution, FileEntry, SortKey};
+use std::path::PathBuf;
+
+pub const CONSOLE_INPUT_ID: &str = "sought-console-input";
+pub const DIALOG_INPUT_ID: &str = "sought-dialog-input";
+pub const FILTER_INPUT_ID: &str = "sought-filter-input";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+impl Side {
+    pub(super) fn toggle(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopMenu {
+    Mark,
+    Configuration,
+    Help,
+}
+
+#[derive(Debug, Clone)]
+pub enum LoadMode {
+    Navigate,
+    GoUp {
+        select_name: Option<String>,
+    },
+    Reload {
+        select_name: Option<String>,
+        scroll_into_view: bool,
+        preserve_error: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    RowClicked(Side, usize),
+    RowLeftPressed(Side, usize),
+    LeftPointerReleased,
+    RowMiddleClicked(Side, usize),
+    RowRightClicked(Side, usize),
+    RowHovered(Side, usize),
+    RowHoverLeft(Side, usize),
+    PanelBodyHovered(Side),
+    PanelBodyHoverLeft(Side),
+    TabDragHover(Side, usize),
+    TabDragLeave(Side, usize),
+    DragTabHoverTick,
+    DragCursorLeftWindow,
+    ExternalDragFinished(ExternalDragOutcome),
+    ExternalInbound(ExternalInboundEvent),
+    ModifiersChanged(Modifiers),
+    RightDragEnded,
+    RightHoldTick,
+    CursorMoved(Point),
+    TouchpadScrolled(window::Id, f32),
+    CloseContextMenu,
+    ContextToggleNewSubmenu,
+    ContextShowNewSubmenu,
+    ContextOpenInNewTab,
+    ContextOpenWith,
+    ContextDelete,
+    ContextProperties,
+    ContextNewFolder,
+    ContextNewFile,
+    CloseProperties,
+    SortColumnClicked(Side, SortKey),
+    BreadcrumbClicked(Side, PathBuf),
+    TabSelected(Side, usize),
+    TabNew(Side),
+    TabClose(Side, usize),
+    PanelFocused(Side),
+    PanelScrolled(Side, scrollable::Viewport),
+    WindowResized(window::Id, f32, f32),
+    WindowClosed(window::Id),
+    ConsoleChanged(String),
+    ConsoleFocused,
+    FilterChanged(String),
+    FilterClose,
+    ToggleMenu(TopMenu),
+    CloseMenus,
+    SelectAll,
+    SelectNone,
+    SelectSameExtension,
+    OpenOptions,
+    CloseOptions,
+    SelectOptionsCategory(CategoryId),
+    SetOpenFolderOnSingleClick(bool),
+    SetQuickFilterCase(QuickFilterCase),
+    SetQuickFilterShortcut(QuickFilterShortcut),
+    SetColumnWidth(ResizableColumn, u32),
+    ColumnResizeStart(ResizableColumn, f32),
+    ColumnResizeMove(f32),
+    ColumnResizeEnd,
+    OpenAbout,
+    CloseAbout,
+    DialogInputChanged(String),
+    DialogConfirm,
+    DialogCancel,
+    PollActiveOp,
+    ResolveConflict(ConflictResolution),
+    CancelActiveOp,
+    ReloadActive,
+    KeyPressed(Key, Physical, Location, Modifiers),
+    // Background task completion messages (never block the UI thread).
+    DirectoryLoaded {
+        side: Side,
+        tab_id: u64,
+        generation: u64,
+        target: PathBuf,
+        mode: LoadMode,
+        result: Result<Vec<FileEntry>, String>,
+    },
+    MimeAndIconsReady {
+        side: Side,
+        tab_id: u64,
+        generation: u64,
+        mimes: Vec<(PathBuf, String)>,
+        icons: ResolvedIcons,
+    },
+    PropertiesMimeReady {
+        path: PathBuf,
+        mime: Option<String>,
+    },
+    CreateDirFinished {
+        side: Side,
+        tab_id: u64,
+        name: String,
+        result: Result<(), String>,
+    },
+    CreateFileFinished {
+        side: Side,
+        tab_id: u64,
+        target: PathBuf,
+        name: String,
+        result: Result<(), String>,
+    },
+    DeleteFinished {
+        error: Option<String>,
+    },
+    ConfigSaved(Result<(), String>),
+    SessionSaved(Result<(), String>),
+    LaunchFinished(Result<(), String>),
+}

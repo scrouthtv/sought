@@ -1,0 +1,416 @@
+use super::message::{Message, Side, DIALOG_INPUT_ID};
+use super::tasks::spawn_blocking;
+use super::Sought;
+use crate::icons::APP_ICON_PNG;
+use iced::widget::{operation, Id};
+use iced::{window, Size, Task};
+use sought_fs::{
+    detect_mime, start_copy_interactive, start_move_interactive, ConflictResolution, FileEntry,
+    FileOpKind, FileOpState, FileSystem,
+};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Debug, Clone)]
+pub enum Dialog {
+    CreateDir { input: String },
+    CreateFile { input: String },
+    Copy { sources: Vec<PathBuf>, dest: String },
+    Move { sources: Vec<PathBuf>, dest: String },
+    OpenWith { path: PathBuf, app: String },
+    Delete { targets: Vec<PathBuf> },
+}
+
+pub(super) fn base_window_settings() -> window::Settings {
+    #[allow(unused_mut)]
+    let mut settings = window::Settings {
+        icon: window::icon::from_file_data(APP_ICON_PNG, None).ok(),
+        ..Default::default()
+    };
+    #[cfg(target_os = "linux")]
+    {
+        settings.platform_specific.application_id = "sought".to_string();
+    }
+    settings
+}
+
+impl Sought {
+    pub(super) fn handle_window_closed(&mut self, id: window::Id) -> Task<Message> {
+        if Some(id) == self.about_window {
+            self.about_window = None;
+            Task::none()
+        } else if self.properties_window.as_ref().map(|(w, _)| *w) == Some(id) {
+            self.properties_window = None;
+            Task::none()
+        } else if Some(id) == self.options_window {
+            self.options_window = None;
+            Task::none()
+        } else if self.dialog.as_ref().map(|(w, _)| *w) == Some(id) {
+            self.dialog = None;
+            Task::none()
+        } else if self.active_op.as_ref().map(|(w, _, _)| *w) == Some(id) {
+            if let Some((_, op, _)) = &self.active_op {
+                op.cancel();
+            }
+            Task::none()
+        } else if id == self.main_window {
+            iced::exit()
+        } else {
+            Task::none()
+        }
+    }
+
+    pub(super) fn open_dialog(&mut self, dialog: Dialog) -> Task<Message> {
+        self.open_menu = None;
+        if let Some((old_id, _)) = self.dialog.take() {
+            let (id, open_task) = window::open(window::Settings {
+                size: Size::new(460.0, 150.0),
+                resizable: false,
+                position: window::Position::Centered,
+                ..base_window_settings()
+            });
+            self.dialog = Some((id, dialog));
+            return Task::batch([
+                window::close(old_id),
+                open_task.discard(),
+                operation::focus(Id::new(DIALOG_INPUT_ID)),
+            ]);
+        }
+
+        let (id, open_task) = window::open(window::Settings {
+            size: Size::new(460.0, 150.0),
+            resizable: false,
+            position: window::Position::Centered,
+            ..base_window_settings()
+        });
+        self.dialog = Some((id, dialog));
+        Task::batch([
+            open_task.discard(),
+            operation::focus(Id::new(DIALOG_INPUT_ID)),
+        ])
+    }
+
+    pub(super) fn close_dialog(&mut self) -> Task<Message> {
+        if let Some((id, _)) = self.dialog.take() {
+            window::close(id)
+        } else {
+            Task::none()
+        }
+    }
+
+    pub(super) fn handle_dialog_input_changed(&mut self, value: String) -> Task<Message> {
+        if let Some((_, dialog)) = &mut self.dialog {
+            match dialog {
+                Dialog::CreateDir { input } | Dialog::CreateFile { input } => {
+                    *input = value;
+                }
+                Dialog::Copy { dest, .. } | Dialog::Move { dest, .. } => {
+                    *dest = value;
+                }
+                Dialog::OpenWith { app, .. } => {
+                    *app = value;
+                }
+                Dialog::Delete { .. } => {}
+            }
+        }
+        Task::none()
+    }
+
+    pub(super) fn confirm_dialog(&mut self) -> Task<Message> {
+        let Some((win_id, dialog)) = self.dialog.take() else {
+            return Task::none();
+        };
+        let close_task = window::close(win_id);
+
+        match dialog {
+            Dialog::CreateDir { input } => {
+                let name = input.trim().to_string();
+                if !name.is_empty() {
+                    let side = self.active;
+                    let tab_id = self.active_panel().id;
+                    let fs = Arc::clone(&self.active_panel().fs);
+                    let target = self.active_panel().cwd.join(&name);
+                    let create_task = spawn_blocking(move || Message::CreateDirFinished {
+                        side,
+                        tab_id,
+                        name,
+                        result: fs.create_dir(&target),
+                    });
+                    return Task::batch([close_task, create_task]);
+                }
+                close_task
+            }
+            Dialog::CreateFile { input } => {
+                let name = input.trim().to_string();
+                if !name.is_empty() {
+                    let side = self.active;
+                    let tab_id = self.active_panel().id;
+                    let fs = Arc::clone(&self.active_panel().fs);
+                    let target = self.active_panel().cwd.join(&name);
+                    let create_task = spawn_blocking(move || {
+                        let result = fs.create_file(&target);
+                        Message::CreateFileFinished {
+                            side,
+                            tab_id,
+                            target,
+                            name,
+                            result,
+                        }
+                    });
+                    return Task::batch([close_task, create_task]);
+                }
+                close_task
+            }
+            Dialog::Copy { sources, dest } => {
+                let dest_dir = PathBuf::from(dest.trim());
+                let op_task = self.start_file_op(FileOpKind::Copy, sources, dest_dir);
+                Task::batch([close_task, op_task])
+            }
+            Dialog::Move { sources, dest } => {
+                let dest_dir = PathBuf::from(dest.trim());
+                let op_task = self.start_file_op(FileOpKind::Move, sources, dest_dir);
+                Task::batch([close_task, op_task])
+            }
+            Dialog::OpenWith { path, app } => {
+                let cmd = app.trim().to_string();
+                if !cmd.is_empty() {
+                    let launcher = Arc::clone(&self.launcher);
+                    let launch_task = spawn_blocking(move || {
+                        Message::LaunchFinished(launcher.open_with(&cmd, &path))
+                    });
+                    return Task::batch([close_task, launch_task]);
+                }
+                close_task
+            }
+            Dialog::Delete { targets } => {
+                let fs = Arc::clone(&self.active_panel().fs);
+                let delete_task = spawn_blocking(move || {
+                    let mut last_err = None;
+                    for target in targets {
+                        let res = if fs.is_dir(&target) {
+                            fs.remove_dir_all(&target)
+                        } else {
+                            fs.remove_file(&target)
+                        };
+                        if let Err(err) = res {
+                            last_err = Some(err);
+                            break;
+                        }
+                    }
+                    Message::DeleteFinished { error: last_err }
+                });
+                Task::batch([close_task, delete_task])
+            }
+        }
+    }
+
+    pub(super) fn open_options(&mut self) -> Task<Message> {
+        self.open_menu = None;
+        if let Some(id) = self.options_window {
+            window::gain_focus(id)
+        } else {
+            let (id, task) = window::open(window::Settings {
+                size: Size::new(680.0, 460.0),
+                position: window::Position::Centered,
+                ..base_window_settings()
+            });
+            self.options_window = Some(id);
+            task.discard()
+        }
+    }
+
+    pub(super) fn close_options(&mut self) -> Task<Message> {
+        if let Some(id) = self.options_window.take() {
+            window::close(id)
+        } else {
+            Task::none()
+        }
+    }
+
+    pub(super) fn open_about(&mut self) -> Task<Message> {
+        self.open_menu = None;
+        if let Some(id) = self.about_window {
+            window::gain_focus(id)
+        } else {
+            let (id, task) = window::open(window::Settings {
+                size: Size::new(400.0, 190.0),
+                resizable: false,
+                position: window::Position::Centered,
+                ..base_window_settings()
+            });
+            self.about_window = Some(id);
+            task.discard()
+        }
+    }
+
+    pub(super) fn close_about(&mut self) -> Task<Message> {
+        if let Some(id) = self.about_window.take() {
+            window::close(id)
+        } else {
+            Task::none()
+        }
+    }
+
+    pub(super) fn open_properties(&mut self, side: Side, entry: FileEntry) -> Task<Message> {
+        let is_local = self.panel_tabs(side).active_tab().fs.is_local();
+        let sniff_task = if is_local && !entry.kind.is_dir_like() && entry.mime_type.is_none() {
+            let path = entry.path.clone();
+            let raw_name = entry.display_file_name();
+            let is_exec = entry.attr_text.starts_with('-') && entry.attr_text.contains('x');
+            spawn_blocking(move || {
+                let mime = detect_mime(&path, &raw_name, false, is_exec);
+                Message::PropertiesMimeReady { path, mime }
+            })
+        } else {
+            Task::none()
+        };
+
+        if let Some((old_id, _)) = self.properties_window.take() {
+            let (id, open_task) = window::open(window::Settings {
+                size: Size::new(460.0, 260.0),
+                resizable: false,
+                position: window::Position::Centered,
+                ..base_window_settings()
+            });
+            self.properties_window = Some((id, entry));
+            return Task::batch([window::close(old_id), open_task.discard(), sniff_task]);
+        }
+        let (id, open_task) = window::open(window::Settings {
+            size: Size::new(460.0, 260.0),
+            resizable: false,
+            position: window::Position::Centered,
+            ..base_window_settings()
+        });
+        self.properties_window = Some((id, entry));
+        Task::batch([open_task.discard(), sniff_task])
+    }
+
+    pub(super) fn close_properties(&mut self) -> Task<Message> {
+        if let Some((id, _)) = self.properties_window.take() {
+            window::close(id)
+        } else {
+            Task::none()
+        }
+    }
+
+    fn start_file_op(
+        &mut self,
+        kind: FileOpKind,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+    ) -> Task<Message> {
+        let src_fs = Arc::clone(&self.active_panel().fs);
+        let dst_fs = Arc::clone(&self.inactive_panel().fs);
+        self.start_file_op_between(src_fs, dst_fs, kind, sources, dest_dir)
+    }
+
+    pub(super) fn start_file_op_between(
+        &mut self,
+        src_fs: Arc<dyn FileSystem>,
+        dst_fs: Arc<dyn FileSystem>,
+        kind: FileOpKind,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+    ) -> Task<Message> {
+        if sources.is_empty() || self.active_op.is_some() {
+            return Task::none();
+        }
+
+        let op = match kind {
+            FileOpKind::Copy => start_copy_interactive(src_fs, dst_fs, sources, dest_dir),
+            FileOpKind::Move => start_move_interactive(src_fs, dst_fs, sources, dest_dir),
+        };
+        let initial_progress = op.progress();
+
+        let (id, open_task) = window::open(window::Settings {
+            size: Size::new(440.0, 160.0),
+            resizable: false,
+            position: window::Position::Centered,
+            ..base_window_settings()
+        });
+        self.active_op = Some((id, op, initial_progress));
+        open_task.discard()
+    }
+
+    pub(super) fn handle_poll_active_op(&mut self) -> Task<Message> {
+        let Some((win_id, op, prev)) = self.active_op.as_ref() else {
+            return Task::none();
+        };
+        let old_id = *win_id;
+        let had_conflict = prev.conflict.is_some();
+        let prog = op.progress();
+        if prog.is_finished() {
+            self.active_op = None;
+            let has_err = matches!(prog.state, FileOpState::Failed(_));
+            match prog.state {
+                FileOpState::Completed => {
+                    self.active_panel_mut().select_none();
+                }
+                FileOpState::Failed(err) => {
+                    self.active_panel_mut().error = Some(err);
+                }
+                FileOpState::Cancelled | FileOpState::Running => {}
+            }
+            let reload_task = self.reload_all_tabs(has_err);
+            return Task::batch([window::close(old_id), reload_task]);
+        }
+
+        let mut tasks = Vec::new();
+        if prog.conflict.is_some() && !had_conflict {
+            if let Some(conflict) = &prog.conflict {
+                let entries = [conflict.src.clone(), conflict.dst.clone()];
+                self.icons.warm_cache(&entries);
+            }
+            let op_clone = op.clone();
+            let (new_id, open_task) = window::open(window::Settings {
+                size: Size::new(560.0, 290.0),
+                resizable: false,
+                position: window::Position::Centered,
+                ..base_window_settings()
+            });
+            self.active_op = Some((new_id, op_clone, prog));
+            tasks.push(window::close(old_id));
+            tasks.push(open_task.discard());
+        } else if prog.conflict.is_none() && had_conflict {
+            let op_clone = op.clone();
+            let (new_id, open_task) = window::open(window::Settings {
+                size: Size::new(440.0, 160.0),
+                resizable: false,
+                position: window::Position::Centered,
+                ..base_window_settings()
+            });
+            self.active_op = Some((new_id, op_clone, prog));
+            tasks.push(window::close(old_id));
+            tasks.push(open_task.discard());
+        } else if let Some((_, _, cached)) = &mut self.active_op {
+            *cached = prog;
+        }
+        Task::batch(tasks)
+    }
+
+    pub(super) fn handle_resolve_conflict(
+        &mut self,
+        resolution: ConflictResolution,
+    ) -> Task<Message> {
+        let Some((old_id, op, mut cached)) = self.active_op.take() else {
+            return Task::none();
+        };
+        op.resolve_conflict(resolution);
+        cached.conflict = None;
+        let (new_id, open_task) = window::open(window::Settings {
+            size: Size::new(440.0, 160.0),
+            resizable: false,
+            position: window::Position::Centered,
+            ..base_window_settings()
+        });
+        self.active_op = Some((new_id, op, cached));
+        Task::batch([window::close(old_id), open_task.discard()])
+    }
+
+    pub(super) fn cancel_active_op(&mut self) -> Task<Message> {
+        if let Some((_, op, _)) = &self.active_op {
+            op.cancel();
+        }
+        Task::none()
+    }
+}

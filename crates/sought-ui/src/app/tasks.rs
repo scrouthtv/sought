@@ -1,0 +1,465 @@
+use super::message::{LoadMode, Message, Side};
+use super::Sought;
+use crate::icons::ResolvedIcons;
+use iced::widget::operation::{self, AbsoluteOffset};
+use iced::Task;
+use sought_config::SessionState;
+use sought_fs::{detect_mime, detect_mime_from_bytes, sort_entries_by, EntryKind, FileEntry};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+pub(super) fn spawn_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Task<T> {
+    Task::future(async move {
+        let (tx, rx) = iced::futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.await.expect("background task thread panicked")
+    })
+}
+
+pub(super) fn spawn_blocking_stream<T: Send + 'static>(
+    f: impl FnOnce(iced::futures::channel::mpsc::UnboundedSender<T>) + Send + 'static,
+) -> Task<T> {
+    let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+    std::thread::spawn(move || {
+        f(tx);
+    });
+    Task::stream(rx)
+}
+
+impl Sought {
+    pub(super) fn load_all_initial_tabs(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
+        for side in [Side::Left, Side::Right] {
+            let tab_targets: Vec<(u64, PathBuf)> = self
+                .panel_tabs(side)
+                .tabs
+                .iter()
+                .map(|t| (t.id, t.cwd.clone()))
+                .collect();
+            for (tab_id, target) in tab_targets {
+                tasks.push(self.start_load_tab(side, tab_id, target, LoadMode::Navigate));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    pub(super) fn reload_all_tabs(&mut self, preserve_error: bool) -> Task<Message> {
+        let mut tasks = Vec::new();
+        for side in [Side::Left, Side::Right] {
+            let tab_targets: Vec<(u64, PathBuf)> = self
+                .panel_tabs(side)
+                .tabs
+                .iter()
+                .map(|t| (t.id, t.cwd.clone()))
+                .collect();
+            for (tab_id, target) in tab_targets {
+                tasks.push(self.start_load_tab(
+                    side,
+                    tab_id,
+                    target,
+                    LoadMode::Reload {
+                        select_name: None,
+                        scroll_into_view: false,
+                        preserve_error,
+                    },
+                ));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    pub(super) fn start_load_tab(
+        &mut self,
+        side: Side,
+        tab_id: u64,
+        target: PathBuf,
+        mode: LoadMode,
+    ) -> Task<Message> {
+        let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) else {
+            return Task::none();
+        };
+        let generation = tab.begin_load();
+        let fs = Arc::clone(&tab.fs);
+        let sort = tab.sort;
+
+        spawn_blocking(move || {
+            let result = fs.read_directory(&target).map(|mut entries| {
+                sort_entries_by(&mut entries, sort);
+                entries
+            });
+            Message::DirectoryLoaded {
+                side,
+                tab_id,
+                generation,
+                target,
+                mode,
+                result,
+            }
+        })
+    }
+
+    pub(super) fn start_load_active(
+        &mut self,
+        side: Side,
+        target: PathBuf,
+        mode: LoadMode,
+    ) -> Task<Message> {
+        let tab_id = self.panel_tabs(side).active_tab().id;
+        self.start_load_tab(side, tab_id, target, mode)
+    }
+
+    pub(super) fn start_mime_and_icons_task(&self, side: Side, tab_id: u64) -> Task<Message> {
+        let Some(tab) = self.panel_tabs(side).find_tab(tab_id) else {
+            return Task::none();
+        };
+        let generation = tab.generation;
+        let cancel = Arc::clone(&tab.mime_cancel);
+        let is_local = tab.fs.is_local();
+        let entries = tab.all_entries.clone();
+        let mut resolver = self.icons.resolver();
+
+        spawn_blocking_stream(move |tx| {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+
+            // Phase 1: fast filename/extension/executable MIME detection + OS icon resolution.
+            let mut icons = resolver.resolve_platform_entries(&entries);
+            let mut phase1_mimes: Vec<(PathBuf, String)> = Vec::new();
+            let mut phase1_mime_names: Vec<String> = Vec::new();
+            let mut sniff_candidates: Vec<(PathBuf, String, bool)> = Vec::new();
+
+            for entry in &entries {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if entry.kind.is_dir_like() {
+                    continue;
+                }
+
+                if let Some(existing) = &entry.mime_type {
+                    phase1_mime_names.push(existing.clone());
+                    continue;
+                }
+
+                let raw_name = entry.display_file_name();
+                let is_exec = entry.attr_text.starts_with('-') && entry.attr_text.contains('x');
+                let by_name = detect_mime_from_bytes(&raw_name, None, false, false);
+
+                if let Some(mime) = by_name {
+                    phase1_mime_names.push(mime.clone());
+                    phase1_mimes.push((entry.path.clone(), mime));
+                } else {
+                    if is_exec {
+                        let exec_mime = "application/x-executable".to_string();
+                        phase1_mime_names.push(exec_mime.clone());
+                        phase1_mimes.push((entry.path.clone(), exec_mime));
+                    }
+                    if is_local {
+                        sniff_candidates.push((entry.path.clone(), raw_name, is_exec));
+                    }
+                }
+            }
+
+            let resolved_phase1 = resolver.resolve_mimes(&phase1_mime_names);
+            icons.mime_icons.extend(resolved_phase1.mime_icons);
+            icons.icon_names.extend(resolved_phase1.icon_names);
+
+            if !cancel.load(Ordering::Relaxed)
+                && (!phase1_mimes.is_empty()
+                    || !icons.mime_icons.is_empty()
+                    || !icons.path_icons.is_empty()
+                    || !icons.icon_names.is_empty())
+            {
+                let _ = tx.unbounded_send(Message::MimeAndIconsReady {
+                    side,
+                    tab_id,
+                    generation,
+                    mimes: phase1_mimes,
+                    icons,
+                });
+            }
+
+            // Phase 2: async content sniffing (512-byte magic) for extensionless local regular files.
+            if !is_local || sniff_candidates.is_empty() {
+                return;
+            }
+
+            let mut phase2_mimes: Vec<(PathBuf, String)> = Vec::new();
+            let mut phase2_mime_names: Vec<String> = Vec::new();
+
+            for (path, raw_name, is_exec) in sniff_candidates {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(mime) = detect_mime(&path, &raw_name, false, is_exec) {
+                    if !(is_exec && mime == "application/x-executable") {
+                        phase2_mime_names.push(mime.clone());
+                        phase2_mimes.push((path, mime));
+                    }
+                }
+            }
+
+            if cancel.load(Ordering::Relaxed) || phase2_mimes.is_empty() {
+                return;
+            }
+
+            let phase2_icons = resolver.resolve_mimes(&phase2_mime_names);
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.unbounded_send(Message::MimeAndIconsReady {
+                    side,
+                    tab_id,
+                    generation,
+                    mimes: phase2_mimes,
+                    icons: phase2_icons,
+                });
+            }
+        })
+    }
+
+    pub(super) fn persist_session(&self) -> Task<Message> {
+        let store = Arc::clone(&self.session_store);
+        let session = SessionState {
+            left: self.left.to_session(),
+            right: self.right.to_session(),
+        };
+        spawn_blocking(move || Message::SessionSaved(store.save(&session)))
+    }
+
+    pub(super) fn persist_config(&self) -> Task<Message> {
+        let store = Arc::clone(&self.config_store);
+        let config = self.config.clone();
+        spawn_blocking(move || Message::ConfigSaved(store.save(&config)))
+    }
+
+    pub(super) fn restore_tab_scroll(&self, side: Side) -> Task<Message> {
+        let tab = self.panel_tabs(side).active_tab();
+        operation::scroll_to(
+            tab.scroll_id.clone(),
+            AbsoluteOffset {
+                x: 0.0,
+                y: tab.scroll_y,
+            },
+        )
+    }
+
+    pub(super) fn open_path_in_new_tab(&mut self, side: Side, path: PathBuf) -> Task<Message> {
+        self.active = side;
+        self.console_focused = false;
+        self.open_menu = None;
+        self.context_menu = None;
+        let scroll_id = Self::scroll_id_for(side);
+        let tab_id = self.panel_tabs_mut(side).open_path(path.clone(), scroll_id);
+        let scroll_task = self.panel_tabs_mut(side).active_tab_mut().scroll_to_top();
+        let load_task = self.start_load_tab(side, tab_id, path, LoadMode::Navigate);
+        let save_task = self.persist_session();
+        Task::batch([scroll_task, load_task, save_task])
+    }
+
+    pub(super) fn go_up_active(&mut self) -> Task<Message> {
+        let side = self.active;
+        let panel = self.active_panel();
+        let Some(parent) = panel.cwd.parent().map(PathBuf::from) else {
+            return Task::none();
+        };
+        let select_name = panel
+            .cwd
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        self.start_load_active(side, parent, LoadMode::GoUp { select_name })
+    }
+
+    pub(super) fn enter_selected(&mut self) -> Task<Message> {
+        let side = self.active;
+        let panel = self.active_panel();
+
+        let Some(entry) = panel.entries.get(panel.cursor).cloned() else {
+            return Task::none();
+        };
+
+        if entry.kind == EntryKind::Parent {
+            return self.go_up_active();
+        } else if entry.kind.is_dir_like() {
+            return self.start_load_active(side, entry.path, LoadMode::Navigate);
+        }
+
+        Task::none()
+    }
+
+    pub(super) fn handle_directory_loaded(
+        &mut self,
+        side: Side,
+        tab_id: u64,
+        generation: u64,
+        target: PathBuf,
+        mode: LoadMode,
+        result: Result<Vec<FileEntry>, String>,
+    ) -> Task<Message> {
+        let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
+        let fallback_h = self.fallback_viewport_height();
+        let is_active_tab = self.panel_tabs(side).active_tab().id == tab_id;
+
+        let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) else {
+            return Task::none();
+        };
+        if tab.generation != generation {
+            return Task::none();
+        }
+
+        match result {
+            Ok(entries) => {
+                let cwd_changed = matches!(mode, LoadMode::Navigate | LoadMode::GoUp { .. });
+                let scroll_kind = match &mode {
+                    LoadMode::Navigate => 1u8,
+                    LoadMode::GoUp { .. } => 2u8,
+                    LoadMode::Reload {
+                        scroll_into_view: true,
+                        ..
+                    } => 2u8,
+                    LoadMode::Reload {
+                        scroll_into_view: false,
+                        ..
+                    } => 0u8,
+                };
+                tab.apply_loaded(target, entries, mode, case_mode);
+                let scroll_task = if is_active_tab {
+                    match scroll_kind {
+                        1 => tab.scroll_to_top(),
+                        2 => tab.scroll_cursor_into_view(fallback_h),
+                        _ => Task::none(),
+                    }
+                } else {
+                    Task::none()
+                };
+
+                let mut tasks = vec![scroll_task, self.start_mime_and_icons_task(side, tab_id)];
+                if cwd_changed {
+                    tasks.push(self.persist_session());
+                }
+                Task::batch(tasks)
+            }
+            Err(err) => {
+                tab.loading = false;
+                tab.error = Some(err);
+                Task::none()
+            }
+        }
+    }
+
+    pub(super) fn handle_mime_and_icons_ready(
+        &mut self,
+        side: Side,
+        tab_id: u64,
+        generation: u64,
+        mimes: Vec<(PathBuf, String)>,
+        icons: ResolvedIcons,
+    ) -> Task<Message> {
+        self.icons.apply_resolved(icons);
+        if !mimes.is_empty() {
+            let mime_map: HashMap<PathBuf, String> = mimes.into_iter().collect();
+            if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) {
+                if tab.generation == generation {
+                    tab.apply_mime_updates(&mime_map);
+                }
+            }
+            if let Some((_, prop_entry)) = &mut self.properties_window {
+                if let Some(mime) = mime_map.get(&prop_entry.path) {
+                    prop_entry.mime_type = Some(mime.clone());
+                }
+            }
+        }
+        Task::none()
+    }
+
+    pub(super) fn handle_create_dir_finished(
+        &mut self,
+        side: Side,
+        tab_id: u64,
+        name: String,
+        result: Result<(), String>,
+    ) -> Task<Message> {
+        match result {
+            Ok(()) => {
+                let Some(target) = self
+                    .panel_tabs(side)
+                    .find_tab(tab_id)
+                    .map(|t| t.cwd.clone())
+                else {
+                    return Task::none();
+                };
+                self.start_load_tab(
+                    side,
+                    tab_id,
+                    target,
+                    LoadMode::Reload {
+                        select_name: Some(name),
+                        scroll_into_view: true,
+                        preserve_error: false,
+                    },
+                )
+            }
+            Err(err) => {
+                if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) {
+                    tab.error = Some(err);
+                }
+                Task::none()
+            }
+        }
+    }
+
+    pub(super) fn handle_create_file_finished(
+        &mut self,
+        side: Side,
+        tab_id: u64,
+        target: PathBuf,
+        name: String,
+        result: Result<(), String>,
+    ) -> Task<Message> {
+        match result {
+            Ok(()) => {
+                let launcher = Arc::clone(&self.launcher);
+                let edit_task = spawn_blocking(move || {
+                    Message::LaunchFinished(launcher.edit_file(&target))
+                });
+                let reload_task = if let Some(cwd) = self
+                    .panel_tabs(side)
+                    .find_tab(tab_id)
+                    .map(|t| t.cwd.clone())
+                {
+                    self.start_load_tab(
+                        side,
+                        tab_id,
+                        cwd,
+                        LoadMode::Reload {
+                            select_name: Some(name),
+                            scroll_into_view: true,
+                            preserve_error: true,
+                        },
+                    )
+                } else {
+                    Task::none()
+                };
+                Task::batch([edit_task, reload_task])
+            }
+            Err(err) => {
+                if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) {
+                    tab.error = Some(err);
+                }
+                Task::none()
+            }
+        }
+    }
+
+    pub(super) fn handle_delete_finished(&mut self, error: Option<String>) -> Task<Message> {
+        self.active_panel_mut().select_none();
+        let has_err = error.is_some();
+        if let Some(err) = error {
+            self.active_panel_mut().error = Some(err);
+        }
+        self.reload_all_tabs(has_err)
+    }
+}

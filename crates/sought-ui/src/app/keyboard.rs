@@ -1,0 +1,373 @@
+use super::dialogs::Dialog;
+use super::message::{LoadMode, Message, FILTER_INPUT_ID};
+use super::tasks::spawn_blocking;
+use super::Sought;
+use iced::keyboard::key::{Code, Named, Physical};
+use iced::keyboard::{Key, Location, Modifiers};
+use iced::widget::{operation, Id};
+use iced::{window, Task};
+use sought_config::{QuickFilterCase, QuickFilterShortcut};
+use std::sync::Arc;
+
+impl Sought {
+    pub(super) fn handle_key(
+        &mut self,
+        key: Key,
+        physical_key: Physical,
+        location: Location,
+        modifiers: Modifiers,
+    ) -> Task<Message> {
+        self.modifiers = modifiers;
+        if matches!(key, Key::Named(Named::Escape)) && modifiers.is_empty() {
+            if self.active_drag.take().is_some() || self.drag_candidate.take().is_some() {
+                return Task::none();
+            }
+            if self.dialog.is_some() {
+                return self.close_dialog();
+            }
+            if let Some((_, op, prog)) = &self.active_op {
+                if prog.conflict.is_some() {
+                    op.cancel();
+                    return Task::none();
+                }
+            }
+            if let Some(id) = self.about_window.take() {
+                return window::close(id);
+            }
+            if let Some((id, _)) = self.properties_window.take() {
+                return window::close(id);
+            }
+            if let Some(id) = self.options_window.take() {
+                return window::close(id);
+            }
+            if self.context_menu.take().is_some() {
+                return Task::none();
+            }
+            if self.active_panel().filter_active {
+                let fallback_h = self.fallback_viewport_height();
+                let panel = self.active_panel_mut();
+                panel.clear_filter();
+                return panel.scroll_cursor_into_view(fallback_h);
+            }
+            self.open_menu = None;
+            self.console_focused = false;
+            return Task::none();
+        }
+
+        if matches!(key, Key::Named(Named::Enter)) && modifiers.is_empty() {
+            if self.dialog.is_some() {
+                return self.confirm_dialog();
+            }
+            if let Some(id) = self.about_window.take() {
+                return window::close(id);
+            }
+            if let Some((id, _)) = self.properties_window.take() {
+                return window::close(id);
+            }
+        }
+
+        // Ignore main-window shortcuts while a modal dialog or progress window is active.
+        if self.dialog.is_some() || self.active_op.is_some() {
+            return Task::none();
+        }
+
+        if modifiers == Modifiers::CTRL
+            && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("r"))
+        {
+            let side = self.active;
+            let target = self.active_panel().cwd.clone();
+            return self.start_load_active(
+                side,
+                target,
+                LoadMode::Reload {
+                    select_name: None,
+                    scroll_into_view: false,
+                    preserve_error: false,
+                },
+            );
+        }
+
+        if self.console_focused {
+            return Task::none();
+        }
+
+        // Tab shortcuts: Ctrl+Tab / Ctrl+Shift+Tab cycle tabs, Ctrl+T opens new tab, Ctrl+W closes tab.
+        if matches!(key, Key::Named(Named::Tab))
+            && (modifiers == Modifiers::CTRL || modifiers == (Modifiers::CTRL | Modifiers::SHIFT))
+        {
+            let side = self.active;
+            let changed = if modifiers.shift() {
+                self.panel_tabs_mut(side).cycle_prev()
+            } else {
+                self.panel_tabs_mut(side).cycle_next()
+            };
+            if changed {
+                let tab_id = self.panel_tabs(side).active_tab().id;
+                let mime_task = self.start_mime_and_icons_task(side, tab_id);
+                let save_task = self.persist_session();
+                let scroll_task = self.restore_tab_scroll(side);
+                return Task::batch([scroll_task, mime_task, save_task]);
+            }
+            return Task::none();
+        }
+        if modifiers == Modifiers::CTRL
+            && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("t"))
+        {
+            let side = self.active;
+            let scroll_id = Self::scroll_id_for(side);
+            let tab_id = self.panel_tabs_mut(side).open_duplicate(scroll_id);
+            let target = self.panel_tabs(side).active_tab().cwd.clone();
+            let scroll_task = self.panel_tabs_mut(side).active_tab_mut().scroll_to_top();
+            let load_task = self.start_load_tab(
+                side,
+                tab_id,
+                target,
+                LoadMode::Reload {
+                    select_name: None,
+                    scroll_into_view: false,
+                    preserve_error: false,
+                },
+            );
+            let save_task = self.persist_session();
+            return Task::batch([scroll_task, load_task, save_task]);
+        }
+        if modifiers == Modifiers::CTRL
+            && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("w"))
+        {
+            let side = self.active;
+            let idx = self.panel_tabs(side).active;
+            if self.panel_tabs_mut(side).close(idx) {
+                let tab_id = self.panel_tabs(side).active_tab().id;
+                let mime_task = self.start_mime_and_icons_task(side, tab_id);
+                let save_task = self.persist_session();
+                let scroll_task = self.restore_tab_scroll(side);
+                return Task::batch([scroll_task, mime_task, save_task]);
+            }
+            return Task::none();
+        }
+
+        // Quick filter trigger shortcut (configurable: Ctrl+Alt, Alt, or None; Shift allowed for uppercase).
+        let trigger_matches = match self.config.file_browsing.quick_filter_shortcut {
+            QuickFilterShortcut::CtrlAlt => {
+                let base = Modifiers::CTRL | Modifiers::ALT;
+                modifiers == base || modifiers == (base | Modifiers::SHIFT)
+            }
+            QuickFilterShortcut::Alt => {
+                modifiers == Modifiers::ALT || modifiers == (Modifiers::ALT | Modifiers::SHIFT)
+            }
+            QuickFilterShortcut::None => false,
+        };
+        if trigger_matches {
+            if let Key::Character(c) = &key {
+                if c.len() == 1 && c.chars().next().is_some_and(|ch| ch.is_ascii_alphabetic()) {
+                    let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
+                    let letter = if case_mode == QuickFilterCase::Insensitive {
+                        c.to_ascii_lowercase()
+                    } else if modifiers.shift() {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c.to_ascii_lowercase()
+                    };
+                    let panel = self.active_panel_mut();
+                    if !panel.filter_active {
+                        panel.filter_active = true;
+                        panel.set_filter(letter, case_mode);
+                        return Task::batch([
+                            panel.scroll_to_top(),
+                            operation::focus(Id::new(FILTER_INPUT_ID)),
+                        ]);
+                    }
+                    return operation::focus(Id::new(FILTER_INPUT_ID));
+                }
+            }
+        }
+
+        // While the quick filter overlay is open, keep text input working naturally
+        // while still allowing unmodified list navigation and Enter to open the highlighted item.
+        if self.active_panel().filter_active {
+            if modifiers.is_empty() {
+                let fallback_h = self.fallback_viewport_height();
+                match key {
+                    Key::Named(Named::ArrowUp) => {
+                        let panel = self.active_panel_mut();
+                        if panel.cursor > 0 {
+                            panel.cursor -= 1;
+                            return panel.scroll_cursor_into_view(fallback_h);
+                        }
+                    }
+                    Key::Named(Named::ArrowDown) => {
+                        let panel = self.active_panel_mut();
+                        if panel.cursor + 1 < panel.entries.len() {
+                            panel.cursor += 1;
+                            return panel.scroll_cursor_into_view(fallback_h);
+                        }
+                    }
+                    Key::Named(Named::Home) => {
+                        let panel = self.active_panel_mut();
+                        panel.cursor = 0;
+                        return panel.scroll_to_top();
+                    }
+                    Key::Named(Named::End) => {
+                        let panel = self.active_panel_mut();
+                        if !panel.entries.is_empty() {
+                            panel.cursor = panel.entries.len() - 1;
+                            return panel.scroll_cursor_into_view(fallback_h);
+                        }
+                    }
+                    Key::Named(Named::Enter) => return self.enter_selected(),
+                    _ => {}
+                }
+            }
+            return Task::none();
+        }
+
+        // Ctrl+Shift+A: Select None; Ctrl+A: Select All.
+        if matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("a")) {
+            if modifiers == Modifiers::CTRL {
+                self.active_panel_mut().select_all();
+                return Task::none();
+            }
+            if modifiers == (Modifiers::CTRL | Modifiers::SHIFT) {
+                self.active_panel_mut().select_none();
+                return Task::none();
+            }
+        }
+
+        // Ctrl+Numpad Plus only: Select all with same extension.
+        let is_numpad_plus = matches!(physical_key, Physical::Code(Code::NumpadAdd))
+            || (location == Location::Numpad && matches!(&key, Key::Character(c) if c == "+"));
+        if modifiers == Modifiers::CTRL && is_numpad_plus {
+            self.active_panel_mut().select_same_extension();
+            return Task::none();
+        }
+
+        if modifiers == Modifiers::SHIFT && matches!(key, Key::Named(Named::F4)) {
+            return self.open_dialog(Dialog::CreateFile {
+                input: String::new(),
+            });
+        }
+
+        if !modifiers.is_empty() {
+            return Task::none();
+        }
+
+        match key {
+            Key::Named(Named::Tab) => {
+                self.active = self.active.toggle();
+                Task::none()
+            }
+            Key::Named(Named::ArrowUp) => {
+                let fallback_h = self.fallback_viewport_height();
+                let panel = self.active_panel_mut();
+                if panel.cursor > 0 {
+                    panel.cursor -= 1;
+                    return panel.scroll_cursor_into_view(fallback_h);
+                }
+                Task::none()
+            }
+            Key::Named(Named::ArrowDown) => {
+                let fallback_h = self.fallback_viewport_height();
+                let panel = self.active_panel_mut();
+                if panel.cursor + 1 < panel.entries.len() {
+                    panel.cursor += 1;
+                    return panel.scroll_cursor_into_view(fallback_h);
+                }
+                Task::none()
+            }
+            Key::Named(Named::Space) => {
+                let fallback_h = self.fallback_viewport_height();
+                let panel = self.active_panel_mut();
+                let idx = panel.cursor;
+                panel.toggle_mark(idx);
+                if panel.cursor + 1 < panel.entries.len() {
+                    panel.cursor += 1;
+                    return panel.scroll_cursor_into_view(fallback_h);
+                }
+                Task::none()
+            }
+            Key::Named(Named::Home) => {
+                let panel = self.active_panel_mut();
+                if !panel.entries.is_empty() {
+                    panel.cursor = 0;
+                    return panel.scroll_to_top();
+                }
+                Task::none()
+            }
+            Key::Named(Named::End) => {
+                let fallback_h = self.fallback_viewport_height();
+                let panel = self.active_panel_mut();
+                if !panel.entries.is_empty() {
+                    panel.cursor = panel.entries.len() - 1;
+                    return panel.scroll_cursor_into_view(fallback_h);
+                }
+                Task::none()
+            }
+            Key::Named(Named::Enter) => self.enter_selected(),
+            Key::Named(Named::Backspace) => self.go_up_active(),
+            Key::Named(Named::F3) => {
+                let entry = self
+                    .active_panel()
+                    .entries
+                    .get(self.active_panel().cursor)
+                    .cloned();
+                if let Some(entry) = entry {
+                    if !entry.kind.is_dir_like() {
+                        let launcher = Arc::clone(&self.launcher);
+                        return spawn_blocking(move || {
+                            Message::LaunchFinished(launcher.view_file(&entry.path))
+                        });
+                    }
+                }
+                Task::none()
+            }
+            Key::Named(Named::F4) => {
+                let entry = self
+                    .active_panel()
+                    .entries
+                    .get(self.active_panel().cursor)
+                    .cloned();
+                if let Some(entry) = entry {
+                    if !entry.kind.is_dir_like() {
+                        let launcher = Arc::clone(&self.launcher);
+                        return spawn_blocking(move || {
+                            Message::LaunchFinished(launcher.edit_file(&entry.path))
+                        });
+                    }
+                }
+                Task::none()
+            }
+            Key::Named(Named::F5) => {
+                let sources = self.active_panel().operation_targets();
+                if sources.is_empty() {
+                    return Task::none();
+                }
+                let dest = self.inactive_panel().cwd.to_string_lossy().into_owned();
+                self.open_dialog(Dialog::Copy { sources, dest })
+            }
+            Key::Named(Named::F6) => {
+                let sources = self.active_panel().operation_targets();
+                if sources.is_empty() {
+                    return Task::none();
+                }
+                let dest = self.inactive_panel().cwd.to_string_lossy().into_owned();
+                self.open_dialog(Dialog::Move { sources, dest })
+            }
+            Key::Named(Named::F7) => self.open_dialog(Dialog::CreateDir {
+                input: String::new(),
+            }),
+            Key::Named(Named::Delete) => {
+                let targets = self.active_panel().operation_targets();
+                if targets.is_empty() {
+                    return Task::none();
+                }
+                self.open_dialog(Dialog::Delete { targets })
+            }
+            Key::Named(Named::F9) => {
+                let cwd = self.active_panel().cwd.clone();
+                let launcher = Arc::clone(&self.launcher);
+                spawn_blocking(move || Message::LaunchFinished(launcher.open_terminal(&cwd)))
+            }
+            _ => Task::none(),
+        }
+    }
+}
