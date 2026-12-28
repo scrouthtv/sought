@@ -5,10 +5,11 @@ use crate::icons::APP_ICON_PNG;
 use iced::widget::{operation, Id};
 use iced::{window, Size, Task};
 use sought_fs::{
-    start_copy_interactive, start_move_interactive, ConflictResolution, FileEntry, FileOpKind,
-    FileOpProgress, FileOpState, FileOperation, FileSystem,
+    start_copy_interactive, start_copy_to_interactive, start_move_interactive,
+    start_move_to_interactive, ConflictResolution, FileEntry, FileOpKind, FileOpProgress,
+    FileOpState, FileOperation, FileSystem,
 };
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 pub struct ActiveOp {
@@ -17,6 +18,7 @@ pub struct ActiveOp {
     pub(super) progress: FileOpProgress,
     pub(super) src_fs: Arc<dyn FileSystem>,
     pub(super) dst_fs: Arc<dyn FileSystem>,
+    pub(super) select_on_complete: Option<(Side, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -25,8 +27,18 @@ pub enum Dialog {
     CreateFile { input: String },
     Copy { sources: Vec<PathBuf>, dest: String },
     Move { sources: Vec<PathBuf>, dest: String },
+    Rename { source: PathBuf, input: String },
+    CopyToName { source: PathBuf, input: String },
     OpenWith { path: PathBuf, app: String },
     Delete { targets: Vec<PathBuf> },
+}
+
+fn is_single_name(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
 }
 
 pub(super) fn base_window_settings() -> window::Settings {
@@ -70,20 +82,8 @@ impl Sought {
 
     pub(super) fn open_dialog(&mut self, dialog: Dialog) -> Task<Message> {
         self.open_menu = None;
-        if let Some((old_id, _)) = self.dialog.take() {
-            let (id, open_task) = window::open(window::Settings {
-                size: Size::new(460.0, 150.0),
-                resizable: false,
-                position: window::Position::Centered,
-                ..base_window_settings()
-            });
-            self.dialog = Some((id, dialog));
-            return Task::batch([
-                window::close(old_id),
-                open_task.discard(),
-                operation::focus(Id::new(DIALOG_INPUT_ID)),
-            ]);
-        }
+        let has_input = !matches!(dialog, Dialog::Delete { .. });
+        let old_id = self.dialog.take().map(|(id, _)| id);
 
         let (id, open_task) = window::open(window::Settings {
             size: Size::new(460.0, 150.0),
@@ -92,10 +92,24 @@ impl Sought {
             ..base_window_settings()
         });
         self.dialog = Some((id, dialog));
-        Task::batch([
-            open_task.discard(),
-            operation::focus(Id::new(DIALOG_INPUT_ID)),
-        ])
+
+        let focus_task = open_task.then(move |opened_id| {
+            if has_input {
+                Task::batch([
+                    window::gain_focus(opened_id),
+                    operation::focus(Id::new(DIALOG_INPUT_ID)),
+                    operation::select_all(Id::new(DIALOG_INPUT_ID)),
+                ])
+            } else {
+                window::gain_focus(opened_id)
+            }
+        });
+
+        if let Some(old_id) = old_id {
+            Task::batch([window::close(old_id), focus_task])
+        } else {
+            focus_task
+        }
     }
 
     pub(super) fn close_dialog(&mut self) -> Task<Message> {
@@ -109,7 +123,10 @@ impl Sought {
     pub(super) fn handle_dialog_input_changed(&mut self, value: String) -> Task<Message> {
         if let Some((_, dialog)) = &mut self.dialog {
             match dialog {
-                Dialog::CreateDir { input } | Dialog::CreateFile { input } => {
+                Dialog::CreateDir { input }
+                | Dialog::CreateFile { input }
+                | Dialog::Rename { input, .. }
+                | Dialog::CopyToName { input, .. } => {
                     *input = value;
                 }
                 Dialog::Copy { dest, .. } | Dialog::Move { dest, .. } => {
@@ -179,6 +196,58 @@ impl Sought {
                 let op_task = self.start_file_op(FileOpKind::Move, sources, dest_dir);
                 Task::batch([close_task, op_task])
             }
+            Dialog::Rename { source, input } => {
+                let new_name = input.trim().to_string();
+                if new_name.is_empty() {
+                    return close_task;
+                }
+                if !is_single_name(&new_name) {
+                    self.active_panel_mut().error =
+                        Some("New name must be a single file or folder name".into());
+                    return close_task;
+                }
+                let dest_path = self.active_panel().cwd.join(&new_name);
+                if dest_path == source {
+                    return close_task;
+                }
+                let side = self.active;
+                let fs = Arc::clone(&self.active_panel().fs);
+                let op_task = self.start_file_op_to(
+                    fs,
+                    FileOpKind::Move,
+                    source,
+                    dest_path,
+                    Some((side, new_name)),
+                );
+                Task::batch([close_task, op_task])
+            }
+            Dialog::CopyToName { source, input } => {
+                let new_name = input.trim().to_string();
+                if new_name.is_empty() {
+                    return close_task;
+                }
+                if !is_single_name(&new_name) {
+                    self.active_panel_mut().error =
+                        Some("New name must be a single file or folder name".into());
+                    return close_task;
+                }
+                let dest_path = self.active_panel().cwd.join(&new_name);
+                if dest_path == source {
+                    self.active_panel_mut().error =
+                        Some("Destination name must be different from the source name".into());
+                    return close_task;
+                }
+                let side = self.active;
+                let fs = Arc::clone(&self.active_panel().fs);
+                let op_task = self.start_file_op_to(
+                    fs,
+                    FileOpKind::Copy,
+                    source,
+                    dest_path,
+                    Some((side, new_name)),
+                );
+                Task::batch([close_task, op_task])
+            }
             Dialog::OpenWith { path, app } => {
                 let cmd = app.trim().to_string();
                 if !cmd.is_empty() {
@@ -227,7 +296,7 @@ impl Sought {
                 ..base_window_settings()
             });
             self.options_window = Some(id);
-            task.discard()
+            task.then(window::gain_focus)
         }
     }
 
@@ -251,7 +320,7 @@ impl Sought {
                 ..base_window_settings()
             });
             self.about_window = Some(id);
-            task.discard()
+            task.then(window::gain_focus)
         }
     }
 
@@ -285,7 +354,11 @@ impl Sought {
                 ..base_window_settings()
             });
             self.properties_window = Some((id, entry));
-            return Task::batch([window::close(old_id), open_task.discard(), sniff_task]);
+            return Task::batch([
+                window::close(old_id),
+                open_task.then(window::gain_focus),
+                sniff_task,
+            ]);
         }
         let (id, open_task) = window::open(window::Settings {
             size: Size::new(460.0, 260.0),
@@ -294,7 +367,7 @@ impl Sought {
             ..base_window_settings()
         });
         self.properties_window = Some((id, entry));
-        Task::batch([open_task.discard(), sniff_task])
+        Task::batch([open_task.then(window::gain_focus), sniff_task])
     }
 
     pub(super) fn close_properties(&mut self) -> Task<Message> {
@@ -342,6 +415,39 @@ impl Sought {
                 dest_dir,
             ),
         };
+        self.open_active_op_window(op, src_fs, dst_fs, None)
+    }
+
+    fn start_file_op_to(
+        &mut self,
+        fs: Arc<dyn FileSystem>,
+        kind: FileOpKind,
+        source: PathBuf,
+        dest_path: PathBuf,
+        select_on_complete: Option<(Side, String)>,
+    ) -> Task<Message> {
+        if self.active_op.is_some() {
+            return Task::none();
+        }
+
+        let op = match kind {
+            FileOpKind::Copy => {
+                start_copy_to_interactive(Arc::clone(&fs), Arc::clone(&fs), source, dest_path)
+            }
+            FileOpKind::Move => {
+                start_move_to_interactive(Arc::clone(&fs), Arc::clone(&fs), source, dest_path)
+            }
+        };
+        self.open_active_op_window(op, Arc::clone(&fs), fs, select_on_complete)
+    }
+
+    fn open_active_op_window(
+        &mut self,
+        op: FileOperation,
+        src_fs: Arc<dyn FileSystem>,
+        dst_fs: Arc<dyn FileSystem>,
+        select_on_complete: Option<(Side, String)>,
+    ) -> Task<Message> {
         let initial_progress = op.progress();
 
         let (id, open_task) = window::open(window::Settings {
@@ -356,8 +462,9 @@ impl Sought {
             progress: initial_progress,
             src_fs,
             dst_fs,
+            select_on_complete,
         });
-        open_task.discard()
+        open_task.then(window::gain_focus)
     }
 
     pub(super) fn handle_poll_active_op(&mut self) -> Task<Message> {
@@ -368,21 +475,24 @@ impl Sought {
         let op_clone = active.op.clone();
         let src_fs = Arc::clone(&active.src_fs);
         let dst_fs = Arc::clone(&active.dst_fs);
+        let select_on_complete = active.select_on_complete.clone();
         let had_conflict = active.progress.conflict.is_some();
         let prog = active.op.progress();
         if prog.is_finished() {
             self.active_op = None;
             let has_err = matches!(prog.state, FileOpState::Failed(_));
-            match prog.state {
+            let select_after = match prog.state {
                 FileOpState::Completed => {
                     self.active_panel_mut().select_none();
+                    select_on_complete
                 }
                 FileOpState::Failed(err) => {
                     self.active_panel_mut().error = Some(err);
+                    None
                 }
-                FileOpState::Cancelled | FileOpState::Running => {}
-            }
-            let reload_task = self.reload_all_tabs(has_err);
+                FileOpState::Cancelled | FileOpState::Running => None,
+            };
+            let reload_task = self.reload_all_tabs(has_err, select_after);
             return Task::batch([window::close(old_id), reload_task]);
         }
 
@@ -452,9 +562,10 @@ impl Sought {
                 progress: prog,
                 src_fs,
                 dst_fs,
+                select_on_complete,
             });
             tasks.push(window::close(old_id));
-            tasks.push(open_task.discard());
+            tasks.push(open_task.then(window::gain_focus));
         } else if prog.conflict.is_none() && had_conflict {
             let (new_id, open_task) = window::open(window::Settings {
                 size: Size::new(440.0, 160.0),
@@ -468,9 +579,10 @@ impl Sought {
                 progress: prog,
                 src_fs,
                 dst_fs,
+                select_on_complete,
             });
             tasks.push(window::close(old_id));
-            tasks.push(open_task.discard());
+            tasks.push(open_task.then(window::gain_focus));
         } else if let Some(active) = &mut self.active_op {
             active.progress = prog;
         }
@@ -495,7 +607,7 @@ impl Sought {
         });
         active.window_id = new_id;
         self.active_op = Some(active);
-        Task::batch([window::close(old_id), open_task.discard()])
+        Task::batch([window::close(old_id), open_task.then(window::gain_focus)])
     }
 
     pub(super) fn cancel_active_op(&mut self) -> Task<Message> {

@@ -47,7 +47,11 @@ impl Sought {
         Task::batch(tasks)
     }
 
-    pub(super) fn reload_all_tabs(&mut self, preserve_error: bool) -> Task<Message> {
+    pub(super) fn reload_all_tabs(
+        &mut self,
+        preserve_error: bool,
+        select_on_side: Option<(Side, String)>,
+    ) -> Task<Message> {
         let mut tasks = Vec::new();
         for side in [Side::Left, Side::Right] {
             let active_idx = self.panel_tabs(side).active;
@@ -60,13 +64,17 @@ impl Sought {
                 }
             }
             if let Some((tab_id, target)) = active_target {
+                let select_name = select_on_side
+                    .as_ref()
+                    .and_then(|(s, name)| (*s == side).then(|| name.clone()));
+                let scroll_into_view = select_name.is_some();
                 tasks.push(self.start_load_tab(
                     side,
                     tab_id,
                     target,
                     LoadMode::Reload {
-                        select_name: None,
-                        scroll_into_view: false,
+                        select_name,
+                        scroll_into_view,
                         preserve_error,
                     },
                 ));
@@ -336,9 +344,12 @@ impl Sought {
 
     pub(super) fn enter_selected(&mut self) -> Task<Message> {
         let side = self.active;
-        let panel = self.active_panel();
+        let (entry, fs) = {
+            let panel = self.active_panel();
+            (panel.entries.get(panel.cursor).cloned(), Arc::clone(&panel.fs))
+        };
 
-        let Some(entry) = panel.entries.get(panel.cursor).cloned() else {
+        let Some(entry) = entry else {
             return Task::none();
         };
 
@@ -348,6 +359,13 @@ impl Sought {
             return self.start_load_active(side, entry.path, LoadMode::Navigate);
         }
 
+        if let Some(local_path) = fs.local_path(&entry.path) {
+            let launcher = Arc::clone(&self.launcher);
+            return spawn_blocking(move || Message::LaunchFinished(launcher.view_file(&local_path)));
+        }
+
+        self.active_panel_mut().error =
+            Some("Opening files on a non-local filesystem is not supported yet".into());
         Task::none()
     }
 
@@ -524,6 +542,6 @@ impl Sought {
         if let Some(err) = error {
             self.active_panel_mut().error = Some(err);
         }
-        self.reload_all_tabs(has_err)
+        self.reload_all_tabs(has_err, None)
     }
 }

@@ -188,7 +188,14 @@ pub fn start_copy(
     sources: Vec<PathBuf>,
     dest_dir: PathBuf,
 ) -> FileOperation {
-    spawn_op(FileOpKind::Copy, src_fs, dst_fs, sources, dest_dir, false)
+    spawn_op(
+        FileOpKind::Copy,
+        src_fs,
+        dst_fs,
+        sources,
+        OpTarget::IntoDir(dest_dir),
+        false,
+    )
 }
 
 /// Start a non-blocking copy that pauses and reports [`FileOpProgress::conflict`] on collisions.
@@ -198,7 +205,49 @@ pub fn start_copy_interactive(
     sources: Vec<PathBuf>,
     dest_dir: PathBuf,
 ) -> FileOperation {
-    spawn_op(FileOpKind::Copy, src_fs, dst_fs, sources, dest_dir, true)
+    spawn_op(
+        FileOpKind::Copy,
+        src_fs,
+        dst_fs,
+        sources,
+        OpTarget::IntoDir(dest_dir),
+        true,
+    )
+}
+
+/// Start a non-blocking copy of a single `source` to an exact destination path `dest_path`.
+pub fn start_copy_to(
+    src_fs: Arc<dyn FileSystem>,
+    dst_fs: Arc<dyn FileSystem>,
+    source: PathBuf,
+    dest_path: PathBuf,
+) -> FileOperation {
+    spawn_op(
+        FileOpKind::Copy,
+        src_fs,
+        dst_fs,
+        vec![source],
+        OpTarget::ExactPath(dest_path),
+        false,
+    )
+}
+
+/// Start a non-blocking copy of a single `source` to an exact destination path `dest_path`,
+/// pausing for conflict resolution if `dest_path` already exists.
+pub fn start_copy_to_interactive(
+    src_fs: Arc<dyn FileSystem>,
+    dst_fs: Arc<dyn FileSystem>,
+    source: PathBuf,
+    dest_path: PathBuf,
+) -> FileOperation {
+    spawn_op(
+        FileOpKind::Copy,
+        src_fs,
+        dst_fs,
+        vec![source],
+        OpTarget::ExactPath(dest_path),
+        true,
+    )
 }
 
 /// Start a non-blocking move of `sources` from `src_fs` into `dest_dir` on `dst_fs`.
@@ -211,7 +260,14 @@ pub fn start_move(
     sources: Vec<PathBuf>,
     dest_dir: PathBuf,
 ) -> FileOperation {
-    spawn_op(FileOpKind::Move, src_fs, dst_fs, sources, dest_dir, false)
+    spawn_op(
+        FileOpKind::Move,
+        src_fs,
+        dst_fs,
+        sources,
+        OpTarget::IntoDir(dest_dir),
+        false,
+    )
 }
 
 /// Start a non-blocking move that pauses and reports [`FileOpProgress::conflict`] on collisions.
@@ -221,7 +277,54 @@ pub fn start_move_interactive(
     sources: Vec<PathBuf>,
     dest_dir: PathBuf,
 ) -> FileOperation {
-    spawn_op(FileOpKind::Move, src_fs, dst_fs, sources, dest_dir, true)
+    spawn_op(
+        FileOpKind::Move,
+        src_fs,
+        dst_fs,
+        sources,
+        OpTarget::IntoDir(dest_dir),
+        true,
+    )
+}
+
+/// Start a non-blocking move/rename of a single `source` to an exact destination path `dest_path`.
+pub fn start_move_to(
+    src_fs: Arc<dyn FileSystem>,
+    dst_fs: Arc<dyn FileSystem>,
+    source: PathBuf,
+    dest_path: PathBuf,
+) -> FileOperation {
+    spawn_op(
+        FileOpKind::Move,
+        src_fs,
+        dst_fs,
+        vec![source],
+        OpTarget::ExactPath(dest_path),
+        false,
+    )
+}
+
+/// Start a non-blocking move/rename of a single `source` to an exact destination path `dest_path`,
+/// pausing for conflict resolution if `dest_path` already exists.
+pub fn start_move_to_interactive(
+    src_fs: Arc<dyn FileSystem>,
+    dst_fs: Arc<dyn FileSystem>,
+    source: PathBuf,
+    dest_path: PathBuf,
+) -> FileOperation {
+    spawn_op(
+        FileOpKind::Move,
+        src_fs,
+        dst_fs,
+        vec![source],
+        OpTarget::ExactPath(dest_path),
+        true,
+    )
+}
+
+enum OpTarget {
+    IntoDir(PathBuf),
+    ExactPath(PathBuf),
 }
 
 fn spawn_op(
@@ -229,7 +332,7 @@ fn spawn_op(
     src_fs: Arc<dyn FileSystem>,
     dst_fs: Arc<dyn FileSystem>,
     sources: Vec<PathBuf>,
-    dest_dir: PathBuf,
+    target: OpTarget,
     interactive: bool,
 ) -> FileOperation {
     let progress = Arc::new(Mutex::new(FileOpProgress {
@@ -262,7 +365,7 @@ fn spawn_op(
             cancelled: &c,
             conflict_sync: &cs,
         };
-        let result = run_operation(src_fs, dst_fs, sources, dest_dir, &mut ctx);
+        let result = run_operation(src_fs, dst_fs, sources, target, &mut ctx);
         let mut guard = p.lock().unwrap();
         guard.bytes_done = bd.load(Ordering::Relaxed);
         guard.conflict = None;
@@ -362,14 +465,29 @@ fn run_operation(
     src_fs: Arc<dyn FileSystem>,
     dst_fs: Arc<dyn FileSystem>,
     sources: Vec<PathBuf>,
-    dest_dir: PathBuf,
+    target: OpTarget,
     ctx: &mut OpContext<'_>,
 ) -> Result<(), String> {
-    if !dst_fs.is_dir(&dest_dir) {
-        return Err(format!(
-            "Destination is not a directory: '{}'",
-            dest_dir.display()
-        ));
+    match &target {
+        OpTarget::IntoDir(dest_dir) => {
+            if !dst_fs.is_dir(dest_dir) {
+                return Err(format!(
+                    "Destination is not a directory: '{}'",
+                    dest_dir.display()
+                ));
+            }
+        }
+        OpTarget::ExactPath(dest_path) => {
+            if let Some(parent) = dest_path.parent()
+                && !parent.as_os_str().is_empty()
+                && !dst_fs.is_dir(parent)
+            {
+                return Err(format!(
+                    "Destination directory does not exist: '{}'",
+                    parent.display()
+                ));
+            }
+        }
     }
 
     let kind = ctx.kind;
@@ -383,9 +501,30 @@ fn run_operation(
         let name = src
             .file_name()
             .ok_or_else(|| format!("Invalid source path: '{}'", src.display()))?;
-        let mut dest = dest_dir.join(name);
+        let mut dest = match &target {
+            OpTarget::IntoDir(dest_dir) => dest_dir.join(name),
+            OpTarget::ExactPath(dest_path) => dest_path.clone(),
+        };
         let src_is_dir = src_fs.is_dir(&src);
         let mut overwrite_existing = false;
+
+        let descendant_check_target = match &target {
+            OpTarget::IntoDir(dest_dir) => dest_dir.as_path(),
+            OpTarget::ExactPath(_) => dest.as_path(),
+        };
+        if intra_fs
+            && src_is_dir
+            && is_same_or_descendant(src_fs.as_ref(), &src, descendant_check_target)
+        {
+            return Err(format!(
+                "Cannot {} folder '{}' into itself or a subfolder",
+                match kind {
+                    FileOpKind::Copy => "copy",
+                    FileOpKind::Move => "move",
+                },
+                src.display()
+            ));
+        }
 
         if dst_fs.exists(&dest) {
             let dst_is_dir = dst_fs.is_dir(&dest);
@@ -406,13 +545,9 @@ fn run_operation(
             }
         }
 
-        if intra_fs && src_is_dir && is_same_or_descendant(src_fs.as_ref(), &src, &dest_dir) {
+        if intra_fs && same_path(src_fs.as_ref(), &src, &dest) {
             return Err(format!(
-                "Cannot {} folder '{}' into itself or a subfolder",
-                match kind {
-                    FileOpKind::Copy => "copy",
-                    FileOpKind::Move => "move",
-                },
+                "Source and destination are the same: '{}'",
                 src.display()
             ));
         }
@@ -491,6 +626,12 @@ fn run_operation(
     }
 
     Ok(())
+}
+
+fn same_path(fs: &dyn FileSystem, a: &Path, b: &Path) -> bool {
+    let a_canon = fs.canonicalize(a).unwrap_or_else(|| a.to_path_buf());
+    let b_canon = fs.canonicalize(b).unwrap_or_else(|| b.to_path_buf());
+    a_canon == b_canon
 }
 
 fn is_same_or_descendant(fs: &dyn FileSystem, dir: &Path, candidate: &Path) -> bool {
@@ -973,5 +1114,87 @@ mod tests {
         let _ = wait_for_conflict(&op4);
         op4.resolve_conflict(ConflictResolution::Cancel);
         assert_eq!(op4.wait().state, FileOpState::Cancelled);
+    }
+
+    #[test]
+    fn exact_path_copy_and_rename_in_same_folder() {
+        let fs = Arc::new(MockFs::new(true));
+        fs.add_file("/dir/alpha.txt", b"hello".as_slice());
+        fs.add_dir("/dir/sub");
+        fs.add_file("/dir/sub/inner.txt", b"nested".as_slice());
+
+        // Copy file to a new name in the same folder.
+        let copy_op = start_copy_to(
+            fs.clone(),
+            fs.clone(),
+            PathBuf::from("/dir/alpha.txt"),
+            PathBuf::from("/dir/alpha_copy.txt"),
+        );
+        assert_eq!(copy_op.wait().state, FileOpState::Completed);
+        assert_eq!(
+            fs.read_file_bytes(Path::new("/dir/alpha.txt")).as_deref(),
+            Some(b"hello".as_slice())
+        );
+        assert_eq!(
+            fs.read_file_bytes(Path::new("/dir/alpha_copy.txt")).as_deref(),
+            Some(b"hello".as_slice())
+        );
+
+        // Copy directory to a new name in the same folder.
+        let copy_dir_op = start_copy_to(
+            fs.clone(),
+            fs.clone(),
+            PathBuf::from("/dir/sub"),
+            PathBuf::from("/dir/sub_copy"),
+        );
+        assert_eq!(copy_dir_op.wait().state, FileOpState::Completed);
+        assert_eq!(
+            fs.read_file_bytes(Path::new("/dir/sub_copy/inner.txt")).as_deref(),
+            Some(b"nested".as_slice())
+        );
+
+        // Rename file in the same folder via try_rename.
+        let rename_op = start_move_to(
+            fs.clone(),
+            fs.clone(),
+            PathBuf::from("/dir/alpha_copy.txt"),
+            PathBuf::from("/dir/beta.txt"),
+        );
+        assert_eq!(rename_op.wait().state, FileOpState::Completed);
+        assert!(!fs.exists(Path::new("/dir/alpha_copy.txt")));
+        assert_eq!(
+            fs.read_file_bytes(Path::new("/dir/beta.txt")).as_deref(),
+            Some(b"hello".as_slice())
+        );
+
+        // Interactive copy-to collision supports Overwrite without losing source.
+        fs.add_file("/dir/existing.txt", b"old".as_slice());
+        let conflict_op = start_copy_to_interactive(
+            fs.clone(),
+            fs.clone(),
+            PathBuf::from("/dir/alpha.txt"),
+            PathBuf::from("/dir/existing.txt"),
+        );
+        let conflict = wait_for_conflict(&conflict_op);
+        assert_eq!(conflict.dst.display_file_name(), "existing.txt");
+        conflict_op.resolve_conflict(ConflictResolution::Overwrite);
+        assert_eq!(conflict_op.wait().state, FileOpState::Completed);
+        assert_eq!(
+            fs.read_file_bytes(Path::new("/dir/existing.txt")).as_deref(),
+            Some(b"hello".as_slice())
+        );
+
+        // Copying/moving to the exact same path fails instead of deleting source.
+        let same_op = start_copy_to(
+            fs.clone(),
+            fs.clone(),
+            PathBuf::from("/dir/alpha.txt"),
+            PathBuf::from("/dir/alpha.txt"),
+        );
+        assert!(matches!(same_op.wait().state, FileOpState::Failed(_)));
+        assert_eq!(
+            fs.read_file_bytes(Path::new("/dir/alpha.txt")).as_deref(),
+            Some(b"hello".as_slice())
+        );
     }
 }

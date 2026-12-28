@@ -7,12 +7,13 @@ use iced::Size;
 use sought_config::{
     MemoryConfigStore, MemorySessionStore, QuickFilterCase, QuickFilterShortcut, ResizableColumn,
 };
-use sought_fs::{SortKey, SortOrder};
+use sought_fs::{FileSystem, MockFs, SortKey, SortOrder};
 use sought_ui::app::{Dialog, Message, Side, TopMenu};
 use sought_ui::dnd::{ExternalDragOutcome, NoopDndPlatform};
 use sought_ui::launcher::LaunchEvent;
 use sought_ui::ui::options::CategoryId;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[test]
 fn startup_navigation_breadcrumbs_and_reload() {
@@ -308,6 +309,7 @@ fn file_operations_create_copy_move_delete_and_collision_guard() {
     h.press_named(Named::F5);
     let (dlg_id, dlg) = h.app.dialog().expect("Copy dialog should open");
     assert!(matches!(dlg, Dialog::Copy { .. }));
+    h.assert_window_renders(dlg_id, Size::new(460.0, 150.0));
     h.click_window(dlg_id, Size::new(460.0, 150.0), "Copy");
     h.wait_for_active_op();
     assert!(h.fs_exists("/home/alex/Documents/notes.txt"));
@@ -344,6 +346,7 @@ fn file_operations_create_copy_move_delete_and_collision_guard() {
     h.press_named(Named::F6);
     let (dlg_id, dlg) = h.app.dialog().expect("Move dialog should open");
     assert!(matches!(dlg, Dialog::Move { .. }));
+    h.assert_window_renders(dlg_id, Size::new(460.0, 150.0));
     h.click_window(dlg_id, Size::new(460.0, 150.0), "Move");
     h.wait_for_active_op();
     assert!(h.fs_exists("/home/alex/Documents/scratch.txt"));
@@ -357,6 +360,7 @@ fn file_operations_create_copy_move_delete_and_collision_guard() {
     h.click_main("Delete");
     let (dlg_id, dlg) = h.app.dialog().expect("Delete dialog should open");
     assert!(matches!(dlg, Dialog::Delete { .. }));
+    h.assert_window_renders(dlg_id, Size::new(460.0, 150.0));
     h.click_window(dlg_id, Size::new(460.0, 150.0), "Delete");
     assert!(!h.fs_exists("/home/alex/projects/sought/new_folder"));
 }
@@ -432,10 +436,13 @@ fn external_launchers_record_without_spawning_processes() {
     h.press_named(Named::F4);
     assert!(h.launch_events().is_empty());
 
-    // F3 and F4 on a file record View and Edit.
+    // F3 on a file is now a no-op; Enter opens the file via OS default, F4 edits, F9 opens terminal.
     let readme_idx = h.cursor_index_of(Side::Left, "README.md");
     h.update(Message::RowClicked(Side::Left, readme_idx));
     h.press_named(Named::F3);
+    assert!(h.launch_events().is_empty());
+
+    h.press_named(Named::Enter);
     h.press_named(Named::F4);
     // F9 opens terminal in active cwd.
     h.press_named(Named::F9);
@@ -452,11 +459,11 @@ fn external_launchers_record_without_spawning_processes() {
 
 #[test]
 fn non_local_fs_blocks_os_launchers_and_supports_breadcrumbs() {
-    // F3 must not invoke OS launcher on non-local MockFs and should surface an error.
+    // Enter on a file must not invoke OS launcher on non-local MockFs and should surface an error.
     let mut h = TestHarness::new_with_fixture();
     let readme_idx = h.cursor_index_of(Side::Left, "README.md");
     h.update(Message::RowClicked(Side::Left, readme_idx));
-    h.press_named(Named::F3);
+    h.press_named(Named::Enter);
     assert!(h.launch_events().is_empty());
     assert!(h.app.active_panel().error.is_some());
 
@@ -858,4 +865,124 @@ fn external_inbound_hover_tracks_pos_paths_and_renders_badge() {
     assert_eq!(hover.paths.len(), 2);
     assert_eq!(hover.pos, None);
     h.assert_window_renders(h.main_window(), TEST_WINDOW_SIZE);
+}
+
+#[test]
+fn shift_f6_rename_and_shift_f5_copy_to_new_name_in_same_folder() {
+    let mut h = TestHarness::new_with_fixture();
+
+    // Shift+F6 and Shift+F5 on `..` are no-ops.
+    assert_eq!(h.app.active_panel().cursor, 0);
+    h.press_named_with_mods(Named::F6, Modifiers::SHIFT);
+    assert!(h.app.dialog().is_none());
+    h.press_named_with_mods(Named::F5, Modifiers::SHIFT);
+    assert!(h.app.dialog().is_none());
+
+    // Shift+F5 on `notes.txt` -> copy to `notes_backup.txt` in the same folder.
+    let notes_idx = h.cursor_index_of(Side::Left, "notes.txt");
+    h.update(Message::RowClicked(Side::Left, notes_idx));
+    h.press_named_with_mods(Named::F5, Modifiers::SHIFT);
+    let (dlg_win, dlg) = h.app.dialog().expect("CopyToName dialog should open");
+    assert!(matches!(dlg, Dialog::CopyToName { input, .. } if input == "notes.txt"));
+    h.assert_window_renders(dlg_win, Size::new(460.0, 150.0));
+    h.update(Message::DialogInputChanged("notes_backup.txt".into()));
+    h.press_named(Named::Enter);
+    h.wait_for_active_op();
+    assert!(h.fs.exists(Path::new("/home/alex/projects/sought/notes.txt")));
+    assert!(h.fs.exists(Path::new("/home/alex/projects/sought/notes_backup.txt")));
+    assert_eq!(
+        h.app.active_panel().entries[h.app.active_panel().cursor].display_file_name(),
+        "notes_backup.txt"
+    );
+
+    // Shift+F6 on `notes_backup.txt` -> rename to `notes_renamed.txt` in the same folder.
+    h.press_named_with_mods(Named::F6, Modifiers::SHIFT);
+    let (dlg_win, dlg) = h.app.dialog().expect("Rename dialog should open");
+    assert!(matches!(dlg, Dialog::Rename { input, .. } if input == "notes_backup.txt"));
+    h.assert_window_renders(dlg_win, Size::new(460.0, 150.0));
+    h.update(Message::DialogInputChanged("notes_renamed.txt".into()));
+    h.press_named(Named::Enter);
+    h.wait_for_active_op();
+    assert!(!h.fs.exists(Path::new("/home/alex/projects/sought/notes_backup.txt")));
+    assert!(h.fs.exists(Path::new("/home/alex/projects/sought/notes_renamed.txt")));
+    assert_eq!(
+        h.app.active_panel().entries[h.app.active_panel().cursor].display_file_name(),
+        "notes_renamed.txt"
+    );
+
+    // Path separator in rename input is rejected with an error.
+    h.press_named_with_mods(Named::F6, Modifiers::SHIFT);
+    h.update(Message::DialogInputChanged("../escape.txt".into()));
+    h.press_named(Named::Enter);
+    assert!(h.app.active_panel().error.is_some());
+    assert!(h.fs.exists(Path::new("/home/alex/projects/sought/notes_renamed.txt")));
+}
+
+#[test]
+fn page_up_down_and_ctrl_category_navigation() {
+    let fs = Arc::new(MockFs::new(true));
+    fs.add_dir("/work");
+    for i in 0..25 {
+        let prefix = match i {
+            0..=7 => "alpha",
+            8..=15 => "beta",
+            _ => "gamma",
+        };
+        let ext = match i % 3 {
+            0 => "md",
+            1 => "rs",
+            _ => "txt",
+        };
+        fs.add_file(format!("/work/{prefix}_{i:02}.{ext}"), b"data".as_slice());
+    }
+    let mut h = TestHarness::with_fs_and_stores(
+        fs,
+        PathBuf::from("/work"),
+        PathBuf::from("/work"),
+        MemoryConfigStore::new(),
+        MemorySessionStore::new(),
+    );
+
+    // PageDown moves cursor down by a page; PageUp moves it back up.
+    assert_eq!(h.app.active_panel().cursor, 0);
+    h.press_named(Named::PageDown);
+    let after_page_down = h.app.active_panel().cursor;
+    assert!(after_page_down > 1);
+    h.press_named(Named::PageUp);
+    assert_eq!(h.app.active_panel().cursor, 0);
+
+    // Ctrl+Down / Ctrl+Up jump between starting-letter categories when sorted by Name.
+    h.press_named_with_mods(Named::ArrowDown, Modifiers::CTRL);
+    assert_eq!(
+        h.app.active_panel().entries[h.app.active_panel().cursor].display_file_name(),
+        "alpha_00.md"
+    );
+    h.press_named_with_mods(Named::ArrowDown, Modifiers::CTRL);
+    assert_eq!(
+        h.app.active_panel().entries[h.app.active_panel().cursor].display_file_name(),
+        "beta_08.txt"
+    );
+    h.press_named_with_mods(Named::ArrowDown, Modifiers::CTRL);
+    assert_eq!(
+        h.app.active_panel().entries[h.app.active_panel().cursor].display_file_name(),
+        "gamma_16.rs"
+    );
+    h.press_named_with_mods(Named::ArrowUp, Modifiers::CTRL);
+    assert_eq!(
+        h.app.active_panel().entries[h.app.active_panel().cursor].display_file_name(),
+        "beta_08.txt"
+    );
+
+    // Sort by Extension: Ctrl+Down jumps between extensions (.. -> md -> rs -> txt).
+    h.update(Message::SortColumnClicked(Side::Left, SortKey::Ext));
+    h.press_named(Named::Home);
+    assert_eq!(h.app.active_panel().entries[h.app.active_panel().cursor].name, "..");
+    h.press_named_with_mods(Named::ArrowDown, Modifiers::CTRL);
+    assert_eq!(h.app.active_panel().entries[h.app.active_panel().cursor].ext, "md");
+    h.press_named_with_mods(Named::ArrowDown, Modifiers::CTRL);
+    assert_eq!(h.app.active_panel().entries[h.app.active_panel().cursor].ext, "rs");
+    h.press_named_with_mods(Named::ArrowDown, Modifiers::CTRL);
+    assert_eq!(h.app.active_panel().entries[h.app.active_panel().cursor].ext, "txt");
+    h.press_named_with_mods(Named::ArrowUp, Modifiers::CTRL);
+    assert_eq!(h.app.active_panel().entries[h.app.active_panel().cursor].ext, "rs");
 }

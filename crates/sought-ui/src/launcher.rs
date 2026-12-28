@@ -99,7 +99,7 @@ impl Launcher for MockLauncher {
     }
 }
 
-/// Open a file using the OS default viewer (`F3`).
+/// Open a file using the OS default application (`Enter`).
 pub fn view_file(path: &Path) -> Result<(), String> {
     open::that_detached(path).map_err(|err| format!("Cannot view '{}': {err}", path.display()))
 }

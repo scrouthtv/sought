@@ -339,6 +339,8 @@ impl Sought {
                     Dialog::CreateFile { .. } => "Create & edit file",
                     Dialog::Copy { .. } => "Copy",
                     Dialog::Move { .. } => "Move",
+                    Dialog::Rename { .. } => "Rename",
+                    Dialog::CopyToName { .. } => "Copy",
                     Dialog::OpenWith { .. } => "Open with",
                     Dialog::Delete { .. } => "Confirm delete",
                 }

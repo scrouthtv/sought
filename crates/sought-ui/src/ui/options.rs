@@ -1,6 +1,6 @@
 use crate::app::Message;
 use crate::theme::{
-    divider_style, flat_button_style, row_button_style, to_color, toolbar_style,
+    dialog_button_style, divider_style, row_button_style, to_color, toolbar_style,
 };
 use iced::alignment::Vertical;
 use iced::widget::{
@@ -205,7 +205,7 @@ pub fn view_options_window<'a>(
 
     let close_btn = button(text("Close").size(13))
         .padding(Padding::from([6, 16]))
-        .style(flat_button_style(palette))
+        .style(dialog_button_style(palette))
         .on_press(Message::CloseOptions);
 
     let bottom_bar = container(

@@ -7,6 +7,7 @@ use iced::keyboard::{Key, Location, Modifiers};
 use iced::widget::{operation, Id};
 use iced::{window, Task};
 use sought_config::{QuickFilterCase, QuickFilterShortcut};
+use sought_fs::EntryKind;
 use std::sync::Arc;
 
 impl Sought {
@@ -179,10 +180,28 @@ impl Sought {
                 }
 
         // While the quick filter overlay is open, keep text input working naturally
-        // while still allowing unmodified list navigation and Enter to open the highlighted item.
+        // while still allowing list navigation and Enter to open the highlighted item.
         if self.active_panel().filter_active {
+            let fallback_h = self.fallback_viewport_height();
+            if modifiers == Modifiers::CTRL {
+                match key {
+                    Key::Named(Named::ArrowUp) => {
+                        let panel = self.active_panel_mut();
+                        if panel.move_cursor_prev_category() {
+                            return panel.scroll_cursor_into_view(fallback_h);
+                        }
+                    }
+                    Key::Named(Named::ArrowDown) => {
+                        let panel = self.active_panel_mut();
+                        if panel.move_cursor_next_category() {
+                            return panel.scroll_cursor_into_view(fallback_h);
+                        }
+                    }
+                    _ => {}
+                }
+                return Task::none();
+            }
             if modifiers.is_empty() {
-                let fallback_h = self.fallback_viewport_height();
                 match key {
                     Key::Named(Named::ArrowUp) => {
                         let panel = self.active_panel_mut();
@@ -195,6 +214,18 @@ impl Sought {
                         let panel = self.active_panel_mut();
                         if panel.cursor + 1 < panel.entries.len() {
                             panel.cursor += 1;
+                            return panel.scroll_cursor_into_view(fallback_h);
+                        }
+                    }
+                    Key::Named(Named::PageUp) => {
+                        let panel = self.active_panel_mut();
+                        if panel.move_cursor_page_up(fallback_h) {
+                            return panel.scroll_cursor_into_view(fallback_h);
+                        }
+                    }
+                    Key::Named(Named::PageDown) => {
+                        let panel = self.active_panel_mut();
+                        if panel.move_cursor_page_down(fallback_h) {
                             return panel.scroll_cursor_into_view(fallback_h);
                         }
                     }
@@ -217,6 +248,29 @@ impl Sought {
             return Task::none();
         }
 
+        // Ctrl+Up / Ctrl+Down: move cursor to previous / next category for the active sort column.
+        if modifiers == Modifiers::CTRL {
+            match key {
+                Key::Named(Named::ArrowUp) => {
+                    let fallback_h = self.fallback_viewport_height();
+                    let panel = self.active_panel_mut();
+                    if panel.move_cursor_prev_category() {
+                        return panel.scroll_cursor_into_view(fallback_h);
+                    }
+                    return Task::none();
+                }
+                Key::Named(Named::ArrowDown) => {
+                    let fallback_h = self.fallback_viewport_height();
+                    let panel = self.active_panel_mut();
+                    if panel.move_cursor_next_category() {
+                        return panel.scroll_cursor_into_view(fallback_h);
+                    }
+                    return Task::none();
+                }
+                _ => {}
+            }
+        }
+
         // Ctrl+Shift+A: Select None; Ctrl+A: Select All.
         if matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("a")) {
             if modifiers == Modifiers::CTRL {
@@ -237,10 +291,45 @@ impl Sought {
             return Task::none();
         }
 
-        if modifiers == Modifiers::SHIFT && matches!(key, Key::Named(Named::F4)) {
-            return self.open_dialog(Dialog::CreateFile {
-                input: String::new(),
-            });
+        if modifiers == Modifiers::SHIFT {
+            match key {
+                Key::Named(Named::F4) => {
+                    return self.open_dialog(Dialog::CreateFile {
+                        input: String::new(),
+                    });
+                }
+                Key::Named(Named::F5) => {
+                    let entry = {
+                        let panel = self.active_panel();
+                        panel.entries.get(panel.cursor).cloned()
+                    };
+                    if let Some(entry) = entry
+                        && entry.kind != EntryKind::Parent
+                    {
+                        return self.open_dialog(Dialog::CopyToName {
+                            source: entry.path.clone(),
+                            input: entry.display_file_name(),
+                        });
+                    }
+                    return Task::none();
+                }
+                Key::Named(Named::F6) => {
+                    let entry = {
+                        let panel = self.active_panel();
+                        panel.entries.get(panel.cursor).cloned()
+                    };
+                    if let Some(entry) = entry
+                        && entry.kind != EntryKind::Parent
+                    {
+                        return self.open_dialog(Dialog::Rename {
+                            source: entry.path.clone(),
+                            input: entry.display_file_name(),
+                        });
+                    }
+                    return Task::none();
+                }
+                _ => {}
+            }
         }
 
         if !modifiers.is_empty() {
@@ -266,6 +355,22 @@ impl Sought {
                 let panel = self.active_panel_mut();
                 if panel.cursor + 1 < panel.entries.len() {
                     panel.cursor += 1;
+                    return panel.scroll_cursor_into_view(fallback_h);
+                }
+                Task::none()
+            }
+            Key::Named(Named::PageUp) => {
+                let fallback_h = self.fallback_viewport_height();
+                let panel = self.active_panel_mut();
+                if panel.move_cursor_page_up(fallback_h) {
+                    return panel.scroll_cursor_into_view(fallback_h);
+                }
+                Task::none()
+            }
+            Key::Named(Named::PageDown) => {
+                let fallback_h = self.fallback_viewport_height();
+                let panel = self.active_panel_mut();
+                if panel.move_cursor_page_down(fallback_h) {
                     return panel.scroll_cursor_into_view(fallback_h);
                 }
                 Task::none()
@@ -300,25 +405,6 @@ impl Sought {
             }
             Key::Named(Named::Enter) => self.enter_selected(),
             Key::Named(Named::Backspace) => self.go_up_active(),
-            Key::Named(Named::F3) => {
-                let (entry, fs) = {
-                    let panel = self.active_panel();
-                    (panel.entries.get(panel.cursor).cloned(), Arc::clone(&panel.fs))
-                };
-                if let Some(entry) = entry
-                    && !entry.kind.is_dir_like()
-                {
-                    if let Some(local_path) = fs.local_path(&entry.path) {
-                        let launcher = Arc::clone(&self.launcher);
-                        return spawn_blocking(move || {
-                            Message::LaunchFinished(launcher.view_file(&local_path))
-                        });
-                    }
-                    self.active_panel_mut().error =
-                        Some("Viewing files on a non-local filesystem is not supported yet".into());
-                }
-                Task::none()
-            }
             Key::Named(Named::F4) => {
                 let (entry, fs) = {
                     let panel = self.active_panel();

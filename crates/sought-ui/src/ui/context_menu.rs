@@ -1,6 +1,7 @@
 use crate::app::{ContextMenuState, Message};
 use crate::theme::{
-    divider_style, flat_button_style, menu_dropdown_style, to_color, toolbar_style,
+    dialog_button_style, divider_style, flat_button_style, menu_dropdown_style, to_color,
+    toolbar_style,
 };
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{button, column, container, mouse_area, progress_bar, row, text, Space};
@@ -332,7 +333,7 @@ pub fn view_properties_window<'a>(entry: &'a FileEntry, palette: AppPalette) -> 
                 Space::new().width(Length::Fill),
                 button(text("Close").size(13))
                     .padding(Padding::from([6, 16]))
-                    .style(flat_button_style(palette))
+                    .style(dialog_button_style(palette))
                     .on_press(Message::CloseProperties),
             ],
         ]

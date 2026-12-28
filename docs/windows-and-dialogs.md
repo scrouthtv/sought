@@ -1,0 +1,95 @@
+# Windows & Dialogs
+
+This document defines how secondary windows and dialogs are implemented in `sought` (`iced` 0.14 multi-window daemon) so styling, focus, keyboard handling, and lifecycle behavior remain consistent across Linux (Wayland/X11), Windows, and macOS.
+
+---
+
+## 1. Window Lifecycle
+
+All secondary windows are managed by `Sought` in `crates/sought-ui/src/app/dialogs.rs` and routed by `window::Id` in `view()`, `title()`, and `handle_window_closed()`.
+
+- **Shared window settings**: Always construct `window::Settings` from `base_window_settings()`, which sets the app icon and Linux `application_id` (`"sought"`).
+- **Centered placement**: Secondary windows open with `position: window::Position::Centered`.
+- **Resizing fixed-size windows**: Some window managers (e.g. KWin on Wayland) ignore `window::resize` on `resizable: false` windows. When a window needs to change size (such as progress `440×160` ↔ conflict `560×290`), open a new window at the target size, store the new `window::Id` in state **first**, and then emit `window::close(old_id)`.
+- **Closing safely**: `handle_window_closed(id)` must match against the currently stored `window::Id`. Because the new ID is stored before closing the old window, a late `WindowClosed(old_id)` event will not clear active state or cancel an ongoing operation.
+- **No direct OS exit from secondary windows**: Only closing `self.main_window` calls `iced::exit()`.
+
+---
+
+## 2. Focus & Text Pre-Selection
+
+In `iced` 0.14, widget operations (`operation::focus`, `operation::select_all`) run against the currently built widget tree. Calling them in `Task::batch` alongside `window::open` executes them **before** the new window exists, so focus is silently dropped.
+
+Always chain focus operations **after** `open_task` resolves:
+
+```rust
+let (id, open_task) = window::open(settings);
+self.dialog = Some((id, dialog));
+
+let focus_task = open_task.then(move |opened_id| {
+    if has_input {
+        Task::batch([
+            window::gain_focus(opened_id),
+            operation::focus(Id::new(DIALOG_INPUT_ID)),
+            operation::select_all(Id::new(DIALOG_INPUT_ID)),
+        ])
+    } else {
+        window::gain_focus(opened_id)
+    }
+});
+```
+
+Rules:
+- **Every secondary window** must call `window::gain_focus(opened_id)` inside `open_task.then(...)` (and when bringing an already-open singleton window like **Options** or **About** to the front).
+- **Text-input dialogs** must also call `operation::focus(Id::new(DIALOG_INPUT_ID))` and `operation::select_all(Id::new(DIALOG_INPUT_ID))` so typing immediately replaces any pre-filled value (e.g. destination path or filename) and the focused accent border is visible right away.
+- **Non-input dialogs** (e.g. `Dialog::Delete`) must **not** emit `operation::focus(DIALOG_INPUT_ID)` because the widget does not exist.
+
+---
+
+## 3. Button Styling Conventions
+
+All action buttons live in `crates/sought-ui/src/theme.rs`. Never use `flat_button_style` for dialog or window footer buttons — without a hover state, flat buttons look like plain floating text with no border or background.
+
+| Style helper | Appearance | Where to use |
+| --- | --- | --- |
+| `dialog_primary_button_style(palette)` | Accent-tinted fill, 1.5 px `accent` border, `button_fg` text | The **default / Enter-activated** affirmative action button in a prompt dialog alongside Cancel (**Copy**, **Move**, **Create**, **Create & Edit**, **Open**, **Rename**, **Delete**). |
+| `dialog_button_style(palette)` | `button_bg` fill, 1 px `border`, accent highlight on hover/press | Secondary buttons (**Cancel**), neutral standalone footer buttons (**Close** in About/Properties/Options, **Cancel** in Progress), and multi-choice dialogs with no default button (**File conflict**). |
+| `flat_button_style(palette)` | Transparent until hovered | Top menu bar, toolbar icons, dropdown/context menu items, and inline chrome buttons only — **never** dialog/window footer buttons. |
+
+---
+
+## 4. Keyboard Handling
+
+All keyboard shortcuts are handled in `Sought::handle_key` (`crates/sought-ui/src/app/keyboard.rs`) with **exact** `Modifiers` matching:
+
+- **`Escape`** (`modifiers.is_empty()`):
+  - Closes active modal `Dialog`, `About`, `Properties`, or `Options`.
+  - Cancels an active conflict prompt (while leaving a running non-conflicting progress window guarded against accidental dismissal).
+- **`Enter`** (`modifiers.is_empty()`):
+  - Confirms active `Dialog` (both via `text_input::on_submit(Message::DialogConfirm)` and via `handle_key` so non-input dialogs like `Delete` also confirm on Enter).
+  - Closes `About` and `Properties`.
+  - Must be a no-op on the **File conflict** dialog to prevent accidental overwrite/skip.
+- **Modal gating**: While `self.dialog.is_some()` or `self.active_op.is_some()`, main-window navigation and action shortcuts are ignored.
+
+---
+
+## 5. Current Window Inventory
+
+| Window / Dialog | View function | Size | Buttons | Enter | Escape |
+| --- | --- | --- | --- | --- | --- |
+| Text-input dialogs (`CreateDir`, `CreateFile`, `Copy`, `CopyToName`, `Move`, `Rename`, `OpenWith`) | `view_dialog_window` (`ui/chrome.rs`) | `460×150` (fixed) | Cancel (`dialog_button_style`), Confirm (`dialog_primary_button_style`) | Confirms | Closes |
+| `Dialog::Delete` | `view_dialog_window` (`ui/chrome.rs`) | `460×150` (fixed) | Cancel (`dialog_button_style`), Delete (`dialog_primary_button_style`) | Confirms | Closes |
+| File conflict | `view_conflict_window` (`ui/chrome.rs`) | `560×290` (fixed) | All 6 actions (`dialog_button_style`) | No-op | Cancels op |
+| Progress | `view_progress_window` (`ui/chrome.rs`) | `440×160` (fixed) | Cancel (`dialog_button_style`) | No-op | No-op (close window or click Cancel) |
+| About | `view_about_window` (`ui/chrome.rs`) | `400×190` (fixed) | Close (`dialog_button_style`) | Closes | Closes |
+| Properties | `view_properties_window` (`ui/context_menu.rs`) | `460×260` (fixed) | Close (`dialog_button_style`) | Closes | Closes |
+| Options | `view_options_window` (`ui/options.rs`) | `680×460` (resizable) | Close (`dialog_button_style`) | No-op | Closes |
+
+---
+
+## 6. Testing Checklist
+
+When adding or modifying any window or dialog:
+- Add headless render coverage in `crates/sought-ui/tests/e2e.rs` using `h.assert_window_renders(win_id, size)`.
+- Verify button interactions with `h.click_window(win_id, size, "<label>")`.
+- Never call `std::fs` or spawn OS processes when opening or rendering a dialog — route through `FileSystem` / `AppDeps`.

@@ -48,7 +48,7 @@ Every panel owns an `Arc<dyn FileSystem>` (`crates/sought-fs/src/lib.rs`). Imple
 - **Optional hooks**:
   - `try_rename(&self, src, dest) -> Result<bool, String>`: fast intra-FS move (e.g. `std::fs::rename`). Return `Ok(true)` if handled, or `Ok(false)` to fall back to streaming copy + delete (used by `LocalFs` on cross-device `EXDEV` errors).
   - `canonicalize(&self, path) -> Option<PathBuf>`: resolves symlinks/relative paths for intra-FS self-descendant safety checks.
-  - `local_path(&self, path) -> Option<PathBuf>`: returns `Some(path)` only for host-backed filesystems (`LocalFs`). Guards OS per-path icon extraction, XDG `special_dirs` matching, external app/terminal launching (`F3`/`F4`/`F9`/`Open with...`), and outbound `file://` drag-and-drop.
+  - `local_path(&self, path) -> Option<PathBuf>`: returns `Some(path)` only for host-backed filesystems (`LocalFs`). Guards OS per-path icon extraction, XDG `special_dirs` matching, external app/terminal launching (`Enter`/`F4`/`F9`/`Open with...`), and outbound `file://` drag-and-drop.
   - `path_separator(&self) -> &'static str` and `breadcrumbs(&self, path) -> Vec<(String, PathBuf)>`: backend-defined path display separator and breadcrumb splitting.
   - `detect_mime(&self, path, raw_name, is_dir, is_executable) -> Option<String>`: defaults to zero-I/O filename/extension lookup; overridden by `LocalFs` and `MockFs` for 512-byte magic sniffing.
   - `stat_entry(&self, path) -> Result<FileEntry, String>`: builds a metadata entry for conflict prompts. The default implementation supplies basic name, kind, and size information; `LocalFs` and `MockFs` provide richer backend-specific metadata.
@@ -85,7 +85,7 @@ Spawned `Command` tools are detached with `stdin`/`stdout`/`stderr` redirected t
 
 | Function | Trigger | Resolution Order |
 | --- | --- | --- |
-| `view_file` | `F3` | Cross-platform OS default via `open::that_detached` (`xdg-open` on Linux, `open` on macOS, ShellExecute on Windows). |
+| `view_file` | `Enter` | Cross-platform OS default via `open::that_detached` (`xdg-open` on Linux, `open` on macOS, ShellExecute on Windows). |
 | `open_with` | Context menu → `Open with...` | Splits the user command string on whitespace, creates `Command::new(program)`, adds the remaining arguments, appends the target path, and redirects the process streams. |
 | `edit_file` | `F4`, `Shift+F4` | `$VISUAL` → `$EDITOR` → platform fallback (`kate` → `kwrite` → `open::that_detached` on Linux; `notepad` on Windows; `open -t` on macOS). |
 | `open_terminal` | `F9` | Linux: `$TERMINAL` → `konsole` → `x-terminal-emulator` → `alacritty` → `kitty` → `wezterm` → `gnome-terminal` → `xterm`, with `cwd` set as the terminal's working directory. Windows: `wt -d <cwd>` → `cmd /C start cmd`. macOS: `open -a Terminal <cwd>`; other platforms return unsupported. |
@@ -102,7 +102,7 @@ Spawned `Command` tools are detached with `stdin`/`stdout`/`stderr` redirected t
 - **`about_window: Option<window::Id>`**: Singleton About window (`Help → About`).
 - **`options_window: Option<window::Id>`**: Singleton Options window (`Configuration → Options`).
 - **`properties_window: Option<(window::Id, FileEntry)>`**: Entry metadata window (context menu → `Properties`).
-- **`dialog: Option<(window::Id, Dialog)>`**: Active prompt/confirmation window (`CreateDir`, `CreateFile`, `Copy`, `Move`, `OpenWith`, `Delete`).
+- **`dialog: Option<(window::Id, Dialog)>`**: Active prompt/confirmation window (`CreateDir`, `CreateFile`, `Copy`, `Move`, `Rename`, `CopyToName`, `OpenWith`, `Delete`).
 - **`active_op: Option<(window::Id, FileOperation, FileOpProgress)>`**: Live progress window with a **Cancel** button; a collision changes the same state into a `560 × 290` conflict window and closes/reopens the progress window to reflect the prompt. Closing the window requests cancellation of the background operation.
 
 `Sought::title(window)`, `Sought::view(window)`, and `Message::WindowClosed(id)` dispatch by `window::Id`. Closing `main_window` exits the daemon (`iced::exit()`); closing any secondary window cleans up only its own state.

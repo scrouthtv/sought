@@ -70,9 +70,14 @@ cargo run -r -p sought-ui
 
 ### 7. Never Assume a Local Filesystem (`FileSystem` Abstraction)
 - Never assume `FileEntry::path` or `panel.cwd` lives on the host OS disk. Route filesystem operations, MIME detection, path separators, and breadcrumbs through `FileSystem` (`fs.detect_mime`, `fs.path_separator`, `fs.breadcrumbs`) — never call `std::fs::*` or use `std::path::MAIN_SEPARATOR` outside `LocalFs`.
-- Guard host-OS integrations (Windows/macOS shell icon APIs, XDG `special_dirs`, external launchers `F3`/`F4`/`F9`/`Open with...`, outbound `file://` DnD) with `fs.local_path(&path)`.
+- Guard host-OS integrations (Windows/macOS shell icon APIs, XDG `special_dirs`, external launchers `Enter`/`F4`/`F9`/`Open with...`, outbound `file://` DnD) with `fs.local_path(&path)`.
 - Only compare paths for identity/self-descendant/same-parent checks when `Arc::ptr_eq(&src_fs, &dst_fs)`.
 
+
+### 8. Windows & Dialogs
+- Use `dialog_button_style` for secondary/neutral dialog and window footer buttons and `dialog_primary_button_style` for the default Enter-activated confirm button — never `flat_button_style`.
+- Always chain `window::gain_focus` (and `operation::focus` + `operation::select_all` for text-input dialogs) **after** `window::open` completes via `open_task.then(...)`, never in parallel inside `Task::batch`.
+- See [`docs/windows-and-dialogs.md`](docs/windows-and-dialogs.md) for lifecycle, resizing, keyboard, and styling conventions.
 
 ---
 
@@ -85,3 +90,4 @@ cargo run -r -p sought-ui
 | Right-click hold trigger, floating overlay, adding context menu items | [`docs/context-menu.md`](docs/context-menu.md) |
 | In-app & cross-app DnD (Wayland, X11, Windows, macOS) | [`docs/drag-and-drop.md`](docs/drag-and-drop.md) |
 | Cross-platform OS icon lookup, MIME detection, `papirus-icons` | [`docs/icons.md`](docs/icons.md) |
+| Secondary window lifecycle, focus/select-all, dialog button styles, Enter/Escape | [`docs/windows-and-dialogs.md`](docs/windows-and-dialogs.md) |

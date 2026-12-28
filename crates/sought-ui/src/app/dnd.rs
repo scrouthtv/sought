@@ -363,7 +363,7 @@ impl Sought {
         outcome: ExternalDragOutcome,
     ) -> Task<Message> {
         if matches!(outcome, ExternalDragOutcome::Moved) {
-            return self.reload_all_tabs(false);
+            return self.reload_all_tabs(false, None);
         }
         Task::none()
     }

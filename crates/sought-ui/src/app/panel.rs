@@ -20,6 +20,58 @@ fn next_tab_id() -> u64 {
     NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CategoryKey {
+    Parent,
+    Group {
+        is_file: bool,
+        bucket: CategoryBucket,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CategoryBucket {
+    NameChar(String),
+    Ext(String),
+    SizeClass(u8),
+    Date(String),
+    Attr(String),
+}
+
+fn entry_category(entry: &FileEntry, sort_key: SortKey) -> CategoryKey {
+    if entry.kind == EntryKind::Parent {
+        return CategoryKey::Parent;
+    }
+    let is_file = !entry.kind.is_dir_like();
+    let bucket = match sort_key {
+        SortKey::Name => {
+            let first = entry
+                .name
+                .chars()
+                .next()
+                .map(|c| c.to_lowercase().to_string())
+                .unwrap_or_default();
+            CategoryBucket::NameChar(first)
+        }
+        SortKey::Ext => CategoryBucket::Ext(entry.ext.to_lowercase()),
+        SortKey::Size => {
+            let class = match entry.size_bytes {
+                None => 0,
+                Some(0) => 1,
+                Some(b) if b < 1024 => 2,
+                Some(b) if b < 1024 * 1024 => 3,
+                Some(b) if b < 1024 * 1024 * 1024 => 4,
+                Some(b) if b < 1024 * 1024 * 1024 * 1024 => 5,
+                Some(_) => 6,
+            };
+            CategoryBucket::SizeClass(class)
+        }
+        SortKey::Date => CategoryBucket::Date(entry.date_text.clone()),
+        SortKey::Attr => CategoryBucket::Attr(entry.attr_text.clone()),
+    };
+    CategoryKey::Group { is_file, bucket }
+}
+
 pub struct PanelState {
     pub id: u64,
     pub fs: Arc<dyn FileSystem>,
@@ -391,6 +443,85 @@ impl PanelState {
             Some(e) if e.kind != EntryKind::Parent => vec![e.path.clone()],
             _ => Vec::new(),
         }
+    }
+
+    pub(super) fn page_step(&self, fallback_view_h: f32) -> usize {
+        let view_h = if self.viewport_height > 0.0 {
+            self.viewport_height
+        } else {
+            fallback_view_h
+        };
+        ((view_h / ROW_HEIGHT).floor() as usize)
+            .saturating_sub(1)
+            .max(1)
+    }
+
+    pub fn move_cursor_page_up(&mut self, fallback_view_h: f32) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        let step = self.page_step(fallback_view_h);
+        let next = self.cursor.saturating_sub(step);
+        if next != self.cursor {
+            self.cursor = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn move_cursor_page_down(&mut self, fallback_view_h: f32) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        let step = self.page_step(fallback_view_h);
+        let next = (self.cursor + step).min(self.entries.len() - 1);
+        if next != self.cursor {
+            self.cursor = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn move_cursor_next_category(&mut self) -> bool {
+        let Some(cur_entry) = self.entries.get(self.cursor) else {
+            return false;
+        };
+        let cur_cat = entry_category(cur_entry, self.sort.key);
+        for idx in (self.cursor + 1)..self.entries.len() {
+            if entry_category(&self.entries[idx], self.sort.key) != cur_cat {
+                self.cursor = idx;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn move_cursor_prev_category(&mut self) -> bool {
+        let Some(cur_entry) = self.entries.get(self.cursor) else {
+            return false;
+        };
+        let cur_cat = entry_category(cur_entry, self.sort.key);
+        let mut prev_end = None;
+        for idx in (0..self.cursor).rev() {
+            if entry_category(&self.entries[idx], self.sort.key) != cur_cat {
+                prev_end = Some(idx);
+                break;
+            }
+        }
+        let Some(end_idx) = prev_end else {
+            return false;
+        };
+        let prev_cat = entry_category(&self.entries[end_idx], self.sort.key);
+        let mut start_idx = end_idx;
+        while start_idx > 0
+            && entry_category(&self.entries[start_idx - 1], self.sort.key) == prev_cat
+        {
+            start_idx -= 1;
+        }
+        self.cursor = start_idx;
+        true
     }
 
     pub(super) fn scroll_cursor_into_view(&mut self, fallback_view_h: f32) -> Task<Message> {
@@ -802,5 +933,145 @@ mod tests {
         group.open_path(PathBuf::from("/delta"), "test-scroll");
         assert_eq!(group.active, 2);
         assert_eq!(group.active_tab().cwd, PathBuf::from("/delta"));
+    }
+
+    #[test]
+    fn page_navigation_steps_and_clamps() {
+        let mut p =
+            PanelState::new_empty(Arc::new(DummyFs), PathBuf::from("/test"), "test-scroll");
+        p.entries = (0..30)
+            .map(|i| make_entry(&format!("file_{i:02}.txt"), EntryKind::File))
+            .collect();
+        p.all_entries = p.entries.clone();
+        p.viewport_height = ROW_HEIGHT * 10.0; // step = 9
+
+        assert!(!p.move_cursor_page_up(400.0));
+        assert_eq!(p.cursor, 0);
+
+        assert!(p.move_cursor_page_down(400.0));
+        assert_eq!(p.cursor, 9);
+
+        assert!(p.move_cursor_page_down(400.0));
+        assert_eq!(p.cursor, 18);
+
+        assert!(p.move_cursor_page_down(400.0));
+        assert_eq!(p.cursor, 27);
+
+        assert!(p.move_cursor_page_down(400.0));
+        assert_eq!(p.cursor, 29);
+
+        assert!(!p.move_cursor_page_down(400.0));
+        assert_eq!(p.cursor, 29);
+
+        assert!(p.move_cursor_page_up(400.0));
+        assert_eq!(p.cursor, 20);
+    }
+
+    #[test]
+    fn category_navigation_by_name_and_extension() {
+        let mut p =
+            PanelState::new_empty(Arc::new(DummyFs), PathBuf::from("/test"), "test-scroll");
+        p.all_entries = vec![
+            FileEntry::parent(PathBuf::from("/")),
+            make_entry("alpha_dir", EntryKind::Dir),
+            make_entry("beta_dir", EntryKind::Dir),
+            make_entry("apple.rs", EntryKind::File),
+            make_entry("Apricot.txt", EntryKind::File),
+            make_entry("banana.md", EntryKind::File),
+            make_entry("berry.RS", EntryKind::File),
+            make_entry("cherry.txt", EntryKind::File),
+        ];
+        sort_entries_by(&mut p.all_entries, p.sort);
+        p.entries = p.all_entries.clone();
+
+        // Sorted by Name Asc: .. | alpha_dir | beta_dir | apple.rs, Apricot.txt | banana.md, berry.RS | cherry.txt
+        let mut visited_down = vec![p.entries[p.cursor].display_file_name()];
+        while p.move_cursor_next_category() {
+            visited_down.push(p.entries[p.cursor].display_file_name());
+        }
+        assert_eq!(
+            visited_down,
+            vec!["..", "alpha_dir", "beta_dir", "apple.rs", "banana.md", "cherry.txt"]
+        );
+
+        let mut visited_up = vec![p.entries[p.cursor].display_file_name()];
+        while p.move_cursor_prev_category() {
+            visited_up.push(p.entries[p.cursor].display_file_name());
+        }
+        assert_eq!(
+            visited_up,
+            vec!["cherry.txt", "banana.md", "apple.rs", "beta_dir", "alpha_dir", ".."]
+        );
+
+        // Middle of category ('Apricot.txt') -> Ctrl+Up jumps to previous category start ('beta_dir').
+        p.cursor = p
+            .entries
+            .iter()
+            .position(|e| e.display_file_name() == "Apricot.txt")
+            .unwrap();
+        assert!(p.move_cursor_prev_category());
+        assert_eq!(p.entries[p.cursor].display_file_name(), "beta_dir");
+
+        // Sort by Ext Asc: .. | alpha_dir, beta_dir (ext "") | banana.md | apple.rs, berry.RS | Apricot.txt, cherry.txt
+        p.set_sort(SortKey::Ext, QuickFilterCase::Smart);
+        p.cursor = 0;
+        let mut ext_down = vec![p.entries[p.cursor].display_file_name()];
+        while p.move_cursor_next_category() {
+            ext_down.push(p.entries[p.cursor].display_file_name());
+        }
+        assert_eq!(
+            ext_down,
+            vec!["..", "alpha_dir", "banana.md", "apple.rs", "Apricot.txt"]
+        );
+    }
+
+    #[test]
+    fn category_navigation_by_size_date_and_attr() {
+        let mut p =
+            PanelState::new_empty(Arc::new(DummyFs), PathBuf::from("/test"), "test-scroll");
+        let make_rich = |name: &str, size: u64, date: &str, attr: &str| {
+            let mut e = make_entry(name, EntryKind::File);
+            e.size_bytes = Some(size);
+            e.date_text = date.to_string();
+            e.attr_text = attr.to_string();
+            e
+        };
+        p.all_entries = vec![
+            make_rich("a.bin", 0, "1m ago", "-rw-r--r--"),
+            make_rich("b.bin", 512, "1m ago", "-rw-r--r--"),
+            make_rich("c.bin", 4096, "2d ago", "-rwxr-xr-x"),
+            make_rich("d.bin", 2 * 1024 * 1024, "1y ago", "-rwxr-xr-x"),
+        ];
+        p.entries = p.all_entries.clone();
+
+        // Size categories: 0B -> Bytes -> KiB -> MiB
+        p.set_sort(SortKey::Size, QuickFilterCase::Smart);
+        p.cursor = 0;
+        let mut sizes = vec![p.entries[p.cursor].display_file_name()];
+        while p.move_cursor_next_category() {
+            sizes.push(p.entries[p.cursor].display_file_name());
+        }
+        assert_eq!(sizes, vec!["a.bin", "b.bin", "c.bin", "d.bin"]);
+
+        // Date categories: "1m ago" (a, b) -> "2d ago" (c) -> "1y ago" (d)
+        p.sort = SortSpec {
+            key: SortKey::Date,
+            order: SortOrder::Asc,
+        };
+        p.cursor = 0;
+        let mut dates = vec![p.entries[p.cursor].display_file_name()];
+        while p.move_cursor_next_category() {
+            dates.push(p.entries[p.cursor].display_file_name());
+        }
+        assert_eq!(dates, vec!["a.bin", "c.bin", "d.bin"]);
+
+        // Attr categories: "-rw-r--r--" (a, b) -> "-rwxr-xr-x" (c, d)
+        p.set_sort(SortKey::Attr, QuickFilterCase::Smart);
+        p.cursor = 0;
+        let mut attrs = vec![p.entries[p.cursor].display_file_name()];
+        while p.move_cursor_next_category() {
+            attrs.push(p.entries[p.cursor].display_file_name());
+        }
+        assert_eq!(attrs, vec!["a.bin", "c.bin"]);
     }
 }

@@ -12,7 +12,8 @@ pub use local::LocalFs;
 pub use mime::{detect_mime_from_bytes, icon_candidates_for_mime};
 pub use mock::{MockFs, MockMeta};
 pub use ops::{
-    auto_rename_path, start_copy, start_copy_interactive, start_move, start_move_interactive,
+    auto_rename_path, start_copy, start_copy_interactive, start_copy_to, start_copy_to_interactive,
+    start_move, start_move_interactive, start_move_to, start_move_to_interactive,
     ConflictResolution, FileConflict, FileOpKind, FileOpProgress, FileOpState, FileOperation,
 };
 

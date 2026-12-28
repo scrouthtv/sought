@@ -330,6 +330,32 @@ pub fn dialog_button_style(palette: AppPalette) -> impl Fn(&Theme, button::Statu
     }
 }
 
+pub fn dialog_primary_button_style(
+    palette: AppPalette,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let bg = match status {
+            button::Status::Hovered => {
+                to_color_alpha(palette.accent, if palette.is_dark { 0.40 } else { 0.28 })
+            }
+            button::Status::Pressed => {
+                to_color_alpha(palette.accent, if palette.is_dark { 0.52 } else { 0.38 })
+            }
+            _ => to_color_alpha(palette.accent, if palette.is_dark { 0.28 } else { 0.18 }),
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: to_color(palette.button_fg),
+            border: Border {
+                color: to_color(palette.accent),
+                width: 1.5,
+                radius: 3.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
 pub fn menu_dropdown_style(palette: AppPalette) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(to_color(palette.window_bg))),

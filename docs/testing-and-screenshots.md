@@ -60,7 +60,7 @@ cargo run -p sought-ui --example screenshots --features papirus-icons
 - `add_dir` / `add_file`: quick fixture builders.
 - `add_dir_with_meta` / `add_file_with_meta`: attach `MockMeta` (`date_text`, `attr_text`, `modified`, `is_symlink`, `is_executable`) for deterministic sorting and realistic screenshots.
 - `read_file_bytes`: assert transferred file contents after copy/move operations.
-- `with_local_paths(true)`: opt-in flag so `local_path()` returns `Some(path)`. Use this **only** in tests that need to exercise host-guarded paths (such as `F3`/`F4`/`F9`/`Open with...` with `MockLauncher`). By default `local_path()` returns `None`, matching non-local backends like SFTP or archives.
+- `with_local_paths(true)`: opt-in flag so `local_path()` returns `Some(path)`. Use this **only** in tests that need to exercise host-guarded paths (such as `Enter`/`F4`/`F9`/`Open with...` with `MockLauncher`). By default `local_path()` returns `None`, matching non-local backends like SFTP or archives.
 - MIME detection uses `detect_mime_from_bytes` on the in-memory byte slice, never `std::fs::File::open`.
 
 ---
@@ -113,14 +113,14 @@ fn my_new_workflow() {
 
 ### Currently Covered Areas in `tests/e2e.rs`
 
-- Startup, dual-panel navigation (`Tab`, arrows, `Home`/`End`, `Enter`, `Backspace`), breadcrumbs, single-click folder opening, and reload (`Ctrl+R`)
+- Startup, dual-panel navigation (`Tab`, arrows, `PageUp`/`PageDown`, `Ctrl+Up`/`Ctrl+Down` category jumps, `Home`/`End`, `Enter`, `Backspace`), breadcrumbs, single-click folder opening, and reload (`Ctrl+R`)
 - Tabs (`Ctrl+T`, `Ctrl+Tab`, `Ctrl+W`) and `SessionState` persistence/restore round-trip
 - Sorting (`Name`, `Ext`, `Size`, `Date`, `Attr`) and column resize config persistence
 - Marking (`Space`, `Mark → Select All`, `Ctrl+Shift+A`, `Ctrl+NumpadAdd`) and right-click drag range selection
 - Quick filter (`Ctrl+Alt+<letter>`, `Insensitive`/`Smart` case modes, `Alt`/`None` shortcuts, `Escape`)
-- File operations (`F7` create dir, `Shift+F4` create file, `F5` copy + collision guard, `F6` move, context menu delete)
+- File operations (`F7` create dir, `Shift+F4` create file, `F5` copy + collision guard, `Shift+F5` copy to new name, `F6` move, `Shift+F6` rename, context menu delete)
 - Context menu, `Properties`, `Options`, and `About` windows (including headless rendering)
-- External launcher recording (`F3`, `F4`, `F9`, `Open with...`) and non-local FS blocking of OS launchers
+- External launcher recording (`Enter`, `F4`, `F9`, `Open with...`) and non-local FS blocking of OS launchers
 - Exact modifier matching regression checks (`extra_modifiers_do_not_trigger_shortcuts`)
 - Stale async directory-load / MIME-update cancellation and async local MIME sniffing
 - In-app drag-and-drop (copy default, `Shift` move, marked vs. unmarked items, parent row safety, tab hover switch) and external inbound DnD hover/badge rendering

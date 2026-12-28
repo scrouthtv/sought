@@ -1,8 +1,8 @@
 use crate::app::{Dialog, Message, TopMenu, CONSOLE_INPUT_ID, DIALOG_INPUT_ID};
 use crate::icons::IconSet;
 use crate::theme::{
-    console_input_style, dialog_button_style, divider_style, flat_button_style,
-    menu_dropdown_style, to_color, toolbar_style,
+    console_input_style, dialog_button_style, dialog_primary_button_style, divider_style,
+    flat_button_style, menu_dropdown_style, to_color, toolbar_style,
 };
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
@@ -235,7 +235,7 @@ pub fn view_about_window<'a>(palette: AppPalette, icons: &'a IconSet) -> Element
                 Space::new().width(Length::Fill),
                 button(text("Close").size(13))
                     .padding(Padding::from([6, 16]))
-                    .style(flat_button_style(palette))
+                    .style(dialog_button_style(palette))
                     .on_press(Message::CloseAbout),
             ],
         ]
@@ -272,11 +272,11 @@ pub fn view_dialog_window<'a>(dialog: &'a Dialog, palette: AppPalette) -> Elemen
                     Space::new().width(Length::Fill),
                     button(text("Cancel").size(13))
                         .padding(Padding::from([6, 16]))
-                        .style(flat_button_style(palette))
+                        .style(dialog_button_style(palette))
                         .on_press(Message::DialogCancel),
                     button(text("Delete").size(13))
                         .padding(Padding::from([6, 16]))
-                        .style(flat_button_style(palette))
+                        .style(dialog_primary_button_style(palette))
                         .on_press(Message::DialogConfirm),
                 ]
                 .spacing(8),
@@ -316,6 +316,30 @@ pub fn view_dialog_window<'a>(dialog: &'a Dialog, palette: AppPalette) -> Elemen
             dest.as_str(),
             "Move",
         ),
+        Dialog::Rename { source, input } => {
+            let name = source
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| source.to_string_lossy().into_owned());
+            (
+                format!("Rename '{name}' to:"),
+                "New name",
+                input.as_str(),
+                "Rename",
+            )
+        }
+        Dialog::CopyToName { source, input } => {
+            let name = source
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| source.to_string_lossy().into_owned());
+            (
+                format!("Copy '{name}' to:"),
+                "New name",
+                input.as_str(),
+                "Copy",
+            )
+        }
         Dialog::OpenWith { path, app } => {
             let name = path
                 .file_name()
@@ -348,11 +372,11 @@ pub fn view_dialog_window<'a>(dialog: &'a Dialog, palette: AppPalette) -> Elemen
                 Space::new().width(Length::Fill),
                 button(text("Cancel").size(13))
                     .padding(Padding::from([6, 16]))
-                    .style(flat_button_style(palette))
+                    .style(dialog_button_style(palette))
                     .on_press(Message::DialogCancel),
                 button(text(confirm_label).size(13))
                     .padding(Padding::from([6, 16]))
-                    .style(flat_button_style(palette))
+                    .style(dialog_primary_button_style(palette))
                     .on_press(Message::DialogConfirm),
             ]
             .spacing(8),
@@ -512,7 +536,7 @@ pub fn view_progress_window<'a>(
                 Space::new().width(Length::Fill),
                 button(text("Cancel").size(13))
                     .padding(Padding::from([6, 16]))
-                    .style(flat_button_style(palette))
+                    .style(dialog_button_style(palette))
                     .on_press(Message::CancelActiveOp),
             ],
         ]
