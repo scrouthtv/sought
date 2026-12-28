@@ -18,7 +18,7 @@ flowchart LR
     Tasks --> Win["Windows: SHGetFileInfoW (RGBA)"]
     Tasks --> Mac["macOS: NSWorkspace iconForFile (RGBA)"]
     Tasks --> Fallback["Fallback: papirus-icons (optional) / inline SVG"]
-    Dialogs["app/dialogs.rs: warm_cache for conflicts"] --> Linux
+    Dialogs["app/dialogs.rs: async IconResolver for conflicts"] --> Linux
     Dialogs --> Win
     Dialogs --> Mac
     Linux --> Handle["IconHandle::Svg | IconHandle::Rgba"]
@@ -44,7 +44,7 @@ pub enum IconHandle {
 ### Two-Phase Caching
 
 To avoid disk I/O or OS shell calls during rendering, `IconSet` separates loading from lookup:
-1. **`IconSet::warm_cache(&mut self, entries: &[FileEntry])`**: called directly by `app/dialogs.rs` when conflict dialogs need icons. It has no filesystem argument and is a synchronous cache population helper.
+1. **`IconSet::warm_cache(&mut self, entries: &[FileEntry])`**: synchronous cache population helper kept for unit tests and direct callers. File panels and conflict dialogs resolve icons asynchronously via `IconResolver` on background threads (`spawn_blocking` / `spawn_blocking_stream`) and merge results with `IconSet::apply_resolved`.
 2. **Background resolution**: `app/tasks.rs` creates an `IconResolver` snapshot and runs MIME plus platform icon resolution in a blocking stream when the directory listing or MIME information changes. Its `ResolvedIcons` result is merged into `IconSet` with `apply_resolved`.
 3. **`IconSet::icon_for(&self, entry: &FileEntry, is_local: bool) -> IconHandle`**: pure `O(1)` `HashMap` lookup during `view()`. `is_local` prevents host XDG `special_dirs` from being applied to remote or mock entries whose paths happen to collide with host paths.
 
@@ -95,7 +95,7 @@ freedesktop_icons::lookup(name)
     .find()
 ```
 
-If found, the path is wrapped in `IconHandle::Svg(svg::Handle::from_path(path))`.
+If found, the SVG bytes are read immediately on the calling (background) thread and wrapped in `IconHandle::Svg(svg::Handle::from_memory(bytes))`, so rendering never performs disk I/O even after cache eviction.
 
 ### Special XDG User Folders
 
@@ -213,4 +213,4 @@ In `crates/sought-ui/src/ui/panel.rs`, `EntryKind::SymlinkDir` and `EntryKind::S
 | [`crates/sought-ui/src/papirus.rs`](../crates/sought-ui/src/papirus.rs) | Optional bundled Papirus-style category SVGs (`--features papirus-icons`) |
 | [`crates/sought-ui/src/ui/panel.rs`](../crates/sought-ui/src/ui/panel.rs) | Icon rendering (`16.0`), vertical centering, and symlink badge overlay (`stack!`) |
 | [`crates/sought-ui/src/app/tasks.rs`](../crates/sought-ui/src/app/tasks.rs) | Runs background MIME & platform icon resolution for startup and directory updates, then sends `ResolvedIcons` back to the UI |
-| [`crates/sought-ui/src/app/dialogs.rs`](../crates/sought-ui/src/app/dialogs.rs) | Calls `IconSet::warm_cache` for file conflict dialog entries |
+| [`crates/sought-ui/src/app/dialogs.rs`](../crates/sought-ui/src/app/dialogs.rs) | Resolves file conflict dialog icons asynchronously via `IconResolver` and `Message::ConflictIconsReady` |

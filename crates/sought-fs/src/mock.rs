@@ -127,6 +127,12 @@ impl Write for MockWriter {
 
 impl FileSystem for MockFs {
     fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
+        let mut entries = self.read_directory_unsorted(path)?;
+        sort_entries(&mut entries);
+        Ok(entries)
+    }
+
+    fn read_directory_unsorted(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
         let state = self.state.lock().unwrap();
         if !state.dirs.contains(path) {
             return Err(format!("not found: {}", path.display()));
@@ -199,7 +205,6 @@ impl FileSystem for MockFs {
             }
         }
 
-        sort_entries(&mut entries);
         Ok(entries)
     }
 

@@ -5,8 +5,8 @@ use iced::widget::Id;
 use iced::Task;
 use sought_config::{PanelSession, QuickFilterCase};
 use sought_fs::{
-    matches_filter_with_case, sort_entries_by, EntryKind, FileEntry, FileSystem, SortKey,
-    SortOrder, SortSpec,
+    sort_entries_by, CompiledFilter, EntryKind, FileEntry, FileSystem, SortKey, SortOrder,
+    SortSpec,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -35,6 +35,11 @@ pub struct PanelState {
     pub loading: bool,
     pub(crate) generation: u64,
     pub(super) mime_cancel: Arc<AtomicBool>,
+    pub(super) sniffed_paths: HashSet<PathBuf>,
+    pub(super) stale: bool,
+    pub(crate) cached_breadcrumbs: Vec<(String, PathBuf)>,
+    pub(super) cached_filtered_count: usize,
+    pub(super) cached_total_count: usize,
     pub scroll_id: Id,
     pub(crate) scroll_y: f32,
     pub(crate) viewport_height: f32,
@@ -42,6 +47,7 @@ pub struct PanelState {
 
 impl PanelState {
     fn new_empty(fs: Arc<dyn FileSystem>, initial_path: PathBuf, scroll_id: &'static str) -> Self {
+        let cached_breadcrumbs = fs.breadcrumbs(&initial_path);
         Self {
             id: next_tab_id(),
             fs,
@@ -57,6 +63,11 @@ impl PanelState {
             loading: false,
             generation: 0,
             mime_cancel: Arc::new(AtomicBool::new(false)),
+            sniffed_paths: HashSet::new(),
+            stale: false,
+            cached_breadcrumbs,
+            cached_filtered_count: 0,
+            cached_total_count: 0,
             scroll_id: Id::new(scroll_id),
             scroll_y: 0.0,
             viewport_height: 0.0,
@@ -79,10 +90,31 @@ impl PanelState {
             loading: false,
             generation: 0,
             mime_cancel: Arc::new(AtomicBool::new(false)),
+            sniffed_paths: other.sniffed_paths.clone(),
+            stale: false,
+            cached_breadcrumbs: other.cached_breadcrumbs.clone(),
+            cached_filtered_count: other.cached_total_count,
+            cached_total_count: other.cached_total_count,
             scroll_id: Id::new(scroll_id),
             scroll_y: 0.0,
             viewport_height: other.viewport_height,
         }
+    }
+
+    fn refresh_counts(&mut self) {
+        self.cached_total_count = self
+            .all_entries
+            .iter()
+            .filter(|e| e.kind != EntryKind::Parent)
+            .count();
+        self.cached_filtered_count = if self.filter.is_empty() {
+            self.cached_total_count
+        } else {
+            self.entries
+                .iter()
+                .filter(|e| e.kind != EntryKind::Parent)
+                .count()
+        };
     }
 
     fn cancel_background_mime(&self) {
@@ -105,20 +137,26 @@ impl PanelState {
         case_mode: QuickFilterCase,
     ) {
         self.loading = false;
+        self.stale = false;
         match mode {
             LoadMode::Navigate => {
                 self.error = None;
                 self.cwd = target;
+                self.cached_breadcrumbs = self.fs.breadcrumbs(&self.cwd);
+                self.sniffed_paths.clear();
                 self.all_entries = entries.clone();
                 self.entries = entries;
                 self.filter.clear();
                 self.filter_active = false;
                 self.cursor = 0;
                 self.marked.clear();
+                self.refresh_counts();
             }
             LoadMode::GoUp { select_name } => {
                 self.error = None;
                 self.cwd = target;
+                self.cached_breadcrumbs = self.fs.breadcrumbs(&self.cwd);
+                self.sniffed_paths.clear();
                 self.all_entries = entries.clone();
                 self.entries = entries;
                 self.filter.clear();
@@ -131,6 +169,7 @@ impl PanelState {
                             .position(|e| e.display_file_name() == name)
                     })
                     .unwrap_or(0);
+                self.refresh_counts();
             }
             LoadMode::Reload {
                 select_name,
@@ -144,12 +183,19 @@ impl PanelState {
                     .or_else(|| self.entries.get(self.cursor).map(|e| e.display_file_name()));
                 let existing: HashSet<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
                 self.marked.retain(|p| existing.contains(p));
+                self.sniffed_paths.retain(|p| existing.contains(p));
                 self.all_entries = entries;
                 self.apply_filter(case_mode);
                 if let Some(name) = prev_name {
                     self.select_by_name(&name);
                 }
             }
+        }
+    }
+
+    pub(super) fn mark_sniffed(&mut self, paths: &[PathBuf]) {
+        for p in paths {
+            self.sniffed_paths.insert(p.clone());
         }
     }
 
@@ -185,30 +231,32 @@ impl PanelState {
     }
 
     pub fn apply_filter(&mut self, case_mode: QuickFilterCase) {
-        let prev_name = self.entries.get(self.cursor).map(|e| e.display_file_name());
+        let prev_path = self.entries.get(self.cursor).map(|e| e.path.clone());
         if self.filter.is_empty() {
             self.entries = self.all_entries.clone();
         } else {
-            let query = self.filter.as_str();
-            let case_sensitive = case_mode.is_case_sensitive(query);
+            let case_sensitive = case_mode.is_case_sensitive(&self.filter);
+            let compiled = CompiledFilter::new(&self.filter, case_sensitive);
             self.entries = self
                 .all_entries
                 .iter()
                 .filter(|e| {
                     e.kind == EntryKind::Parent
-                        || matches_filter_with_case(query, &e.display_file_name(), case_sensitive)
+                        || compiled.matches_chars(
+                            e.name
+                                .chars()
+                                .chain((!e.ext.is_empty()).then_some('.'))
+                                .chain(e.ext.chars()),
+                        )
                 })
                 .cloned()
                 .collect();
         }
-        self.cursor = prev_name
-            .and_then(|name| {
-                self.entries
-                    .iter()
-                    .position(|e| e.display_file_name() == name)
-            })
+        self.cursor = prev_path
+            .and_then(|path| self.entries.iter().position(|e| e.path == path))
             .unwrap_or(0)
             .min(self.entries.len().saturating_sub(1));
+        self.refresh_counts();
     }
 
     pub fn set_filter(&mut self, query: String, case_mode: QuickFilterCase) {
@@ -217,32 +265,37 @@ impl PanelState {
     }
 
     pub fn clear_filter(&mut self) {
-        let prev_name = self.entries.get(self.cursor).map(|e| e.display_file_name());
+        let prev_path = self.entries.get(self.cursor).map(|e| e.path.clone());
         self.filter.clear();
         self.filter_active = false;
         self.entries = self.all_entries.clone();
-        self.cursor = prev_name
-            .and_then(|name| {
-                self.entries
-                    .iter()
-                    .position(|e| e.display_file_name() == name)
-            })
+        self.cursor = prev_path
+            .and_then(|path| self.entries.iter().position(|e| e.path == path))
             .unwrap_or(0)
             .min(self.entries.len().saturating_sub(1));
+        self.refresh_counts();
     }
 
     pub fn filtered_count(&self) -> usize {
-        self.entries
-            .iter()
-            .filter(|e| e.kind != EntryKind::Parent)
-            .count()
+        if self.cached_filtered_count == 0 && !self.entries.is_empty() && self.filter.is_empty() {
+            return self
+                .entries
+                .iter()
+                .filter(|e| e.kind != EntryKind::Parent)
+                .count();
+        }
+        self.cached_filtered_count
     }
 
     pub fn total_count(&self) -> usize {
-        self.all_entries
-            .iter()
-            .filter(|e| e.kind != EntryKind::Parent)
-            .count()
+        if self.cached_total_count == 0 && !self.all_entries.is_empty() {
+            return self
+                .all_entries
+                .iter()
+                .filter(|e| e.kind != EntryKind::Parent)
+                .count();
+        }
+        self.cached_total_count
     }
 
     fn select_by_name(&mut self, name: &str) {

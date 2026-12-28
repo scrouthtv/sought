@@ -93,6 +93,7 @@ impl Sought {
     }
 
     pub(super) fn handle_row_right_clicked(&mut self, side: Side, idx: usize) -> Task<Message> {
+        self.sync_cursor_pos();
         self.active = side;
         self.console_focused = false;
         self.open_menu = None;
@@ -158,6 +159,7 @@ impl Sought {
         if id != self.main_window || delta_y.abs() < f32::EPSILON {
             return Task::none();
         }
+        self.sync_cursor_pos();
         let side = if self.last_cursor_pos.x < self.window_width * 0.5 {
             Side::Left
         } else {

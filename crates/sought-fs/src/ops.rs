@@ -1,11 +1,12 @@
 use crate::{split_name_ext, EntryKind, FileEntry, FileSystem};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-const CHUNK_SIZE: usize = 64 * 1024;
+const CHUNK_SIZE: usize = 1024 * 1024;
+const FAST_COPY_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Whether a background [`FileOperation`] is copying or moving entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +127,7 @@ impl FileOpProgress {
 #[derive(Clone)]
 pub struct FileOperation {
     progress: Arc<Mutex<FileOpProgress>>,
+    bytes_done: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
     conflict_sync: Arc<(Mutex<ConflictSlot>, Condvar)>,
     handle: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
@@ -134,7 +136,9 @@ pub struct FileOperation {
 impl FileOperation {
     /// Return a cloned snapshot of the current progress.
     pub fn progress(&self) -> FileOpProgress {
-        self.progress.lock().unwrap().clone()
+        let mut snapshot = self.progress.lock().unwrap().clone();
+        snapshot.bytes_done = self.bytes_done.load(Ordering::Relaxed);
+        snapshot
     }
 
     /// Resolve a pending file conflict reported in [`FileOpProgress::conflict`].
@@ -152,7 +156,7 @@ impl FileOperation {
         cvar.notify_all();
     }
 
-    /// Request cooperative cancellation; checked between files, on every 64 KiB chunk,
+    /// Request cooperative cancellation; checked between files, on every 1 MiB chunk,
     /// and immediately wakes any paused conflict prompt.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
@@ -238,23 +242,29 @@ fn spawn_op(
         state: FileOpState::Running,
         conflict: None,
     }));
+    let bytes_done = Arc::new(AtomicU64::new(0));
     let cancelled = Arc::new(AtomicBool::new(false));
     let conflict_sync = Arc::new((Mutex::new(ConflictSlot::default()), Condvar::new()));
 
     let p = Arc::clone(&progress);
+    let bd = Arc::clone(&bytes_done);
     let c = Arc::clone(&cancelled);
     let cs = Arc::clone(&conflict_sync);
+    let intra_fs = Arc::ptr_eq(&src_fs, &dst_fs);
     let handle = thread::spawn(move || {
         let mut ctx = OpContext {
             kind,
             interactive,
+            intra_fs,
             policy: None,
             progress: &p,
+            bytes_done: &bd,
             cancelled: &c,
             conflict_sync: &cs,
         };
         let result = run_operation(src_fs, dst_fs, sources, dest_dir, &mut ctx);
         let mut guard = p.lock().unwrap();
+        guard.bytes_done = bd.load(Ordering::Relaxed);
         guard.conflict = None;
         guard.state = match result {
             Ok(()) if c.load(Ordering::SeqCst) => FileOpState::Cancelled,
@@ -266,6 +276,7 @@ fn spawn_op(
 
     FileOperation {
         progress,
+        bytes_done,
         cancelled,
         conflict_sync,
         handle: Arc::new(Mutex::new(Some(handle))),
@@ -275,8 +286,10 @@ fn spawn_op(
 struct OpContext<'a> {
     kind: FileOpKind,
     interactive: bool,
+    intra_fs: bool,
     policy: Option<ConflictResolution>,
     progress: &'a Arc<Mutex<FileOpProgress>>,
+    bytes_done: &'a AtomicU64,
     cancelled: &'a AtomicBool,
     conflict_sync: &'a Arc<(Mutex<ConflictSlot>, Condvar)>,
 }
@@ -495,7 +508,7 @@ fn scan_totals(
     bytes_total: &mut u64,
 ) -> Result<(), String> {
     if fs.is_dir(path) {
-        let entries = fs.read_directory(path)?;
+        let entries = fs.read_directory_unsorted(path)?;
         for entry in entries {
             if entry.kind == EntryKind::Parent {
                 continue;
@@ -540,7 +553,7 @@ fn copy_dir_recursive(
         dst_fs.create_dir(&target_dir)?;
     }
 
-    let entries = src_fs.read_directory(src)?;
+    let entries = src_fs.read_directory_unsorted(src)?;
     for entry in entries {
         if ctx.cancelled.load(Ordering::SeqCst) {
             return Ok(());
@@ -605,6 +618,21 @@ fn copy_single_file(
             .unwrap_or_default();
     }
 
+    // Intra-FS fast copy (e.g. copy_file_range / reflink) for files small enough
+    // that skipping mid-file cancellation checkpoints is acceptable.
+    if ctx.intra_fs
+        && !ctx.cancelled.load(Ordering::SeqCst)
+        && src_fs
+            .file_size(src)
+            .is_ok_and(|size| size <= FAST_COPY_MAX_BYTES)
+        && let Some(bytes_copied) = src_fs.try_copy_file(src, &target)?
+    {
+        ctx.bytes_done.fetch_add(bytes_copied, Ordering::Relaxed);
+        let mut guard = ctx.progress.lock().unwrap();
+        guard.files_done += 1;
+        return Ok(());
+    }
+
     let mut reader = src_fs.open_read(src)?;
     let mut writer = dst_fs.create_write(&target)?;
     let mut buf = vec![0u8; CHUNK_SIZE];
@@ -625,8 +653,7 @@ fn copy_single_file(
             .write_all(&buf[..n])
             .map_err(|err| format!("Write failed for '{}': {err}", target.display()))?;
 
-        let mut guard = ctx.progress.lock().unwrap();
-        guard.bytes_done += n as u64;
+        ctx.bytes_done.fetch_add(n as u64, Ordering::Relaxed);
     }
 
     writer
@@ -774,6 +801,45 @@ mod tests {
         )
         .wait();
         assert!(matches!(collision.state, FileOpState::Failed(_)));
+
+        let _ = fs.remove_dir_all(&base);
+    }
+
+    #[test]
+    fn local_fs_try_copy_file_and_progress_bytes() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("sought-fast-copy-test-{nonce}"));
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        let fs = Arc::new(LocalFs);
+
+        fs.create_dir(&base).unwrap();
+        fs.create_dir(&src_dir).unwrap();
+        fs.create_dir(&dst_dir).unwrap();
+
+        let src_file = src_dir.join("data.bin");
+        let payload = vec![0xABu8; 4096];
+        std::fs::write(&src_file, &payload).unwrap();
+
+        let direct_dest = dst_dir.join("direct.bin");
+        assert_eq!(fs.try_copy_file(&src_file, &direct_dest).unwrap(), Some(4096));
+        assert_eq!(std::fs::read(&direct_dest).unwrap(), payload);
+
+        let prog = start_copy(
+            fs.clone(),
+            fs.clone(),
+            vec![src_file],
+            dst_dir.clone(),
+        )
+        .wait();
+        assert_eq!(prog.state, FileOpState::Completed);
+        assert_eq!(prog.files_done, 1);
+        assert_eq!(prog.bytes_done, 4096);
+        assert_eq!(prog.bytes_total, 4096);
+        assert_eq!(std::fs::read(dst_dir.join("data.bin")).unwrap(), payload);
 
         let _ = fs.remove_dir_all(&base);
     }

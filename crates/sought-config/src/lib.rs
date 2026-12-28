@@ -7,8 +7,9 @@ pub use session::{
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Top-level application configuration. Each field maps to a top-level TOML table.
@@ -306,9 +307,53 @@ impl ConfigStore for TomlFileStore {
         let content = toml::to_string_pretty(config)
             .map_err(|err| format!("Failed to serialize config: {err}"))?;
 
-        fs::write(&self.path, content)
+        atomic_write(&self.path, content.as_bytes())
             .map_err(|err| format!("Failed to write config '{}': {err}", self.path.display()))
     }
+}
+
+/// Atomically write `content` to `path` via a uniquely named sibling temp file,
+/// flushing and renaming it into place so interrupted or concurrent writes never
+/// leave a torn target file.
+pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| std::borrow::Cow::Borrowed("file"));
+    let pid = std::process::id();
+
+    let (mut tmp_file, tmp_path) = loop {
+        let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (file, candidate),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+
+    let result = (|| {
+        tmp_file.write_all(content)?;
+        tmp_file.flush()?;
+        drop(tmp_file);
+        fs::rename(&tmp_path, path)
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    result
 }
 
 /// Parse TOML text into `Config`, collecting warnings for any unknown sections or keys
@@ -590,6 +635,41 @@ confirm_delete = true
         let loaded = store.load().unwrap().expect("config should exist");
         assert_eq!(loaded.config, cfg);
         assert!(loaded.warnings.is_empty());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn toml_file_store_overwrite_is_clean_and_leaves_no_tmp_files() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sought-config-atomic-test-{}",
+            std::process::id()
+        ));
+        let dir = temp_dir.join("sought");
+        let path = dir.join("config.toml");
+        let _ = fs::remove_dir_all(&temp_dir);
+
+        let store = TomlFileStore::new(path);
+
+        let mut first = Config::default();
+        first.file_browsing.open_folder_on_single_click = true;
+        first.file_browsing.column_widths.ext = 111;
+        store.save(&first).expect("save first config");
+
+        let mut second = Config::default();
+        second.file_browsing.open_folder_on_single_click = false;
+        second.file_browsing.column_widths.ext = 222;
+        store.save(&second).expect("overwrite config");
+
+        let loaded = store.load().unwrap().expect("config should exist");
+        assert_eq!(loaded.config, second);
+        assert!(loaded.warnings.is_empty());
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .expect("read config dir")
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["config.toml".to_string()]);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

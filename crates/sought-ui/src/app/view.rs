@@ -37,13 +37,14 @@ impl Sought {
             && window == *id {
                 return view_dialog_window(dialog, self.palette);
             }
-        if let Some((id, _, prog)) = &self.active_op
-            && window == *id {
-                if let Some(conflict) = &prog.conflict {
-                    return view_conflict_window(conflict, self.palette, &self.icons);
-                }
-                return view_progress_window(prog, self.palette);
+        if let Some(active) = &self.active_op
+            && window == active.window_id
+        {
+            if let Some(conflict) = &active.progress.conflict {
+                return view_conflict_window(conflict, self.palette, &self.icons);
             }
+            return view_progress_window(&active.progress, self.palette);
+        }
 
         let menu_bar = view_menu_bar(self.palette);
         let icon_bar = view_icon_bar(self.palette, &self.icons);
@@ -75,6 +76,9 @@ impl Sought {
                 hovered_row_target,
                 is_panel_drop_target,
                 hovered_tab,
+                track_row_hover: self.active_drag.is_some()
+                    || self.right_drag.is_some()
+                    || self.config.file_browsing.open_folder_on_single_click,
             }
         };
         let left_panel = view_panel(

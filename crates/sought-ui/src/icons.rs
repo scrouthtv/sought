@@ -525,7 +525,8 @@ fn resolve_candidates(
                     .with_cache()
                     .force_svg()
                     .find()
-                    .map(|path| IconHandle::Svg(svg::Handle::from_path(path)));
+                    .and_then(|path| std::fs::read(&path).ok())
+                    .map(|bytes| IconHandle::Svg(svg::Handle::from_memory(bytes)));
 
                 icon_name_cache.insert(key, found.clone());
                 if found.is_some() {

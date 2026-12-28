@@ -568,6 +568,7 @@ fn stale_directory_load_and_mime_updates_are_ignored() {
             PathBuf::from("/home/alex/projects/sought/README.md"),
             "application/x-stale-bogus".to_string(),
         )],
+        sniffed: Vec::new(),
         icons: ResolvedIcons::default(),
     });
     let readme = h

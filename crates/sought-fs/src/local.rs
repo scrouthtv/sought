@@ -12,6 +12,12 @@ pub struct LocalFs;
 
 impl FileSystem for LocalFs {
     fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
+        let mut entries = self.read_directory_unsorted(path)?;
+        sort_entries(&mut entries);
+        Ok(entries)
+    }
+
+    fn read_directory_unsorted(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
         let read_dir = fs::read_dir(path)
             .map_err(|err| format!("Cannot open '{}': {err}", path.display()))?;
 
@@ -29,11 +35,16 @@ impl FileSystem for LocalFs {
             let entry_path = dir_entry.path();
             let raw_name = dir_entry.file_name().to_string_lossy().into_owned();
 
-            let sym_meta = fs::symlink_metadata(&entry_path);
-            let is_symlink = sym_meta
-                .as_ref()
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false);
+            let sym_meta = dir_entry.metadata();
+            let is_symlink = dir_entry
+                .file_type()
+                .map(|ft| ft.is_symlink())
+                .unwrap_or_else(|_| {
+                    sym_meta
+                        .as_ref()
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false)
+                });
 
             let target_meta = if is_symlink {
                 fs::metadata(&entry_path).ok()
@@ -89,7 +100,6 @@ impl FileSystem for LocalFs {
             });
         }
 
-        sort_entries(&mut entries);
         Ok(entries)
     }
 
@@ -166,6 +176,12 @@ impl FileSystem for LocalFs {
                 ))
             }
         }
+    }
+
+    fn try_copy_file(&self, src: &Path, dest: &Path) -> Result<Option<u64>, String> {
+        fs::copy(src, dest)
+            .map(Some)
+            .map_err(|err| format!("Cannot copy '{}' to '{}': {err}", src.display(), dest.display()))
     }
 
     fn canonicalize(&self, path: &Path) -> Option<PathBuf> {

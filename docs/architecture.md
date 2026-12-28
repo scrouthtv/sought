@@ -43,7 +43,7 @@ GUI rendering crates (`iced`, `wgpu`, `tiny-skia`, `cosmic-text`, `resvg`) have 
 
 Every panel owns an `Arc<dyn FileSystem>` (`crates/sought-fs/src/lib.rs`). Implementing a new backend (for example, SFTP, S3, or archive browsing) requires implementing `FileSystem: Send + Sync`:
 
-- **Listing & metadata**: `read_directory`, `exists`, `is_dir`, `file_size`.
+- **Listing & metadata**: `read_directory`, `read_directory_unsorted`, `exists`, `is_dir`, `file_size`.
 - **Mutations & streams**: `create_dir`, `create_file`, `open_read`, `create_write`, `remove_file`, `remove_dir_all`.
 - **Optional hooks**:
   - `try_rename(&self, src, dest) -> Result<bool, String>`: fast intra-FS move (e.g. `std::fs::rename`). Return `Ok(true)` if handled, or `Ok(false)` to fall back to streaming copy + delete (used by `LocalFs` on cross-device `EXDEV` errors).
@@ -68,13 +68,14 @@ Every panel owns an `Arc<dyn FileSystem>` (`crates/sought-fs/src/lib.rs`). Imple
 Key design guarantees:
 1. **Intra-FS vs. Inter-FS detection**: Compares `Arc::ptr_eq(&src_fs, &dst_fs)`.
    - When moving within the same `FileSystem` instance, `ops` attempts `try_rename` first. If it returns `Ok(false)` (e.g. cross-device move), it falls back transparently to streaming copy + source removal.
-   - When copying or transferring across two different `FileSystem` instances, files are streamed in **64 KiB chunks** (`open_read` → `create_write`).
-2. **Pre-scan & live progress**: Before streaming, `ops` walks the streaming source items via `read_directory` to compute `files_total` and `bytes_total`. Items handled by a successful intra-FS `try_rename` are counted as completed moves rather than scanned for bytes. `FileOperation::progress()` returns a snapshot (`FileOpProgress`) with `current_item`, `files_done`, `files_total`, `bytes_done`, `bytes_total`, and `FileOpState`.
+   - Intra-FS single-file copies up to 64 MiB can use an optional `try_copy_file` fast path (`std::fs::copy` on `LocalFs`).
+   - Otherwise, files are streamed in **1 MiB chunks** (`open_read` → `create_write`) with atomic byte-progress updates.
+2. **Pre-scan & live progress**: Before streaming, `ops` walks the streaming source items via `read_directory_unsorted` to compute `files_total` and `bytes_total`. Items handled by a successful intra-FS `try_rename` are counted as completed moves rather than scanned for bytes. `FileOperation::progress()` returns a snapshot (`FileOpProgress`) with `current_item`, `files_done`, `files_total`, `bytes_done`, `bytes_total`, and `FileOpState`.
 3. **Safety and conflict handling**:
    - The non-interactive `start_copy` / `start_move` functions return a failed operation if a destination exists; they do not silently overwrite it.
    - The UI uses `start_copy_interactive` / `start_move_interactive`, which pause on collisions and expose `Overwrite`, `OverwriteAll`, `Skip`, `SkipAll`, `AutoRename`, and `Cancel` choices. Interactive directory-vs-directory merges continue recursively when possible so nested conflicts are reported individually.
    - **Self-descendant guard**: For intra-FS directory operations, canonicalized source and destination paths are checked so a directory cannot be copied or moved into itself or one of its descendants.
-4. **Cancellation**: Calling `FileOperation::cancel()` sets an `Arc<AtomicBool>` checked between files, during directory traversal, on every 64 KiB chunk, and immediately wakes any paused conflict prompt. For streaming move and copy work, a partially written destination file is removed when cancellation is observed; source files are preserved on move. The state transitions to `FileOpState::Cancelled`.
+4. **Cancellation**: Calling `FileOperation::cancel()` sets an `Arc<AtomicBool>` checked between files, during directory traversal, on every 1 MiB chunk, and immediately wakes any paused conflict prompt. For streaming move and copy work, a partially written destination file is removed when cancellation is observed; source files are preserved on move. The state transitions to `FileOpState::Cancelled`.
 
 ---
 

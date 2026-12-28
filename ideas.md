@@ -8,4 +8,5 @@
 - double-click tab / free space does the same as middle-click (close tab / create new tab)
 - cursor movement with screen up / down
 - breadcrumbs with > instead of /
+- implement the command line (incl. cd command)
 

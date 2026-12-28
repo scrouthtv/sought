@@ -6,10 +6,18 @@ use iced::widget::{operation, Id};
 use iced::{window, Size, Task};
 use sought_fs::{
     start_copy_interactive, start_move_interactive, ConflictResolution, FileEntry, FileOpKind,
-    FileOpState, FileSystem,
+    FileOpProgress, FileOpState, FileOperation, FileSystem,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
+
+pub struct ActiveOp {
+    pub(super) window_id: window::Id,
+    pub(super) op: FileOperation,
+    pub(super) progress: FileOpProgress,
+    pub(super) src_fs: Arc<dyn FileSystem>,
+    pub(super) dst_fs: Arc<dyn FileSystem>,
+}
 
 #[derive(Debug, Clone)]
 pub enum Dialog {
@@ -48,9 +56,9 @@ impl Sought {
         } else if self.dialog.as_ref().map(|(w, _)| *w) == Some(id) {
             self.dialog = None;
             Task::none()
-        } else if self.active_op.as_ref().map(|(w, _, _)| *w) == Some(id) {
-            if let Some((_, op, _)) = &self.active_op {
-                op.cancel();
+        } else if self.active_op.as_ref().map(|a| a.window_id) == Some(id) {
+            if let Some(active) = &self.active_op {
+                active.op.cancel();
             }
             Task::none()
         } else if id == self.main_window {
@@ -321,8 +329,18 @@ impl Sought {
         }
 
         let op = match kind {
-            FileOpKind::Copy => start_copy_interactive(src_fs, dst_fs, sources, dest_dir),
-            FileOpKind::Move => start_move_interactive(src_fs, dst_fs, sources, dest_dir),
+            FileOpKind::Copy => start_copy_interactive(
+                Arc::clone(&src_fs),
+                Arc::clone(&dst_fs),
+                sources,
+                dest_dir,
+            ),
+            FileOpKind::Move => start_move_interactive(
+                Arc::clone(&src_fs),
+                Arc::clone(&dst_fs),
+                sources,
+                dest_dir,
+            ),
         };
         let initial_progress = op.progress();
 
@@ -332,17 +350,26 @@ impl Sought {
             position: window::Position::Centered,
             ..base_window_settings()
         });
-        self.active_op = Some((id, op, initial_progress));
+        self.active_op = Some(ActiveOp {
+            window_id: id,
+            op,
+            progress: initial_progress,
+            src_fs,
+            dst_fs,
+        });
         open_task.discard()
     }
 
     pub(super) fn handle_poll_active_op(&mut self) -> Task<Message> {
-        let Some((win_id, op, prev)) = self.active_op.as_ref() else {
+        let Some(active) = self.active_op.as_ref() else {
             return Task::none();
         };
-        let old_id = *win_id;
-        let had_conflict = prev.conflict.is_some();
-        let prog = op.progress();
+        let old_id = active.window_id;
+        let op_clone = active.op.clone();
+        let src_fs = Arc::clone(&active.src_fs);
+        let dst_fs = Arc::clone(&active.dst_fs);
+        let had_conflict = active.progress.conflict.is_some();
+        let prog = active.op.progress();
         if prog.is_finished() {
             self.active_op = None;
             let has_err = matches!(prog.state, FileOpState::Failed(_));
@@ -361,33 +388,91 @@ impl Sought {
 
         let mut tasks = Vec::new();
         if prog.conflict.is_some() && !had_conflict {
-            if let Some(conflict) = &prog.conflict {
-                let entries = [conflict.src.clone(), conflict.dst.clone()];
-                self.icons.warm_cache(&entries);
+            if let Some(conflict) = prog.conflict.clone() {
+                let mut resolver = self.icons.resolver();
+                let icon_src_fs = Arc::clone(&src_fs);
+                let icon_dst_fs = Arc::clone(&dst_fs);
+                let icon_task = spawn_blocking(move || {
+                    let resolve_entry = |entry: &FileEntry, fs: &dyn FileSystem| {
+                        if entry.kind.is_dir_like() {
+                            return None;
+                        }
+                        if entry.mime_type.is_some() {
+                            return entry.mime_type.clone();
+                        }
+                        let raw_name = entry.display_file_name();
+                        let is_exec =
+                            entry.attr_text.starts_with('-') && entry.attr_text.contains('x');
+                        fs.detect_mime(&entry.path, &raw_name, false, is_exec)
+                    };
+                    let src_mime = resolve_entry(&conflict.src, icon_src_fs.as_ref());
+                    let dst_mime = resolve_entry(&conflict.dst, icon_dst_fs.as_ref());
+
+                    let mut icons = resolver.resolve_platform_entries(
+                        std::slice::from_ref(&conflict.src),
+                        icon_src_fs.as_ref(),
+                    );
+                    let dst_icons = resolver.resolve_platform_entries(
+                        std::slice::from_ref(&conflict.dst),
+                        icon_dst_fs.as_ref(),
+                    );
+                    icons.mime_icons.extend(dst_icons.mime_icons);
+                    icons.path_icons.extend(dst_icons.path_icons);
+                    icons.icon_names.extend(dst_icons.icon_names);
+
+                    let mimes: Vec<String> = src_mime
+                        .iter()
+                        .chain(dst_mime.iter())
+                        .cloned()
+                        .collect();
+                    let mime_icons = resolver.resolve_mimes(&mimes);
+                    icons.mime_icons.extend(mime_icons.mime_icons);
+                    icons.path_icons.extend(mime_icons.path_icons);
+                    icons.icon_names.extend(mime_icons.icon_names);
+
+                    Message::ConflictIconsReady {
+                        src_path: conflict.src.path,
+                        src_mime,
+                        dst_path: conflict.dst.path,
+                        dst_mime,
+                        icons,
+                    }
+                });
+                tasks.push(icon_task);
             }
-            let op_clone = op.clone();
             let (new_id, open_task) = window::open(window::Settings {
                 size: Size::new(560.0, 290.0),
                 resizable: false,
                 position: window::Position::Centered,
                 ..base_window_settings()
             });
-            self.active_op = Some((new_id, op_clone, prog));
+            self.active_op = Some(ActiveOp {
+                window_id: new_id,
+                op: op_clone,
+                progress: prog,
+                src_fs,
+                dst_fs,
+            });
             tasks.push(window::close(old_id));
             tasks.push(open_task.discard());
         } else if prog.conflict.is_none() && had_conflict {
-            let op_clone = op.clone();
             let (new_id, open_task) = window::open(window::Settings {
                 size: Size::new(440.0, 160.0),
                 resizable: false,
                 position: window::Position::Centered,
                 ..base_window_settings()
             });
-            self.active_op = Some((new_id, op_clone, prog));
+            self.active_op = Some(ActiveOp {
+                window_id: new_id,
+                op: op_clone,
+                progress: prog,
+                src_fs,
+                dst_fs,
+            });
             tasks.push(window::close(old_id));
             tasks.push(open_task.discard());
-        } else if let Some((_, _, cached)) = &mut self.active_op {
-            *cached = prog;
+        } else if let Some(active) = &mut self.active_op {
+            active.progress = prog;
         }
         Task::batch(tasks)
     }
@@ -396,24 +481,26 @@ impl Sought {
         &mut self,
         resolution: ConflictResolution,
     ) -> Task<Message> {
-        let Some((old_id, op, mut cached)) = self.active_op.take() else {
+        let Some(mut active) = self.active_op.take() else {
             return Task::none();
         };
-        op.resolve_conflict(resolution);
-        cached.conflict = None;
+        let old_id = active.window_id;
+        active.op.resolve_conflict(resolution);
+        active.progress.conflict = None;
         let (new_id, open_task) = window::open(window::Settings {
             size: Size::new(440.0, 160.0),
             resizable: false,
             position: window::Position::Centered,
             ..base_window_settings()
         });
-        self.active_op = Some((new_id, op, cached));
+        active.window_id = new_id;
+        self.active_op = Some(active);
         Task::batch([window::close(old_id), open_task.discard()])
     }
 
     pub(super) fn cancel_active_op(&mut self) -> Task<Message> {
-        if let Some((_, op, _)) = &self.active_op {
-            op.cancel();
+        if let Some(active) = &self.active_op {
+            active.op.cancel();
         }
         Task::none()
     }

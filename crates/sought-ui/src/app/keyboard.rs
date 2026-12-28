@@ -25,11 +25,12 @@ impl Sought {
             if self.dialog.is_some() {
                 return self.close_dialog();
             }
-            if let Some((_, op, prog)) = &self.active_op
-                && prog.conflict.is_some() {
-                    op.cancel();
-                    return Task::none();
-                }
+            if let Some(active) = &self.active_op
+                && active.progress.conflict.is_some()
+            {
+                active.op.cancel();
+                return Task::none();
+            }
             if let Some(id) = self.about_window.take() {
                 return window::close(id);
             }
@@ -101,8 +102,7 @@ impl Sought {
                 self.panel_tabs_mut(side).cycle_next()
             };
             if changed {
-                let tab_id = self.panel_tabs(side).active_tab().id;
-                let mime_task = self.start_mime_and_icons_task(side, tab_id);
+                let mime_task = self.on_tab_activated(side);
                 let save_task = self.persist_session();
                 let scroll_task = self.restore_tab_scroll(side);
                 return Task::batch([scroll_task, mime_task, save_task]);
@@ -136,8 +136,7 @@ impl Sought {
             let side = self.active;
             let idx = self.panel_tabs(side).active;
             if self.panel_tabs_mut(side).close(idx) {
-                let tab_id = self.panel_tabs(side).active_tab().id;
-                let mime_task = self.start_mime_and_icons_task(side, tab_id);
+                let mime_task = self.on_tab_activated(side);
                 let save_task = self.persist_session();
                 let scroll_task = self.restore_tab_scroll(side);
                 return Task::batch([scroll_task, mime_task, save_task]);

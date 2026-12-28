@@ -7,7 +7,7 @@ mod pointer;
 mod tasks;
 mod view;
 
-pub use dialogs::Dialog;
+pub use dialogs::{ActiveOp, Dialog};
 pub use dnd::{ActiveDrag, DragCandidate, DropTarget, ExternalHoverState};
 pub use message::{LoadMode, Message, Side, TopMenu, CONSOLE_INPUT_ID, DIALOG_INPUT_ID, FILTER_INPUT_ID};
 pub use panel::{PanelState, TabGroup};
@@ -28,14 +28,31 @@ use sought_config::{
     load_or_init, Config, ConfigStore, NullConfigStore, NullSessionStore, SessionStore,
     TomlFileStore, TomlSessionStore,
 };
-use sought_fs::{FileEntry, FileOpKind, FileOpProgress, FileOperation, FileSystem, LocalFs};
+use sought_fs::{FileEntry, FileOpKind, FileSystem, LocalFs};
 use sought_theme::{detect_theme, AppPalette};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const CHROME_HEIGHT_ESTIMATE: f32 = 150.0;
+
+static LAST_CURSOR_BITS: AtomicU64 = AtomicU64::new(0);
+static LAST_CURSOR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn record_cursor_pos(pos: Point) {
+    let bits = (u64::from(pos.x.to_bits()) << 32) | u64::from(pos.y.to_bits());
+    LAST_CURSOR_BITS.store(bits, Ordering::Relaxed);
+    LAST_CURSOR_SEQ.fetch_add(1, Ordering::Release);
+}
+
+fn load_cursor_pos() -> Point {
+    let bits = LAST_CURSOR_BITS.load(Ordering::Relaxed);
+    let x = f32::from_bits((bits >> 32) as u32);
+    let y = f32::from_bits(bits as u32);
+    Point::new(x, y)
+}
 
 pub struct Sought {
     main_window: window::Id,
@@ -46,13 +63,17 @@ pub struct Sought {
     expanded_categories: HashSet<CategoryId>,
     config_store: Arc<dyn ConfigStore>,
     session_store: Arc<dyn SessionStore>,
+    config_save_lock: Arc<Mutex<()>>,
+    config_save_seq: Arc<AtomicU64>,
+    session_save_lock: Arc<Mutex<()>>,
+    session_save_seq: Arc<AtomicU64>,
     launcher: Arc<dyn Launcher>,
     dnd: Arc<dyn DndPlatform>,
     config: Config,
     config_warnings: Vec<String>,
     config_error: Option<String>,
     dialog: Option<(window::Id, Dialog)>,
-    active_op: Option<(window::Id, FileOperation, FileOpProgress)>,
+    active_op: Option<ActiveOp>,
     left: TabGroup,
     right: TabGroup,
     active: Side,
@@ -72,6 +93,7 @@ pub struct Sought {
     modifiers: Modifiers,
     context_menu: Option<ContextMenuState>,
     last_cursor_pos: Point,
+    last_cursor_seq: u64,
     col_resize: Option<ColResizeState>,
     window_width: f32,
     window_height: f32,
@@ -135,6 +157,10 @@ impl Sought {
             expanded_categories: HashSet::new(),
             config_store: deps.config_store,
             session_store: deps.session_store,
+            config_save_lock: Arc::new(Mutex::new(())),
+            config_save_seq: Arc::new(AtomicU64::new(0)),
+            session_save_lock: Arc::new(Mutex::new(())),
+            session_save_seq: Arc::new(AtomicU64::new(0)),
             launcher: deps.launcher,
             dnd: deps.dnd,
             config,
@@ -161,6 +187,7 @@ impl Sought {
             modifiers: Modifiers::empty(),
             context_menu: None,
             last_cursor_pos: Point::ORIGIN,
+            last_cursor_seq: 0,
             col_resize: None,
             window_width: deps.window_size.width,
             window_height: deps.window_size.height,
@@ -263,7 +290,7 @@ impl Sought {
     }
 
     pub fn active_op_window(&self) -> Option<window::Id> {
-        self.active_op.as_ref().map(|(id, _, _)| *id)
+        self.active_op.as_ref().map(|a| a.window_id)
     }
 
     pub fn options_window(&self) -> Option<window::Id> {
@@ -317,17 +344,18 @@ impl Sought {
                 }
                 .to_string();
             }
-        if let Some((id, _, prog)) = &self.active_op
-            && window == *id {
-                if prog.conflict.is_some() {
-                    return "File conflict".to_string();
-                }
-                return match prog.kind {
-                    FileOpKind::Copy => "Copying...",
-                    FileOpKind::Move => "Moving...",
-                }
-                .to_string();
+        if let Some(active) = &self.active_op
+            && window == active.window_id
+        {
+            if active.progress.conflict.is_some() {
+                return "File conflict".to_string();
             }
+            return match active.progress.kind {
+                FileOpKind::Copy => "Copying...",
+                FileOpKind::Move => "Moving...",
+            }
+            .to_string();
+        }
         "sought".to_string()
     }
 
@@ -350,11 +378,11 @@ impl Sought {
         let resizes = window::resize_events()
             .map(|(id, size)| Message::WindowResized(id, size.width, size.height));
         let closes = window::close_events().map(Message::WindowClosed);
-        let cursor = event::listen_with(|evt, _status, _id| match evt {
-            Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                Some(Message::CursorMoved(position))
+        let cursor = event::listen_with(|evt, _status, _id| {
+            if let Event::Mouse(mouse::Event::CursorMoved { position }) = evt {
+                record_cursor_pos(position);
             }
-            _ => None,
+            None
         });
         let touchpad_scroll = event::listen_with(|evt, status, id| match evt {
             Event::Mouse(mouse::Event::WheelScrolled {
@@ -402,6 +430,9 @@ impl Sought {
         }
         if self.drag_candidate.is_some() || self.active_drag.is_some() {
             subs.push(event::listen_with(|evt, _status, _id| match evt {
+                Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                    Some(Message::CursorMoved(position))
+                }
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                     Some(Message::LeftPointerReleased)
                 }
@@ -437,6 +468,14 @@ impl Sought {
             }));
         }
         Subscription::batch(subs)
+    }
+
+    pub(super) fn sync_cursor_pos(&mut self) {
+        let seq = LAST_CURSOR_SEQ.load(Ordering::Acquire);
+        if seq != self.last_cursor_seq {
+            self.last_cursor_seq = seq;
+            self.last_cursor_pos = load_cursor_pos();
+        }
     }
 
     fn fallback_viewport_height(&self) -> f32 {
@@ -584,8 +623,7 @@ impl Sought {
                 self.console_focused = false;
                 self.open_menu = None;
                 if self.panel_tabs_mut(side).select(idx) {
-                    let tab_id = self.panel_tabs(side).active_tab().id;
-                    let mime_task = self.start_mime_and_icons_task(side, tab_id);
+                    let mime_task = self.on_tab_activated(side);
                     let save_task = self.persist_session();
                     let scroll_task = self.restore_tab_scroll(side);
                     return Task::batch([scroll_task, mime_task, save_task]);
@@ -617,8 +655,7 @@ impl Sought {
                 self.console_focused = false;
                 self.open_menu = None;
                 if self.panel_tabs_mut(side).close(idx) {
-                    let tab_id = self.panel_tabs(side).active_tab().id;
-                    let mime_task = self.start_mime_and_icons_task(side, tab_id);
+                    let mime_task = self.on_tab_activated(side);
                     let save_task = self.persist_session();
                     let scroll_task = self.restore_tab_scroll(side);
                     return Task::batch([scroll_task, mime_task, save_task]);
@@ -741,13 +778,34 @@ impl Sought {
                 tab_id,
                 generation,
                 mimes,
+                sniffed,
                 icons,
-            } => self.handle_mime_and_icons_ready(side, tab_id, generation, mimes, icons),
+            } => self.handle_mime_and_icons_ready(side, tab_id, generation, mimes, sniffed, icons),
             Message::PropertiesMimeReady { path, mime } => {
                 if let Some((_, prop_entry)) = &mut self.properties_window
                     && prop_entry.path == path && prop_entry.mime_type.is_none() {
                         prop_entry.mime_type = mime;
                     }
+                Task::none()
+            }
+            Message::ConflictIconsReady {
+                src_path,
+                src_mime,
+                dst_path,
+                dst_mime,
+                icons,
+            } => {
+                self.icons.apply_resolved(icons);
+                if let Some(active) = &mut self.active_op
+                    && let Some(conflict) = &mut active.progress.conflict
+                {
+                    if conflict.src.path == src_path && conflict.src.mime_type.is_none() {
+                        conflict.src.mime_type = src_mime;
+                    }
+                    if conflict.dst.path == dst_path && conflict.dst.mime_type.is_none() {
+                        conflict.dst.mime_type = dst_mime;
+                    }
+                }
                 Task::none()
             }
             Message::CreateDirFinished {

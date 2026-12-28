@@ -93,7 +93,7 @@ Only a space followed by digits in parentheses (`" (N)"`) at the end of the stem
 ## 5. The Conflict Dialog UI
 
 - **Side-by-side comparison**: `view_conflict_window` displays two cards—**Existing file** (`conflict.dst`) and **File to add** (`conflict.src`)—each showing:
-  - Preview icon (`icons.icon_for(entry).view(28.0)`, warmed via `icons.warm_cache` before rendering)
+  - Preview icon (`icons.icon_for(entry, false).view(28.0)`, resolved asynchronously via `IconResolver` when the conflict appears)
   - Full filename (`entry.display_file_name()`)
   - Date modified (`entry.date_text`, or `"Unknown date"` if unavailable)
   - File size (`entry.size_text`, or `"-"` if unavailable)

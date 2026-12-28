@@ -5,7 +5,7 @@ use crate::theme::{
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{button, column, container, mouse_area, progress_bar, row, text, Space};
 use iced::{Element, Length, Padding, Point, Size};
-use sought_fs::{detect_mime_from_bytes, format_size, EntryKind, FileEntry};
+use sought_fs::{format_size, EntryKind, FileEntry};
 use sought_theme::AppPalette;
 
 const MENU_WIDTH: f32 = 176.0;
@@ -297,19 +297,13 @@ pub fn view_properties_window<'a>(entry: &'a FileEntry, palette: AppPalette) -> 
     };
 
     let display_name = entry.display_file_name();
-    let mime_str = entry
-        .mime_type
-        .clone()
-        .or_else(|| {
-            detect_mime_from_bytes(&display_name, None, entry.kind.is_dir_like(), false)
-        })
-        .unwrap_or_else(|| {
-            if entry.kind.is_dir_like() {
-                "inode/directory".to_string()
-            } else {
-                "unknown".to_string()
-            }
-        });
+    let mime_str = entry.mime_type.clone().unwrap_or_else(|| {
+        if entry.kind.is_dir_like() {
+            "inode/directory".to_string()
+        } else {
+            "unknown".to_string()
+        }
+    });
     let full_path = entry.path.to_string_lossy().into_owned();
 
     let field_row = |label: &'static str, value: String| {

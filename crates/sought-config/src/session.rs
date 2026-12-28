@@ -129,7 +129,7 @@ impl SessionStore for TomlSessionStore {
         let content = toml::to_string_pretty(session)
             .map_err(|err| format!("Failed to serialize session: {err}"))?;
 
-        fs::write(&self.path, content)
+        crate::atomic_write(&self.path, content.as_bytes())
             .map_err(|err| format!("Failed to write session '{}': {err}", self.path.display()))
     }
 }
@@ -193,6 +193,54 @@ mod tests {
 
         let loaded = store.load().unwrap().expect("session should exist");
         assert_eq!(loaded, session);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn toml_session_store_overwrite_is_clean_and_leaves_no_tmp_files() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sought-session-atomic-test-{}",
+            std::process::id()
+        ));
+        let dir = temp_dir.join("sought");
+        let path = dir.join("session.toml");
+        let _ = fs::remove_dir_all(&temp_dir);
+
+        let store = TomlSessionStore::new(path);
+
+        let first = SessionState {
+            left: PanelSession {
+                active: 0,
+                tabs: vec![PathBuf::from("/one")],
+            },
+            right: PanelSession {
+                active: 0,
+                tabs: vec![PathBuf::from("/two")],
+            },
+        };
+        store.save(&first).expect("save first session");
+
+        let second = SessionState {
+            left: PanelSession {
+                active: 1,
+                tabs: vec![PathBuf::from("/three"), PathBuf::from("/four")],
+            },
+            right: PanelSession {
+                active: 0,
+                tabs: vec![PathBuf::from("/five")],
+            },
+        };
+        store.save(&second).expect("overwrite session");
+
+        let loaded = store.load().unwrap().expect("session should exist");
+        assert_eq!(loaded, second);
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .expect("read session dir")
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["session.toml".to_string()]);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

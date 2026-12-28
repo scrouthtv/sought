@@ -132,11 +132,19 @@ pub enum Message {
         tab_id: u64,
         generation: u64,
         mimes: Vec<(PathBuf, String)>,
+        sniffed: Vec<PathBuf>,
         icons: ResolvedIcons,
     },
     PropertiesMimeReady {
         path: PathBuf,
         mime: Option<String>,
+    },
+    ConflictIconsReady {
+        src_path: PathBuf,
+        src_mime: Option<String>,
+        dst_path: PathBuf,
+        dst_mime: Option<String>,
+        icons: ResolvedIcons,
     },
     CreateDirFinished {
         side: Side,

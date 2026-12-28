@@ -48,6 +48,7 @@ pub struct DragViewState {
     pub hovered_row_target: Option<usize>,
     pub is_panel_drop_target: bool,
     pub hovered_tab: Option<usize>,
+    pub track_row_hover: bool,
 }
 
 fn view_tab_bar<'a>(
@@ -198,11 +199,11 @@ pub fn view_panel<'a>(
     let size_w = widths.size as f32;
     let date_w = widths.date as f32;
     let attr_w = widths.attr as f32;
-    let crumbs = panel.fs.breadcrumbs(&panel.cwd);
+    let crumbs = &panel.cached_breadcrumbs;
     let sep = panel.fs.path_separator();
     let is_local_panel = panel.fs.local_path(&panel.cwd).is_some();
     let mut crumb_row = row![].spacing(1).align_y(Vertical::Center);
-    for (idx, (label, target)) in crumbs.into_iter().enumerate() {
+    for (idx, (label, target)) in crumbs.iter().enumerate() {
         if idx > 1 {
             crumb_row = crumb_row.push(
                 text(sep)
@@ -212,13 +213,13 @@ pub fn view_panel<'a>(
         }
         crumb_row = crumb_row.push(
             button(
-                text(label)
+                text(label.as_str())
                     .size(FONT_SIZE)
                     .wrapping(text::Wrapping::None),
             )
             .padding(Padding::from([2, 4]))
             .style(flat_button_style(palette))
-            .on_press(Message::BreadcrumbClicked(side, target)),
+            .on_press(Message::BreadcrumbClicked(side, target.clone())),
         );
     }
 
@@ -408,13 +409,16 @@ pub fn view_panel<'a>(
                 is_drop_target,
             ));
 
-        let row_interactive = mouse_area(row_box)
+        let mut row_interactive = mouse_area(row_box)
             .on_press(Message::RowLeftPressed(side, idx))
             .on_right_press(Message::RowRightClicked(side, idx))
             .on_right_release(Message::RightDragEnded)
-            .on_middle_press(Message::RowMiddleClicked(side, idx))
-            .on_enter(Message::RowHovered(side, idx))
-            .on_exit(Message::RowHoverLeft(side, idx));
+            .on_middle_press(Message::RowMiddleClicked(side, idx));
+        if drag_view.track_row_hover {
+            row_interactive = row_interactive
+                .on_enter(Message::RowHovered(side, idx))
+                .on_exit(Message::RowHoverLeft(side, idx));
+        }
 
         rows = rows.push(row_interactive);
     }

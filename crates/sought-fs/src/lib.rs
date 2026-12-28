@@ -5,7 +5,7 @@ pub mod mime;
 pub mod mock;
 pub mod ops;
 
-pub use filter::{matches_filter, matches_filter_with_case};
+pub use filter::{CompiledFilter, matches_filter, matches_filter_with_case};
 
 pub use format::{format_attr, format_relative_date, format_size, split_name_ext};
 pub use local::LocalFs;
@@ -90,6 +90,11 @@ impl FileEntry {
 pub trait FileSystem: Send + Sync {
     /// List all entries in `path`, including a synthetic `..` entry when `path` has a parent.
     fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, String>;
+    /// List all entries in `path` without guaranteeing sort order.
+    /// Backends may override this to skip redundant sorting when the caller sorts immediately.
+    fn read_directory_unsorted(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
+        self.read_directory(path)
+    }
     /// Returns `true` if `path` exists (including symlinks).
     fn exists(&self, path: &Path) -> bool;
     /// Returns `true` if `path` is a directory (or symlink to a directory).
@@ -114,6 +119,13 @@ pub trait FileSystem: Send + Sync {
     /// Returns `Ok(true)` if handled, `Ok(false)` to fall back to streaming copy + delete.
     fn try_rename(&self, _src: &Path, _dest: &Path) -> Result<bool, String> {
         Ok(false)
+    }
+
+    /// Optional intra-FS fast file copy (e.g. `std::fs::copy`), used when
+    /// `Arc::ptr_eq(&src_fs, &dst_fs)`.
+    /// Returns `Ok(Some(bytes_copied))` if handled, or `Ok(None)` to fall back to streaming copy.
+    fn try_copy_file(&self, _src: &Path, _dest: &Path) -> Result<Option<u64>, String> {
+        Ok(None)
     }
 
     /// Optional canonicalization used for intra-FS self-descendant safety checks.

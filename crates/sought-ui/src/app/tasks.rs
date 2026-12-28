@@ -50,13 +50,16 @@ impl Sought {
     pub(super) fn reload_all_tabs(&mut self, preserve_error: bool) -> Task<Message> {
         let mut tasks = Vec::new();
         for side in [Side::Left, Side::Right] {
-            let tab_targets: Vec<(u64, PathBuf)> = self
-                .panel_tabs(side)
-                .tabs
-                .iter()
-                .map(|t| (t.id, t.cwd.clone()))
-                .collect();
-            for (tab_id, target) in tab_targets {
+            let active_idx = self.panel_tabs(side).active;
+            let mut active_target = None;
+            for (idx, tab) in self.panel_tabs_mut(side).tabs.iter_mut().enumerate() {
+                if idx == active_idx {
+                    active_target = Some((tab.id, tab.cwd.clone()));
+                } else {
+                    tab.stale = true;
+                }
+            }
+            if let Some((tab_id, target)) = active_target {
                 tasks.push(self.start_load_tab(
                     side,
                     tab_id,
@@ -70,6 +73,27 @@ impl Sought {
             }
         }
         Task::batch(tasks)
+    }
+
+    pub(super) fn on_tab_activated(&mut self, side: Side) -> Task<Message> {
+        let (tab_id, target, is_stale) = {
+            let tab = self.panel_tabs(side).active_tab();
+            (tab.id, tab.cwd.clone(), tab.stale)
+        };
+        if is_stale {
+            self.start_load_tab(
+                side,
+                tab_id,
+                target,
+                LoadMode::Reload {
+                    select_name: None,
+                    scroll_into_view: false,
+                    preserve_error: false,
+                },
+            )
+        } else {
+            self.start_mime_and_icons_task(side, tab_id)
+        }
     }
 
     pub(super) fn start_load_tab(
@@ -87,7 +111,7 @@ impl Sought {
         let sort = tab.sort;
 
         spawn_blocking(move || {
-            let result = fs.read_directory(&target).map(|mut entries| {
+            let result = fs.read_directory_unsorted(&target).map(|mut entries| {
                 sort_entries_by(&mut entries, sort);
                 entries
             });
@@ -119,7 +143,31 @@ impl Sought {
         let generation = tab.generation;
         let cancel = Arc::clone(&tab.mime_cancel);
         let fs = Arc::clone(&tab.fs);
-        let entries = tab.all_entries.clone();
+
+        let mut existing_mimes: Vec<String> = Vec::new();
+        let mut pending_files: Vec<(PathBuf, String, bool)> = Vec::new();
+        for entry in &tab.all_entries {
+            if entry.kind.is_dir_like() {
+                continue;
+            }
+            if let Some(existing) = &entry.mime_type {
+                existing_mimes.push(existing.clone());
+            } else if !tab.sniffed_paths.contains(&entry.path) {
+                let raw_name = entry.display_file_name();
+                let is_exec = entry.attr_text.starts_with('-') && entry.attr_text.contains('x');
+                pending_files.push((entry.path.clone(), raw_name, is_exec));
+            }
+        }
+
+        #[cfg(any(windows, target_os = "macos"))]
+        let platform_entries = tab.all_entries.clone();
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let platform_entries: Vec<FileEntry> = Vec::new();
+
+        if existing_mimes.is_empty() && pending_files.is_empty() && platform_entries.is_empty() {
+            return Task::none();
+        }
+
         let mut resolver = self.icons.resolver();
 
         spawn_blocking_stream(move |tx| {
@@ -128,38 +176,29 @@ impl Sought {
             }
 
             // Phase 1: fast filename/extension/executable MIME detection + OS icon resolution.
-            let mut icons = resolver.resolve_platform_entries(&entries, fs.as_ref());
+            let mut icons = resolver.resolve_platform_entries(&platform_entries, fs.as_ref());
             let mut phase1_mimes: Vec<(PathBuf, String)> = Vec::new();
-            let mut phase1_mime_names: Vec<String> = Vec::new();
+            let mut phase1_mime_names: Vec<String> = existing_mimes;
             let mut sniff_candidates: Vec<(PathBuf, String, bool)> = Vec::new();
+            let mut resolved_sniffed: Vec<PathBuf> = Vec::new();
 
-            for entry in &entries {
+            for (path, raw_name, is_exec) in pending_files {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                if entry.kind.is_dir_like() {
-                    continue;
-                }
-
-                if let Some(existing) = &entry.mime_type {
-                    phase1_mime_names.push(existing.clone());
-                    continue;
-                }
-
-                let raw_name = entry.display_file_name();
-                let is_exec = entry.attr_text.starts_with('-') && entry.attr_text.contains('x');
                 let by_name = detect_mime_from_bytes(&raw_name, None, false, false);
 
                 if let Some(mime) = by_name {
                     phase1_mime_names.push(mime.clone());
-                    phase1_mimes.push((entry.path.clone(), mime));
+                    phase1_mimes.push((path.clone(), mime));
+                    resolved_sniffed.push(path);
                 } else {
                     if is_exec {
                         let exec_mime = "application/x-executable".to_string();
                         phase1_mime_names.push(exec_mime.clone());
-                        phase1_mimes.push((entry.path.clone(), exec_mime));
+                        phase1_mimes.push((path.clone(), exec_mime));
                     }
-                    sniff_candidates.push((entry.path.clone(), raw_name, is_exec));
+                    sniff_candidates.push((path, raw_name, is_exec));
                 }
             }
 
@@ -169,6 +208,7 @@ impl Sought {
 
             if !cancel.load(Ordering::Relaxed)
                 && (!phase1_mimes.is_empty()
+                    || !resolved_sniffed.is_empty()
                     || !icons.mime_icons.is_empty()
                     || !icons.path_icons.is_empty()
                     || !icons.icon_names.is_empty())
@@ -178,6 +218,7 @@ impl Sought {
                     tab_id,
                     generation,
                     mimes: phase1_mimes,
+                    sniffed: resolved_sniffed,
                     icons,
                 });
             }
@@ -189,19 +230,23 @@ impl Sought {
 
             let mut phase2_mimes: Vec<(PathBuf, String)> = Vec::new();
             let mut phase2_mime_names: Vec<String> = Vec::new();
+            let mut phase2_sniffed: Vec<PathBuf> = Vec::with_capacity(sniff_candidates.len());
 
             for (path, raw_name, is_exec) in sniff_candidates {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
                 if let Some(mime) = fs.detect_mime(&path, &raw_name, false, is_exec)
-                    && !(is_exec && mime == "application/x-executable") {
-                        phase2_mime_names.push(mime.clone());
-                        phase2_mimes.push((path, mime));
-                    }
+                    && !(is_exec && mime == "application/x-executable")
+                {
+                    phase2_mime_names.push(mime.clone());
+                    phase2_mimes.push((path.clone(), mime));
+                }
+                phase2_sniffed.push(path);
             }
 
-            if cancel.load(Ordering::Relaxed) || phase2_mimes.is_empty() {
+            if cancel.load(Ordering::Relaxed) || (phase2_mimes.is_empty() && phase2_sniffed.is_empty())
+            {
                 return;
             }
 
@@ -212,6 +257,7 @@ impl Sought {
                     tab_id,
                     generation,
                     mimes: phase2_mimes,
+                    sniffed: phase2_sniffed,
                     icons: phase2_icons,
                 });
             }
@@ -220,17 +266,35 @@ impl Sought {
 
     pub(super) fn persist_session(&self) -> Task<Message> {
         let store = Arc::clone(&self.session_store);
+        let lock = Arc::clone(&self.session_save_lock);
+        let seq_counter = Arc::clone(&self.session_save_seq);
+        let my_seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
         let session = SessionState {
             left: self.left.to_session(),
             right: self.right.to_session(),
         };
-        spawn_blocking(move || Message::SessionSaved(store.save(&session)))
+        spawn_blocking(move || {
+            let _guard = lock.lock().unwrap();
+            if seq_counter.load(Ordering::Acquire) > my_seq {
+                return Message::SessionSaved(Ok(()));
+            }
+            Message::SessionSaved(store.save(&session))
+        })
     }
 
     pub(super) fn persist_config(&self) -> Task<Message> {
         let store = Arc::clone(&self.config_store);
+        let lock = Arc::clone(&self.config_save_lock);
+        let seq_counter = Arc::clone(&self.config_save_seq);
+        let my_seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
         let config = self.config.clone();
-        spawn_blocking(move || Message::ConfigSaved(store.save(&config)))
+        spawn_blocking(move || {
+            let _guard = lock.lock().unwrap();
+            if seq_counter.load(Ordering::Acquire) > my_seq {
+                return Message::ConfigSaved(Ok(()));
+            }
+            Message::ConfigSaved(store.save(&config))
+        })
     }
 
     pub(super) fn restore_tab_scroll(&self, side: Side) -> Task<Message> {
@@ -309,7 +373,8 @@ impl Sought {
 
         match result {
             Ok(entries) => {
-                let cwd_changed = matches!(mode, LoadMode::Navigate | LoadMode::GoUp { .. });
+                let cwd_changed =
+                    matches!(mode, LoadMode::Navigate | LoadMode::GoUp { .. }) && tab.cwd != target;
                 let scroll_kind = match &mode {
                     LoadMode::Navigate => 1u8,
                     LoadMode::GoUp { .. } => 2u8,
@@ -353,19 +418,23 @@ impl Sought {
         tab_id: u64,
         generation: u64,
         mimes: Vec<(PathBuf, String)>,
+        sniffed: Vec<PathBuf>,
         icons: ResolvedIcons,
     ) -> Task<Message> {
         self.icons.apply_resolved(icons);
-        if !mimes.is_empty() {
+        if !mimes.is_empty() || !sniffed.is_empty() {
             let mime_map: HashMap<PathBuf, String> = mimes.into_iter().collect();
             if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id)
-                && tab.generation == generation {
-                    tab.apply_mime_updates(&mime_map);
-                }
+                && tab.generation == generation
+            {
+                tab.apply_mime_updates(&mime_map);
+                tab.mark_sniffed(&sniffed);
+            }
             if let Some((_, prop_entry)) = &mut self.properties_window
-                && let Some(mime) = mime_map.get(&prop_entry.path) {
-                    prop_entry.mime_type = Some(mime.clone());
-                }
+                && let Some(mime) = mime_map.get(&prop_entry.path)
+            {
+                prop_entry.mime_type = Some(mime.clone());
+            }
         }
         Task::none()
     }

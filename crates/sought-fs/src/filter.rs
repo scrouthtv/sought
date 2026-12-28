@@ -1,3 +1,63 @@
+/// Pre-compiled text filter supporting `*` as the only wildcard (no regex).
+///
+/// Stores the pattern characters (pre-lowercased when case-insensitive) so repeated
+/// matching against directory entries avoids per-entry `String` and `Vec<char>` allocations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledFilter {
+    pattern: Vec<char>,
+    has_wildcard: bool,
+    case_sensitive: bool,
+}
+
+impl CompiledFilter {
+    /// Compile `pattern` for repeated matching with configurable case sensitivity.
+    pub fn new(pattern: &str, case_sensitive: bool) -> Self {
+        let chars: Vec<char> = if case_sensitive {
+            pattern.chars().collect()
+        } else {
+            pattern.chars().flat_map(char::to_lowercase).collect()
+        };
+        let has_wildcard = chars.contains(&'*');
+        Self {
+            pattern: chars,
+            has_wildcard,
+            case_sensitive,
+        }
+    }
+
+    /// Returns `true` if the pattern is empty (matches everything).
+    pub fn is_empty(&self) -> bool {
+        self.pattern.is_empty()
+    }
+
+    /// Returns `true` if `name` matches this filter.
+    pub fn matches(&self, name: &str) -> bool {
+        self.matches_chars(name.chars())
+    }
+
+    /// Returns `true` if the character stream `name` matches this filter without allocating.
+    pub fn matches_chars(&self, name: impl Iterator<Item = char> + Clone) -> bool {
+        if self.pattern.is_empty() {
+            return true;
+        }
+        if !self.has_wildcard {
+            return if self.case_sensitive {
+                prefix_match(self.pattern.iter().copied(), name)
+            } else {
+                prefix_match(
+                    self.pattern.iter().copied(),
+                    name.flat_map(char::to_lowercase),
+                )
+            };
+        }
+        if self.case_sensitive {
+            wildcard_match_iter(&self.pattern, name)
+        } else {
+            wildcard_match_iter(&self.pattern, name.flat_map(char::to_lowercase))
+        }
+    }
+}
+
 /// Case-insensitive text filter supporting `*` as the only wildcard (no regex).
 ///
 /// - If `pattern` is empty, matches everything.
@@ -9,53 +69,47 @@ pub fn matches_filter(pattern: &str, name: &str) -> bool {
 
 /// Text filter supporting `*` as the only wildcard (no regex), with configurable case sensitivity.
 pub fn matches_filter_with_case(pattern: &str, name: &str, case_sensitive: bool) -> bool {
-    if pattern.is_empty() {
-        return true;
-    }
-
-    let (pat, target) = if case_sensitive {
-        (pattern.to_string(), name.to_string())
-    } else {
-        (pattern.to_lowercase(), name.to_lowercase())
-    };
-
-    if !pat.contains('*') {
-        return target.starts_with(&pat);
-    }
-
-    wildcard_match(&pat, &target)
+    CompiledFilter::new(pattern, case_sensitive).matches(name)
 }
 
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+fn prefix_match(mut pat: impl Iterator<Item = char>, mut text: impl Iterator<Item = char>) -> bool {
+    for pc in pat.by_ref() {
+        match text.next() {
+            Some(tc) if tc == pc => {}
+            _ => return false,
+        }
+    }
+    true
+}
 
-    let (mut pi, mut ti) = (0usize, 0usize);
+fn wildcard_match_iter(pattern: &[char], text: impl Iterator<Item = char> + Clone) -> bool {
+    let mut pi = 0usize;
     let mut star_idx: Option<usize> = None;
-    let mut match_idx: usize = 0;
+    let mut match_iter = text.clone();
+    let mut ti = text;
 
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == t[ti] {
+    while let Some(tc) = ti.clone().next() {
+        if pi < pattern.len() && pattern[pi] == tc {
             pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+            ti.next();
+        } else if pi < pattern.len() && pattern[pi] == '*' {
             star_idx = Some(pi);
-            match_idx = ti;
+            match_iter = ti.clone();
             pi += 1;
         } else if let Some(s) = star_idx {
             pi = s + 1;
-            match_idx += 1;
-            ti = match_idx;
+            match_iter.next();
+            ti = match_iter.clone();
         } else {
             return false;
         }
     }
 
-    while pi < p.len() && p[pi] == '*' {
+    while pi < pattern.len() && pattern[pi] == '*' {
         pi += 1;
     }
 
-    pi == p.len()
+    pi == pattern.len()
 }
 
 #[cfg(test)]
@@ -108,5 +162,36 @@ mod tests {
         assert!(!matches_filter_with_case("do", "Downloads", true));
         assert!(matches_filter_with_case("*.RS", "app.RS", true));
         assert!(!matches_filter_with_case("*.RS", "app.rs", true));
+    }
+
+    #[test]
+    fn compiled_filter_empty_prefix_wildcard_and_unicode() {
+        let empty = CompiledFilter::new("", false);
+        assert!(empty.is_empty());
+        assert!(empty.matches("anything"));
+        assert!(empty.matches(""));
+
+        let prefix_ci = CompiledFilter::new("üB", false);
+        assert!(!prefix_ci.is_empty());
+        assert!(prefix_ci.matches("Über.txt"));
+        assert!(prefix_ci.matches_chars("über".chars().chain(".txt".chars())));
+        assert!(!prefix_ci.matches("foo_über.txt"));
+
+        let prefix_cs = CompiledFilter::new("Üb", true);
+        assert!(prefix_cs.matches("Über.txt"));
+        assert!(!prefix_cs.matches("über.txt"));
+
+        let wild_ci = CompiledFilter::new("*ß*.RS", false);
+        assert!(wild_ci.matches("straße_main.rs"));
+        assert!(!wild_ci.matches("strasse_main.rs"));
+
+        let wild_cs = CompiledFilter::new("café*.MD", true);
+        assert!(wild_cs.matches("café_notes.MD"));
+        assert!(!wild_cs.matches("CAFÉ_notes.MD"));
+        assert!(!wild_cs.matches("café_notes.md"));
+
+        // Multi-char lowercase expansion (e.g. 'İ' -> 'i' + '\u{307}').
+        let expanded = CompiledFilter::new("i\u{307}s", false);
+        assert!(expanded.matches("İs"));
     }
 }

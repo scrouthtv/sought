@@ -51,8 +51,6 @@ impl WaylandDndBridge {
         let (cmd_tx, cmd_rx) = std_mpsc::channel();
         let (inbound_tx, inbound_rx) = mpsc::unbounded();
 
-        let (ready_tx, ready_rx) = std_mpsc::channel::<Result<(), String>>();
-
         thread::Builder::new()
             .name("sought-wayland-dnd".to_string())
             .spawn(move || {
@@ -65,12 +63,12 @@ impl WaylandDndBridge {
                     Ok(id) => match WlSurface::from_id(&conn, id) {
                         Ok(s) => s,
                         Err(e) => {
-                            let _ = ready_tx.send(Err(format!("Invalid wl_surface id: {e}")));
+                            eprintln!("Warning: Wayland DnD invalid wl_surface id: {e}");
                             return;
                         }
                     },
                     Err(e) => {
-                        let _ = ready_tx.send(Err(format!("Invalid wl_surface ptr: {e}")));
+                        eprintln!("Warning: Wayland DnD invalid wl_surface ptr: {e}");
                         return;
                     }
                 };
@@ -95,24 +93,19 @@ impl WaylandDndBridge {
                 };
 
                 if let Err(e) = event_queue.roundtrip(&mut state) {
-                    let _ = ready_tx.send(Err(format!("Wayland registry roundtrip failed: {e}")));
+                    eprintln!("Warning: Wayland DnD registry roundtrip failed: {e}");
                     return;
                 }
                 // Second roundtrip to receive wl_seat capabilities and create wl_pointer / wl_data_device.
                 state.ensure_bound(&qh);
                 if let Err(e) = event_queue.roundtrip(&mut state) {
-                    let _ = ready_tx.send(Err(format!("Wayland seat roundtrip failed: {e}")));
+                    eprintln!("Warning: Wayland DnD seat roundtrip failed: {e}");
                     return;
                 }
 
-                let _ = ready_tx.send(Ok(()));
                 run_loop(&conn, &mut event_queue, &mut state, &qh, wake_r, cmd_rx);
             })
             .map_err(|e| format!("Failed to spawn Wayland DnD thread: {e}"))?;
-
-        ready_rx
-            .recv()
-            .map_err(|_| "Wayland DnD thread exited during initialization".to_string())??;
 
         Ok((Self { cmd_tx, wake_fd: wake_w }, inbound_rx))
     }
