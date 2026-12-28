@@ -33,6 +33,25 @@ To reduce executable size, bundling the icon pack is optional:
 cargo run -p sought-ui --features papirus-icons
 ```
 
+### Installing the Desktop Entry & Icon (Linux / Wayland)
+
+On Wayland (including KDE Plasma), the taskbar matches windows by their `application_id` (`sought`) rather than the embedded window icon. When installing the app, copy the `.desktop` entry and icon into your user XDG directories:
+
+```bash
+install -Dm644 crates/sought-ui/assets/sought.desktop ~/.local/share/applications/sought.desktop
+install -Dm644 docs/sought.svg ~/.local/share/icons/hicolor/scalable/apps/sought.svg
+install -Dm644 crates/sought-ui/assets/sought.png ~/.local/share/icons/hicolor/256x256/apps/sought.png
+gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor
+```
+
+On KDE Plasma, if the taskbar does not pick up the icon immediately, clear the icon cache and rebuild the desktop cache (or restart `plasmashell`):
+
+```bash
+rm -f ~/.cache/icon-cache.kcache
+kbuildsycoca6 --noincremental
+systemctl --user restart plasma-plasmashell
+```
+
 ## Testing & Screenshots
 
 Run the full unit and end-to-end test suite (runs completely in memory against `MockFs` without touching local files):
@@ -52,4 +71,5 @@ cargo run -p sought-ui --example screenshots --features papirus-icons
 - [Architecture & Developer Guide](docs/architecture.md)
 - [Configuration](docs/configuration.md)
 - [OS Icon Retrieval](docs/icons.md)
+- [Testing & Screenshots](docs/testing-and-screenshots.md)
 

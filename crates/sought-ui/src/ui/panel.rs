@@ -13,7 +13,7 @@ use iced::{mouse, Element, Length, Padding};
 use sought_config::{ColumnWidthsConfig, ResizableColumn};
 use sought_fs::{EntryKind, SortKey, SortOrder, SortSpec};
 use sought_theme::AppPalette;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 /// Fixed height (in logical pixels) of each file row, used for exact keyboard scroll offsets.
 pub const ROW_HEIGHT: f32 = 24.0;
@@ -124,30 +124,6 @@ fn view_tab_bar<'a>(
         .into()
 }
 
-fn breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
-    let mut crumbs = Vec::new();
-    let mut accum = PathBuf::new();
-
-    for comp in path.components() {
-        accum.push(comp.as_os_str());
-        let label = match comp {
-            Component::Prefix(p) => p.as_os_str().to_string_lossy().into_owned(),
-            Component::RootDir => std::path::MAIN_SEPARATOR.to_string(),
-            Component::CurDir => ".".to_string(),
-            Component::ParentDir => "..".to_string(),
-            Component::Normal(n) => n.to_string_lossy().into_owned(),
-        };
-        crumbs.push((label, accum.clone()));
-    }
-
-    if crumbs.is_empty() {
-        let s = path.to_string_lossy().into_owned();
-        crumbs.push((s, path.to_path_buf()));
-    }
-
-    crumbs
-}
-
 fn col_header_button<'a>(
     label: &'a str,
     key: SortKey,
@@ -222,12 +198,14 @@ pub fn view_panel<'a>(
     let size_w = widths.size as f32;
     let date_w = widths.date as f32;
     let attr_w = widths.attr as f32;
-    let crumbs = breadcrumbs(&panel.cwd);
+    let crumbs = panel.fs.breadcrumbs(&panel.cwd);
+    let sep = panel.fs.path_separator();
+    let is_local_panel = panel.fs.local_path(&panel.cwd).is_some();
     let mut crumb_row = row![].spacing(1).align_y(Vertical::Center);
     for (idx, (label, target)) in crumbs.into_iter().enumerate() {
         if idx > 1 {
             crumb_row = crumb_row.push(
-                text(std::path::MAIN_SEPARATOR.to_string())
+                text(sep)
                     .size(FONT_SIZE - 1.0)
                     .color(to_color(palette.muted_fg)),
             );
@@ -350,7 +328,7 @@ pub fn view_panel<'a>(
         .skip(start)
         .take(end.saturating_sub(start))
     {
-        let base_icon = icons.icon_for(entry).view(16.0);
+        let base_icon = icons.icon_for(entry, is_local_panel).view(16.0);
         let icon_widget: Element<'_, Message> =
             if matches!(entry.kind, EntryKind::SymlinkDir | EntryKind::SymlinkFile) {
                 let badge = container(icons.symlink_badge.view(9.0))

@@ -84,11 +84,10 @@ pub fn format_relative_date(modified: SystemTime, now: SystemTime) -> String {
                 let mut formatter = timeago::Formatter::with_language(ShortEnglish);
                 formatter.num_items(1);
                 let raw = formatter.convert(elapsed);
-                if let Some((num_unit, rest)) = raw.split_once(' ') {
-                    if let Some((unit, ago)) = rest.split_once(' ') {
+                if let Some((num_unit, rest)) = raw.split_once(' ')
+                    && let Some((unit, ago)) = rest.split_once(' ') {
                         return format!("{num_unit}{unit} {ago}");
                     }
-                }
                 raw
             }
         }

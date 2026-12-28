@@ -85,11 +85,10 @@ impl Sought {
             .entries
             .get(idx)
             .cloned();
-        if let Some(entry) = entry {
-            if entry.kind.is_dir_like() {
+        if let Some(entry) = entry
+            && entry.kind.is_dir_like() {
                 return self.open_path_in_new_tab(side, entry.path);
             }
-        }
         Task::none()
     }
 
@@ -222,11 +221,10 @@ impl Sought {
         let Some(menu) = self.context_menu.take() else {
             return Task::none();
         };
-        if let Some(entry) = menu.target_entry {
-            if entry.kind.is_dir_like() {
+        if let Some(entry) = menu.target_entry
+            && entry.kind.is_dir_like() {
                 return self.open_path_in_new_tab(menu.side, entry.path);
             }
-        }
         Task::none()
     }
 
@@ -234,14 +232,13 @@ impl Sought {
         let Some(menu) = self.context_menu.take() else {
             return Task::none();
         };
-        if let Some(entry) = menu.target_entry {
-            if entry.kind != EntryKind::Parent {
+        if let Some(entry) = menu.target_entry
+            && entry.kind != EntryKind::Parent {
                 return self.open_dialog(Dialog::OpenWith {
                     path: entry.path,
                     app: String::new(),
                 });
             }
-        }
         Task::none()
     }
 
@@ -252,13 +249,12 @@ impl Sought {
         self.active = menu.side;
         let targets = self.active_panel().operation_targets();
         if targets.is_empty() {
-            if let Some(entry) = menu.target_entry {
-                if entry.kind != EntryKind::Parent {
+            if let Some(entry) = menu.target_entry
+                && entry.kind != EntryKind::Parent {
                     return self.open_dialog(Dialog::Delete {
                         targets: vec![entry.path],
                     });
                 }
-            }
             return Task::none();
         }
         self.open_dialog(Dialog::Delete { targets })

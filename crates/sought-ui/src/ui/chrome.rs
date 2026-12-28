@@ -391,7 +391,7 @@ fn conflict_entry_card<'a>(
                 .size(11)
                 .color(to_color(palette.muted_fg)),
             row![
-                icons.icon_for(entry).view(28.0),
+                icons.icon_for(entry, false).view(28.0),
                 column![
                     text(name)
                         .size(13)

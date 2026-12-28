@@ -268,11 +268,9 @@ fn find_xdnd_target(
             return None;
         }
         if let Some(proxy) = get_window_prop_u32(conn, child, atoms.xdnd_proxy, AtomEnum::WINDOW.into())
-        {
-            if proxy != 0 {
+            && proxy != 0 {
                 return Some(proxy);
             }
-        }
         if get_window_prop_u32(conn, child, atoms.xdnd_aware, AtomEnum::ATOM.into()).is_some() {
             return Some(child);
         }

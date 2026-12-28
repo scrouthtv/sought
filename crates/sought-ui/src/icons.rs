@@ -83,7 +83,11 @@ impl IconResolver {
     }
 
     /// Resolve per-path / extension platform icons (Windows/macOS) off the UI thread.
-    pub fn resolve_platform_entries(&mut self, entries: &[FileEntry]) -> ResolvedIcons {
+    pub fn resolve_platform_entries(
+        &mut self,
+        entries: &[FileEntry],
+        fs: &dyn sought_fs::FileSystem,
+    ) -> ResolvedIcons {
         #[allow(unused_mut)]
         let mut out = ResolvedIcons::default();
         if self.offline {
@@ -95,6 +99,9 @@ impl IconResolver {
             if entry.kind == EntryKind::Parent {
                 continue;
             }
+            let Some(local_path) = fs.local_path(&entry.path) else {
+                continue;
+            };
             let per_path = entry.kind.is_dir_like()
                 || matches!(
                     entry.ext.to_lowercase().as_str(),
@@ -102,7 +109,7 @@ impl IconResolver {
                 );
             if per_path {
                 if self.known_paths.insert(entry.path.clone()) {
-                    if let Some(handle) = crate::icons_win::extract_shell_icon(&entry.path) {
+                    if let Some(handle) = crate::icons_win::extract_shell_icon(&local_path) {
                         out.path_icons
                             .push((entry.path.clone(), IconHandle::Rgba(handle)));
                     }
@@ -111,7 +118,7 @@ impl IconResolver {
             }
             let ext_key = format!("win-ext:{}", entry.ext.to_lowercase());
             if self.known_mimes.insert(ext_key.clone()) {
-                if let Some(handle) = crate::icons_win::extract_shell_icon(&entry.path) {
+                if let Some(handle) = crate::icons_win::extract_shell_icon(&local_path) {
                     out.mime_icons.push((ext_key, IconHandle::Rgba(handle)));
                 }
             }
@@ -122,10 +129,13 @@ impl IconResolver {
             if entry.kind == EntryKind::Parent {
                 continue;
             }
+            let Some(local_path) = fs.local_path(&entry.path) else {
+                continue;
+            };
             let per_path = entry.kind.is_dir_like() || entry.ext.eq_ignore_ascii_case("app");
             if per_path {
                 if self.known_paths.insert(entry.path.clone()) {
-                    if let Some(handle) = crate::icons_mac::extract_nsworkspace_icon(&entry.path) {
+                    if let Some(handle) = crate::icons_mac::extract_nsworkspace_icon(&local_path) {
                         out.path_icons
                             .push((entry.path.clone(), IconHandle::Rgba(handle)));
                     }
@@ -134,14 +144,14 @@ impl IconResolver {
             }
             let ext_key = format!("mac-ext:{}", entry.ext.to_lowercase());
             if self.known_mimes.insert(ext_key.clone()) {
-                if let Some(handle) = crate::icons_mac::extract_nsworkspace_icon(&entry.path) {
+                if let Some(handle) = crate::icons_mac::extract_nsworkspace_icon(&local_path) {
                     out.mime_icons.push((ext_key, IconHandle::Rgba(handle)));
                 }
             }
         }
 
         #[cfg(not(any(windows, target_os = "macos")))]
-        let _ = entries;
+        let _ = (entries, fs);
 
         out
     }
@@ -377,14 +387,19 @@ impl IconSet {
     }
 
     /// O(1) cached icon lookup used during `view()`.
-    pub fn icon_for(&self, entry: &FileEntry) -> IconHandle {
+    ///
+    /// Pass `is_local = true` only when the entry belongs to the host OS filesystem so
+    /// local XDG `special_dirs` icons are never applied to colliding remote/mock paths.
+    pub fn icon_for(&self, entry: &FileEntry, is_local: bool) -> IconHandle {
         match entry.kind {
             EntryKind::Parent => self.parent.clone(),
             EntryKind::Dir | EntryKind::SymlinkDir => {
                 if let Some(handle) = self.path_cache.get(&entry.path) {
                     return handle.clone();
                 }
-                if let Some(handle) = self.special_dirs.get(&entry.path) {
+                if is_local
+                    && let Some(handle) = self.special_dirs.get(&entry.path)
+                {
                     return handle.clone();
                 }
                 self.folder.clone()
@@ -407,11 +422,10 @@ impl IconSet {
                         return handle.clone();
                     }
                 }
-                if let Some(mime) = &entry.mime_type {
-                    if let Some(handle) = self.mime_cache.get(mime) {
+                if let Some(mime) = &entry.mime_type
+                    && let Some(handle) = self.mime_cache.get(mime) {
                         return handle.clone();
                     }
-                }
                 self.file.clone()
             }
         }
@@ -559,8 +573,8 @@ mod tests {
             mime_type: Some("application/pdf".into()),
         };
 
-        icons.warm_cache(&[entry.clone()]);
+        icons.warm_cache(std::slice::from_ref(&entry));
         assert!(icons.mime_cache.contains_key("application/pdf"));
-        let _ = icons.icon_for(&entry);
+        let _ = icons.icon_for(&entry, true);
     }
 }

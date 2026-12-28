@@ -39,6 +39,19 @@ impl TestHarness {
         )
     }
 
+    /// Fixture whose `MockFs` reports `local_path() == Some(path)` so launcher integration
+    /// can be exercised hermetically with `MockLauncher`.
+    pub fn new_with_local_mock_fixture() -> Self {
+        let fs = Arc::new(build_fixture_fs().with_local_paths(true));
+        Self::with_fs_and_stores(
+            fs,
+            PathBuf::from("/home/alex/projects/sought"),
+            PathBuf::from("/home/alex/Documents"),
+            MemoryConfigStore::new(),
+            MemorySessionStore::new(),
+        )
+    }
+
     pub fn with_fs_and_stores(
         fs: Arc<MockFs>,
         left_start: PathBuf,

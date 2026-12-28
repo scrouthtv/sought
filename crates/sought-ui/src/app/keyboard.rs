@@ -25,12 +25,11 @@ impl Sought {
             if self.dialog.is_some() {
                 return self.close_dialog();
             }
-            if let Some((_, op, prog)) = &self.active_op {
-                if prog.conflict.is_some() {
+            if let Some((_, op, prog)) = &self.active_op
+                && prog.conflict.is_some() {
                     op.cancel();
                     return Task::none();
                 }
-            }
             if let Some(id) = self.about_window.take() {
                 return window::close(id);
             }
@@ -157,9 +156,9 @@ impl Sought {
             }
             QuickFilterShortcut::None => false,
         };
-        if trigger_matches {
-            if let Key::Character(c) = &key {
-                if c.len() == 1 && c.chars().next().is_some_and(|ch| ch.is_ascii_alphabetic()) {
+        if trigger_matches
+            && let Key::Character(c) = &key
+                && c.len() == 1 && c.chars().next().is_some_and(|ch| ch.is_ascii_alphabetic()) {
                     let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
                     let letter = if case_mode == QuickFilterCase::Insensitive {
                         c.to_ascii_lowercase()
@@ -179,8 +178,6 @@ impl Sought {
                     }
                     return operation::focus(Id::new(FILTER_INPUT_ID));
                 }
-            }
-        }
 
         // While the quick filter overlay is open, keep text input working naturally
         // while still allowing unmodified list navigation and Enter to open the highlighted item.
@@ -305,34 +302,40 @@ impl Sought {
             Key::Named(Named::Enter) => self.enter_selected(),
             Key::Named(Named::Backspace) => self.go_up_active(),
             Key::Named(Named::F3) => {
-                let entry = self
-                    .active_panel()
-                    .entries
-                    .get(self.active_panel().cursor)
-                    .cloned();
-                if let Some(entry) = entry {
-                    if !entry.kind.is_dir_like() {
+                let (entry, fs) = {
+                    let panel = self.active_panel();
+                    (panel.entries.get(panel.cursor).cloned(), Arc::clone(&panel.fs))
+                };
+                if let Some(entry) = entry
+                    && !entry.kind.is_dir_like()
+                {
+                    if let Some(local_path) = fs.local_path(&entry.path) {
                         let launcher = Arc::clone(&self.launcher);
                         return spawn_blocking(move || {
-                            Message::LaunchFinished(launcher.view_file(&entry.path))
+                            Message::LaunchFinished(launcher.view_file(&local_path))
                         });
                     }
+                    self.active_panel_mut().error =
+                        Some("Viewing files on a non-local filesystem is not supported yet".into());
                 }
                 Task::none()
             }
             Key::Named(Named::F4) => {
-                let entry = self
-                    .active_panel()
-                    .entries
-                    .get(self.active_panel().cursor)
-                    .cloned();
-                if let Some(entry) = entry {
-                    if !entry.kind.is_dir_like() {
+                let (entry, fs) = {
+                    let panel = self.active_panel();
+                    (panel.entries.get(panel.cursor).cloned(), Arc::clone(&panel.fs))
+                };
+                if let Some(entry) = entry
+                    && !entry.kind.is_dir_like()
+                {
+                    if let Some(local_path) = fs.local_path(&entry.path) {
                         let launcher = Arc::clone(&self.launcher);
                         return spawn_blocking(move || {
-                            Message::LaunchFinished(launcher.edit_file(&entry.path))
+                            Message::LaunchFinished(launcher.edit_file(&local_path))
                         });
                     }
+                    self.active_panel_mut().error =
+                        Some("Editing files on a non-local filesystem is not supported yet".into());
                 }
                 Task::none()
             }
@@ -363,9 +366,19 @@ impl Sought {
                 self.open_dialog(Dialog::Delete { targets })
             }
             Key::Named(Named::F9) => {
-                let cwd = self.active_panel().cwd.clone();
-                let launcher = Arc::clone(&self.launcher);
-                spawn_blocking(move || Message::LaunchFinished(launcher.open_terminal(&cwd)))
+                let (cwd, fs) = {
+                    let panel = self.active_panel();
+                    (panel.cwd.clone(), Arc::clone(&panel.fs))
+                };
+                if let Some(local_cwd) = fs.local_path(&cwd) {
+                    let launcher = Arc::clone(&self.launcher);
+                    return spawn_blocking(move || {
+                        Message::LaunchFinished(launcher.open_terminal(&local_cwd))
+                    });
+                }
+                self.active_panel_mut().error =
+                    Some("Opening a terminal on a non-local filesystem is not supported yet".into());
+                Task::none()
             }
             _ => Task::none(),
         }

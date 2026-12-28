@@ -7,12 +7,12 @@
 ## 1. Architecture & Caching
 
 Icon retrieval is split between two crates:
-- **`crates/sought-fs`** (`src/mime.rs`): MIME type detection (`detect_mime`) and Freedesktop icon candidate generation (`icon_candidates_for_mime`).
+- **`crates/sought-fs`** (`src/mime.rs`, `src/lib.rs`, `src/local.rs`, `src/mock.rs`): MIME type detection (`FileSystem::detect_mime` / `detect_mime_from_bytes`) and Freedesktop icon candidate generation (`icon_candidates_for_mime`).
 - **`crates/sought-ui`** (`src/icons.rs`, `src/icons_win.rs`, `src/icons_mac.rs`, `src/papirus.rs`): platform-specific icon extraction, caching, and rendering.
 
 ```mermaid
 flowchart LR
-    LocalFs["sought-fs::LocalFs\n(detect_mime)"] --> Entry["FileEntry { mime_type, path, ext, kind }"]
+    LocalFs["sought-fs::FileSystem\n(detect_mime)"] --> Entry["FileEntry { mime_type, path, ext, kind }"]
     Entry --> Warm["IconSet::warm_cache(entries)"]
     Warm --> Linux["Linux: freedesktop-icons (SVG)"]
     Warm --> Win["Windows: SHGetFileInfoW (RGBA)"]
@@ -41,7 +41,7 @@ pub enum IconHandle {
 ### Two-Phase Caching
 
 To avoid disk I/O or OS shell calls during rendering, `IconSet` separates loading from lookup:
-1. **`IconSet::warm_cache(&mut self, entries: &[FileEntry])`**: called in `app.rs` on startup and after directory `load`, `reload`, and `go_up`.
+1. **`IconSet::warm_cache(&mut self, entries: &[FileEntry])`**: called in `app/dialogs.rs` on file conflicts, with background icon resolution triggered in `app/tasks.rs` on startup and directory updates.
 2. **`IconSet::icon_for(&self, entry: &FileEntry) -> IconHandle`**: pure `O(1)` `HashMap` lookup during `view()`.
 
 | Cache Field | Key | Used For |
@@ -64,7 +64,7 @@ The preferred icon theme name comes from `sought-theme` reading `[Icons] Theme=`
 
 ### MIME Type Detection (`crates/sought-fs/src/mime.rs`)
 
-`detect_mime(path, raw_name, is_dir, is_executable)` returns `None` for directories. For files, it runs in order:
+`FileSystem::detect_mime(&self, path, raw_name, is_dir, is_executable)` returns `None` for directories. Its default implementation delegates to `detect_mime_from_bytes(raw_name, None, is_dir, is_executable)` (zero I/O, suitable for remote backends). `LocalFs` and `MockFs` override it to sniff up to 512 bytes for extensionless regular files. In order, detection runs:
 1. **Shared MIME database** (`xdg-mime`): lazily loads `/usr/share/mime` once via `OnceLock<SharedMimeInfo>`.
 2. **Filename globbing** (zero I/O): calls `db.get_mime_types_from_file_name(raw_name)`. Returns the first match unless it is `application/octet-stream`.
 3. **Content sniffing** (512-byte read): for extensionless or ambiguous files, reads up to 512 bytes from `path` and calls `db.get_mime_type_for_data(&buf[..n])`. Ignores `application/octet-stream`.
@@ -199,11 +199,12 @@ In `crates/sought-ui/src/ui/panel.rs`, `EntryKind::SymlinkDir` and `EntryKind::S
 
 | File | Responsibility |
 | --- | --- |
-| [`crates/sought-fs/src/mime.rs`](../crates/sought-fs/src/mime.rs) | `detect_mime` (Linux `xdg-mime` + 512-byte sniffing + `+x` bit, `mime_guess` fallback) and `icon_candidates_for_mime` |
+| [`crates/sought-fs/src/mime.rs`](../crates/sought-fs/src/mime.rs) | `detect_mime_from_bytes` (Linux `xdg-mime` + optional in-memory sniffing + `+x` bit, `mime_guess` fallback) and `icon_candidates_for_mime` |
 | [`crates/sought-fs/src/local.rs`](../crates/sought-fs/src/local.rs) | Populates `FileEntry::mime_type` and computes Unix executable bit |
 | [`crates/sought-ui/src/icons.rs`](../crates/sought-ui/src/icons.rs) | `IconHandle`, `IconSet`, caching (`warm_cache` / `icon_for`), Linux theme lookup, special XDG folders, inline SVG fallbacks |
 | [`crates/sought-ui/src/icons_win.rs`](../crates/sought-ui/src/icons_win.rs) | Windows `SHGetFileInfoW` → RGBA extraction |
 | [`crates/sought-ui/src/icons_mac.rs`](../crates/sought-ui/src/icons_mac.rs) | macOS `NSWorkspace::iconForFile` → RGBA extraction |
 | [`crates/sought-ui/src/papirus.rs`](../crates/sought-ui/src/papirus.rs) | Optional bundled Papirus-style category SVGs (`--features papirus-icons`) |
 | [`crates/sought-ui/src/ui/panel.rs`](../crates/sought-ui/src/ui/panel.rs) | Icon rendering (`16.0`), vertical centering, and symlink badge overlay (`stack!`) |
-| [`crates/sought-ui/src/app.rs`](../crates/sought-ui/src/app.rs) | Triggers `IconSet::warm_cache` on startup and directory updates |
+| [`crates/sought-ui/src/app/tasks.rs`](../crates/sought-ui/src/app/tasks.rs) | Runs background MIME & icon resolution on startup and directory updates |
+| [`crates/sought-ui/src/app/dialogs.rs`](../crates/sought-ui/src/app/dialogs.rs) | Triggers `IconSet::warm_cache` for file conflict dialogs |

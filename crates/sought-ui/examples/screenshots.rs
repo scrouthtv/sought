@@ -166,12 +166,11 @@ fn capture_conflict_dialog(palette: AppPalette, output_path: &Path) {
     let mut conflict_win = None;
     for _ in 0..200 {
         let _ = app.update(Message::PollActiveOp);
-        if let Some(id) = app.active_op_window() {
-            if app.title(id) == "File conflict" {
+        if let Some(id) = app.active_op_window()
+            && app.title(id) == "File conflict" {
                 conflict_win = Some(id);
                 break;
             }
-        }
         std::thread::sleep(Duration::from_millis(5));
     }
     let conflict_id = conflict_win.expect("conflict window should open");

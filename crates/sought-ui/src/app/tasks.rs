@@ -4,7 +4,7 @@ use crate::icons::ResolvedIcons;
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::Task;
 use sought_config::SessionState;
-use sought_fs::{detect_mime, detect_mime_from_bytes, sort_entries_by, EntryKind, FileEntry};
+use sought_fs::{detect_mime_from_bytes, sort_entries_by, EntryKind, FileEntry};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -118,7 +118,7 @@ impl Sought {
         };
         let generation = tab.generation;
         let cancel = Arc::clone(&tab.mime_cancel);
-        let is_local = tab.fs.is_local();
+        let fs = Arc::clone(&tab.fs);
         let entries = tab.all_entries.clone();
         let mut resolver = self.icons.resolver();
 
@@ -128,7 +128,7 @@ impl Sought {
             }
 
             // Phase 1: fast filename/extension/executable MIME detection + OS icon resolution.
-            let mut icons = resolver.resolve_platform_entries(&entries);
+            let mut icons = resolver.resolve_platform_entries(&entries, fs.as_ref());
             let mut phase1_mimes: Vec<(PathBuf, String)> = Vec::new();
             let mut phase1_mime_names: Vec<String> = Vec::new();
             let mut sniff_candidates: Vec<(PathBuf, String, bool)> = Vec::new();
@@ -159,9 +159,7 @@ impl Sought {
                         phase1_mime_names.push(exec_mime.clone());
                         phase1_mimes.push((entry.path.clone(), exec_mime));
                     }
-                    if is_local {
-                        sniff_candidates.push((entry.path.clone(), raw_name, is_exec));
-                    }
+                    sniff_candidates.push((entry.path.clone(), raw_name, is_exec));
                 }
             }
 
@@ -184,8 +182,8 @@ impl Sought {
                 });
             }
 
-            // Phase 2: async content sniffing (512-byte magic) for extensionless local regular files.
-            if !is_local || sniff_candidates.is_empty() {
+            // Phase 2: async content sniffing via the backend's `FileSystem::detect_mime`.
+            if sniff_candidates.is_empty() {
                 return;
             }
 
@@ -196,12 +194,11 @@ impl Sought {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                if let Some(mime) = detect_mime(&path, &raw_name, false, is_exec) {
-                    if !(is_exec && mime == "application/x-executable") {
+                if let Some(mime) = fs.detect_mime(&path, &raw_name, false, is_exec)
+                    && !(is_exec && mime == "application/x-executable") {
                         phase2_mime_names.push(mime.clone());
                         phase2_mimes.push((path, mime));
                     }
-                }
             }
 
             if cancel.load(Ordering::Relaxed) || phase2_mimes.is_empty() {
@@ -361,16 +358,14 @@ impl Sought {
         self.icons.apply_resolved(icons);
         if !mimes.is_empty() {
             let mime_map: HashMap<PathBuf, String> = mimes.into_iter().collect();
-            if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) {
-                if tab.generation == generation {
+            if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id)
+                && tab.generation == generation {
                     tab.apply_mime_updates(&mime_map);
                 }
-            }
-            if let Some((_, prop_entry)) = &mut self.properties_window {
-                if let Some(mime) = mime_map.get(&prop_entry.path) {
+            if let Some((_, prop_entry)) = &mut self.properties_window
+                && let Some(mime) = mime_map.get(&prop_entry.path) {
                     prop_entry.mime_type = Some(mime.clone());
                 }
-            }
         }
         Task::none()
     }
@@ -421,15 +416,15 @@ impl Sought {
     ) -> Task<Message> {
         match result {
             Ok(()) => {
-                let launcher = Arc::clone(&self.launcher);
-                let edit_task = spawn_blocking(move || {
-                    Message::LaunchFinished(launcher.edit_file(&target))
-                });
-                let reload_task = if let Some(cwd) = self
-                    .panel_tabs(side)
-                    .find_tab(tab_id)
-                    .map(|t| t.cwd.clone())
-                {
+                let tab = self.panel_tabs(side).find_tab(tab_id);
+                let local_target = tab.and_then(|t| t.fs.local_path(&target));
+                let edit_task = if let Some(local_path) = local_target {
+                    let launcher = Arc::clone(&self.launcher);
+                    spawn_blocking(move || Message::LaunchFinished(launcher.edit_file(&local_path)))
+                } else {
+                    Task::none()
+                };
+                let reload_task = if let Some(cwd) = tab.map(|t| t.cwd.clone()) {
                     self.start_load_tab(
                         side,
                         tab_id,

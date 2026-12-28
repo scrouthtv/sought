@@ -1,0 +1,87 @@
+# AGENTS.md
+
+Guidance for coding agents working in `sought` — a cross-platform, keyboard-centered dual-panel file browser built in Rust (Edition 2024) with `iced` 0.14.
+
+---
+
+## Workspace Layout
+
+Keep core domain crates GUI-free and cross-platform (Linux Wayland/X11, Windows, macOS):
+
+| Crate | Responsibility |
+| --- | --- |
+| `crates/sought-fs` | `FileSystem` trait, `LocalFs`, `MockFs`, sorting, wildcard filtering, MIME detection, formatting, background `ops`. Zero GUI dependencies. |
+| `crates/sought-config` | TOML `Config` / `SessionState` schemas, `ConfigStore` / `SessionStore` traits, `Memory*Store`, unknown-key validation. Zero GUI dependencies. |
+| `crates/sought-theme` | Toolkit-agnostic `AppPalette`, KDE `kdeglobals`/`.colors` parsing, `dark-light` fallback. Zero GUI dependencies. |
+| `crates/sought-ui` | `iced` 0.14 multi-window daemon (`sought`), library target (`lib.rs`), panels, menus, dialogs, context menu, icons, launcher, DnD bridge, E2E tests, screenshot generator. |
+
+When introducing new features that don't match an existing crate, consider creating a new crate.
+
+---
+
+## Commands
+
+`.cargo/config.toml` sets `ICED_TEST_BACKEND = "tiny-skia"` so headless `iced_test` rendering runs on CPU without X11/Wayland or a GPU.
+
+```bash
+# Required before finishing any task
+cargo test --workspace
+cargo clippy --workspace --all-targets
+
+# Regenerate main-screen screenshots (dark + light) after UI changes
+cargo run -p sought-ui --example screenshots --features papirus-icons
+
+# Run the desktop app (use release mode for smooth UI performance)
+cargo run -r -p sought-ui
+```
+
+---
+
+## Hard Rules & Gotchas
+
+### 1. Hermetic Tests — Never Touch Host Files or Spawn OS Processes
+- `cargo test --workspace` must **never** read/write the user's local filesystem (`~/.config/sought`, real directories, disk MIME sniffing, OS icon lookups) or spawn external processes.
+- Any new OS/IO integration must live behind a trait injected via `AppDeps` (`crates/sought-ui/src/app.rs`) with a matching in-memory mock/noop implementation (`MockFs`, `MemoryConfigStore`, `MemorySessionStore`, `MockLauncher`, `NoopDndPlatform`, `IconSet::embedded`).
+- In non-local/mock code paths, call `fs.detect_mime(...)` (via `FileSystem::detect_mime`) or `sought_fs::detect_mime_from_bytes` — never perform direct `std::fs` MIME sniffing outside `LocalFs`.
+
+### 2. Docs and Screenshots
+- For all new or changed behavior add or update unit tests and hermetic E2E in `crates/sought-ui/tests/e2e.rs`.
+- Always run `cargo test --workspace` and `cargo clippy --workspace --all-targets` before finishing.
+- Always update the relevant `docs/*.md` file when architecture, config, or behavior changes
+- Regenerate screenshots as required.
+
+### 3. Exact Modifier Matching in Keybindings (`Sought::handle_key`)
+- Always match the **full** `Modifiers` state (`modifiers == Modifiers::CTRL`, `modifiers == (Modifiers::CTRL | Modifiers::SHIFT)`, `modifiers.is_empty()`).
+- Never check only a positive modifier (e.g. `modifiers.control()`) or match `Key::Named(...)` without guarding modifiers — otherwise `Ctrl+R`/`Ctrl+A` hijack `Ctrl+Alt+<letter>` quick filtering, `Alt+Tab` toggles panels, `Alt+F4` launches the editor, and `Shift+Home` hijacks filter text selection.
+- Explicitly allow `Shift` only where intended (e.g. case-sensitive quick-filter triggers).
+
+### 4. Configuration Changes (`sought-config`)
+- Every config struct must derive/use `#[serde(default)]`.
+- Register every new section and key in `collect_unknown_keys()` (`crates/sought-config/src/lib.rs`), or valid configs will emit false `"Unknown configuration key"` warnings.
+
+### 5. UI Responsiveness & Threading
+- Never perform disk I/O or OS shell calls inside `view()`. Use two-phase caching (`IconSet::warm_cache` on state changes → O(1) `IconSet::icon_for` in `view()`).
+- Keep `Sought::subscription()` idle-free: only subscribe timers and drag/resize listeners while the corresponding state is active.
+- Keep file operations (`sought-fs::ops`) and platform DnD loops off the UI thread.
+
+### 6. Cross-Platform, Dependencies & Feature Flags
+- Gate OS-specific code cleanly with `#[cfg(...)]` so Linux (Wayland + X11), Windows, and macOS all stay healthy.
+- Minimize new dependencies and keep optional bundled assets behind feature flags (e.g. `papirus-icons`).
+
+### 7. Never Assume a Local Filesystem (`FileSystem` Abstraction)
+- Never assume `FileEntry::path` or `panel.cwd` lives on the host OS disk. Route filesystem operations, MIME detection, path separators, and breadcrumbs through `FileSystem` (`fs.detect_mime`, `fs.path_separator`, `fs.breadcrumbs`) — never call `std::fs::*` or use `std::path::MAIN_SEPARATOR` outside `LocalFs`.
+- Guard host-OS integrations (Windows/macOS shell icon APIs, XDG `special_dirs`, external launchers `F3`/`F4`/`F9`/`Open with...`, outbound `file://` DnD) with `fs.local_path(&path)`.
+- Only compare paths for identity/self-descendant/same-parent checks when `Arc::ptr_eq(&src_fs, &dst_fs)`.
+
+
+---
+
+## Where to Look
+
+| Topic | Documentation |
+| --- | --- |
+| Workspace, `FileSystem`, `ops`, launcher, multi-window daemon, keybindings | [`docs/architecture.md`](docs/architecture.md) |
+| `config.toml` schema, persistence, adding options/categories | [`docs/configuration.md`](docs/configuration.md) |
+| Right-click hold trigger, floating overlay, adding context menu items | [`docs/context-menu.md`](docs/context-menu.md) |
+| In-app & cross-app DnD (Wayland, X11, Windows, macOS) | [`docs/drag-and-drop.md`](docs/drag-and-drop.md) |
+| Cross-platform OS icon lookup, MIME detection, `papirus-icons` | [`docs/icons.md`](docs/icons.md) |

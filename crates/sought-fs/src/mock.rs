@@ -34,6 +34,7 @@ struct MockState {
 pub struct MockFs {
     state: Arc<Mutex<MockState>>,
     allow_rename: bool,
+    expose_local_paths: bool,
 }
 
 impl MockFs {
@@ -43,7 +44,16 @@ impl MockFs {
         Self {
             state: Arc::new(Mutex::new(state)),
             allow_rename,
+            expose_local_paths: false,
         }
+    }
+
+    /// Control whether [`FileSystem::local_path`] returns `Some(path)` for this mock backend.
+    /// Defaults to `false` so non-local guards are exercised unless a test explicitly simulates
+    /// a local filesystem with a mock launcher.
+    pub fn with_local_paths(mut self, expose: bool) -> Self {
+        self.expose_local_paths = expose;
+        self
     }
 
     pub fn add_dir(&self, path: impl Into<PathBuf>) {
@@ -123,11 +133,10 @@ impl FileSystem for MockFs {
         }
 
         let mut entries = Vec::new();
-        if let Some(parent) = path.parent() {
-            if parent != path {
+        if let Some(parent) = path.parent()
+            && parent != path {
                 entries.push(FileEntry::parent(parent.to_path_buf()));
             }
-        }
 
         for dir in &state.dirs {
             if dir.parent() == Some(path) && dir != path {
@@ -276,6 +285,33 @@ impl FileSystem for MockFs {
         state.files.retain(|f, _| !f.starts_with(path));
         state.meta.retain(|p, _| !p.starts_with(path));
         Ok(())
+    }
+
+    fn local_path(&self, path: &Path) -> Option<PathBuf> {
+        self.expose_local_paths.then(|| path.to_path_buf())
+    }
+
+    fn detect_mime(
+        &self,
+        path: &Path,
+        raw_name: &str,
+        is_dir: bool,
+        is_executable: bool,
+    ) -> Option<String> {
+        if is_dir {
+            return None;
+        }
+        if let Some(mime) = detect_mime_from_bytes(raw_name, None, false, false) {
+            return Some(mime);
+        }
+        let sample = self
+            .state
+            .lock()
+            .unwrap()
+            .files
+            .get(path)
+            .map(|bytes| bytes[..bytes.len().min(512)].to_vec());
+        detect_mime_from_bytes(raw_name, sample.as_deref(), false, is_executable)
     }
 
     fn try_rename(&self, src: &Path, dest: &Path) -> Result<bool, String> {

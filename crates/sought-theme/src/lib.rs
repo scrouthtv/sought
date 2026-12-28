@@ -129,15 +129,12 @@ fn detect_kde_theme() -> Option<ThemeInfo> {
 
     // If kdeglobals references a ColorScheme file, fill missing colors from it.
     if let Ok(ini) = Ini::load_from_str_noescape(&content) {
-        if let Some(scheme_name) = ini.get_from(Some("General"), "ColorScheme") {
-            if let Some(scheme_path) = find_color_scheme_file(scheme_name) {
-                if let Ok(scheme_content) = std::fs::read_to_string(scheme_path) {
-                    if let Ok(scheme_ini) = Ini::load_from_str_noescape(&scheme_content) {
+        if let Some(scheme_name) = ini.get_from(Some("General"), "ColorScheme")
+            && let Some(scheme_path) = find_color_scheme_file(scheme_name)
+                && let Ok(scheme_content) = std::fs::read_to_string(scheme_path)
+                    && let Ok(scheme_ini) = Ini::load_from_str_noescape(&scheme_content) {
                         apply_ini_palette(&scheme_ini, &mut info.palette);
                     }
-                }
-            }
-        }
         // Re-apply kdeglobals on top so user overrides take precedence.
         apply_ini_palette(&ini, &mut info.palette);
     }

@@ -11,7 +11,7 @@ The context menu spans three files in `crates/sought-ui`:
 | File | Responsibility |
 | --- | --- |
 | `src/ui/panel.rs` | Captures right-click press/release and hover events on each file row (`RowRightClicked`, `RightDragEnded`, `RowHovered`). |
-| `src/app.rs` | Manages the 1-second right-click hold timer (`RightDragState`), stores `ContextMenuState`, handles `Message::Context*` actions, and dismisses the menu on `Escape` or outside click. |
+| `src/app/pointer.rs` | Manages the 1-second right-click hold timer (`RightDragState`), stores `ContextMenuState`, handles `Message::Context*` actions (routed via `src/app/mod.rs`), and dismisses the menu on `Escape` (`src/app/keyboard.rs`) or outside click. |
 | `src/ui/context_menu.rs` | Renders the hold progress indicator (`view_hold_indicator`), the floating menu & submenus (`view_context_menu`), and the Properties window (`view_properties_window`). |
 
 ### How the Menu Is Triggered
@@ -65,7 +65,7 @@ In `Sought::view()`, when `self.context_menu` is `Some`, `view_context_menu` is 
 
 Follow these three steps to add a new option (for example, `"Copy path"`):
 
-### Step 1: Add a `Message` variant in `crates/sought-ui/src/app.rs`
+### Step 1: Add a `Message` variant in `crates/sought-ui/src/app/message.rs`
 
 ```rust
 pub enum Message {
@@ -86,7 +86,7 @@ let copy_path_btn = context_item("Copy path", palette, Message::ContextCopyPath)
 - **Type-specific (e.g. folders or files only)**: conditionally push the item into the menu `column!` based on `menu.target_entry.as_ref().is_some_and(|e| ...)` (matching `Open in new tab`).
 - If adding items above `New ▸`, update `submenu_top` and `menu_height_estimate` in `view_context_menu` so the `New ▸` submenu stays aligned and within window bounds.
 
-### Step 3: Handle the message in `Sought::update` (`crates/sought-ui/src/app.rs`)
+### Step 3: Handle the message in `Sought::update` (`crates/sought-ui/src/app/mod.rs`)
 
 Take ownership of `self.context_menu` via `.take()` so the menu closes immediately, then act on `menu.side` and `menu.target_entry`:
 

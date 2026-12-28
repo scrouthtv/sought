@@ -4,9 +4,12 @@ This document describes `sought`'s workspace architecture, filesystem abstractio
 
 See also:
 - [Configuration](configuration.md) — `config.toml` schema, persistence, and adding new options
+- [Conflict Resolution](conflict-resolution.md) — interactive copy/move conflict protocol, auto-rename rules, and dialog UI
 - [Context Menu](context-menu.md) — right-click hold trigger, overlay rendering, and adding menu options
 - [Drag and Drop](drag-and-drop.md) — in-app and cross-platform (Wayland, X11, Windows, macOS) DnD architecture
 - [OS Icon Retrieval](icons.md) — cross-platform icon lookup, MIME detection, and caching
+- [Tabs & Session Persistence](tabs.md) — per-panel tab bars, `TabGroup`, shortcuts, and `session.toml` persistence
+- [Testing & Screenshots](testing-and-screenshots.md) — hermetic `MockFs` E2E tests and automated headless screenshot generation
 
 ---
 
@@ -17,7 +20,7 @@ See also:
 | Crate | Path | Responsibility |
 | --- | --- | --- |
 | `sought-fs` | `crates/sought-fs` | `FileSystem` trait, `LocalFs`, `FileEntry`, sorting, wildcard filtering, MIME sniffing, formatting (`humansize`, `timeago`, `unix_mode`), and background copy/move (`ops`). Zero GUI dependencies. |
-| `sought-config` | `crates/sought-config` | TOML configuration schema, `ConfigStore` persistence trait, unknown-key validation. |
+| `sought-config` | `crates/sought-config` | TOML configuration schema, `ConfigStore` & `SessionStore` persistence traits (`config.toml` and `session.toml`), unknown-key validation. |
 | `sought-theme` | `crates/sought-theme` | Toolkit-agnostic `AppPalette`, KDE `kdeglobals`/`.colors` parsing (`rust-ini`), and `dark-light` fallback. |
 | `sought-ui` | `crates/sought-ui` | `iced` 0.14 multi-window desktop binary (`sought`), panels, menus, dialogs, context menu, icons, and external launcher. |
 
@@ -45,8 +48,17 @@ Every panel owns an `Arc<dyn FileSystem>` (`crates/sought-fs/src/lib.rs`). Imple
 - **Optional hooks**:
   - `try_rename(&self, src, dest) -> Result<bool, String>`: fast intra-FS move (e.g. `std::fs::rename`). Return `Ok(true)` if handled, or `Ok(false)` to fall back to streaming copy + delete (used by `LocalFs` on cross-device `EXDEV` errors).
   - `canonicalize(&self, path) -> Option<PathBuf>`: resolves symlinks/relative paths for intra-FS self-descendant safety checks.
+  - `local_path(&self, path) -> Option<PathBuf>`: returns `Some(path)` only for host-backed filesystems (`LocalFs`). Guards OS per-path icon extraction, XDG `special_dirs` matching, external app/terminal launching (`F3`/`F4`/`F9`/`Open with...`), and outbound `file://` drag-and-drop.
+  - `path_separator(&self) -> &'static str` and `breadcrumbs(&self, path) -> Vec<(String, PathBuf)>`: backend-defined path display separator and breadcrumb splitting.
+  - `detect_mime(&self, path, raw_name, is_dir, is_executable) -> Option<String>`: defaults to zero-I/O filename/extension lookup; overridden by `LocalFs` and `MockFs` for 512-byte magic sniffing.
 
-`MockFs` in `crates/sought-fs/src/lib.rs` and `crates/sought-fs/src/ops.rs` demonstrates implementing `FileSystem` in memory for deterministic unit tests.
+> [!WARNING]
+> **Never assume `FileEntry::path` or `panel.cwd` is a local OS path.**
+> - Always route filesystem access, MIME detection, and path formatting through the `FileSystem` trait (`fs.detect_mime(...)`, `fs.path_separator()`, `fs.breadcrumbs(...)`) — never call `std::fs::*` or rely on `std::path::MAIN_SEPARATOR` directly outside `LocalFs`.
+> - Guard any host-OS operation (external launchers, terminal cwd, Windows/macOS shell icon APIs, XDG `special_dirs`, outbound `file://` DnD) behind `fs.local_path(&path)`.
+> - Compare paths for identity, self-descendant, or same-parent checks (e.g. drag-and-drop validation, copy/move guards) **only** when `Arc::ptr_eq(&src_fs, &dst_fs)`.
+
+`MockFs` in `crates/sought-fs/src/mock.rs` demonstrates implementing `FileSystem` in memory for deterministic unit and E2E tests.
 
 ### Asynchronous File Operations (`crates/sought-fs/src/ops.rs`)
 
@@ -102,7 +114,7 @@ All external tools are spawned detached with `stdin`/`stdout`/`stderr` redirecte
 ### Keyboard Shortcuts & Modifier Matching
 
 > [!WARNING]
-> **Always match the full modifier state in `Sought::handle_key`** (`crates/sought-ui/src/app.rs`).
+> **Always match the full modifier state in `Sought::handle_key`** (`crates/sought-ui/src/app/keyboard.rs`).
 >
 > Checking only positive modifiers (e.g. `modifiers.control()` without excluding `alt`, `shift`, and `logo`) or matching `Key::Named(...)` without checking `modifiers.is_empty()` causes subtle shortcut collisions:
 > - Broad `Ctrl+<key>` checks can intercept `Ctrl+Alt+<letter>` quick-filter triggers or `Ctrl+Shift+<key>` variants.

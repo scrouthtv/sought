@@ -57,16 +57,14 @@ struct ConflictSlot {
 ///
 /// Examples: `"report"` -> `"report (1)"`, `"report (1)"` -> `"report (2)"`.
 fn increment_name_stem(stem: &str) -> String {
-    if let Some(open_idx) = stem.rfind(" (") {
-        if stem.ends_with(')') {
+    if let Some(open_idx) = stem.rfind(" (")
+        && stem.ends_with(')') {
             let num_str = &stem[open_idx + 2..stem.len() - 1];
-            if !num_str.is_empty() && num_str.chars().all(|c| c.is_ascii_digit()) {
-                if let Ok(n) = num_str.parse::<u64>() {
+            if !num_str.is_empty() && num_str.chars().all(|c| c.is_ascii_digit())
+                && let Ok(n) = num_str.parse::<u64>() {
                     return format!("{} ({})", &stem[..open_idx], n + 1);
                 }
-            }
         }
-    }
     format!("{stem} (1)")
 }
 

@@ -276,7 +276,7 @@ fn quick_filter_and_case_sensitivity_modes() {
 
 #[test]
 fn file_operations_create_copy_move_delete_and_collision_guard() {
-    let mut h = TestHarness::new_with_fixture();
+    let mut h = TestHarness::new_with_local_mock_fixture();
 
     // 1. F7 -> CreateDir
     h.press_named(Named::F7);
@@ -324,12 +324,11 @@ fn file_operations_create_copy_move_delete_and_collision_guard() {
     let mut conflict_win = None;
     for _ in 0..200 {
         h.update(Message::PollActiveOp);
-        if let Some(id) = h.app.active_op_window() {
-            if h.app.title(id) == "File conflict" {
+        if let Some(id) = h.app.active_op_window()
+            && h.app.title(id) == "File conflict" {
                 conflict_win = Some(id);
                 break;
             }
-        }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let conflict_id = conflict_win.expect("conflict dialog should appear on collision");
@@ -364,7 +363,7 @@ fn file_operations_create_copy_move_delete_and_collision_guard() {
 
 #[test]
 fn context_menu_properties_options_and_about_windows() {
-    let mut h = TestHarness::new_with_fixture();
+    let mut h = TestHarness::new_with_local_mock_fixture();
 
     // Right-click hold opens context menu on `README.md` and undoes initial mark toggle.
     let readme_idx = h.cursor_index_of(Side::Left, "README.md");
@@ -424,7 +423,7 @@ fn context_menu_properties_options_and_about_windows() {
 
 #[test]
 fn external_launchers_record_without_spawning_processes() {
-    let mut h = TestHarness::new_with_fixture();
+    let mut h = TestHarness::new_with_local_mock_fixture();
 
     // F3 and F4 on a directory are no-ops.
     let crates_idx = h.cursor_index_of(Side::Left, "crates");
@@ -449,6 +448,36 @@ fn external_launchers_record_without_spawning_processes() {
             LaunchEvent::Terminal(PathBuf::from("/home/alex/projects/sought")),
         ]
     );
+}
+
+#[test]
+fn non_local_fs_blocks_os_launchers_and_supports_breadcrumbs() {
+    // F3 must not invoke OS launcher on non-local MockFs and should surface an error.
+    let mut h = TestHarness::new_with_fixture();
+    let readme_idx = h.cursor_index_of(Side::Left, "README.md");
+    h.update(Message::RowClicked(Side::Left, readme_idx));
+    h.press_named(Named::F3);
+    assert!(h.launch_events().is_empty());
+    assert!(h.app.active_panel().error.is_some());
+
+    // F4 must not invoke OS launcher on non-local MockFs.
+    let mut h = TestHarness::new_with_fixture();
+    let readme_idx = h.cursor_index_of(Side::Left, "README.md");
+    h.update(Message::RowClicked(Side::Left, readme_idx));
+    h.press_named(Named::F4);
+    assert!(h.launch_events().is_empty());
+    assert!(h.app.active_panel().error.is_some());
+
+    // F9 must not invoke OS terminal on non-local MockFs.
+    let mut h = TestHarness::new_with_fixture();
+    h.press_named(Named::F9);
+    assert!(h.launch_events().is_empty());
+    assert!(h.app.active_panel().error.is_some());
+
+    // Breadcrumbs come from the backend trait.
+    let crumbs = h.app.active_panel().fs.breadcrumbs(&h.app.active_panel().cwd);
+    assert!(!crumbs.is_empty());
+    assert_eq!(crumbs.last().unwrap().0, "sought");
 }
 
 #[test]

@@ -75,9 +75,18 @@ fn format_external_hover_label(paths: &[PathBuf]) -> String {
 }
 
 impl Sought {
-    pub(super) fn is_valid_drop_target(sources: &[PathBuf], dest_dir: &PathBuf) -> bool {
+    pub(super) fn is_valid_drop_target(
+        src_fs: &Arc<dyn FileSystem>,
+        dst_fs: &Arc<dyn FileSystem>,
+        sources: &[PathBuf],
+        dest_dir: &PathBuf,
+    ) -> bool {
         if sources.is_empty() {
             return false;
+        }
+        // Only apply path-identity / self-descendant / same-parent checks within the same backend.
+        if !Arc::ptr_eq(src_fs, dst_fs) {
+            return true;
         }
         // Reject dropping an item onto itself or into the directory it already lives in.
         for src in sources {
@@ -97,8 +106,15 @@ impl Sought {
         let Some(drag) = self.active_drag.take() else {
             return Task::none();
         };
+        let Some(paths): Option<Vec<PathBuf>> = drag
+            .sources
+            .iter()
+            .map(|p| drag.source_fs.local_path(p))
+            .collect()
+        else {
+            return Task::none();
+        };
         let dnd = Arc::clone(&self.dnd);
-        let paths = drag.sources;
         let prefer_move = self.modifiers.shift();
         window::run(self.main_window, move |w| {
             let (Ok(display), Ok(handle)) = (w.display_handle(), w.window_handle()) else {
@@ -146,11 +162,11 @@ impl Sought {
         if let Some(candidate) = self.drag_candidate.take() {
             return self.handle_row_click(candidate.side, candidate.idx);
         }
-        if let Some(drag) = self.active_drag.take() {
-            if let Some(target) = drag.hover_target {
+        if let Some(drag) = self.active_drag.take()
+            && let Some(target) = drag.hover_target {
                 let dest_dir = target.dest_dir().clone();
-                if Self::is_valid_drop_target(&drag.sources, &dest_dir) {
-                    let dst_fs = Arc::clone(&self.panel_tabs(target.side()).active_tab().fs);
+                let dst_fs = Arc::clone(&self.panel_tabs(target.side()).active_tab().fs);
+                if Self::is_valid_drop_target(&drag.source_fs, &dst_fs, &drag.sources, &dest_dir) {
                     let kind = if self.modifiers.shift() {
                         FileOpKind::Move
                     } else {
@@ -165,7 +181,6 @@ impl Sought {
                     );
                 }
             }
-        }
         Task::none()
     }
 
@@ -199,60 +214,54 @@ impl Sought {
     }
 
     pub(super) fn handle_row_hover_left(&mut self, side: Side, idx: usize) -> Task<Message> {
-        if let Some(drag) = &mut self.active_drag {
-            if matches!(&drag.hover_target, Some(DropTarget::Row { side: s, idx: i, .. }) if *s == side && *i == idx)
+        if let Some(drag) = &mut self.active_drag
+            && matches!(&drag.hover_target, Some(DropTarget::Row { side: s, idx: i, .. }) if *s == side && *i == idx)
             {
                 drag.hover_target = None;
             }
-        }
         Task::none()
     }
 
     pub(super) fn handle_panel_body_hovered(&mut self, side: Side) -> Task<Message> {
-        if let Some(source_side) = self.active_drag.as_ref().map(|d| d.source_side) {
-            if side != source_side {
+        if let Some(source_side) = self.active_drag.as_ref().map(|d| d.source_side)
+            && side != source_side {
                 let dest_dir = self.panel_tabs(side).active_tab().cwd.clone();
-                if let Some(drag) = &mut self.active_drag {
-                    if !matches!(&drag.hover_target, Some(DropTarget::Row { side: s, .. }) if *s == side)
+                if let Some(drag) = &mut self.active_drag
+                    && !matches!(&drag.hover_target, Some(DropTarget::Row { side: s, .. }) if *s == side)
                     {
                         drag.hover_target = Some(DropTarget::Panel { side, dest_dir });
                     }
-                }
             }
-        }
         Task::none()
     }
 
     pub(super) fn handle_panel_body_hover_left(&mut self, side: Side) -> Task<Message> {
-        if let Some(drag) = &mut self.active_drag {
-            if matches!(&drag.hover_target, Some(DropTarget::Panel { side: s, .. }) if *s == side)
+        if let Some(drag) = &mut self.active_drag
+            && matches!(&drag.hover_target, Some(DropTarget::Panel { side: s, .. }) if *s == side)
             {
                 drag.hover_target = None;
             }
-        }
         Task::none()
     }
 
     pub(super) fn handle_tab_drag_hover(&mut self, side: Side, idx: usize) -> Task<Message> {
         let is_active_tab = self.panel_tabs(side).active == idx;
-        if !is_active_tab {
-            if let Some(drag) = &mut self.active_drag {
+        if !is_active_tab
+            && let Some(drag) = &mut self.active_drag {
                 let already_same =
                     matches!(drag.hovered_tab, Some((s, i, _)) if s == side && i == idx);
                 if !already_same {
                     drag.hovered_tab = Some((side, idx, Instant::now()));
                 }
             }
-        }
         Task::none()
     }
 
     pub(super) fn handle_tab_drag_leave(&mut self, side: Side, idx: usize) -> Task<Message> {
-        if let Some(drag) = &mut self.active_drag {
-            if matches!(drag.hovered_tab, Some((s, i, _)) if s == side && i == idx) {
+        if let Some(drag) = &mut self.active_drag
+            && matches!(drag.hovered_tab, Some((s, i, _)) if s == side && i == idx) {
                 drag.hovered_tab = None;
             }
-        }
         Task::none()
     }
 
@@ -312,8 +321,8 @@ impl Sought {
             if (dx * dx + dy * dy).sqrt() >= DRAG_THRESHOLD_PX {
                 self.drag_candidate = None;
                 let panel = self.panel_tabs(candidate.side).active_tab();
-                if let Some(entry) = panel.entries.get(candidate.idx) {
-                    if entry.kind != EntryKind::Parent {
+                if let Some(entry) = panel.entries.get(candidate.idx)
+                    && entry.kind != EntryKind::Parent {
                         let (sources, label) = if panel.marked.contains(&entry.path) {
                             let list: Vec<PathBuf> = panel
                                 .entries
@@ -343,7 +352,6 @@ impl Sought {
                             });
                         }
                     }
-                }
             }
         }
         Task::none()

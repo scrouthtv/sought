@@ -1,5 +1,5 @@
 use crate::format::{format_attr, format_relative_date, format_size, split_name_ext};
-use crate::{EntryKind, FileEntry, FileSystem, sort_entries};
+use crate::{detect_mime_from_bytes, EntryKind, FileEntry, FileSystem, sort_entries};
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -172,8 +172,48 @@ impl FileSystem for LocalFs {
         fs::canonicalize(path).ok()
     }
 
-    fn is_local(&self) -> bool {
-        true
+    fn local_path(&self, path: &Path) -> Option<PathBuf> {
+        Some(path.to_path_buf())
+    }
+
+    fn detect_mime(
+        &self,
+        path: &Path,
+        raw_name: &str,
+        is_dir: bool,
+        is_executable: bool,
+    ) -> Option<String> {
+        if is_dir {
+            return None;
+        }
+
+        // Fast path: check cached filename/extension lookup before touching the disk.
+        if let Some(mime) = detect_mime_from_bytes(raw_name, None, false, false) {
+            return Some(mime);
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            // Only sniff regular files; opening a FIFO (named pipe) blocks indefinitely
+            // and opening device nodes can hang or trigger side effects.
+            let is_regular_file = fs::metadata(path).map(|m| m.is_file()).unwrap_or(false);
+            if is_regular_file {
+                let mut buf = [0u8; 512];
+                if let Some(sample) = File::open(path)
+                    .ok()
+                    .and_then(|mut file| file.read(&mut buf).ok())
+                    .filter(|&n| n > 0)
+                    .map(|n| &buf[..n])
+                {
+                    return detect_mime_from_bytes(raw_name, Some(sample), false, is_executable);
+                }
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        let _ = path;
+
+        detect_mime_from_bytes(raw_name, None, false, is_executable)
     }
 
     fn stat_entry(&self, path: &Path) -> Result<FileEntry, String> {

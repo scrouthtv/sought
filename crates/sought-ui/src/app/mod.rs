@@ -298,16 +298,15 @@ impl Sought {
         if Some(window) == self.about_window {
             return "About sought".to_string();
         }
-        if let Some((id, entry)) = &self.properties_window {
-            if window == *id {
+        if let Some((id, entry)) = &self.properties_window
+            && window == *id {
                 return format!("Properties - {}", entry.display_file_name());
             }
-        }
         if Some(window) == self.options_window {
             return "Options".to_string();
         }
-        if let Some((id, dialog)) = &self.dialog {
-            if window == *id {
+        if let Some((id, dialog)) = &self.dialog
+            && window == *id {
                 return match dialog {
                     Dialog::CreateDir { .. } => "Create folder",
                     Dialog::CreateFile { .. } => "Create & edit file",
@@ -318,9 +317,8 @@ impl Sought {
                 }
                 .to_string();
             }
-        }
-        if let Some((id, _, prog)) = &self.active_op {
-            if window == *id {
+        if let Some((id, _, prog)) = &self.active_op
+            && window == *id {
                 if prog.conflict.is_some() {
                     return "File conflict".to_string();
                 }
@@ -330,7 +328,6 @@ impl Sought {
                 }
                 .to_string();
             }
-        }
         "sought".to_string()
     }
 
@@ -747,11 +744,10 @@ impl Sought {
                 icons,
             } => self.handle_mime_and_icons_ready(side, tab_id, generation, mimes, icons),
             Message::PropertiesMimeReady { path, mime } => {
-                if let Some((_, prop_entry)) = &mut self.properties_window {
-                    if prop_entry.path == path && prop_entry.mime_type.is_none() {
+                if let Some((_, prop_entry)) = &mut self.properties_window
+                    && prop_entry.path == path && prop_entry.mime_type.is_none() {
                         prop_entry.mime_type = mime;
                     }
-                }
                 Task::none()
             }
             Message::CreateDirFinished {

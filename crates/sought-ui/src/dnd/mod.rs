@@ -184,7 +184,6 @@ impl DndPlatform for SystemDndPlatform {
                     ));
                 }
             }
-            return rx;
         }
 
         #[cfg(windows)]
@@ -198,7 +197,6 @@ impl DndPlatform for SystemDndPlatform {
                     "Unsupported Windows window handle".to_string(),
                 ));
             }
-            return rx;
         }
 
         #[cfg(target_os = "macos")]
@@ -211,7 +209,6 @@ impl DndPlatform for SystemDndPlatform {
                     "Unsupported macOS window handle".to_string(),
                 ));
             }
-            return rx;
         }
 
         #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
@@ -220,8 +217,9 @@ impl DndPlatform for SystemDndPlatform {
             let _ = tx.send(ExternalDragOutcome::Unsupported(
                 "Outbound drag-and-drop is not supported on this platform".to_string(),
             ));
-            rx
         }
+
+        rx
     }
 }
 
@@ -293,11 +291,10 @@ fn decode_file_uri(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     let path_part = if rest.starts_with('/') {
         rest
-    } else if let Some(after_host) = rest.strip_prefix("localhost/") {
-        // Keep the leading slash.
-        &rest["localhost".len()..rest.len() - after_host.len() + after_host.len()]
     } else {
-        return None;
+        let _ = rest.strip_prefix("localhost/")?;
+        // Keep the leading slash.
+        &rest["localhost".len()..]
     };
 
     let bytes = percent_decode(path_part.as_bytes());
@@ -319,13 +316,12 @@ fn percent_decode(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
     let mut i = 0;
     while i < input.len() {
-        if input[i] == b'%' && i + 2 < input.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(input[i + 1]), hex_val(input[i + 2])) {
+        if input[i] == b'%' && i + 2 < input.len()
+            && let (Some(hi), Some(lo)) = (hex_val(input[i + 1]), hex_val(input[i + 2])) {
                 out.push((hi << 4) | lo);
                 i += 3;
                 continue;
             }
-        }
         out.push(input[i]);
         i += 1;
     }

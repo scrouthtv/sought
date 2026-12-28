@@ -19,11 +19,10 @@ impl Sought {
         if Some(window) == self.about_window {
             return view_about_window(self.palette, &self.icons);
         }
-        if let Some((id, entry)) = &self.properties_window {
-            if window == *id {
+        if let Some((id, entry)) = &self.properties_window
+            && window == *id {
                 return view_properties_window(entry, self.palette);
             }
-        }
         if Some(window) == self.options_window {
             return view_options_window(
                 self.options_category,
@@ -34,35 +33,35 @@ impl Sought {
                 self.palette,
             );
         }
-        if let Some((id, dialog)) = &self.dialog {
-            if window == *id {
+        if let Some((id, dialog)) = &self.dialog
+            && window == *id {
                 return view_dialog_window(dialog, self.palette);
             }
-        }
-        if let Some((id, _, prog)) = &self.active_op {
-            if window == *id {
+        if let Some((id, _, prog)) = &self.active_op
+            && window == *id {
                 if let Some(conflict) = &prog.conflict {
                     return view_conflict_window(conflict, self.palette, &self.icons);
                 }
                 return view_progress_window(prog, self.palette);
             }
-        }
 
         let menu_bar = view_menu_bar(self.palette);
         let icon_bar = view_icon_bar(self.palette, &self.icons);
 
         let widths = &self.config.file_browsing.column_widths;
         let drag_view_for = |side: Side| {
+            let panel_fs = &self.panel_tabs(side).active_tab().fs;
             let hovered_row_target = self.active_drag.as_ref().and_then(|d| match &d.hover_target {
                 Some(DropTarget::Row { side: s, idx, dest_dir })
-                    if *s == side && Self::is_valid_drop_target(&d.sources, dest_dir) =>
+                    if *s == side
+                        && Self::is_valid_drop_target(&d.source_fs, panel_fs, &d.sources, dest_dir) =>
                 {
                     Some(*idx)
                 }
                 _ => None,
             });
             let is_panel_drop_target = self.active_drag.as_ref().is_some_and(|d| {
-                matches!(&d.hover_target, Some(DropTarget::Panel { side: s, dest_dir }) if *s == side && Self::is_valid_drop_target(&d.sources, dest_dir))
+                matches!(&d.hover_target, Some(DropTarget::Panel { side: s, dest_dir }) if *s == side && Self::is_valid_drop_target(&d.source_fs, panel_fs, &d.sources, dest_dir))
             }) || self
                 .external_hover
                 .as_ref()
@@ -126,10 +125,10 @@ impl Sought {
         if let Some(menu) = &self.context_menu {
             stack![with_menu, view_context_menu(menu, win_size, self.palette)].into()
         } else if let Some(drag) = &self.active_drag {
-            let valid_target = drag
-                .hover_target
-                .as_ref()
-                .is_some_and(|t| Self::is_valid_drop_target(&drag.sources, t.dest_dir()));
+            let valid_target = drag.hover_target.as_ref().is_some_and(|t| {
+                let dst_fs = &self.panel_tabs(t.side()).active_tab().fs;
+                Self::is_valid_drop_target(&drag.source_fs, dst_fs, &drag.sources, t.dest_dir())
+            });
             stack![
                 with_menu,
                 view_drag_badge(

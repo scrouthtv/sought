@@ -2,6 +2,8 @@
 
 `sought` stores user settings in a human-readable TOML file managed by the `sought-config` crate.
 
+> Open browsing tabs and active tab indices are stored separately in `session.toml` alongside `config.toml`; see [Tabs & Session Persistence](tabs.md).
+
 ---
 
 ## 1. The Configuration File
@@ -76,7 +78,7 @@ Currently reserved (no options yet).
 
 Configuration is split between two crates:
 - **`crates/sought-config`**: data structures, TOML serialization/deserialization, unknown-key validation, and the `ConfigStore` persistence trait.
-- **`crates/sought-ui`**: the **Options** window (`src/ui/options.rs`) and runtime wiring (`src/app.rs`).
+- **`crates/sought-ui`**: the **Options** window (`src/ui/options.rs`) and runtime wiring (`src/app/mod.rs`, `src/app/message.rs`).
 
 ### Adding an Option to an Existing Category
 
@@ -119,7 +121,7 @@ In `collect_unknown_keys()` inside `crates/sought-config/src/lib.rs`, add the ne
 
 > If you skip this step, valid configs containing the new key will emit an `"Unknown configuration key"` warning.
 
-#### Step 3: Add a message and handler in `crates/sought-ui/src/app.rs`
+#### Step 3: Add a message and handler in `crates/sought-ui/src/app/message.rs` and `src/app/mod.rs`
 
 1. Add a variant to `Message`:
    ```rust

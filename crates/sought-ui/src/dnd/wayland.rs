@@ -363,12 +363,13 @@ impl Dispatch<WlSeat, ()> for WaylandState {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wl_seat::Event::Capabilities { capabilities } = event {
-            if let WEnum::Value(caps) = capabilities {
-                if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
-                    state.pointer = Some(seat.get_pointer(qh, ()));
-                }
-            }
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+            && caps.contains(wl_seat::Capability::Pointer)
+            && state.pointer.is_none()
+        {
+            state.pointer = Some(seat.get_pointer(qh, ()));
         }
     }
 }
@@ -501,12 +502,10 @@ impl Dispatch<WlDataDevice, ()> for WaylandState {
             wl_data_device::Event::DataOffer { id } => {
                 state.offer_mimes.insert(id.id(), Vec::new());
             }
-            wl_data_device::Event::Selection { id } => {
+            wl_data_device::Event::Selection { id: Some(offer) } => {
                 // Clipboard selection offer (not DnD); clean up our tracking entry and release proxy.
-                if let Some(offer) = id {
-                    state.offer_mimes.remove(&offer.id());
-                    offer.destroy();
-                }
+                state.offer_mimes.remove(&offer.id());
+                offer.destroy();
             }
             wl_data_device::Event::Enter {
                 serial,

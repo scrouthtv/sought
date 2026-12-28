@@ -9,7 +9,7 @@ pub use filter::{matches_filter, matches_filter_with_case};
 
 pub use format::{format_attr, format_relative_date, format_size, split_name_ext};
 pub use local::LocalFs;
-pub use mime::{detect_mime, detect_mime_from_bytes, icon_candidates_for_mime};
+pub use mime::{detect_mime_from_bytes, icon_candidates_for_mime};
 pub use mock::{MockFs, MockMeta};
 pub use ops::{
     auto_rename_path, start_copy, start_copy_interactive, start_move, start_move_interactive,
@@ -121,10 +121,59 @@ pub trait FileSystem: Send + Sync {
         Some(path.to_path_buf())
     }
 
-    /// Returns `true` when this backend operates on the local OS filesystem (so background
-    /// MIME sniffing can safely inspect regular files on disk).
-    fn is_local(&self) -> bool {
-        false
+    /// Returns the local OS filesystem path corresponding to `path`, if this backend is backed
+    /// by the host filesystem (used to guard OS icon APIs, external launchers, and `file://` DnD).
+    fn local_path(&self, _path: &Path) -> Option<PathBuf> {
+        None
+    }
+
+    /// Path separator used when displaying paths and breadcrumbs for this backend.
+    fn path_separator(&self) -> &'static str {
+        std::path::MAIN_SEPARATOR_STR
+    }
+
+    /// Split `path` into `(label, target_path)` breadcrumb segments for display.
+    fn breadcrumbs(&self, path: &Path) -> Vec<(String, PathBuf)> {
+        use std::path::Component;
+
+        let mut crumbs = Vec::new();
+        let mut accum = PathBuf::new();
+        let sep = self.path_separator();
+
+        for comp in path.components() {
+            accum.push(comp.as_os_str());
+            let label = match comp {
+                Component::Prefix(p) => p.as_os_str().to_string_lossy().into_owned(),
+                Component::RootDir => sep.to_string(),
+                Component::CurDir => ".".to_string(),
+                Component::ParentDir => "..".to_string(),
+                Component::Normal(n) => n.to_string_lossy().into_owned(),
+            };
+            crumbs.push((label, accum.clone()));
+        }
+
+        if crumbs.is_empty() {
+            let s = path.to_string_lossy().into_owned();
+            crumbs.push((s, path.to_path_buf()));
+        }
+
+        crumbs
+    }
+
+    /// Detect the MIME type for a file entry using this backend.
+    ///
+    /// The default implementation performs cached filename/extension lookup (zero I/O),
+    /// suitable for remote backends where reading file contents would be expensive.
+    /// Backends like [`LocalFs`] and [`MockFs`] override this to sniff up to 512 bytes
+    /// for extensionless files.
+    fn detect_mime(
+        &self,
+        _path: &Path,
+        raw_name: &str,
+        is_dir: bool,
+        is_executable: bool,
+    ) -> Option<String> {
+        detect_mime_from_bytes(raw_name, None, is_dir, is_executable)
     }
 
     /// Returns a [`FileEntry`] describing a single path (used by conflict dialogs).

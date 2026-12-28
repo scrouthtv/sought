@@ -5,8 +5,8 @@ use crate::icons::APP_ICON_PNG;
 use iced::widget::{operation, Id};
 use iced::{window, Size, Task};
 use sought_fs::{
-    detect_mime, start_copy_interactive, start_move_interactive, ConflictResolution, FileEntry,
-    FileOpKind, FileOpState, FileSystem,
+    start_copy_interactive, start_move_interactive, ConflictResolution, FileEntry, FileOpKind,
+    FileOpState, FileSystem,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -174,11 +174,15 @@ impl Sought {
             Dialog::OpenWith { path, app } => {
                 let cmd = app.trim().to_string();
                 if !cmd.is_empty() {
-                    let launcher = Arc::clone(&self.launcher);
-                    let launch_task = spawn_blocking(move || {
-                        Message::LaunchFinished(launcher.open_with(&cmd, &path))
-                    });
-                    return Task::batch([close_task, launch_task]);
+                    if let Some(local_path) = self.active_panel().fs.local_path(&path) {
+                        let launcher = Arc::clone(&self.launcher);
+                        let launch_task = spawn_blocking(move || {
+                            Message::LaunchFinished(launcher.open_with(&cmd, &local_path))
+                        });
+                        return Task::batch([close_task, launch_task]);
+                    }
+                    self.active_panel_mut().error =
+                        Some("Opening files on a non-local filesystem is not supported yet".into());
                 }
                 close_task
             }
@@ -252,13 +256,13 @@ impl Sought {
     }
 
     pub(super) fn open_properties(&mut self, side: Side, entry: FileEntry) -> Task<Message> {
-        let is_local = self.panel_tabs(side).active_tab().fs.is_local();
-        let sniff_task = if is_local && !entry.kind.is_dir_like() && entry.mime_type.is_none() {
+        let sniff_task = if !entry.kind.is_dir_like() && entry.mime_type.is_none() {
+            let fs = Arc::clone(&self.panel_tabs(side).active_tab().fs);
             let path = entry.path.clone();
             let raw_name = entry.display_file_name();
             let is_exec = entry.attr_text.starts_with('-') && entry.attr_text.contains('x');
             spawn_blocking(move || {
-                let mime = detect_mime(&path, &raw_name, false, is_exec);
+                let mime = fs.detect_mime(&path, &raw_name, false, is_exec);
                 Message::PropertiesMimeReady { path, mime }
             })
         } else {

@@ -4,7 +4,7 @@
 
 Because `iced` 0.14 (`winit` 0.30.13) does not provide outbound drag-and-drop on any platform—and does not implement inbound drag-and-drop on Linux Wayland—`sought` uses a two-layer architecture:
 
-1. **In-app drag layer (`app.rs`, `ui/panel.rs`, `ui/context_menu.rs`, `theme.rs`)** — Manages drag lifecycle, hit targets, hover-to-focus tabs, floating `Copy` / `Move` badge, modifier tracking, and background file operations via `sought-fs`.
+1. **In-app drag layer (`app/dnd.rs`, `ui/panel.rs`, `ui/context_menu.rs`, `theme.rs`)** — Manages drag lifecycle, hit targets, hover-to-focus tabs, floating `Copy` / `Move` badge, modifier tracking, and background file operations via `sought-fs`.
 2. **Platform bridge layer (`crates/sought-ui/src/dnd/`)** — Implements native OS drag-and-drop protocols behind the `DndPlatform` trait without blocking the UI thread for file I/O or protocol loops.
 
 ---
@@ -43,7 +43,7 @@ flowchart TD
 | `crates/sought-ui/src/dnd/x11.rs` | Linux X11 outbound XDnD v5 source loop on a dedicated background thread (`sought-x11-xdnd`) with its own `x11rb::RustConnection`. |
 | `crates/sought-ui/src/dnd/windows.rs` | Windows outbound OLE `DoDragDrop` using manual COM vtables for `IDataObject` (`CF_HDROP` UTF-16 `DROPFILES`) and `IDropSource` via `windows-sys`. |
 | `crates/sought-ui/src/dnd/macos.rs` | macOS outbound AppKit `NSView::beginDraggingSessionWithItems_event_source` with `NSDraggingItem` (`NSURL`) and a `SoughtDragSource` `NSDraggingSource` subclass via `objc2`. |
-| `crates/sought-ui/src/app.rs` | Owns `DragCandidate`, `ActiveDrag`, `DropTarget`, `ExternalHoverState`, `modifiers`, `handoff_outbound_drag()`, `start_file_op_between()`, subscriptions, and event routing. |
+| `crates/sought-ui/src/app/dnd.rs` | Owns `DragCandidate`, `ActiveDrag`, `DropTarget`, `ExternalHoverState`, `handoff_outbound_drag()`, and DnD event handlers (wired through `app/mod.rs` and `app/dialogs.rs`). |
 | `crates/sought-ui/src/ui/panel.rs` | Exposes `DragViewState`, wraps rows in `mouse_area(container(...))`, wraps the scrollable list area for panel-body drops, and wires tab hover enter/exit messages. |
 | `crates/sought-ui/src/ui/context_menu.rs` | Renders `view_drag_badge` (floating `Copy` / `Move` pill offset by `(28, 36)` px so it clears the pointer and OS drag emblem). |
 | `crates/sought-ui/src/theme.rs` | Defines `row_container_style` drop-target highlighting and extends `panel_frame_style` and `tab_item_style` for drag/drop highlights. |
@@ -90,7 +90,7 @@ flowchart TD
 - Implements `event_created_child!` on `Dispatch<WlDataDevice, ()>` for `EVT_DATA_OFFER_OPCODE => (WlDataOffer, ())` and handles `Event::Selection` to clean up non-DnD clipboard offers.
 - Polls `event_queue.prepare_read()` alongside a non-blocking `pipe2` wakeup FD so outbound drag requests wake the background thread immediately.
 - **Inbound hover hint**: On `Enter`, spawns a background thread (`sought-wayland-hover-read`) to peek `text/uri-list` and send `ExternalInboundEvent::PathsResolved` if the source app serves data eagerly. Falls back to `"Copy files"` / `"Move files"` if unavailable. Exact `(x, y)` coordinates from `Enter`/`Motion` drive both panel targeting and the floating badge.
-- **Implicit grab boundary handoff**: Because Wayland compositors hold an implicit pointer grab while dragging and keep delivering out-of-bounds `CursorMoved` events instead of `CursorLeft`, `app.rs` detects crossing the window border in `Message::CursorMoved`.
+- **Implicit grab boundary handoff**: Because Wayland compositors hold an implicit pointer grab while dragging and keep delivering out-of-bounds `CursorMoved` events instead of `CursorLeft`, `app/dnd.rs` detects crossing the window border in `handle_cursor_moved`.
 
 ### Linux X11 (`x11.rs`)
 - Inbound drops use `iced::window::Event::{FileHovered, FileDropped, FilesHoveredLeft}` (which provide file paths but not cursor coordinates, so the badge anchors near the top-center of the active panel).
