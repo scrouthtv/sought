@@ -13,16 +13,19 @@ Icon retrieval is split between two crates:
 ```mermaid
 flowchart LR
     LocalFs["sought-fs::FileSystem\n(detect_mime)"] --> Entry["FileEntry { mime_type, path, ext, kind }"]
-    Entry --> Warm["IconSet::warm_cache(entries)"]
-    Warm --> Linux["Linux: freedesktop-icons (SVG)"]
-    Warm --> Win["Windows: SHGetFileInfoW (RGBA)"]
-    Warm --> Mac["macOS: NSWorkspace iconForFile (RGBA)"]
-    Warm --> Fallback["Fallback: papirus-icons (optional) / inline SVG"]
+    Entry --> Tasks["app/tasks.rs: background MIME & icon resolution"]
+    Tasks --> Linux["Linux: freedesktop-icons (SVG)"]
+    Tasks --> Win["Windows: SHGetFileInfoW (RGBA)"]
+    Tasks --> Mac["macOS: NSWorkspace iconForFile (RGBA)"]
+    Tasks --> Fallback["Fallback: papirus-icons (optional) / inline SVG"]
+    Dialogs["app/dialogs.rs: warm_cache for conflicts"] --> Linux
+    Dialogs --> Win
+    Dialogs --> Mac
     Linux --> Handle["IconHandle::Svg | IconHandle::Rgba"]
     Win --> Handle
     Mac --> Handle
     Fallback --> Handle
-    Handle --> View["panel.rs: IconSet::icon_for(entry) (O(1))"]
+    Handle --> View["panel.rs: IconSet::icon_for(entry, is_local) (O(1))"]
 ```
 
 ### Unified Handle
@@ -36,21 +39,22 @@ pub enum IconHandle {
 }
 ```
 
-`IconHandle::view(size)` renders either an `iced::widget::svg` or an `iced::widget::image` at the requested logical size (`16.0` in file rows, `18.0` in the icon toolbar, `9.0` for the symlink badge).
+`IconHandle::view(size)` renders either an `iced::widget::svg` or an `iced::widget::image` at the requested logical size (`16.0` in file rows, `18.0` in the reload toolbar button, `28.0` in tab icons, `9.0` for the symlink badge).
 
 ### Two-Phase Caching
 
 To avoid disk I/O or OS shell calls during rendering, `IconSet` separates loading from lookup:
-1. **`IconSet::warm_cache(&mut self, entries: &[FileEntry])`**: called in `app/dialogs.rs` on file conflicts, with background icon resolution triggered in `app/tasks.rs` on startup and directory updates.
-2. **`IconSet::icon_for(&self, entry: &FileEntry) -> IconHandle`**: pure `O(1)` `HashMap` lookup during `view()`.
+1. **`IconSet::warm_cache(&mut self, entries: &[FileEntry])`**: called directly by `app/dialogs.rs` when conflict dialogs need icons. It has no filesystem argument and is a synchronous cache population helper.
+2. **Background resolution**: `app/tasks.rs` creates an `IconResolver` snapshot and runs MIME plus platform icon resolution in a blocking stream when the directory listing or MIME information changes. Its `ResolvedIcons` result is merged into `IconSet` with `apply_resolved`.
+3. **`IconSet::icon_for(&self, entry: &FileEntry, is_local: bool) -> IconHandle`**: pure `O(1)` `HashMap` lookup during `view()`. `is_local` prevents host XDG `special_dirs` from being applied to remote or mock entries whose paths happen to collide with host paths.
 
 | Cache Field | Key | Used For |
 | --- | --- | --- |
 | `special_dirs` | `PathBuf` | Linux XDG user directories (`Desktop`, `Documents`, `Downloads`, `Music`, `Pictures`, `Videos`, `Home`), populated once in `IconSet::load`. |
-| `path_cache` | `PathBuf` | Per-path icons on Windows (folders, `.exe`, `.ico`, `.lnk`, `.cur`) and macOS (folders, `.app`). |
+| `path_cache` | `PathBuf` | Per-path icons on Windows (folders, `.exe`, `.ico`, `.lnk`, `.cur`) and macOS (directories, `.app`); also receives resolved per-path entries from the background task. |
 | `mime_cache` | `String` | Linux MIME strings (e.g. `application/pdf`), Windows extensions (`win-ext:<ext>`), macOS extensions (`mac-ext:<ext>`). |
 
-> **Note:** On `warm_cache` misses, Linux inserts `self.file.clone()` into `mime_cache` so missing MIME icons are only queried once per session.
+> **Note:** `warm_cache` stores the resolved handle (or the generic file handle on failure) in `mime_cache`, preventing repeated misses for that MIME key during the same session. Linux name lookup additionally caches negative entries in `icon_name_cache`.
 
 ---
 
@@ -62,14 +66,16 @@ The preferred icon theme name comes from `sought-theme` reading `[Icons] Theme=`
 - **Dark mode**: `[preferred, "breeze-dark", "breeze", "Adwaita", "hicolor"]`
 - **Light mode**: `[preferred, "breeze", "breeze-dark", "Adwaita", "hicolor"]`
 
+On Linux, `filter_existing_themes` then removes theme names that are not found beneath `$XDG_DATA_HOME/icons`, `~/.icons`, `/usr/local/share/icons`, or `/usr/share/icons`. If none of the names exist, it deliberately retains the original fallback list.
+
 ### MIME Type Detection (`crates/sought-fs/src/mime.rs`)
 
-`FileSystem::detect_mime(&self, path, raw_name, is_dir, is_executable)` returns `None` for directories. Its default implementation delegates to `detect_mime_from_bytes(raw_name, None, is_dir, is_executable)` (zero I/O, suitable for remote backends). `LocalFs` and `MockFs` override it to sniff up to 512 bytes for extensionless regular files. In order, detection runs:
-1. **Shared MIME database** (`xdg-mime`): lazily loads `/usr/share/mime` once via `OnceLock<SharedMimeInfo>`.
-2. **Filename globbing** (zero I/O): calls `db.get_mime_types_from_file_name(raw_name)`. Returns the first match unless it is `application/octet-stream`.
-3. **Content sniffing** (512-byte read): for extensionless or ambiguous files, reads up to 512 bytes from `path` and calls `db.get_mime_type_for_data(&buf[..n])`. Ignores `application/octet-stream`.
+`FileSystem::detect_mime(&self, path, raw_name, is_dir, is_executable)` returns `None` for directories. Its default implementation delegates to `detect_mime_from_bytes(raw_name, None, is_dir, is_executable)` (zero I/O, suitable for remote backends). `LocalFs` and `MockFs` override it to sniff up to 512 bytes for ambiguous regular files. In order, detection runs:
+1. **Known filename / extension lookup**: known extensionless names (`Makefile`, `Dockerfile`, `README`, and similar) plus a cached extension key are checked first. Compound `.tar.gz`/`.tar.xz` names use a compound key.
+2. **Linux shared MIME database** (`xdg-mime`): on Linux, lazily loads the shared database once via `OnceLock<SharedMimeInfo>`, checks filename/extension probes, and ignores `application/octet-stream`.
+3. **In-memory or local content sniffing** (up to 512 bytes): `LocalFs` reads only regular local files; `MockFs` reads from its in-memory file map. Linux passes the sample to `SharedMimeInfo::get_mime_type_for_data`; files outside the Linux build use the executable/content fallbacks below.
 4. **Executable bit promotion**: if the file still has no specific MIME type and `is_executable` (`mode & 0o111 != 0`) is true, returns `Some("application/x-executable")`.
-5. **Cross-platform fallback**: `mime_guess::from_path(raw_name).first_raw()`.
+5. **Cross-platform fallback**: after Linux filename lookup and in-memory sniffing, `mime_guess::from_ext(ext).first_raw()` supplies an extension guess on all platforms.
 
 ### Icon Name Resolution
 
@@ -170,7 +176,7 @@ On macOS, `extract_nsworkspace_icon(path)` uses AppKit via `objc2`, `objc2-found
 - **Dark fringes / halos around semi-transparent edges**: caused by premultiplied vs straight alpha mismatch. Check the unpremultiplication loop in `icons_mac.rs`.
 - **Non-UTF-8 paths return fallback icon**: `path.to_str()?` returns `None` for invalid UTF-8 paths.
 - **Extensionless files share one icon**: cached under `"mac-ext:"`, same tradeoff as Windows.
-- **Crashing or empty context on background threads**: AppKit drawing (`NSGraphicsContext::setCurrentContext`) should stay on the main thread (currently guaranteed because `warm_cache` runs inside `Sought::new` / `Sought::update`).
+- **Crashing or empty context**: AppKit drawing (`NSGraphicsContext::setCurrentContext`) is performed by `extract_nsworkspace_icon`. The directory task currently calls `resolve_platform_entries` from a blocking stream, so if AppKit requires main-thread use in a future runtime configuration, this extraction must be moved or dispatched back to the UI/main thread.
 - **Crispness on Retina displays**: `size` is hardcoded to `32` pixels, which provides 2× supersampling when rendered at `16.0` logical pixels.
 
 ---
@@ -206,5 +212,5 @@ In `crates/sought-ui/src/ui/panel.rs`, `EntryKind::SymlinkDir` and `EntryKind::S
 | [`crates/sought-ui/src/icons_mac.rs`](../crates/sought-ui/src/icons_mac.rs) | macOS `NSWorkspace::iconForFile` → RGBA extraction |
 | [`crates/sought-ui/src/papirus.rs`](../crates/sought-ui/src/papirus.rs) | Optional bundled Papirus-style category SVGs (`--features papirus-icons`) |
 | [`crates/sought-ui/src/ui/panel.rs`](../crates/sought-ui/src/ui/panel.rs) | Icon rendering (`16.0`), vertical centering, and symlink badge overlay (`stack!`) |
-| [`crates/sought-ui/src/app/tasks.rs`](../crates/sought-ui/src/app/tasks.rs) | Runs background MIME & icon resolution on startup and directory updates |
-| [`crates/sought-ui/src/app/dialogs.rs`](../crates/sought-ui/src/app/dialogs.rs) | Triggers `IconSet::warm_cache` for file conflict dialogs |
+| [`crates/sought-ui/src/app/tasks.rs`](../crates/sought-ui/src/app/tasks.rs) | Runs background MIME & platform icon resolution for startup and directory updates, then sends `ResolvedIcons` back to the UI |
+| [`crates/sought-ui/src/app/dialogs.rs`](../crates/sought-ui/src/app/dialogs.rs) | Calls `IconSet::warm_cache` for file conflict dialog entries |

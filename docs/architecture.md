@@ -51,6 +51,7 @@ Every panel owns an `Arc<dyn FileSystem>` (`crates/sought-fs/src/lib.rs`). Imple
   - `local_path(&self, path) -> Option<PathBuf>`: returns `Some(path)` only for host-backed filesystems (`LocalFs`). Guards OS per-path icon extraction, XDG `special_dirs` matching, external app/terminal launching (`F3`/`F4`/`F9`/`Open with...`), and outbound `file://` drag-and-drop.
   - `path_separator(&self) -> &'static str` and `breadcrumbs(&self, path) -> Vec<(String, PathBuf)>`: backend-defined path display separator and breadcrumb splitting.
   - `detect_mime(&self, path, raw_name, is_dir, is_executable) -> Option<String>`: defaults to zero-I/O filename/extension lookup; overridden by `LocalFs` and `MockFs` for 512-byte magic sniffing.
+  - `stat_entry(&self, path) -> Result<FileEntry, String>`: builds a metadata entry for conflict prompts. The default implementation supplies basic name, kind, and size information; `LocalFs` and `MockFs` provide richer backend-specific metadata.
 
 > [!WARNING]
 > **Never assume `FileEntry::path` or `panel.cwd` is a local OS path.**
@@ -68,24 +69,25 @@ Key design guarantees:
 1. **Intra-FS vs. Inter-FS detection**: Compares `Arc::ptr_eq(&src_fs, &dst_fs)`.
    - When moving within the same `FileSystem` instance, `ops` attempts `try_rename` first. If it returns `Ok(false)` (e.g. cross-device move), it falls back transparently to streaming copy + source removal.
    - When copying or transferring across two different `FileSystem` instances, files are streamed in **64 KiB chunks** (`open_read` → `create_write`).
-2. **Pre-scan & live progress**: Before streaming, `ops` walks sources via `read_directory` to compute `files_total` and `bytes_total`. `FileOperation::progress()` returns a snapshot (`FileOpProgress`) with `current_item`, `files_done`, `files_total`, `bytes_done`, `bytes_total`, and `FileOpState`.
-3. **Safety guards**:
-   - **No silent overwrites**: If a destination path already exists (`dst_fs.exists(&dest)`), the operation fails cleanly with a descriptive error.
+2. **Pre-scan & live progress**: Before streaming, `ops` walks the streaming source items via `read_directory` to compute `files_total` and `bytes_total`. Items handled by a successful intra-FS `try_rename` are counted as completed moves rather than scanned for bytes. `FileOperation::progress()` returns a snapshot (`FileOpProgress`) with `current_item`, `files_done`, `files_total`, `bytes_done`, `bytes_total`, and `FileOpState`.
+3. **Safety and conflict handling**:
+   - The non-interactive `start_copy` / `start_move` functions return a failed operation if a destination exists; they do not silently overwrite it.
+   - The UI uses `start_copy_interactive` / `start_move_interactive`, which pause on collisions and expose `Overwrite`, `OverwriteAll`, `Skip`, `SkipAll`, `AutoRename`, and `Cancel` choices. Interactive directory-vs-directory merges continue recursively when possible so nested conflicts are reported individually.
    - **Self-descendant guard**: For intra-FS directory operations, canonicalized source and destination paths are checked so a directory cannot be copied or moved into itself or one of its descendants.
-4. **Cancellation**: Calling `FileOperation::cancel()` sets an `Arc<AtomicBool>` checked on every 64 KiB chunk. On cancellation, any partially written destination file is removed, source files are preserved on move, and the state transitions to `FileOpState::Cancelled`.
+4. **Cancellation**: Calling `FileOperation::cancel()` sets an `Arc<AtomicBool>` checked between files, during directory traversal, on every 64 KiB chunk, and immediately wakes any paused conflict prompt. For streaming move and copy work, a partially written destination file is removed when cancellation is observed; source files are preserved on move. The state transitions to `FileOpState::Cancelled`.
 
 ---
 
 ## 3. External Application & Terminal Launcher (`crates/sought-ui/src/launcher.rs`)
 
-All external tools are spawned detached with `stdin`/`stdout`/`stderr` redirected to `Stdio::null()` so child processes never block or pollute `sought`:
+Spawned `Command` tools are detached with `stdin`/`stdout`/`stderr` redirected to `Stdio::null()` so child processes do not block or pollute `sought`. OS-default actions delegated to `open::that_detached` use that crate's platform-specific launch behavior.
 
 | Function | Trigger | Resolution Order |
 | --- | --- | --- |
 | `view_file` | `F3` | Cross-platform OS default via `open::that_detached` (`xdg-open` on Linux, `open` on macOS, ShellExecute on Windows). |
-| `open_with` | Context menu → `Open with...` | Splits user command string into program + args and appends the target path. |
+| `open_with` | Context menu → `Open with...` | Splits the user command string on whitespace, creates `Command::new(program)`, adds the remaining arguments, appends the target path, and redirects the process streams. |
 | `edit_file` | `F4`, `Shift+F4` | `$VISUAL` → `$EDITOR` → platform fallback (`kate` → `kwrite` → `open::that_detached` on Linux; `notepad` on Windows; `open -t` on macOS). |
-| `open_terminal` | `F9` | Linux: `$TERMINAL` → `konsole` → `x-terminal-emulator` → `alacritty` → `kitty` → `wezterm` → `gnome-terminal` → `xterm` (with `.current_dir(cwd)`). Windows: `wt -d <cwd>` → `cmd /C start cmd`. macOS: `open -a Terminal <cwd>`. |
+| `open_terminal` | `F9` | Linux: `$TERMINAL` → `konsole` → `x-terminal-emulator` → `alacritty` → `kitty` → `wezterm` → `gnome-terminal` → `xterm`, with `cwd` set as the terminal's working directory. Windows: `wt -d <cwd>` → `cmd /C start cmd`. macOS: `open -a Terminal <cwd>`; other platforms return unsupported. |
 
 **TUI editor wrapping**: If `$VISUAL` or `$EDITOR` resolves to a terminal-based editor (`vi`, `vim`, `nvim`, `nano`, `hx`, `helix`, `micro`, `emacs`, `joe`, `ne`), `edit_file` automatically launches it inside the first available terminal emulator (`<terminal> -e <editor> <path>`) on Linux so it opens visibly rather than silently exiting.
 
@@ -100,7 +102,7 @@ All external tools are spawned detached with `stdin`/`stdout`/`stderr` redirecte
 - **`options_window: Option<window::Id>`**: Singleton Options window (`Configuration → Options`).
 - **`properties_window: Option<(window::Id, FileEntry)>`**: Entry metadata window (context menu → `Properties`).
 - **`dialog: Option<(window::Id, Dialog)>`**: Active prompt/confirmation window (`CreateDir`, `CreateFile`, `Copy`, `Move`, `OpenWith`, `Delete`).
-- **`active_op: Option<(window::Id, FileOperation, FileOpProgress)>`**: Live progress window with a **Cancel** button; closing the window cancels the background operation.
+- **`active_op: Option<(window::Id, FileOperation, FileOpProgress)>`**: Live progress window with a **Cancel** button; a collision changes the same state into a `560 × 290` conflict window and closes/reopens the progress window to reflect the prompt. Closing the window requests cancellation of the background operation.
 
 `Sought::title(window)`, `Sought::view(window)`, and `Message::WindowClosed(id)` dispatch by `window::Id`. Closing `main_window` exits the daemon (`iced::exit()`); closing any secondary window cleans up only its own state.
 
@@ -108,8 +110,10 @@ All external tools are spawned detached with `stdin`/`stdout`/`stderr` redirecte
 
 `Sought::subscription()` avoids unnecessary background timers when idle:
 - `time::every(50ms)` (`PollActiveOp`) is subscribed **only** while `active_op.is_some()`.
-- `time::every(33ms)` (`RightHoldTick`) and right-button release listeners are subscribed **only** while a right-click hold/drag is active (`right_drag.is_some()`).
-- Column resize drag listeners are subscribed **only** while `col_resize.is_some()`.
+- Left-drag release/cursor-leave listeners are subscribed while an in-app drag candidate or active drag exists.
+- `time::every(50ms)` (`DragTabHoverTick`) is subscribed while an active drag is hovering a tab.
+- `time::every(33ms)` (`RightHoldTick`) and right-button release/unfocus listeners are subscribed while `right_drag.is_some()`; the hold tick itself is subscribed only until movement is detected.
+- Column resize cursor-movement, left-release, and unfocus listeners are subscribed **only** while `col_resize.is_some()`.
 
 ### Keyboard Shortcuts & Modifier Matching
 

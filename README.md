@@ -14,7 +14,7 @@
 
 ## Core Principles
 
-- **Dual-panel, keyboard-first workflow** — Navigate, mark, filter, and operate on files side by side without leaving the keyboard (`F3` view, `F4` edit, `F5` copy, `F6` move, `F7` new folder, `Shift+F4` new file, `F9` terminal, `Space` / right-click mark).
+- **Dual-panel, keyboard-first workflow** — Navigate, mark, filter, and operate on files side by side without leaving the keyboard
 - **Non-blocking and safe file operations** — Copy and move run on background threads with streaming progress and cancellation. Operations refuse to silently overwrite existing files and guard against copying or moving a directory into itself.
 - **Native desktop feel** — Follows the host theme and retrieves native OS file/folder icons on Linux (Freedesktop/KDE), Windows (`SHGetFileInfoW`), and macOS (`NSWorkspace`), with real OS windows for dialogs, options, properties, and progress.
 - **Cleanly decoupled architecture** — Filesystem access (`sought-fs`), configuration (`sought-config`), and theming (`sought-theme`) are independent of the GUI crate (`sought-ui`), making new backends and tests straightforward.
@@ -70,6 +70,10 @@ cargo run -p sought-ui --example screenshots --features papirus-icons
 
 - [Architecture & Developer Guide](docs/architecture.md)
 - [Configuration](docs/configuration.md)
+- [Conflict Resolution](docs/conflict-resolution.md)
+- [Context Menu](docs/context-menu.md)
+- [Drag & Drop](docs/drag-and-drop.md)
 - [OS Icon Retrieval](docs/icons.md)
+- [Tabs](docs/tabs.md)
 - [Testing & Screenshots](docs/testing-and-screenshots.md)
 

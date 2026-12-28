@@ -24,7 +24,7 @@ The file path is resolved via `dirs::config_dir()` (`TomlFileStore::default_path
 - **Changes via UI**: Changes made in `Configuration → Options` apply immediately and are persisted straight back to `config.toml`.
 - **Missing keys**: Every configuration struct uses `#[serde(default)]`. Omitting a section or key is valid and falls back to its default value.
 - **Unknown keys**: Unknown top-level tables or section keys do **not** prevent loading. `sought` emits warnings to `stderr` and displays a warning summary in the bottom bar of the **Options** window.
-- **Corrupt / invalid TOML**: If the file cannot be parsed or read, `sought` falls back to default values in memory, reports the error in the **Options** window, and does **not** overwrite the existing file.
+- **Corrupt / invalid TOML**: If the file cannot be parsed or read, or a recognized value has an invalid type or enum value, `sought` falls back to default values in memory, reports the error in the **Options** window, and does **not** overwrite the existing file.
 
 ### Schema & Available Options
 
@@ -56,10 +56,10 @@ Currently reserved (no options yet).
 | --- | --- | --- | --- |
 | `open_folder_on_single_click` | `bool` | `false` | When `true`, clicking a folder or `..` once enters it immediately, and the cursor follows mouse hover in the active panel. When `false`, double-click is required to open folders. |
 | `quick_filter_case_sensitivity` | `"insensitive"` \| `"sensitive"` \| `"smart"` | `"insensitive"` | Controls quick-filter matching. `"smart"` is case-insensitive when the filter text is all lowercase and case-sensitive as soon as any uppercase character is typed. |
-| `quick_filter_shortcut` | `"ctrl_alt"` \| `"alt"` \| `"none"` | `"ctrl_alt"` | Modifier shortcut combined with `[a-z]` to start quick filtering in the active panel. `"none"` disables the keyboard trigger. |
+| `quick_filter_shortcut` | `"ctrl_alt"` \| `"alt"` \| `"none"` | `"ctrl_alt"` | Modifier shortcut combined with `[a-z]` to start quick filtering in the active panel. `"ctrl_alt"` matches exactly `Ctrl+Alt`; `"alt"` matches exactly `Alt`. `Shift` may also be held so the started character is uppercase. `"none"` disables the keyboard trigger. |
 
 #### `[file_browsing.column_widths]`
-Fixed widths (in logical pixels, clamped to `24..=400`) for each non-expanding column. `Name` always fills the remaining space. Can be adjusted by dragging column header separators or in **Configuration → Options → File Browsing**.
+Fixed-width columns in logical pixels; values changed through the Options sliders or by dragging separators are clamped to `24..=400`. `Name` always fills the remaining space. Width values loaded directly from TOML are not automatically re-clamped; keep them within the supported range.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -127,14 +127,14 @@ In `collect_unknown_keys()` inside `crates/sought-config/src/lib.rs`, add the ne
    ```rust
    SetShowHiddenFiles(bool),
    ```
-2. Handle it in `Sought::update` (applying immediately and saving via `config_store`):
+2. Handle it in `Sought::update` (applying immediately and saving asynchronously via `persist_config`):
    ```rust
    Message::SetShowHiddenFiles(enabled) => {
        self.config.file_browsing.show_hidden_files = enabled;
-       self.config_error = self.config_store.save(&self.config).err();
-       Task::none()
+       self.persist_config()
    }
    ```
+   The resulting `Message::ConfigSaved(result)` handler stores any save error in `self.config_error`.
 3. Read `self.config.file_browsing.show_hidden_files` wherever the behavior is needed.
 
 #### Step 4: Expose the control in `crates/sought-ui/src/ui/options.rs`
@@ -167,7 +167,7 @@ In `crates/sought-config/src/lib.rs`, update or add tests covering:
 
 Run:
 ```bash
-cargo test -p sought-config --offline
+cargo test -p sought-config
 ```
 
 ---
@@ -190,7 +190,7 @@ cargo test -p sought-config --offline
 `ConfigStore` abstracts disk I/O so startup and persistence logic can be tested without touching `~/.config`:
 
 ```rust
-pub trait ConfigStore {
+pub trait ConfigStore: Send + Sync {
     fn load(&self) -> Result<Option<LoadedConfig>, String>;
     fn save(&self, config: &Config) -> Result<(), String>;
 }
