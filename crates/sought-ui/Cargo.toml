@@ -1,0 +1,15 @@
+[package]
+name = "sought-ui"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "sought"
+path = "src/main.rs"
+
+[dependencies]
+sought-fs = { path = "../sought-fs" }
+sought-theme = { path = "../sought-theme" }
+iced = { version = "0.14", features = ["svg"] }
+freedesktop-icons = "0.4"
+dirs = "6"

@@ -1,0 +1,195 @@
+use iced::widget::{button, container, text_input};
+use iced::{Background, Border, Color, Theme};
+use sought_theme::{AppPalette, Rgb};
+
+pub fn to_color(rgb: Rgb) -> Color {
+    Color::from_rgb8(rgb.r, rgb.g, rgb.b)
+}
+
+pub fn to_color_alpha(rgb: Rgb, a: f32) -> Color {
+    Color::from_rgba8(rgb.r, rgb.g, rgb.b, a)
+}
+
+pub fn build_iced_theme(palette: AppPalette) -> Theme {
+    Theme::custom(
+        "sought-os".to_string(),
+        iced::theme::Palette {
+            background: to_color(palette.window_bg),
+            text: to_color(palette.window_fg),
+            primary: to_color(palette.accent),
+            success: Color::from_rgb8(39, 174, 96),
+            warning: Color::from_rgb8(246, 116, 0),
+            danger: Color::from_rgb8(218, 68, 83),
+        },
+    )
+}
+
+pub fn toolbar_style(palette: AppPalette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(to_color(palette.window_bg))),
+        border: Border {
+            color: to_color(palette.border),
+            width: 0.0,
+            radius: 0.0.into(),
+        },
+        text_color: Some(to_color(palette.window_fg)),
+        ..Default::default()
+    }
+}
+
+pub fn panel_frame_style(
+    palette: AppPalette,
+    active: bool,
+) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(to_color(palette.view_bg))),
+        border: Border {
+            color: if active {
+                to_color(palette.accent)
+            } else {
+                to_color(palette.border)
+            },
+            width: if active { 2.0 } else { 1.0 },
+            radius: 2.0.into(),
+        },
+        text_color: Some(to_color(palette.view_fg)),
+        ..Default::default()
+    }
+}
+
+pub fn panel_header_style(
+    palette: AppPalette,
+    active: bool,
+) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(if active {
+            to_color_alpha(palette.selection_bg, if palette.is_dark { 0.35 } else { 0.22 })
+        } else {
+            to_color(palette.window_bg)
+        })),
+        border: Border {
+            color: to_color(palette.border),
+            width: 0.0,
+            radius: 0.0.into(),
+        },
+        text_color: Some(to_color(palette.window_fg)),
+        ..Default::default()
+    }
+}
+
+pub fn col_header_style(palette: AppPalette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(to_color(palette.button_bg))),
+        border: Border {
+            color: to_color(palette.border),
+            width: 0.0,
+            radius: 0.0.into(),
+        },
+        text_color: Some(to_color(palette.button_fg)),
+        ..Default::default()
+    }
+}
+
+pub fn divider_style(palette: AppPalette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(to_color(palette.border))),
+        ..Default::default()
+    }
+}
+
+pub fn row_button_style(
+    palette: AppPalette,
+    selected: bool,
+    active_panel: bool,
+    alt: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let bg = if selected {
+            if active_panel {
+                to_color(palette.selection_bg)
+            } else {
+                to_color_alpha(palette.selection_bg, if palette.is_dark { 0.30 } else { 0.20 })
+            }
+        } else if matches!(status, button::Status::Hovered) {
+            to_color_alpha(palette.accent, if palette.is_dark { 0.16 } else { 0.10 })
+        } else if alt {
+            to_color(palette.view_alt_bg)
+        } else {
+            to_color(palette.view_bg)
+        };
+
+        let text_color = if selected && active_panel {
+            to_color(palette.selection_fg)
+        } else {
+            to_color(palette.view_fg)
+        };
+
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color,
+            border: Border::default(),
+            ..Default::default()
+        }
+    }
+}
+
+pub fn flat_button_style(palette: AppPalette) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let bg = match status {
+            button::Status::Hovered => {
+                Some(Background::Color(to_color_alpha(palette.accent, 0.20)))
+            }
+            button::Status::Pressed => {
+                Some(Background::Color(to_color_alpha(palette.accent, 0.35)))
+            }
+            _ => None,
+        };
+        button::Style {
+            background: bg,
+            text_color: to_color(palette.window_fg),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 3.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+pub fn menu_dropdown_style(palette: AppPalette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(to_color(palette.window_bg))),
+        border: Border {
+            color: to_color(palette.border),
+            width: 1.0,
+            radius: 3.0.into(),
+        },
+        text_color: Some(to_color(palette.window_fg)),
+        ..Default::default()
+    }
+}
+
+pub fn console_input_style(
+    palette: AppPalette,
+) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+    move |_, status| {
+        let border_color = if matches!(status, text_input::Status::Focused { .. }) {
+            to_color(palette.accent)
+        } else {
+            to_color(palette.border)
+        };
+        text_input::Style {
+            background: Background::Color(to_color(palette.view_bg)),
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: 2.0.into(),
+            },
+            icon: to_color(palette.muted_fg),
+            placeholder: to_color(palette.muted_fg),
+            value: to_color(palette.view_fg),
+            selection: to_color(palette.selection_bg),
+        }
+    }
+}

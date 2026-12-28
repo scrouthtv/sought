@@ -1,0 +1,11 @@
+[package]
+name = "sought-fs"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+humansize = "2.1"
+timeago = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+unix_mode = "0.1"

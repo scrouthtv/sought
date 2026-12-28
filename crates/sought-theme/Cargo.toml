@@ -1,0 +1,9 @@
+[package]
+name = "sought-theme"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rust-ini = "0.21"
+dark-light = "1"
+dirs = "6"

@@ -1,0 +1,91 @@
+use crate::format::{format_attr, format_relative_date, format_size, split_name_ext};
+use crate::{EntryKind, FileEntry, FileSystem, sort_entries};
+
+use std::fs;
+use std::path::Path;
+use std::time::SystemTime;
+
+/// Standard local OS filesystem implementation.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LocalFs;
+
+impl FileSystem for LocalFs {
+    fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
+        let read_dir = fs::read_dir(path)
+            .map_err(|err| format!("Cannot open '{}': {err}", path.display()))?;
+
+        let now = SystemTime::now();
+        let mut entries = Vec::new();
+
+        if let Some(parent) = path.parent() {
+            entries.push(FileEntry::parent(parent.to_path_buf()));
+        }
+
+        for dir_entry in read_dir {
+            let Ok(dir_entry) = dir_entry else {
+                continue;
+            };
+            let entry_path = dir_entry.path();
+            let raw_name = dir_entry.file_name().to_string_lossy().into_owned();
+
+            let sym_meta = fs::symlink_metadata(&entry_path);
+            let is_symlink = sym_meta
+                .as_ref()
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+
+            let target_meta = if is_symlink {
+                fs::metadata(&entry_path).ok()
+            } else {
+                sym_meta.as_ref().ok().cloned()
+            };
+
+            let is_dir = target_meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+            let kind = match (is_symlink, is_dir) {
+                (true, true) => EntryKind::SymlinkDir,
+                (true, false) => EntryKind::SymlinkFile,
+                (false, true) => EntryKind::Dir,
+                (false, false) => EntryKind::File,
+            };
+
+            let meta_for_display = sym_meta.ok().or(target_meta.clone());
+            let modified = target_meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .or_else(|| meta_for_display.as_ref().and_then(|m| m.modified().ok()));
+
+            let (name, ext) = split_name_ext(&raw_name, kind.is_dir_like());
+            let (size_bytes, size_text) = if kind.is_dir_like() {
+                (None, "<DIR>".to_string())
+            } else if let Some(bytes) = target_meta.as_ref().map(|m| m.len()) {
+                (Some(bytes), format_size(bytes))
+            } else {
+                (None, "?".to_string())
+            };
+
+            let date_text = modified
+                .map(|m| format_relative_date(m, now))
+                .unwrap_or_default();
+
+            let attr_text = meta_for_display
+                .as_ref()
+                .map(format_attr)
+                .unwrap_or_else(|| "??????????".to_string());
+
+            entries.push(FileEntry {
+                name,
+                ext,
+                path: entry_path,
+                kind,
+                size_bytes,
+                size_text,
+                date_text,
+                attr_text,
+                modified,
+            });
+        }
+
+        sort_entries(&mut entries);
+        Ok(entries)
+    }
+}
