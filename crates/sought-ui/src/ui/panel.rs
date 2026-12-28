@@ -1,8 +1,9 @@
-use crate::app::{Message, PanelState, Side, FILTER_INPUT_ID};
+use crate::app::{Message, Side, TabGroup, FILTER_INPUT_ID};
 use crate::icons::IconSet;
 use crate::theme::{
     col_header_style, console_input_style, divider_style, flat_button_style, menu_dropdown_style,
-    panel_frame_style, panel_header_style, row_button_style, to_color,
+    panel_frame_style, panel_header_style, row_button_style, tab_bar_style, tab_item_style,
+    to_color,
 };
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
@@ -18,6 +19,92 @@ use std::path::{Component, Path, PathBuf};
 pub const ROW_HEIGHT: f32 = 24.0;
 const SEP_W: f32 = 7.0;
 const FONT_SIZE: f32 = 13.0;
+const TAB_MAX_WIDTH: f32 = 160.0;
+const TAB_TITLE_MAX_CHARS: usize = 18;
+
+/// Format a directory path as a tab title using its folder name (or full path for roots),
+/// abbreviated with `"..."` if it exceeds `max_chars`.
+pub fn tab_title(path: &Path, max_chars: usize) -> String {
+    let raw = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+
+    if raw.chars().count() <= max_chars {
+        raw
+    } else if max_chars <= 3 {
+        ".".repeat(max_chars)
+    } else {
+        let truncated: String = raw.chars().take(max_chars - 3).collect();
+        format!("{truncated}...")
+    }
+}
+
+fn view_tab_bar<'a>(
+    side: Side,
+    tab_group: &'a TabGroup,
+    active_panel: bool,
+    palette: AppPalette,
+) -> Element<'a, Message> {
+    let show_close = tab_group.tabs.len() > 1;
+    let mut tabs_row = row![].spacing(4).align_y(Vertical::Center);
+
+    for (idx, tab) in tab_group.tabs.iter().enumerate() {
+        let is_active_tab = idx == tab_group.active;
+        let title = tab_title(&tab.cwd, TAB_TITLE_MAX_CHARS);
+
+        let title_btn = button(
+            text(title)
+                .size(FONT_SIZE - 1.0)
+                .wrapping(text::Wrapping::None),
+        )
+        .padding(Padding::from([2, 4]))
+        .style(flat_button_style(palette))
+        .on_press(Message::TabSelected(side, idx));
+
+        let mut content = row![title_btn].spacing(2).align_y(Vertical::Center);
+        if show_close {
+            let close_btn = button(
+                text("×")
+                    .size(FONT_SIZE - 1.0)
+                    .wrapping(text::Wrapping::None),
+            )
+            .padding(Padding::from([1, 4]))
+            .style(flat_button_style(palette))
+            .on_press(Message::TabClose(side, idx));
+            content = content.push(close_btn);
+        }
+
+        let tab_box = container(content)
+            .max_width(TAB_MAX_WIDTH)
+            .clip(true)
+            .padding(Padding::from([1, 3]))
+            .style(tab_item_style(palette, is_active_tab, active_panel));
+
+        let tab_interactive = mouse_area(tab_box).on_middle_press(Message::TabClose(side, idx));
+        tabs_row = tabs_row.push(tab_interactive);
+    }
+
+    let add_btn = button(
+        text("+")
+            .size(FONT_SIZE)
+            .wrapping(text::Wrapping::None),
+    )
+    .padding(Padding::from([2, 6]))
+    .style(flat_button_style(palette))
+    .on_press(Message::TabNew(side));
+    tabs_row = tabs_row.push(add_btn);
+
+    let bar = container(tabs_row.wrap().vertical_spacing(3.0))
+        .width(Length::Fill)
+        .padding(Padding::from([3, 6]))
+        .style(tab_bar_style(palette));
+
+    mouse_area(bar)
+        .on_middle_press(Message::TabNew(side))
+        .into()
+}
 
 fn breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
     let mut crumbs = Vec::new();
@@ -99,16 +186,18 @@ fn col_separator<'a>(
         .into()
 }
 
-/// Render a single tabular file browsing panel (breadcrumbs, sortable & resizable column
+/// Render a single tabular file browsing panel (tab bar, breadcrumbs, sortable & resizable column
 /// headers, scrollable row list with optional bottom quick-filter overlay, and status footer).
 pub fn view_panel<'a>(
     side: Side,
-    panel: &'a PanelState,
+    tab_group: &'a TabGroup,
     active: bool,
     palette: AppPalette,
     icons: &'a IconSet,
     widths: &'a ColumnWidthsConfig,
 ) -> Element<'a, Message> {
+    let panel = tab_group.active_tab();
+    let tab_bar = view_tab_bar(side, tab_group, active, palette);
     let icon_w = widths.icon as f32;
     let ext_w = widths.ext as f32;
     let size_w = widths.size as f32;
@@ -219,7 +308,29 @@ pub fn view_panel<'a>(
         );
     }
 
-    for (idx, entry) in panel.entries.iter().enumerate() {
+    const OVERSCAN_ROWS: usize = 12;
+    let total_rows = panel.entries.len();
+    let view_h = if panel.viewport_height > 0.0 {
+        panel.viewport_height
+    } else {
+        1080.0
+    };
+    let first_visible = (panel.scroll_y / ROW_HEIGHT).floor().max(0.0) as usize;
+    let visible_rows = (view_h / ROW_HEIGHT).ceil().max(1.0) as usize;
+    let start = first_visible.saturating_sub(OVERSCAN_ROWS).min(total_rows);
+    let end = (first_visible + visible_rows + OVERSCAN_ROWS).min(total_rows);
+
+    if start > 0 {
+        rows = rows.push(Space::new().width(Length::Fill).height(start as f32 * ROW_HEIGHT));
+    }
+
+    for (idx, entry) in panel
+        .entries
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(end.saturating_sub(start))
+    {
         let base_icon = icons.icon_for(entry).view(16.0);
         let icon_widget: Element<'_, Message> =
             if matches!(entry.kind, EntryKind::SymlinkDir | EntryKind::SymlinkFile) {
@@ -302,9 +413,18 @@ pub fn view_panel<'a>(
         let row_interactive = mouse_area(row_btn)
             .on_right_press(Message::RowRightClicked(side, idx))
             .on_right_release(Message::RightDragEnded)
+            .on_middle_press(Message::RowMiddleClicked(side, idx))
             .on_enter(Message::RowHovered(side, idx));
 
         rows = rows.push(row_interactive);
+    }
+
+    if end < total_rows {
+        rows = rows.push(
+            Space::new()
+                .width(Length::Fill)
+                .height((total_rows - end) as f32 * ROW_HEIGHT),
+        );
     }
 
     let list = scrollable(rows)
@@ -352,7 +472,9 @@ pub fn view_panel<'a>(
         list.into()
     };
 
-    let status_text = if panel.marked.is_empty() {
+    let status_text = if panel.loading {
+        "Loading...".to_string()
+    } else if panel.marked.is_empty() {
         format!("{} items", panel.entries.len())
     } else {
         format!(
@@ -371,6 +493,8 @@ pub fn view_panel<'a>(
     .style(col_header_style(palette));
 
     let body = column![
+        tab_bar,
+        container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)),
         path_bar,
         divider,
         col_headers,
@@ -391,4 +515,36 @@ pub fn view_panel<'a>(
     mouse_area(framed)
         .on_press(Message::PanelFocused(side))
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_title_uses_folder_name_and_abbreviates_long_names() {
+        assert_eq!(tab_title(Path::new("/home/lenni/projects"), 18), "projects");
+        assert_eq!(tab_title(Path::new("/"), 18), "/");
+        assert_eq!(
+            tab_title(Path::new("/tmp/exactly18charslong"), 18),
+            "exactly18charslong"
+        );
+        assert_eq!(
+            tab_title(Path::new("/tmp/exactly19charslong!"), 18),
+            "exactly19charsl..."
+        );
+        assert_eq!(
+            tab_title(Path::new("/tmp/123456789012345678"), 18),
+            "123456789012345678"
+        );
+        assert_eq!(
+            tab_title(Path::new("/tmp/very-long-directory-name-here"), 18),
+            "very-long-direc..."
+        );
+        // Unicode-safe truncation.
+        assert_eq!(
+            tab_title(Path::new("/tmp/äöüäöüäöüäöüäöüäöüä"), 18),
+            "äöüäöüäöüäöüäöü..."
+        );
+    }
 }

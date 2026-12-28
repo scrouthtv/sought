@@ -1,20 +1,150 @@
 use iced::widget::{image, svg};
 use iced::Element;
 use sought_fs::{icon_candidates_for_mime, EntryKind, FileEntry};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::path::PathBuf;
 
 const FALLBACK_FOLDER_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#3daee9"><path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></svg>"##;
-const FALLBACK_PARENT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5V20"/></svg>"##;
+const FALLBACK_PARENT_LIGHT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#4b5563" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5V20"/></svg>"##;
+const FALLBACK_PARENT_DARK_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#d1d5db" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5V20"/></svg>"##;
 const FALLBACK_FILE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#9ca3af" stroke-width="1.8" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>"##;
 const FALLBACK_SYMLINK_BADGE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="1" y="1" width="14" height="14" rx="3" fill="#232629" stroke="#3daee9" stroke-width="1.5"/><path d="M5 11L11 5M6.5 5H11v4.5" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 const FALLBACK_RELOAD_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#7f8c8d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>"##;
+pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/sought.png");
 
 #[derive(Clone)]
 pub enum IconHandle {
     Svg(svg::Handle),
     #[allow(dead_code)]
     Rgba(image::Handle),
+}
+
+impl fmt::Debug for IconHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Svg(_) => f.write_str("IconHandle::Svg(..)"),
+            Self::Rgba(_) => f.write_str("IconHandle::Rgba(..)"),
+        }
+    }
+}
+
+/// Newly resolved icon handles produced by [`IconResolver`] on a background thread
+/// and merged into [`IconSet`] on the UI thread.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedIcons {
+    pub mime_icons: Vec<(String, IconHandle)>,
+    pub path_icons: Vec<(PathBuf, IconHandle)>,
+    pub icon_names: Vec<((usize, String), Option<IconHandle>)>,
+}
+
+/// Thread-safe snapshot of [`IconSet`] lookup state used to resolve OS icons off the UI thread.
+#[derive(Clone)]
+pub struct IconResolver {
+    file_fallback: IconHandle,
+    themes: Vec<String>,
+    known_mimes: HashSet<String>,
+    #[allow(dead_code)]
+    known_paths: HashSet<PathBuf>,
+    icon_name_cache: HashMap<(usize, String), Option<IconHandle>>,
+    offline: bool,
+}
+
+impl IconResolver {
+    /// Resolve icons for newly discovered MIME types off the UI thread.
+    pub fn resolve_mimes(&mut self, mimes: &[String]) -> ResolvedIcons {
+        let mut out = ResolvedIcons::default();
+        let initial_name_keys: HashSet<(usize, String)> =
+            self.icon_name_cache.keys().cloned().collect();
+
+        for mime in mimes {
+            if self.known_mimes.contains(mime) {
+                continue;
+            }
+            let candidates = icon_candidates_for_mime(mime);
+            let handle = if self.offline {
+                resolve_embedded_candidates(&candidates)
+                    .unwrap_or_else(|| self.file_fallback.clone())
+            } else {
+                resolve_candidates(&candidates, &self.themes, &mut self.icon_name_cache)
+                    .unwrap_or_else(|| self.file_fallback.clone())
+            };
+            self.known_mimes.insert(mime.clone());
+            out.mime_icons.push((mime.clone(), handle));
+        }
+
+        for (k, v) in &self.icon_name_cache {
+            if !initial_name_keys.contains(k) {
+                out.icon_names.push((k.clone(), v.clone()));
+            }
+        }
+
+        out
+    }
+
+    /// Resolve per-path / extension platform icons (Windows/macOS) off the UI thread.
+    pub fn resolve_platform_entries(&mut self, entries: &[FileEntry]) -> ResolvedIcons {
+        #[allow(unused_mut)]
+        let mut out = ResolvedIcons::default();
+        if self.offline {
+            return out;
+        }
+
+        #[cfg(windows)]
+        for entry in entries {
+            if entry.kind == EntryKind::Parent {
+                continue;
+            }
+            let per_path = entry.kind.is_dir_like()
+                || matches!(
+                    entry.ext.to_lowercase().as_str(),
+                    "exe" | "ico" | "lnk" | "cur"
+                );
+            if per_path {
+                if self.known_paths.insert(entry.path.clone()) {
+                    if let Some(handle) = crate::icons_win::extract_shell_icon(&entry.path) {
+                        out.path_icons
+                            .push((entry.path.clone(), IconHandle::Rgba(handle)));
+                    }
+                }
+                continue;
+            }
+            let ext_key = format!("win-ext:{}", entry.ext.to_lowercase());
+            if self.known_mimes.insert(ext_key.clone()) {
+                if let Some(handle) = crate::icons_win::extract_shell_icon(&entry.path) {
+                    out.mime_icons.push((ext_key, IconHandle::Rgba(handle)));
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        for entry in entries {
+            if entry.kind == EntryKind::Parent {
+                continue;
+            }
+            let per_path = entry.kind.is_dir_like() || entry.ext.eq_ignore_ascii_case("app");
+            if per_path {
+                if self.known_paths.insert(entry.path.clone()) {
+                    if let Some(handle) = crate::icons_mac::extract_nsworkspace_icon(&entry.path) {
+                        out.path_icons
+                            .push((entry.path.clone(), IconHandle::Rgba(handle)));
+                    }
+                }
+                continue;
+            }
+            let ext_key = format!("mac-ext:{}", entry.ext.to_lowercase());
+            if self.known_mimes.insert(ext_key.clone()) {
+                if let Some(handle) = crate::icons_mac::extract_nsworkspace_icon(&entry.path) {
+                    out.mime_icons.push((ext_key, IconHandle::Rgba(handle)));
+                }
+            }
+        }
+
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let _ = entries;
+
+        out
+    }
 }
 
 impl IconHandle {
@@ -28,6 +158,7 @@ impl IconHandle {
 
 #[derive(Clone)]
 pub struct IconSet {
+    pub app_icon: IconHandle,
     pub folder: IconHandle,
     pub parent: IconHandle,
     pub file: IconHandle,
@@ -37,11 +168,38 @@ pub struct IconSet {
     themes: Vec<String>,
     special_dirs: HashMap<PathBuf, IconHandle>,
     mime_cache: HashMap<String, IconHandle>,
+    icon_name_cache: HashMap<(usize, String), Option<IconHandle>>,
     #[allow(dead_code)]
     path_cache: HashMap<PathBuf, IconHandle>,
+    offline: bool,
 }
 
 impl IconSet {
+    /// Load icons exclusively from compiled-in embedded SVG/PNG assets (and bundled
+    /// `papirus-icons` SVGs when enabled), never reading from the local OS filesystem
+    /// or invoking platform shell icon APIs.
+    pub fn embedded(is_dark: bool) -> Self {
+        let parent_svg = if is_dark {
+            FALLBACK_PARENT_DARK_SVG
+        } else {
+            FALLBACK_PARENT_LIGHT_SVG
+        };
+        Self {
+            app_icon: IconHandle::Rgba(image::Handle::from_bytes(APP_ICON_PNG)),
+            folder: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_FOLDER_SVG)),
+            parent: IconHandle::Svg(svg::Handle::from_memory(parent_svg)),
+            file: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_FILE_SVG)),
+            symlink_badge: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_SYMLINK_BADGE_SVG)),
+            reload: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_RELOAD_SVG)),
+            themes: Vec::new(),
+            special_dirs: HashMap::new(),
+            mime_cache: HashMap::new(),
+            icon_name_cache: HashMap::new(),
+            path_cache: HashMap::new(),
+            offline: true,
+        }
+    }
+
     pub fn load(preferred_theme: Option<&str>, is_dark: bool) -> Self {
         let mut themes: Vec<String> = Vec::new();
         if let Some(t) = preferred_theme {
@@ -58,23 +216,36 @@ impl IconSet {
             }
         }
 
-        let folder = load_named_icon(&["folder"], &themes, FALLBACK_FOLDER_SVG);
-        let parent = load_named_icon(&["go-up", "folder-up"], &themes, FALLBACK_PARENT_SVG);
+        #[cfg(target_os = "linux")]
+        let themes = filter_existing_themes(themes);
+
+        let mut icon_name_cache = HashMap::new();
+        let app_icon = IconHandle::Rgba(image::Handle::from_bytes(APP_ICON_PNG));
+        let folder = load_named_icon(&["folder"], &themes, &mut icon_name_cache, FALLBACK_FOLDER_SVG);
+        let parent_fallback = if is_dark {
+            FALLBACK_PARENT_DARK_SVG
+        } else {
+            FALLBACK_PARENT_LIGHT_SVG
+        };
+        let parent = load_named_icon(&["go-up", "folder-up"], &themes, &mut icon_name_cache, parent_fallback);
         let file = load_named_icon(
             &["text-x-generic", "application-octet-stream"],
             &themes,
+            &mut icon_name_cache,
             FALLBACK_FILE_SVG,
         );
         let symlink_badge = load_named_icon(
             &["emblem-symbolic-link"],
             &themes,
+            &mut icon_name_cache,
             FALLBACK_SYMLINK_BADGE_SVG,
         );
-        let reload = load_named_icon(&["view-refresh", "reload"], &themes, FALLBACK_RELOAD_SVG);
+        let reload = load_named_icon(&["view-refresh", "reload"], &themes, &mut icon_name_cache, FALLBACK_RELOAD_SVG);
 
-        let special_dirs = build_special_dirs(&themes);
+        let special_dirs = build_special_dirs(&themes, &mut icon_name_cache);
 
         Self {
+            app_icon,
             folder,
             parent,
             file,
@@ -83,14 +254,59 @@ impl IconSet {
             themes,
             special_dirs,
             mime_cache: HashMap::new(),
+            icon_name_cache,
             path_cache: HashMap::new(),
+            offline: false,
+        }
+    }
+
+    /// Create a lightweight snapshot for resolving OS icons on a background thread.
+    pub fn resolver(&self) -> IconResolver {
+        IconResolver {
+            file_fallback: self.file.clone(),
+            themes: self.themes.clone(),
+            known_mimes: self.mime_cache.keys().cloned().collect(),
+            known_paths: self.path_cache.keys().cloned().collect(),
+            icon_name_cache: self.icon_name_cache.clone(),
+            offline: self.offline,
+        }
+    }
+
+    /// Merge icons resolved on a background thread into this cache (O(k) in-memory inserts).
+    pub fn apply_resolved(&mut self, resolved: ResolvedIcons) {
+        for (mime, handle) in resolved.mime_icons {
+            self.mime_cache.insert(mime, handle);
+        }
+        for (path, handle) in resolved.path_icons {
+            self.path_cache.insert(path, handle);
+        }
+        for (key, handle) in resolved.icon_names {
+            self.icon_name_cache.insert(key, handle);
         }
     }
 
     /// Pre-populate cached OS icons for a panel's directory listing so `view()` stays O(1).
+    #[allow(dead_code)]
     pub fn warm_cache(&mut self, entries: &[FileEntry]) {
         for entry in entries {
             if entry.kind == EntryKind::Parent {
+                continue;
+            }
+
+            if self.offline {
+                if entry.kind.is_dir_like() {
+                    continue;
+                }
+                let Some(mime) = &entry.mime_type else {
+                    continue;
+                };
+                if self.mime_cache.contains_key(mime) {
+                    continue;
+                }
+                let candidates = icon_candidates_for_mime(mime);
+                let handle = resolve_embedded_candidates(&candidates)
+                    .unwrap_or_else(|| self.file.clone());
+                self.mime_cache.insert(mime.clone(), handle);
                 continue;
             }
 
@@ -154,7 +370,7 @@ impl IconSet {
             }
 
             let candidates = icon_candidates_for_mime(mime);
-            let handle = resolve_candidates(&candidates, &self.themes)
+            let handle = resolve_candidates(&candidates, &self.themes, &mut self.icon_name_cache)
                 .unwrap_or_else(|| self.file.clone());
             self.mime_cache.insert(mime.clone(), handle);
         }
@@ -202,7 +418,35 @@ impl IconSet {
     }
 }
 
-fn build_special_dirs(themes: &[String]) -> HashMap<PathBuf, IconHandle> {
+#[cfg(target_os = "linux")]
+fn filter_existing_themes(themes: Vec<String>) -> Vec<String> {
+    let mut search_roots = Vec::new();
+    if let Some(data_dir) = dirs::data_local_dir() {
+        search_roots.push(data_dir.join("icons"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        search_roots.push(home.join(".icons"));
+    }
+    search_roots.push(PathBuf::from("/usr/local/share/icons"));
+    search_roots.push(PathBuf::from("/usr/share/icons"));
+
+    let existing: Vec<String> = themes
+        .iter()
+        .filter(|theme| search_roots.iter().any(|root| root.join(theme).is_dir()))
+        .cloned()
+        .collect();
+
+    if existing.is_empty() {
+        themes
+    } else {
+        existing
+    }
+}
+
+fn build_special_dirs(
+    themes: &[String],
+    icon_name_cache: &mut HashMap<(usize, String), Option<IconHandle>>,
+) -> HashMap<PathBuf, IconHandle> {
     let mut map = HashMap::new();
 
     #[cfg(target_os = "linux")]
@@ -220,7 +464,7 @@ fn build_special_dirs(themes: &[String]) -> HashMap<PathBuf, IconHandle> {
         for (dir_opt, names) in pairs {
             if let Some(dir) = dir_opt {
                 let candidates: Vec<String> = names.iter().map(|s| s.to_string()).collect();
-                if let Some(handle) = resolve_candidates(&candidates, themes) {
+                if let Some(handle) = resolve_candidates(&candidates, themes, icon_name_cache) {
                     map.insert(dir, handle);
                 }
             }
@@ -228,42 +472,69 @@ fn build_special_dirs(themes: &[String]) -> HashMap<PathBuf, IconHandle> {
     }
 
     #[cfg(not(target_os = "linux"))]
-    let _ = themes;
+    let _ = (themes, icon_name_cache);
 
     map
 }
 
-fn load_named_icon(names: &[&str], themes: &[String], fallback: &'static [u8]) -> IconHandle {
+fn load_named_icon(
+    names: &[&str],
+    themes: &[String],
+    icon_name_cache: &mut HashMap<(usize, String), Option<IconHandle>>,
+    fallback: &'static [u8],
+) -> IconHandle {
     let candidates: Vec<String> = names.iter().map(|s| s.to_string()).collect();
-    resolve_candidates(&candidates, themes)
+    resolve_candidates(&candidates, themes, icon_name_cache)
         .unwrap_or_else(|| IconHandle::Svg(svg::Handle::from_memory(fallback)))
 }
 
-fn resolve_candidates(candidates: &[String], themes: &[String]) -> Option<IconHandle> {
+fn resolve_candidates(
+    candidates: &[String],
+    themes: &[String],
+    icon_name_cache: &mut HashMap<(usize, String), Option<IconHandle>>,
+) -> Option<IconHandle> {
     #[cfg(target_os = "linux")]
     {
-        for theme in themes {
+        for (theme_idx, theme) in themes.iter().enumerate() {
             for name in candidates {
-                if let Some(path) = freedesktop_icons::lookup(name)
+                let key = (theme_idx, name.clone());
+                if let Some(cached) = icon_name_cache.get(&key) {
+                    if let Some(handle) = cached {
+                        return Some(handle.clone());
+                    }
+                    continue;
+                }
+
+                let found = freedesktop_icons::lookup(name)
                     .with_theme(theme)
                     .with_size(22)
                     .with_cache()
                     .force_svg()
                     .find()
-                {
-                    return Some(IconHandle::Svg(svg::Handle::from_path(path)));
+                    .map(|path| IconHandle::Svg(svg::Handle::from_path(path)));
+
+                icon_name_cache.insert(key, found.clone());
+                if found.is_some() {
+                    return found;
                 }
             }
         }
     }
 
     #[cfg(not(target_os = "linux"))]
-    let _ = themes;
+    let _ = (themes, icon_name_cache);
 
+    resolve_embedded_candidates(candidates)
+}
+
+fn resolve_embedded_candidates(candidates: &[String]) -> Option<IconHandle> {
     #[cfg(feature = "papirus-icons")]
     if let Some(bytes) = crate::papirus::lookup(candidates) {
         return Some(IconHandle::Svg(svg::Handle::from_memory(bytes)));
     }
+
+    #[cfg(not(feature = "papirus-icons"))]
+    let _ = candidates;
 
     None
 }

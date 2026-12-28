@@ -1,5 +1,5 @@
-use crate::icons::IconSet;
-use crate::launcher;
+use crate::icons::{IconSet, ResolvedIcons, APP_ICON_PNG};
+use crate::launcher::{Launcher, SystemLauncher};
 use crate::theme::build_iced_theme;
 use crate::ui::chrome::{
     view_about_window, view_configuration_dropdown, view_console_bar, view_dialog_window,
@@ -20,21 +20,50 @@ use iced::{
     Theme,
 };
 use sought_config::{
-    load_or_init, Config, ConfigStore, NullConfigStore, QuickFilterCase, QuickFilterShortcut,
-    ResizableColumn, TomlFileStore,
+    load_or_init, Config, ConfigStore, NullConfigStore, NullSessionStore, PanelSession,
+    QuickFilterCase, QuickFilterShortcut, ResizableColumn, SessionState, SessionStore,
+    TomlFileStore, TomlSessionStore,
 };
 use sought_fs::{
-    matches_filter_with_case, sort_entries_by, start_copy, start_move, EntryKind, FileEntry,
-    FileOpKind, FileOpProgress, FileOpState, FileOperation, FileSystem, LocalFs, SortKey,
-    SortOrder, SortSpec,
+    detect_mime, detect_mime_from_bytes, matches_filter_with_case, sort_entries_by, start_copy,
+    start_move, EntryKind, FileEntry, FileOpKind, FileOpProgress, FileOpState, FileOperation,
+    FileSystem, LocalFs, SortKey, SortOrder, SortSpec,
 };
 use sought_theme::{detect_theme, AppPalette};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_tab_id() -> u64 {
+    NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn spawn_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Task<T> {
+    Task::future(async move {
+        let (tx, rx) = iced::futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.await.expect("background task thread panicked")
+    })
+}
+
+fn spawn_blocking_stream<T: Send + 'static>(
+    f: impl FnOnce(iced::futures::channel::mpsc::UnboundedSender<T>) + Send + 'static,
+) -> Task<T> {
+    let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+    std::thread::spawn(move || {
+        f(tx);
+    });
+    Task::stream(rx)
+}
+
 pub const CONSOLE_INPUT_ID: &str = "sought-console-input";
+const TOUCHPAD_SCROLL_MULTIPLIER: f32 = 3.0;
 pub const DIALOG_INPUT_ID: &str = "sought-dialog-input";
 pub const FILTER_INPUT_ID: &str = "sought-filter-input";
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
@@ -42,6 +71,19 @@ const RIGHT_HOLD_DURATION: Duration = Duration::from_secs(1);
 const RIGHT_HOLD_TICK: Duration = Duration::from_millis(33);
 const SCROLL_LOOKAHEAD_ROWS: f32 = 3.0;
 const CHROME_HEIGHT_ESTIMATE: f32 = 150.0;
+
+fn base_window_settings() -> window::Settings {
+    #[allow(unused_mut)]
+    let mut settings = window::Settings {
+        icon: window::icon::from_file_data(APP_ICON_PNG, None).ok(),
+        ..Default::default()
+    };
+    #[cfg(target_os = "linux")]
+    {
+        settings.platform_specific.application_id = "sought".to_string();
+    }
+    settings
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -93,7 +135,21 @@ pub enum Dialog {
     Delete { targets: Vec<PathBuf> },
 }
 
+#[derive(Debug, Clone)]
+pub enum LoadMode {
+    Navigate,
+    GoUp {
+        select_name: Option<String>,
+    },
+    Reload {
+        select_name: Option<String>,
+        scroll_into_view: bool,
+        preserve_error: bool,
+    },
+}
+
 pub struct PanelState {
+    pub id: u64,
     pub fs: Arc<dyn FileSystem>,
     pub cwd: PathBuf,
     all_entries: Vec<FileEntry>,
@@ -104,16 +160,20 @@ pub struct PanelState {
     pub marked: HashSet<PathBuf>,
     pub sort: SortSpec,
     pub error: Option<String>,
+    pub loading: bool,
+    pub(crate) generation: u64,
+    mime_cancel: Arc<AtomicBool>,
     pub scroll_id: Id,
-    scroll_y: f32,
-    viewport_height: f32,
+    pub(crate) scroll_y: f32,
+    pub(crate) viewport_height: f32,
 }
 
 impl PanelState {
-    fn new(fs: Arc<dyn FileSystem>, initial_path: PathBuf, scroll_id: &'static str) -> Self {
-        let mut state = Self {
+    fn new_empty(fs: Arc<dyn FileSystem>, initial_path: PathBuf, scroll_id: &'static str) -> Self {
+        Self {
+            id: next_tab_id(),
             fs,
-            cwd: initial_path.clone(),
+            cwd: initial_path,
             all_entries: Vec::new(),
             entries: Vec::new(),
             filter: String::new(),
@@ -122,18 +182,60 @@ impl PanelState {
             marked: HashSet::new(),
             sort: SortSpec::default(),
             error: None,
+            loading: false,
+            generation: 0,
+            mime_cancel: Arc::new(AtomicBool::new(false)),
             scroll_id: Id::new(scroll_id),
             scroll_y: 0.0,
             viewport_height: 0.0,
-        };
-        state.load(initial_path);
-        state
+        }
     }
 
-    fn load(&mut self, target: PathBuf) {
-        match self.fs.read_directory(&target) {
-            Ok(mut entries) => {
-                sort_entries_by(&mut entries, self.sort);
+    fn duplicate_from(other: &Self, scroll_id: &'static str) -> Self {
+        Self {
+            id: next_tab_id(),
+            fs: Arc::clone(&other.fs),
+            cwd: other.cwd.clone(),
+            all_entries: other.all_entries.clone(),
+            entries: other.all_entries.clone(),
+            filter: String::new(),
+            filter_active: false,
+            cursor: 0,
+            marked: HashSet::new(),
+            sort: other.sort,
+            error: None,
+            loading: false,
+            generation: 0,
+            mime_cancel: Arc::new(AtomicBool::new(false)),
+            scroll_id: Id::new(scroll_id),
+            scroll_y: 0.0,
+            viewport_height: other.viewport_height,
+        }
+    }
+
+    fn cancel_background_mime(&self) {
+        self.mime_cancel.store(true, Ordering::Relaxed);
+    }
+
+    fn begin_load(&mut self) -> u64 {
+        self.cancel_background_mime();
+        self.mime_cancel = Arc::new(AtomicBool::new(false));
+        self.generation = self.generation.wrapping_add(1);
+        self.loading = true;
+        self.generation
+    }
+
+    fn apply_loaded(
+        &mut self,
+        target: PathBuf,
+        entries: Vec<FileEntry>,
+        mode: LoadMode,
+        case_mode: QuickFilterCase,
+    ) {
+        self.loading = false;
+        match mode {
+            LoadMode::Navigate => {
+                self.error = None;
                 self.cwd = target;
                 self.all_entries = entries.clone();
                 self.entries = entries;
@@ -141,31 +243,56 @@ impl PanelState {
                 self.filter_active = false;
                 self.cursor = 0;
                 self.marked.clear();
+            }
+            LoadMode::GoUp { select_name } => {
                 self.error = None;
+                self.cwd = target;
+                self.all_entries = entries.clone();
+                self.entries = entries;
+                self.filter.clear();
+                self.filter_active = false;
+                self.marked.clear();
+                self.cursor = select_name
+                    .and_then(|name| {
+                        self.entries
+                            .iter()
+                            .position(|e| e.display_file_name() == name)
+                    })
+                    .unwrap_or(0);
             }
-            Err(err) => {
-                self.error = Some(err);
-            }
-        }
-    }
-
-    fn reload(&mut self, case_mode: QuickFilterCase) {
-        let prev_name = self.entries.get(self.cursor).map(|e| e.display_file_name());
-        let target = self.cwd.clone();
-        match self.fs.read_directory(&target) {
-            Ok(mut entries) => {
-                sort_entries_by(&mut entries, self.sort);
+            LoadMode::Reload {
+                select_name,
+                preserve_error,
+                ..
+            } => {
+                if !preserve_error {
+                    self.error = None;
+                }
+                let prev_name = select_name
+                    .or_else(|| self.entries.get(self.cursor).map(|e| e.display_file_name()));
                 let existing: HashSet<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
                 self.marked.retain(|p| existing.contains(p));
                 self.all_entries = entries;
-                self.error = None;
                 self.apply_filter(case_mode);
                 if let Some(name) = prev_name {
                     self.select_by_name(&name);
                 }
             }
-            Err(err) => {
-                self.error = Some(err);
+        }
+    }
+
+    fn apply_mime_updates(&mut self, mimes: &HashMap<PathBuf, String>) {
+        if mimes.is_empty() {
+            return;
+        }
+        for entry in &mut self.all_entries {
+            if let Some(mime) = mimes.get(&entry.path) {
+                entry.mime_type = Some(mime.clone());
+            }
+        }
+        for entry in &mut self.entries {
+            if let Some(mime) = mimes.get(&entry.path) {
+                entry.mime_type = Some(mime.clone());
             }
         }
     }
@@ -253,38 +380,6 @@ impl PanelState {
             .position(|e| e.display_file_name() == name)
         {
             self.cursor = idx;
-        }
-    }
-
-    fn go_up(&mut self) {
-        let Some(parent) = self.cwd.parent().map(PathBuf::from) else {
-            return;
-        };
-        let prev_dir_name = self
-            .cwd
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned());
-        match self.fs.read_directory(&parent) {
-            Ok(mut entries) => {
-                sort_entries_by(&mut entries, self.sort);
-                self.cwd = parent;
-                self.all_entries = entries.clone();
-                self.entries = entries;
-                self.filter.clear();
-                self.filter_active = false;
-                self.marked.clear();
-                self.error = None;
-                self.cursor = prev_dir_name
-                    .and_then(|name| {
-                        self.entries
-                            .iter()
-                            .position(|e| e.display_file_name() == name)
-                    })
-                    .unwrap_or(0);
-            }
-            Err(err) => {
-                self.error = Some(err);
-            }
         }
     }
 
@@ -414,17 +509,144 @@ impl PanelState {
     }
 }
 
+/// Collection of open tabs belonging to a single browsing panel (left or right).
+/// Always maintains at least one tab and a valid `active` index.
+pub struct TabGroup {
+    pub tabs: Vec<PanelState>,
+    pub active: usize,
+}
+
+impl TabGroup {
+    pub fn from_session(
+        fs: Arc<dyn FileSystem>,
+        session: Option<&PanelSession>,
+        default_path: PathBuf,
+        scroll_id: &'static str,
+    ) -> Self {
+        let (paths, active) = match session {
+            Some(s) if !s.tabs.is_empty() => (s.tabs.clone(), s.active),
+            _ => (vec![default_path], 0),
+        };
+        let tabs: Vec<PanelState> = paths
+            .into_iter()
+            .map(|p| PanelState::new_empty(Arc::clone(&fs), p, scroll_id))
+            .collect();
+        let active = active.min(tabs.len().saturating_sub(1));
+        Self { tabs, active }
+    }
+
+    pub fn active_tab(&self) -> &PanelState {
+        &self.tabs[self.active]
+    }
+
+    pub fn active_tab_mut(&mut self) -> &mut PanelState {
+        &mut self.tabs[self.active]
+    }
+
+    fn find_tab(&self, tab_id: u64) -> Option<&PanelState> {
+        self.tabs.iter().find(|t| t.id == tab_id)
+    }
+
+    fn find_tab_mut(&mut self, tab_id: u64) -> Option<&mut PanelState> {
+        self.tabs.iter_mut().find(|t| t.id == tab_id)
+    }
+
+    /// Open a new tab at `path` sharing the active tab's filesystem,
+    /// inserted right after the active tab and immediately focused.
+    /// Returns the new tab's ID so the caller can trigger an async directory load.
+    pub fn open_path(&mut self, path: PathBuf, scroll_id: &'static str) -> u64 {
+        let fs = Arc::clone(&self.active_tab().fs);
+        let tab = PanelState::new_empty(fs, path, scroll_id);
+        let tab_id = tab.id;
+        let insert_idx = self.active + 1;
+        self.tabs.insert(insert_idx, tab);
+        self.active = insert_idx;
+        tab_id
+    }
+
+    /// Open a new tab duplicating the active tab's filesystem, current directory, and entries,
+    /// inserted right after the active tab and immediately focused.
+    /// Returns the new tab's ID so the caller can optionally refresh it asynchronously.
+    pub fn open_duplicate(&mut self, scroll_id: &'static str) -> u64 {
+        let tab = PanelState::duplicate_from(self.active_tab(), scroll_id);
+        let tab_id = tab.id;
+        let insert_idx = self.active + 1;
+        self.tabs.insert(insert_idx, tab);
+        self.active = insert_idx;
+        tab_id
+    }
+
+    /// Select the tab at `idx`. Returns `true` if the active tab changed.
+    pub fn select(&mut self, idx: usize) -> bool {
+        if idx < self.tabs.len() && idx != self.active {
+            self.active = idx;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Close the tab at `idx`. No-op if only one tab remains. Returns `true` if closed.
+    pub fn close(&mut self, idx: usize) -> bool {
+        if self.tabs.len() <= 1 || idx >= self.tabs.len() {
+            return false;
+        }
+        let removed = self.tabs.remove(idx);
+        removed.cancel_background_mime();
+        if idx < self.active {
+            self.active -= 1;
+        } else if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+        true
+    }
+
+    /// Cycle to the next tab (wrapping around). Returns `true` if the active tab changed.
+    pub fn cycle_next(&mut self) -> bool {
+        if self.tabs.len() <= 1 {
+            return false;
+        }
+        self.active = (self.active + 1) % self.tabs.len();
+        true
+    }
+
+    /// Cycle to the previous tab (wrapping around). Returns `true` if the active tab changed.
+    pub fn cycle_prev(&mut self) -> bool {
+        if self.tabs.len() <= 1 {
+            return false;
+        }
+        self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
+        true
+    }
+
+    pub fn apply_filter_all(&mut self, case_mode: QuickFilterCase) {
+        for tab in &mut self.tabs {
+            tab.apply_filter(case_mode);
+        }
+    }
+
+    pub fn to_session(&self) -> PanelSession {
+        PanelSession {
+            active: self.active,
+            tabs: self.tabs.iter().map(|t| t.cwd.clone()).collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     RowClicked(Side, usize),
+    RowMiddleClicked(Side, usize),
     RowRightClicked(Side, usize),
     RowHovered(Side, usize),
     RightDragEnded,
     RightHoldTick,
     CursorMoved(Point),
+    TouchpadScrolled(window::Id, f32),
     CloseContextMenu,
     ContextToggleNewSubmenu,
     ContextShowNewSubmenu,
+    ContextOpenInNewTab,
     ContextOpenWith,
     ContextDelete,
     ContextProperties,
@@ -433,6 +655,9 @@ pub enum Message {
     CloseProperties,
     SortColumnClicked(Side, SortKey),
     BreadcrumbClicked(Side, PathBuf),
+    TabSelected(Side, usize),
+    TabNew(Side),
+    TabClose(Side, usize),
     PanelFocused(Side),
     PanelScrolled(Side, scrollable::Viewport),
     WindowResized(window::Id, f32, f32),
@@ -465,6 +690,45 @@ pub enum Message {
     CancelActiveOp,
     ReloadActive,
     KeyPressed(Key, Physical, Location, Modifiers),
+    // Background task completion messages (never block the UI thread).
+    DirectoryLoaded {
+        side: Side,
+        tab_id: u64,
+        generation: u64,
+        target: PathBuf,
+        mode: LoadMode,
+        result: Result<Vec<FileEntry>, String>,
+    },
+    MimeAndIconsReady {
+        side: Side,
+        tab_id: u64,
+        generation: u64,
+        mimes: Vec<(PathBuf, String)>,
+        icons: ResolvedIcons,
+    },
+    PropertiesMimeReady {
+        path: PathBuf,
+        mime: Option<String>,
+    },
+    CreateDirFinished {
+        side: Side,
+        tab_id: u64,
+        name: String,
+        result: Result<(), String>,
+    },
+    CreateFileFinished {
+        side: Side,
+        tab_id: u64,
+        target: PathBuf,
+        name: String,
+        result: Result<(), String>,
+    },
+    DeleteFinished {
+        error: Option<String>,
+    },
+    ConfigSaved(Result<(), String>),
+    SessionSaved(Result<(), String>),
+    LaunchFinished(Result<(), String>),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -482,14 +746,16 @@ pub struct Sought {
     options_window: Option<window::Id>,
     options_category: CategoryId,
     expanded_categories: HashSet<CategoryId>,
-    config_store: Box<dyn ConfigStore>,
+    config_store: Arc<dyn ConfigStore>,
+    session_store: Arc<dyn SessionStore>,
+    launcher: Arc<dyn Launcher>,
     config: Config,
     config_warnings: Vec<String>,
     config_error: Option<String>,
     dialog: Option<(window::Id, Dialog)>,
     active_op: Option<(window::Id, FileOperation, FileOpProgress)>,
-    left: PanelState,
-    right: PanelState,
+    left: TabGroup,
+    right: TabGroup,
     active: Side,
     console_input: String,
     console_focused: bool,
@@ -506,43 +772,64 @@ pub struct Sought {
     window_height: f32,
 }
 
+/// Injected dependencies for constructing [`Sought`] in production, E2E tests,
+/// or headless screenshot generation without touching the local filesystem or OS.
+pub struct AppDeps {
+    pub left_fs: Arc<dyn FileSystem>,
+    pub right_fs: Arc<dyn FileSystem>,
+    pub left_start: PathBuf,
+    pub right_start: PathBuf,
+    pub config_store: Arc<dyn ConfigStore>,
+    pub session_store: Arc<dyn SessionStore>,
+    pub launcher: Arc<dyn Launcher>,
+    pub palette: AppPalette,
+    pub icons: IconSet,
+    pub window_size: Size,
+}
+
 impl Sought {
-    pub fn new() -> (Self, Task<Message>) {
-        let theme_info = detect_theme();
-        let palette = theme_info.palette;
-        let theme = build_iced_theme(palette);
-        let mut icons = IconSet::load(theme_info.icon_theme.as_deref(), palette.is_dark);
+    /// Construct [`Sought`] with explicit injected dependencies and a synthetic main window ID
+    /// (for headless E2E tests and screenshot generation — does not call `window::open`).
+    /// Returns the initial async directory-load [`Task`]s.
+    pub fn with_deps(deps: AppDeps) -> (Self, Task<Message>) {
+        Self::from_deps(deps, window::Id::unique())
+    }
 
-        let config_store: Box<dyn ConfigStore> = match TomlFileStore::default_path() {
-            Some(path) => Box::new(TomlFileStore::new(path)),
-            None => Box::new(NullConfigStore),
+    fn from_deps(deps: AppDeps, main_window: window::Id) -> (Self, Task<Message>) {
+        let theme = build_iced_theme(deps.palette);
+        let (config, config_warnings, config_error) = load_or_init(deps.config_store.as_ref());
+
+        let saved_session = match deps.session_store.load() {
+            Ok(session) => session,
+            Err(err) => {
+                eprintln!("Warning: {err}");
+                None
+            }
         };
-        let (config, config_warnings, config_error) = load_or_init(config_store.as_ref());
 
-        let left_fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
-        let right_fs: Arc<dyn FileSystem> = Arc::clone(&left_fs);
-        let fallback_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let left_start = dirs::home_dir().unwrap_or_else(|| fallback_cwd.clone());
-        let right_start = root_dir().unwrap_or(fallback_cwd);
+        let left = TabGroup::from_session(
+            deps.left_fs,
+            saved_session.as_ref().map(|s| &s.left),
+            deps.left_start,
+            "panel-left-scroll",
+        );
+        let right = TabGroup::from_session(
+            deps.right_fs,
+            saved_session.as_ref().map(|s| &s.right),
+            deps.right_start,
+            "panel-right-scroll",
+        );
 
-        let left = PanelState::new(left_fs, left_start, "panel-left-scroll");
-        let right = PanelState::new(right_fs, right_start, "panel-right-scroll");
-        icons.warm_cache(&left.entries);
-        icons.warm_cache(&right.entries);
-
-        let (main_window, open_main) = window::open(window::Settings {
-            maximized: true,
-            ..Default::default()
-        });
-
-        let app = Self {
+        let mut app = Self {
             main_window,
             about_window: None,
             properties_window: None,
             options_window: None,
             options_category: CategoryId::FileBrowsing,
             expanded_categories: HashSet::new(),
-            config_store,
+            config_store: deps.config_store,
+            session_store: deps.session_store,
+            launcher: deps.launcher,
             config,
             config_warnings,
             config_error,
@@ -554,19 +841,113 @@ impl Sought {
             console_input: String::new(),
             console_focused: false,
             open_menu: None,
-            palette,
+            palette: deps.palette,
             theme,
-            icons,
+            icons: deps.icons,
             last_click: None,
             right_drag: None,
             context_menu: None,
             last_cursor_pos: Point::ORIGIN,
             col_resize: None,
-            window_width: 1280.0,
-            window_height: 768.0,
+            window_width: deps.window_size.width,
+            window_height: deps.window_size.height,
         };
 
-        (app, open_main.discard())
+        let initial_loads = app.load_all_initial_tabs();
+        (app, initial_loads)
+    }
+
+    pub fn new() -> (Self, Task<Message>) {
+        let theme_info = detect_theme();
+        let palette = theme_info.palette;
+        let icons = IconSet::load(theme_info.icon_theme.as_deref(), palette.is_dark);
+
+        let config_store: Arc<dyn ConfigStore> = match TomlFileStore::default_path() {
+            Some(path) => Arc::new(TomlFileStore::new(path)),
+            None => Arc::new(NullConfigStore),
+        };
+
+        let session_store: Arc<dyn SessionStore> = match TomlSessionStore::default_path() {
+            Some(path) => Arc::new(TomlSessionStore::new(path)),
+            None => Arc::new(NullSessionStore),
+        };
+
+        let left_fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+        let right_fs: Arc<dyn FileSystem> = Arc::clone(&left_fs);
+        let fallback_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let left_start = dirs::home_dir().unwrap_or_else(|| fallback_cwd.clone());
+        let right_start = root_dir().unwrap_or(fallback_cwd);
+
+        let (main_window, open_main) = window::open(window::Settings {
+            maximized: true,
+            ..base_window_settings()
+        });
+
+        let (app, initial_loads) = Self::from_deps(
+            AppDeps {
+                left_fs,
+                right_fs,
+                left_start,
+                right_start,
+                config_store,
+                session_store,
+                launcher: Arc::new(SystemLauncher),
+                palette,
+                icons,
+                window_size: Size::new(1280.0, 768.0),
+            },
+            main_window,
+        );
+
+        (app, Task::batch([open_main.discard(), initial_loads]))
+    }
+
+    pub fn main_window_id(&self) -> window::Id {
+        self.main_window
+    }
+
+    pub fn active_side(&self) -> Side {
+        self.active
+    }
+
+    pub fn left_tabs(&self) -> &TabGroup {
+        &self.left
+    }
+
+    pub fn right_tabs(&self) -> &TabGroup {
+        &self.right
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn dialog(&self) -> Option<(window::Id, &Dialog)> {
+        self.dialog.as_ref().map(|(id, d)| (*id, d))
+    }
+
+    pub fn active_op_window(&self) -> Option<window::Id> {
+        self.active_op.as_ref().map(|(id, _, _)| *id)
+    }
+
+    pub fn options_window(&self) -> Option<window::Id> {
+        self.options_window
+    }
+
+    pub fn about_window(&self) -> Option<window::Id> {
+        self.about_window
+    }
+
+    pub fn properties_window(&self) -> Option<(window::Id, &FileEntry)> {
+        self.properties_window.as_ref().map(|(id, e)| (*id, e))
+    }
+
+    pub fn context_menu(&self) -> Option<&ContextMenuState> {
+        self.context_menu.as_ref()
+    }
+
+    pub fn open_menu(&self) -> Option<TopMenu> {
+        self.open_menu
     }
 
     pub fn title(&self, window: window::Id) -> String {
@@ -631,8 +1012,16 @@ impl Sought {
             }
             _ => None,
         });
+        let touchpad_scroll = event::listen_with(|evt, status, id| match evt {
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Pixels { y, .. },
+            }) if matches!(status, event::Status::Captured) => {
+                Some(Message::TouchpadScrolled(id, y))
+            }
+            _ => None,
+        });
 
-        let mut subs = vec![keys, resizes, closes, cursor];
+        let mut subs = vec![keys, resizes, closes, cursor, touchpad_scroll];
         if self.active_op.is_some() {
             subs.push(time::every(Duration::from_millis(50)).map(|_| Message::PollActiveOp));
         }
@@ -663,53 +1052,288 @@ impl Sought {
         (self.window_height - CHROME_HEIGHT_ESTIMATE).max(ROW_HEIGHT * 4.0)
     }
 
-    fn active_panel_mut(&mut self) -> &mut PanelState {
-        match self.active {
-            Side::Left => &mut self.left,
-            Side::Right => &mut self.right,
+    fn scroll_id_for(side: Side) -> &'static str {
+        match side {
+            Side::Left => "panel-left-scroll",
+            Side::Right => "panel-right-scroll",
         }
     }
 
-    fn active_panel(&self) -> &PanelState {
-        match self.active {
+    fn panel_tabs(&self, side: Side) -> &TabGroup {
+        match side {
             Side::Left => &self.left,
             Side::Right => &self.right,
         }
     }
 
-    fn inactive_panel(&self) -> &PanelState {
-        match self.active {
-            Side::Left => &self.right,
-            Side::Right => &self.left,
+    fn panel_tabs_mut(&mut self, side: Side) -> &mut TabGroup {
+        match side {
+            Side::Left => &mut self.left,
+            Side::Right => &mut self.right,
         }
     }
 
-    fn warm_active_icons(&mut self) {
-        let entries = match self.active {
-            Side::Left => &self.left.entries,
-            Side::Right => &self.right.entries,
+    fn active_panel_mut(&mut self) -> &mut PanelState {
+        self.panel_tabs_mut(self.active).active_tab_mut()
+    }
+
+    pub fn active_panel(&self) -> &PanelState {
+        self.panel_tabs(self.active).active_tab()
+    }
+
+    pub fn inactive_panel(&self) -> &PanelState {
+        self.panel_tabs(self.active.toggle()).active_tab()
+    }
+
+    fn load_all_initial_tabs(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
+        for side in [Side::Left, Side::Right] {
+            let tab_targets: Vec<(u64, PathBuf)> = self
+                .panel_tabs(side)
+                .tabs
+                .iter()
+                .map(|t| (t.id, t.cwd.clone()))
+                .collect();
+            for (tab_id, target) in tab_targets {
+                tasks.push(self.start_load_tab(side, tab_id, target, LoadMode::Navigate));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    fn reload_all_tabs(&mut self, preserve_error: bool) -> Task<Message> {
+        let mut tasks = Vec::new();
+        for side in [Side::Left, Side::Right] {
+            let tab_targets: Vec<(u64, PathBuf)> = self
+                .panel_tabs(side)
+                .tabs
+                .iter()
+                .map(|t| (t.id, t.cwd.clone()))
+                .collect();
+            for (tab_id, target) in tab_targets {
+                tasks.push(self.start_load_tab(
+                    side,
+                    tab_id,
+                    target,
+                    LoadMode::Reload {
+                        select_name: None,
+                        scroll_into_view: false,
+                        preserve_error,
+                    },
+                ));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    fn start_load_tab(
+        &mut self,
+        side: Side,
+        tab_id: u64,
+        target: PathBuf,
+        mode: LoadMode,
+    ) -> Task<Message> {
+        let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) else {
+            return Task::none();
         };
-        self.icons.warm_cache(entries);
+        let generation = tab.begin_load();
+        let fs = Arc::clone(&tab.fs);
+        let sort = tab.sort;
+
+        spawn_blocking(move || {
+            let result = fs.read_directory(&target).map(|mut entries| {
+                sort_entries_by(&mut entries, sort);
+                entries
+            });
+            Message::DirectoryLoaded {
+                side,
+                tab_id,
+                generation,
+                target,
+                mode,
+                result,
+            }
+        })
+    }
+
+    fn start_load_active(&mut self, side: Side, target: PathBuf, mode: LoadMode) -> Task<Message> {
+        let tab_id = self.panel_tabs(side).active_tab().id;
+        self.start_load_tab(side, tab_id, target, mode)
+    }
+
+    fn start_mime_and_icons_task(&self, side: Side, tab_id: u64) -> Task<Message> {
+        let Some(tab) = self.panel_tabs(side).find_tab(tab_id) else {
+            return Task::none();
+        };
+        let generation = tab.generation;
+        let cancel = Arc::clone(&tab.mime_cancel);
+        let is_local = tab.fs.is_local();
+        let entries = tab.all_entries.clone();
+        let mut resolver = self.icons.resolver();
+
+        spawn_blocking_stream(move |tx| {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+
+            // Phase 1: fast filename/extension/executable MIME detection + OS icon resolution.
+            let mut icons = resolver.resolve_platform_entries(&entries);
+            let mut phase1_mimes: Vec<(PathBuf, String)> = Vec::new();
+            let mut phase1_mime_names: Vec<String> = Vec::new();
+            let mut sniff_candidates: Vec<(PathBuf, String, bool)> = Vec::new();
+
+            for entry in &entries {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if entry.kind.is_dir_like() {
+                    continue;
+                }
+
+                if let Some(existing) = &entry.mime_type {
+                    phase1_mime_names.push(existing.clone());
+                    continue;
+                }
+
+                let raw_name = entry.display_file_name();
+                let is_exec = entry.attr_text.starts_with('-') && entry.attr_text.contains('x');
+                let by_name = detect_mime_from_bytes(&raw_name, None, false, false);
+
+                if let Some(mime) = by_name {
+                    phase1_mime_names.push(mime.clone());
+                    phase1_mimes.push((entry.path.clone(), mime));
+                } else {
+                    if is_exec {
+                        let exec_mime = "application/x-executable".to_string();
+                        phase1_mime_names.push(exec_mime.clone());
+                        phase1_mimes.push((entry.path.clone(), exec_mime));
+                    }
+                    if is_local {
+                        sniff_candidates.push((entry.path.clone(), raw_name, is_exec));
+                    }
+                }
+            }
+
+            let resolved_phase1 = resolver.resolve_mimes(&phase1_mime_names);
+            icons.mime_icons.extend(resolved_phase1.mime_icons);
+            icons.icon_names.extend(resolved_phase1.icon_names);
+
+            if !cancel.load(Ordering::Relaxed)
+                && (!phase1_mimes.is_empty()
+                    || !icons.mime_icons.is_empty()
+                    || !icons.path_icons.is_empty()
+                    || !icons.icon_names.is_empty())
+            {
+                let _ = tx.unbounded_send(Message::MimeAndIconsReady {
+                    side,
+                    tab_id,
+                    generation,
+                    mimes: phase1_mimes,
+                    icons,
+                });
+            }
+
+            // Phase 2: async content sniffing (512-byte magic) for extensionless local regular files.
+            if !is_local || sniff_candidates.is_empty() {
+                return;
+            }
+
+            let mut phase2_mimes: Vec<(PathBuf, String)> = Vec::new();
+            let mut phase2_mime_names: Vec<String> = Vec::new();
+
+            for (path, raw_name, is_exec) in sniff_candidates {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(mime) = detect_mime(&path, &raw_name, false, is_exec) {
+                    if !(is_exec && mime == "application/x-executable") {
+                        phase2_mime_names.push(mime.clone());
+                        phase2_mimes.push((path, mime));
+                    }
+                }
+            }
+
+            if cancel.load(Ordering::Relaxed) || phase2_mimes.is_empty() {
+                return;
+            }
+
+            let phase2_icons = resolver.resolve_mimes(&phase2_mime_names);
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.unbounded_send(Message::MimeAndIconsReady {
+                    side,
+                    tab_id,
+                    generation,
+                    mimes: phase2_mimes,
+                    icons: phase2_icons,
+                });
+            }
+        })
+    }
+
+    fn persist_session(&self) -> Task<Message> {
+        let store = Arc::clone(&self.session_store);
+        let session = SessionState {
+            left: self.left.to_session(),
+            right: self.right.to_session(),
+        };
+        spawn_blocking(move || Message::SessionSaved(store.save(&session)))
+    }
+
+    fn persist_config(&self) -> Task<Message> {
+        let store = Arc::clone(&self.config_store);
+        let config = self.config.clone();
+        spawn_blocking(move || Message::ConfigSaved(store.save(&config)))
+    }
+
+    fn restore_tab_scroll(&self, side: Side) -> Task<Message> {
+        let tab = self.panel_tabs(side).active_tab();
+        operation::scroll_to(
+            tab.scroll_id.clone(),
+            AbsoluteOffset {
+                x: 0.0,
+                y: tab.scroll_y,
+            },
+        )
+    }
+
+    fn open_path_in_new_tab(&mut self, side: Side, path: PathBuf) -> Task<Message> {
+        self.active = side;
+        self.console_focused = false;
+        self.open_menu = None;
+        self.context_menu = None;
+        let scroll_id = Self::scroll_id_for(side);
+        let tab_id = self.panel_tabs_mut(side).open_path(path.clone(), scroll_id);
+        let scroll_task = self.panel_tabs_mut(side).active_tab_mut().scroll_to_top();
+        let load_task = self.start_load_tab(side, tab_id, path, LoadMode::Navigate);
+        let save_task = self.persist_session();
+        Task::batch([scroll_task, load_task, save_task])
+    }
+
+    fn go_up_active(&mut self) -> Task<Message> {
+        let side = self.active;
+        let panel = self.active_panel();
+        let Some(parent) = panel.cwd.parent().map(PathBuf::from) else {
+            return Task::none();
+        };
+        let select_name = panel
+            .cwd
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        self.start_load_active(side, parent, LoadMode::GoUp { select_name })
     }
 
     fn enter_selected(&mut self) -> Task<Message> {
-        let fallback_h = self.fallback_viewport_height();
-        let panel = self.active_panel_mut();
+        let side = self.active;
+        let panel = self.active_panel();
 
         let Some(entry) = panel.entries.get(panel.cursor).cloned() else {
             return Task::none();
         };
 
         if entry.kind == EntryKind::Parent {
-            panel.go_up();
-            let task = panel.scroll_cursor_into_view(fallback_h);
-            self.warm_active_icons();
-            return task;
+            return self.go_up_active();
         } else if entry.kind.is_dir_like() {
-            panel.load(entry.path);
-            let task = panel.scroll_to_top();
-            self.warm_active_icons();
-            return task;
+            return self.start_load_active(side, entry.path, LoadMode::Navigate);
         }
 
         Task::none()
@@ -722,7 +1346,7 @@ impl Sought {
                 size: Size::new(460.0, 150.0),
                 resizable: false,
                 position: window::Position::Centered,
-                ..Default::default()
+                ..base_window_settings()
             });
             self.dialog = Some((id, dialog));
             return Task::batch([
@@ -736,7 +1360,7 @@ impl Sought {
             size: Size::new(460.0, 150.0),
             resizable: false,
             position: window::Position::Centered,
-            ..Default::default()
+            ..base_window_settings()
         });
         self.dialog = Some((id, dialog));
         Task::batch([
@@ -770,7 +1394,7 @@ impl Sought {
             size: Size::new(440.0, 160.0),
             resizable: false,
             position: window::Position::Centered,
-            ..Default::default()
+            ..base_window_settings()
         });
         self.active_op = Some((id, op, initial_progress));
         open_task.discard()
@@ -784,49 +1408,40 @@ impl Sought {
 
         match dialog {
             Dialog::CreateDir { input } => {
-                let name = input.trim();
+                let name = input.trim().to_string();
                 if !name.is_empty() {
-                    let target = self.active_panel().cwd.join(name);
-                    let fallback_h = self.fallback_viewport_height();
-                    match self.active_panel().fs.create_dir(&target) {
-                        Ok(()) => {
-                            let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
-                            let panel = self.active_panel_mut();
-                            panel.reload(case_mode);
-                            panel.select_by_name(name);
-                            let scroll_task = panel.scroll_cursor_into_view(fallback_h);
-                            self.warm_active_icons();
-                            return Task::batch([close_task, scroll_task]);
-                        }
-                        Err(err) => {
-                            self.active_panel_mut().error = Some(err);
-                        }
-                    }
+                    let side = self.active;
+                    let tab_id = self.active_panel().id;
+                    let fs = Arc::clone(&self.active_panel().fs);
+                    let target = self.active_panel().cwd.join(&name);
+                    let create_task = spawn_blocking(move || Message::CreateDirFinished {
+                        side,
+                        tab_id,
+                        name,
+                        result: fs.create_dir(&target),
+                    });
+                    return Task::batch([close_task, create_task]);
                 }
                 close_task
             }
             Dialog::CreateFile { input } => {
-                let name = input.trim();
+                let name = input.trim().to_string();
                 if !name.is_empty() {
-                    let target = self.active_panel().cwd.join(name);
-                    let fallback_h = self.fallback_viewport_height();
-                    match self.active_panel().fs.create_file(&target) {
-                        Ok(()) => {
-                            let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
-                            let panel = self.active_panel_mut();
-                            panel.reload(case_mode);
-                            panel.select_by_name(name);
-                            if let Err(err) = launcher::edit_file(&target) {
-                                panel.error = Some(err);
-                            }
-                            let scroll_task = panel.scroll_cursor_into_view(fallback_h);
-                            self.warm_active_icons();
-                            return Task::batch([close_task, scroll_task]);
+                    let side = self.active;
+                    let tab_id = self.active_panel().id;
+                    let fs = Arc::clone(&self.active_panel().fs);
+                    let target = self.active_panel().cwd.join(&name);
+                    let create_task = spawn_blocking(move || {
+                        let result = fs.create_file(&target);
+                        Message::CreateFileFinished {
+                            side,
+                            tab_id,
+                            target,
+                            name,
+                            result,
                         }
-                        Err(err) => {
-                            self.active_panel_mut().error = Some(err);
-                        }
-                    }
+                    });
+                    return Task::batch([close_task, create_task]);
                 }
                 close_task
             }
@@ -841,37 +1456,34 @@ impl Sought {
                 Task::batch([close_task, op_task])
             }
             Dialog::OpenWith { path, app } => {
-                let cmd = app.trim();
+                let cmd = app.trim().to_string();
                 if !cmd.is_empty() {
-                    if let Err(err) = launcher::open_with(cmd, &path) {
-                        self.active_panel_mut().error = Some(err);
-                    }
+                    let launcher = Arc::clone(&self.launcher);
+                    let launch_task = spawn_blocking(move || {
+                        Message::LaunchFinished(launcher.open_with(&cmd, &path))
+                    });
+                    return Task::batch([close_task, launch_task]);
                 }
                 close_task
             }
             Dialog::Delete { targets } => {
-                let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
                 let fs = Arc::clone(&self.active_panel().fs);
-                let mut last_err = None;
-                for target in targets {
-                    let res = if fs.is_dir(&target) {
-                        fs.remove_dir_all(&target)
-                    } else {
-                        fs.remove_file(&target)
-                    };
-                    if let Err(err) = res {
-                        last_err = Some(err);
-                        break;
+                let delete_task = spawn_blocking(move || {
+                    let mut last_err = None;
+                    for target in targets {
+                        let res = if fs.is_dir(&target) {
+                            fs.remove_dir_all(&target)
+                        } else {
+                            fs.remove_file(&target)
+                        };
+                        if let Err(err) = res {
+                            last_err = Some(err);
+                            break;
+                        }
                     }
-                }
-                self.left.reload(case_mode);
-                self.right.reload(case_mode);
-                self.active_panel_mut().select_none();
-                if let Some(err) = last_err {
-                    self.active_panel_mut().error = Some(err);
-                }
-                self.warm_active_icons();
-                close_task
+                    Message::DeleteFinished { error: last_err }
+                });
+                Task::batch([close_task, delete_task])
             }
         }
     }
@@ -885,10 +1497,7 @@ impl Sought {
                 Task::none()
             }
             Message::PanelScrolled(side, viewport) => {
-                let panel = match side {
-                    Side::Left => &mut self.left,
-                    Side::Right => &mut self.right,
-                };
+                let panel = self.panel_tabs_mut(side).active_tab_mut();
                 panel.scroll_y = viewport.absolute_offset().y;
                 panel.viewport_height = viewport.bounds().height;
                 Task::none()
@@ -961,6 +1570,20 @@ impl Sought {
 
                 Task::none()
             }
+            Message::RowMiddleClicked(side, idx) => {
+                let entry = self
+                    .panel_tabs(side)
+                    .active_tab()
+                    .entries
+                    .get(idx)
+                    .cloned();
+                if let Some(entry) = entry {
+                    if entry.kind.is_dir_like() {
+                        return self.open_path_in_new_tab(side, entry.path);
+                    }
+                }
+                Task::none()
+            }
             Message::RowRightClicked(side, idx) => {
                 self.active = side;
                 self.console_focused = false;
@@ -987,10 +1610,7 @@ impl Sought {
                     if drag.side != side {
                         return Task::none();
                     }
-                    let panel = match side {
-                        Side::Left => &mut self.left,
-                        Side::Right => &mut self.right,
-                    };
+                    let panel = self.panel_tabs_mut(side).active_tab_mut();
                     if idx < panel.entries.len() {
                         if idx != drag.last_idx {
                             drag.moved = true;
@@ -1028,6 +1648,34 @@ impl Sought {
                 self.last_cursor_pos = position;
                 Task::none()
             }
+            Message::TouchpadScrolled(id, delta_y) => {
+                if id != self.main_window || delta_y.abs() < f32::EPSILON {
+                    return Task::none();
+                }
+                let side = if self.last_cursor_pos.x < self.window_width * 0.5 {
+                    Side::Left
+                } else {
+                    Side::Right
+                };
+                let fallback_h = self.fallback_viewport_height();
+                let panel = self.panel_tabs_mut(side).active_tab_mut();
+                let view_h = if panel.viewport_height > 0.0 {
+                    panel.viewport_height
+                } else {
+                    fallback_h
+                };
+                let max_scroll = (panel.entries.len() as f32 * ROW_HEIGHT - view_h).max(0.0);
+                let extra = -(TOUCHPAD_SCROLL_MULTIPLIER - 1.0) * delta_y;
+                let new_y = (panel.scroll_y + extra).clamp(0.0, max_scroll);
+                if (new_y - panel.scroll_y).abs() < 0.5 {
+                    return Task::none();
+                }
+                panel.scroll_y = new_y;
+                operation::scroll_to(
+                    panel.scroll_id.clone(),
+                    AbsoluteOffset { x: 0.0, y: new_y },
+                )
+            }
             Message::RightHoldTick => {
                 let Some(mut drag) = self.right_drag else {
                     return Task::none();
@@ -1039,10 +1687,7 @@ impl Sought {
                     (drag.started_at.elapsed().as_secs_f32() / RIGHT_HOLD_DURATION.as_secs_f32())
                         .clamp(0.0, 1.0);
                 if progress >= 1.0 {
-                    let panel = match drag.side {
-                        Side::Left => &mut self.left,
-                        Side::Right => &mut self.right,
-                    };
+                    let panel = self.panel_tabs_mut(drag.side).active_tab_mut();
                     // Undo the quick-click mark toggle since the user held for the context menu.
                     let target_entry = panel.entries.get(drag.last_idx).cloned();
                     if target_entry
@@ -1077,6 +1722,17 @@ impl Sought {
             Message::ContextShowNewSubmenu => {
                 if let Some(menu) = &mut self.context_menu {
                     menu.new_submenu_open = true;
+                }
+                Task::none()
+            }
+            Message::ContextOpenInNewTab => {
+                let Some(menu) = self.context_menu.take() else {
+                    return Task::none();
+                };
+                if let Some(entry) = menu.target_entry {
+                    if entry.kind.is_dir_like() {
+                        return self.open_path_in_new_tab(menu.side, entry.path);
+                    }
                 }
                 Task::none()
             }
@@ -1119,24 +1775,40 @@ impl Sought {
                 let Some(entry) = menu.target_entry else {
                     return Task::none();
                 };
+                let is_local = self.panel_tabs(menu.side).active_tab().fs.is_local();
+                let sniff_task = if is_local
+                    && !entry.kind.is_dir_like()
+                    && entry.mime_type.is_none()
+                {
+                    let path = entry.path.clone();
+                    let raw_name = entry.display_file_name();
+                    let is_exec = entry.attr_text.starts_with('-') && entry.attr_text.contains('x');
+                    spawn_blocking(move || {
+                        let mime = detect_mime(&path, &raw_name, false, is_exec);
+                        Message::PropertiesMimeReady { path, mime }
+                    })
+                } else {
+                    Task::none()
+                };
+
                 if let Some((old_id, _)) = self.properties_window.take() {
                     let (id, open_task) = window::open(window::Settings {
                         size: Size::new(460.0, 260.0),
                         resizable: false,
                         position: window::Position::Centered,
-                        ..Default::default()
+                        ..base_window_settings()
                     });
                     self.properties_window = Some((id, entry));
-                    return Task::batch([window::close(old_id), open_task.discard()]);
+                    return Task::batch([window::close(old_id), open_task.discard(), sniff_task]);
                 }
                 let (id, open_task) = window::open(window::Settings {
                     size: Size::new(460.0, 260.0),
                     resizable: false,
                     position: window::Position::Centered,
-                    ..Default::default()
+                    ..base_window_settings()
                 });
                 self.properties_window = Some((id, entry));
-                open_task.discard()
+                Task::batch([open_task.discard(), sniff_task])
             }
             Message::ContextNewFolder => {
                 if let Some(menu) = self.context_menu.take() {
@@ -1177,11 +1849,53 @@ impl Sought {
                 self.active = side;
                 self.console_focused = false;
                 self.open_menu = None;
-                let panel = self.active_panel_mut();
-                panel.load(target);
-                let task = panel.scroll_to_top();
-                self.warm_active_icons();
-                task
+                self.start_load_active(side, target, LoadMode::Navigate)
+            }
+            Message::TabSelected(side, idx) => {
+                self.active = side;
+                self.console_focused = false;
+                self.open_menu = None;
+                if self.panel_tabs_mut(side).select(idx) {
+                    let tab_id = self.panel_tabs(side).active_tab().id;
+                    let mime_task = self.start_mime_and_icons_task(side, tab_id);
+                    let save_task = self.persist_session();
+                    let scroll_task = self.restore_tab_scroll(side);
+                    return Task::batch([scroll_task, mime_task, save_task]);
+                }
+                Task::none()
+            }
+            Message::TabNew(side) => {
+                self.active = side;
+                self.console_focused = false;
+                self.open_menu = None;
+                let scroll_id = Self::scroll_id_for(side);
+                let tab_id = self.panel_tabs_mut(side).open_duplicate(scroll_id);
+                let target = self.panel_tabs(side).active_tab().cwd.clone();
+                let scroll_task = self.panel_tabs_mut(side).active_tab_mut().scroll_to_top();
+                let load_task = self.start_load_tab(
+                    side,
+                    tab_id,
+                    target,
+                    LoadMode::Reload {
+                        select_name: None,
+                        scroll_into_view: false,
+                        preserve_error: false,
+                    },
+                );
+                let save_task = self.persist_session();
+                Task::batch([scroll_task, load_task, save_task])
+            }
+            Message::TabClose(side, idx) => {
+                self.console_focused = false;
+                self.open_menu = None;
+                if self.panel_tabs_mut(side).close(idx) {
+                    let tab_id = self.panel_tabs(side).active_tab().id;
+                    let mime_task = self.start_mime_and_icons_task(side, tab_id);
+                    let save_task = self.persist_session();
+                    let scroll_task = self.restore_tab_scroll(side);
+                    return Task::batch([scroll_task, mime_task, save_task]);
+                }
+                Task::none()
             }
             Message::ConsoleChanged(value) => {
                 self.console_input = value;
@@ -1239,7 +1953,7 @@ impl Sought {
                     let (id, task) = window::open(window::Settings {
                         size: Size::new(680.0, 460.0),
                         position: window::Position::Centered,
-                        ..Default::default()
+                        ..base_window_settings()
                     });
                     self.options_window = Some(id);
                     task.discard()
@@ -1261,25 +1975,21 @@ impl Sought {
             }
             Message::SetOpenFolderOnSingleClick(enabled) => {
                 self.config.file_browsing.open_folder_on_single_click = enabled;
-                self.config_error = self.config_store.save(&self.config).err();
-                Task::none()
+                self.persist_config()
             }
             Message::SetQuickFilterCase(mode) => {
                 self.config.file_browsing.quick_filter_case_sensitivity = mode;
-                self.left.apply_filter(mode);
-                self.right.apply_filter(mode);
-                self.config_error = self.config_store.save(&self.config).err();
-                Task::none()
+                self.left.apply_filter_all(mode);
+                self.right.apply_filter_all(mode);
+                self.persist_config()
             }
             Message::SetQuickFilterShortcut(shortcut) => {
                 self.config.file_browsing.quick_filter_shortcut = shortcut;
-                self.config_error = self.config_store.save(&self.config).err();
-                Task::none()
+                self.persist_config()
             }
             Message::SetColumnWidth(col, width) => {
                 self.config.file_browsing.column_widths.set(col, width);
-                self.config_error = self.config_store.save(&self.config).err();
-                Task::none()
+                self.persist_config()
             }
             Message::ColumnResizeStart(col, dir) => {
                 let start_width = self.config.file_browsing.column_widths.get(col);
@@ -1305,7 +2015,7 @@ impl Sought {
             }
             Message::ColumnResizeEnd => {
                 if self.col_resize.take().is_some() {
-                    self.config_error = self.config_store.save(&self.config).err();
+                    return self.persist_config();
                 }
                 Task::none()
             }
@@ -1318,7 +2028,7 @@ impl Sought {
                         size: Size::new(400.0, 190.0),
                         resizable: false,
                         position: window::Position::Centered,
-                        ..Default::default()
+                        ..base_window_settings()
                     });
                     self.about_window = Some(id);
                     task.discard()
@@ -1358,11 +2068,7 @@ impl Sought {
                 if prog.is_finished() {
                     let close_id = *win_id;
                     self.active_op = None;
-                    let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
-                    self.left.reload(case_mode);
-                    self.right.reload(case_mode);
-                    self.icons.warm_cache(&self.left.entries);
-                    self.icons.warm_cache(&self.right.entries);
+                    let has_err = matches!(prog.state, FileOpState::Failed(_));
                     match prog.state {
                         FileOpState::Completed => {
                             self.active_panel_mut().select_none();
@@ -1372,7 +2078,8 @@ impl Sought {
                         }
                         FileOpState::Cancelled | FileOpState::Running => {}
                     }
-                    return window::close(close_id);
+                    let reload_task = self.reload_all_tabs(has_err);
+                    return Task::batch([window::close(close_id), reload_task]);
                 } else if let Some((_, _, cached)) = &mut self.active_op {
                     *cached = prog;
                 }
@@ -1386,13 +2093,204 @@ impl Sought {
             }
             Message::ReloadActive => {
                 self.open_menu = None;
-                let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
-                self.active_panel_mut().reload(case_mode);
-                self.warm_active_icons();
-                Task::none()
+                let side = self.active;
+                let target = self.active_panel().cwd.clone();
+                self.start_load_active(
+                    side,
+                    target,
+                    LoadMode::Reload {
+                        select_name: None,
+                        scroll_into_view: false,
+                        preserve_error: false,
+                    },
+                )
             }
             Message::KeyPressed(key, physical_key, location, modifiers) => {
                 self.handle_key(key, physical_key, location, modifiers)
+            }
+            Message::DirectoryLoaded {
+                side,
+                tab_id,
+                generation,
+                target,
+                mode,
+                result,
+            } => {
+                let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
+                let fallback_h = self.fallback_viewport_height();
+                let is_active_tab = self.panel_tabs(side).active_tab().id == tab_id;
+
+                let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) else {
+                    return Task::none();
+                };
+                if tab.generation != generation {
+                    return Task::none();
+                }
+
+                match result {
+                    Ok(entries) => {
+                        let cwd_changed = matches!(mode, LoadMode::Navigate | LoadMode::GoUp { .. });
+                        let scroll_kind = match &mode {
+                            LoadMode::Navigate => 1u8,
+                            LoadMode::GoUp { .. } => 2u8,
+                            LoadMode::Reload {
+                                scroll_into_view: true,
+                                ..
+                            } => 2u8,
+                            LoadMode::Reload {
+                                scroll_into_view: false,
+                                ..
+                            } => 0u8,
+                        };
+                        tab.apply_loaded(target, entries, mode, case_mode);
+                        let scroll_task = if is_active_tab {
+                            match scroll_kind {
+                                1 => tab.scroll_to_top(),
+                                2 => tab.scroll_cursor_into_view(fallback_h),
+                                _ => Task::none(),
+                            }
+                        } else {
+                            Task::none()
+                        };
+
+                        let mut tasks = vec![scroll_task, self.start_mime_and_icons_task(side, tab_id)];
+                        if cwd_changed {
+                            tasks.push(self.persist_session());
+                        }
+                        Task::batch(tasks)
+                    }
+                    Err(err) => {
+                        tab.loading = false;
+                        tab.error = Some(err);
+                        Task::none()
+                    }
+                }
+            }
+            Message::MimeAndIconsReady {
+                side,
+                tab_id,
+                generation,
+                mimes,
+                icons,
+            } => {
+                self.icons.apply_resolved(icons);
+                if !mimes.is_empty() {
+                    let mime_map: HashMap<PathBuf, String> = mimes.into_iter().collect();
+                    if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) {
+                        if tab.generation == generation {
+                            tab.apply_mime_updates(&mime_map);
+                        }
+                    }
+                    if let Some((_, prop_entry)) = &mut self.properties_window {
+                        if let Some(mime) = mime_map.get(&prop_entry.path) {
+                            prop_entry.mime_type = Some(mime.clone());
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::PropertiesMimeReady { path, mime } => {
+                if let Some((_, prop_entry)) = &mut self.properties_window {
+                    if prop_entry.path == path && prop_entry.mime_type.is_none() {
+                        prop_entry.mime_type = mime;
+                    }
+                }
+                Task::none()
+            }
+            Message::CreateDirFinished {
+                side,
+                tab_id,
+                name,
+                result,
+            } => match result {
+                Ok(()) => {
+                    let Some(target) = self
+                        .panel_tabs(side)
+                        .find_tab(tab_id)
+                        .map(|t| t.cwd.clone())
+                    else {
+                        return Task::none();
+                    };
+                    self.start_load_tab(
+                        side,
+                        tab_id,
+                        target,
+                        LoadMode::Reload {
+                            select_name: Some(name),
+                            scroll_into_view: true,
+                            preserve_error: false,
+                        },
+                    )
+                }
+                Err(err) => {
+                    if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) {
+                        tab.error = Some(err);
+                    }
+                    Task::none()
+                }
+            },
+            Message::CreateFileFinished {
+                side,
+                tab_id,
+                target,
+                name,
+                result,
+            } => match result {
+                Ok(()) => {
+                    let launcher = Arc::clone(&self.launcher);
+                    let edit_task = spawn_blocking(move || {
+                        Message::LaunchFinished(launcher.edit_file(&target))
+                    });
+                    let reload_task = if let Some(cwd) = self
+                        .panel_tabs(side)
+                        .find_tab(tab_id)
+                        .map(|t| t.cwd.clone())
+                    {
+                        self.start_load_tab(
+                            side,
+                            tab_id,
+                            cwd,
+                            LoadMode::Reload {
+                                select_name: Some(name),
+                                scroll_into_view: true,
+                                preserve_error: true,
+                            },
+                        )
+                    } else {
+                        Task::none()
+                    };
+                    Task::batch([edit_task, reload_task])
+                }
+                Err(err) => {
+                    if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) {
+                        tab.error = Some(err);
+                    }
+                    Task::none()
+                }
+            },
+            Message::DeleteFinished { error } => {
+                self.active_panel_mut().select_none();
+                let has_err = error.is_some();
+                if let Some(err) = error {
+                    self.active_panel_mut().error = Some(err);
+                }
+                self.reload_all_tabs(has_err)
+            }
+            Message::ConfigSaved(result) => {
+                self.config_error = result.err();
+                Task::none()
+            }
+            Message::SessionSaved(result) => {
+                if let Err(err) = result {
+                    eprintln!("Warning: {err}");
+                }
+                Task::none()
+            }
+            Message::LaunchFinished(result) => {
+                if let Err(err) = result {
+                    self.active_panel_mut().error = Some(err);
+                }
+                Task::none()
             }
         }
     }
@@ -1404,7 +2302,7 @@ impl Sought {
         location: Location,
         modifiers: Modifiers,
     ) -> Task<Message> {
-        if matches!(key, Key::Named(Named::Escape)) {
+        if matches!(key, Key::Named(Named::Escape)) && modifiers.is_empty() {
             if self.dialog.is_some() {
                 return self.close_dialog();
             }
@@ -1431,26 +2329,107 @@ impl Sought {
             return Task::none();
         }
 
+        if matches!(key, Key::Named(Named::Enter)) && modifiers.is_empty() {
+            if self.dialog.is_some() {
+                return self.confirm_dialog();
+            }
+            if let Some(id) = self.about_window.take() {
+                return window::close(id);
+            }
+            if let Some((id, _)) = self.properties_window.take() {
+                return window::close(id);
+            }
+        }
+
         // Ignore main-window shortcuts while a modal dialog or progress window is active.
         if self.dialog.is_some() || self.active_op.is_some() {
             return Task::none();
         }
 
-        if modifiers.control() && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("r")) {
-            let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
-            self.active_panel_mut().reload(case_mode);
-            self.warm_active_icons();
-            return Task::none();
+        if modifiers == Modifiers::CTRL
+            && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("r"))
+        {
+            let side = self.active;
+            let target = self.active_panel().cwd.clone();
+            return self.start_load_active(
+                side,
+                target,
+                LoadMode::Reload {
+                    select_name: None,
+                    scroll_into_view: false,
+                    preserve_error: false,
+                },
+            );
         }
 
         if self.console_focused {
             return Task::none();
         }
 
-        // Quick filter trigger shortcut (configurable: Ctrl+Alt, Alt, or None).
+        // Tab shortcuts: Ctrl+Tab / Ctrl+Shift+Tab cycle tabs, Ctrl+T opens new tab, Ctrl+W closes tab.
+        if matches!(key, Key::Named(Named::Tab))
+            && (modifiers == Modifiers::CTRL || modifiers == (Modifiers::CTRL | Modifiers::SHIFT))
+        {
+            let side = self.active;
+            let changed = if modifiers.shift() {
+                self.panel_tabs_mut(side).cycle_prev()
+            } else {
+                self.panel_tabs_mut(side).cycle_next()
+            };
+            if changed {
+                let tab_id = self.panel_tabs(side).active_tab().id;
+                let mime_task = self.start_mime_and_icons_task(side, tab_id);
+                let save_task = self.persist_session();
+                let scroll_task = self.restore_tab_scroll(side);
+                return Task::batch([scroll_task, mime_task, save_task]);
+            }
+            return Task::none();
+        }
+        if modifiers == Modifiers::CTRL
+            && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("t"))
+        {
+            let side = self.active;
+            let scroll_id = Self::scroll_id_for(side);
+            let tab_id = self.panel_tabs_mut(side).open_duplicate(scroll_id);
+            let target = self.panel_tabs(side).active_tab().cwd.clone();
+            let scroll_task = self.panel_tabs_mut(side).active_tab_mut().scroll_to_top();
+            let load_task = self.start_load_tab(
+                side,
+                tab_id,
+                target,
+                LoadMode::Reload {
+                    select_name: None,
+                    scroll_into_view: false,
+                    preserve_error: false,
+                },
+            );
+            let save_task = self.persist_session();
+            return Task::batch([scroll_task, load_task, save_task]);
+        }
+        if modifiers == Modifiers::CTRL
+            && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("w"))
+        {
+            let side = self.active;
+            let idx = self.panel_tabs(side).active;
+            if self.panel_tabs_mut(side).close(idx) {
+                let tab_id = self.panel_tabs(side).active_tab().id;
+                let mime_task = self.start_mime_and_icons_task(side, tab_id);
+                let save_task = self.persist_session();
+                let scroll_task = self.restore_tab_scroll(side);
+                return Task::batch([scroll_task, mime_task, save_task]);
+            }
+            return Task::none();
+        }
+
+        // Quick filter trigger shortcut (configurable: Ctrl+Alt, Alt, or None; Shift allowed for uppercase).
         let trigger_matches = match self.config.file_browsing.quick_filter_shortcut {
-            QuickFilterShortcut::CtrlAlt => modifiers.control() && modifiers.alt(),
-            QuickFilterShortcut::Alt => modifiers.alt() && !modifiers.control(),
+            QuickFilterShortcut::CtrlAlt => {
+                let base = Modifiers::CTRL | Modifiers::ALT;
+                modifiers == base || modifiers == (base | Modifiers::SHIFT)
+            }
+            QuickFilterShortcut::Alt => {
+                modifiers == Modifiers::ALT || modifiers == (Modifiers::ALT | Modifiers::SHIFT)
+            }
             QuickFilterShortcut::None => false,
         };
         if trigger_matches {
@@ -1479,57 +2458,71 @@ impl Sought {
         }
 
         // While the quick filter overlay is open, keep text input working naturally
-        // while still allowing list navigation and Enter to open the highlighted item.
+        // while still allowing unmodified list navigation and Enter to open the highlighted item.
         if self.active_panel().filter_active {
-            let fallback_h = self.fallback_viewport_height();
-            match key {
-                Key::Named(Named::ArrowUp) => {
-                    let panel = self.active_panel_mut();
-                    if panel.cursor > 0 {
-                        panel.cursor -= 1;
-                        return panel.scroll_cursor_into_view(fallback_h);
+            if modifiers.is_empty() {
+                let fallback_h = self.fallback_viewport_height();
+                match key {
+                    Key::Named(Named::ArrowUp) => {
+                        let panel = self.active_panel_mut();
+                        if panel.cursor > 0 {
+                            panel.cursor -= 1;
+                            return panel.scroll_cursor_into_view(fallback_h);
+                        }
                     }
-                }
-                Key::Named(Named::ArrowDown) => {
-                    let panel = self.active_panel_mut();
-                    if panel.cursor + 1 < panel.entries.len() {
-                        panel.cursor += 1;
-                        return panel.scroll_cursor_into_view(fallback_h);
+                    Key::Named(Named::ArrowDown) => {
+                        let panel = self.active_panel_mut();
+                        if panel.cursor + 1 < panel.entries.len() {
+                            panel.cursor += 1;
+                            return panel.scroll_cursor_into_view(fallback_h);
+                        }
                     }
-                }
-                Key::Named(Named::Home) => {
-                    let panel = self.active_panel_mut();
-                    panel.cursor = 0;
-                    return panel.scroll_to_top();
-                }
-                Key::Named(Named::End) => {
-                    let panel = self.active_panel_mut();
-                    if !panel.entries.is_empty() {
-                        panel.cursor = panel.entries.len() - 1;
-                        return panel.scroll_cursor_into_view(fallback_h);
+                    Key::Named(Named::Home) => {
+                        let panel = self.active_panel_mut();
+                        panel.cursor = 0;
+                        return panel.scroll_to_top();
                     }
+                    Key::Named(Named::End) => {
+                        let panel = self.active_panel_mut();
+                        if !panel.entries.is_empty() {
+                            panel.cursor = panel.entries.len() - 1;
+                            return panel.scroll_cursor_into_view(fallback_h);
+                        }
+                    }
+                    Key::Named(Named::Enter) => return self.enter_selected(),
+                    _ => {}
                 }
-                Key::Named(Named::Enter) => return self.enter_selected(),
-                _ => {}
             }
             return Task::none();
         }
 
         // Ctrl+Shift+A: Select None; Ctrl+A: Select All.
-        if modifiers.control() && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("a")) {
-            if modifiers.shift() {
-                self.active_panel_mut().select_none();
-            } else {
+        if matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("a")) {
+            if modifiers == Modifiers::CTRL {
                 self.active_panel_mut().select_all();
+                return Task::none();
             }
-            return Task::none();
+            if modifiers == (Modifiers::CTRL | Modifiers::SHIFT) {
+                self.active_panel_mut().select_none();
+                return Task::none();
+            }
         }
 
         // Ctrl+Numpad Plus only: Select all with same extension.
         let is_numpad_plus = matches!(physical_key, Physical::Code(Code::NumpadAdd))
             || (location == Location::Numpad && matches!(&key, Key::Character(c) if c == "+"));
-        if modifiers.control() && is_numpad_plus {
+        if modifiers == Modifiers::CTRL && is_numpad_plus {
             self.active_panel_mut().select_same_extension();
+            return Task::none();
+        }
+
+        if modifiers == Modifiers::SHIFT && matches!(key, Key::Named(Named::F4)) {
+            return self.open_dialog(Dialog::CreateFile {
+                input: String::new(),
+            });
+        }
+
+        if !modifiers.is_empty() {
             return Task::none();
         }
 
@@ -1585,14 +2578,7 @@ impl Sought {
                 Task::none()
             }
             Key::Named(Named::Enter) => self.enter_selected(),
-            Key::Named(Named::Backspace) => {
-                let fallback_h = self.fallback_viewport_height();
-                let panel = self.active_panel_mut();
-                panel.go_up();
-                let task = panel.scroll_cursor_into_view(fallback_h);
-                self.warm_active_icons();
-                task
-            }
+            Key::Named(Named::Backspace) => self.go_up_active(),
             Key::Named(Named::F3) => {
                 let entry = self
                     .active_panel()
@@ -1601,33 +2587,29 @@ impl Sought {
                     .cloned();
                 if let Some(entry) = entry {
                     if !entry.kind.is_dir_like() {
-                        if let Err(err) = launcher::view_file(&entry.path) {
-                            self.active_panel_mut().error = Some(err);
-                        }
+                        let launcher = Arc::clone(&self.launcher);
+                        return spawn_blocking(move || {
+                            Message::LaunchFinished(launcher.view_file(&entry.path))
+                        });
                     }
                 }
                 Task::none()
             }
             Key::Named(Named::F4) => {
-                if modifiers.shift() {
-                    self.open_dialog(Dialog::CreateFile {
-                        input: String::new(),
-                    })
-                } else {
-                    let entry = self
-                        .active_panel()
-                        .entries
-                        .get(self.active_panel().cursor)
-                        .cloned();
-                    if let Some(entry) = entry {
-                        if !entry.kind.is_dir_like() {
-                            if let Err(err) = launcher::edit_file(&entry.path) {
-                                self.active_panel_mut().error = Some(err);
-                            }
-                        }
+                let entry = self
+                    .active_panel()
+                    .entries
+                    .get(self.active_panel().cursor)
+                    .cloned();
+                if let Some(entry) = entry {
+                    if !entry.kind.is_dir_like() {
+                        let launcher = Arc::clone(&self.launcher);
+                        return spawn_blocking(move || {
+                            Message::LaunchFinished(launcher.edit_file(&entry.path))
+                        });
                     }
-                    Task::none()
                 }
+                Task::none()
             }
             Key::Named(Named::F5) => {
                 let sources = self.active_panel().operation_targets();
@@ -1648,12 +2630,17 @@ impl Sought {
             Key::Named(Named::F7) => self.open_dialog(Dialog::CreateDir {
                 input: String::new(),
             }),
+            Key::Named(Named::Delete) => {
+                let targets = self.active_panel().operation_targets();
+                if targets.is_empty() {
+                    return Task::none();
+                }
+                self.open_dialog(Dialog::Delete { targets })
+            }
             Key::Named(Named::F9) => {
                 let cwd = self.active_panel().cwd.clone();
-                if let Err(err) = launcher::open_terminal(&cwd) {
-                    self.active_panel_mut().error = Some(err);
-                }
-                Task::none()
+                let launcher = Arc::clone(&self.launcher);
+                spawn_blocking(move || Message::LaunchFinished(launcher.open_terminal(&cwd)))
             }
             _ => Task::none(),
         }
@@ -1661,7 +2648,7 @@ impl Sought {
 
     pub fn view(&self, window: window::Id) -> Element<'_, Message> {
         if Some(window) == self.about_window {
-            return view_about_window(self.palette);
+            return view_about_window(self.palette, &self.icons);
         }
         if let Some((id, entry)) = &self.properties_window {
             if window == *id {
@@ -1826,7 +2813,7 @@ mod tests {
     }
 
     fn test_panel() -> PanelState {
-        let mut p = PanelState::new(Arc::new(DummyFs), PathBuf::from("/test"), "test-scroll");
+        let mut p = PanelState::new_empty(Arc::new(DummyFs), PathBuf::from("/test"), "test-scroll");
         p.all_entries = vec![
             FileEntry::parent(PathBuf::from("/")),
             make_entry("dir.rs", EntryKind::Dir),
@@ -1937,5 +2924,75 @@ mod tests {
 
         p.toggle_mark(5);
         assert_eq!(p.operation_targets(), vec![PathBuf::from("/test/c.txt")]);
+    }
+
+    #[test]
+    fn tab_group_open_close_cycle_and_session_round_trip() {
+        let fs: Arc<dyn FileSystem> = Arc::new(DummyFs);
+        let mut group = TabGroup::from_session(
+            Arc::clone(&fs),
+            None,
+            PathBuf::from("/alpha"),
+            "test-scroll",
+        );
+        assert_eq!(group.tabs.len(), 1);
+        assert_eq!(group.active, 0);
+        // Closing the last remaining tab is a no-op.
+        assert!(!group.close(0));
+        assert_eq!(group.tabs.len(), 1);
+
+        // Opening duplicates inserts right after the active tab and focuses it.
+        group.open_duplicate("test-scroll");
+        group.active_tab_mut().cwd = PathBuf::from("/beta");
+        assert_eq!(group.tabs.len(), 2);
+        assert_eq!(group.active, 1);
+
+        group.select(0);
+        group.open_duplicate("test-scroll");
+        group.active_tab_mut().cwd = PathBuf::from("/gamma");
+        let cwds: Vec<&PathBuf> = group.tabs.iter().map(|t| &t.cwd).collect();
+        assert_eq!(
+            cwds,
+            vec![
+                &PathBuf::from("/alpha"),
+                &PathBuf::from("/gamma"),
+                &PathBuf::from("/beta"),
+            ]
+        );
+        assert_eq!(group.active, 1);
+
+        // Cycle forward and backward with wrap-around.
+        assert!(group.cycle_next());
+        assert_eq!(group.active, 2);
+        assert!(group.cycle_next());
+        assert_eq!(group.active, 0);
+        assert!(group.cycle_prev());
+        assert_eq!(group.active, 2);
+
+        // Session export & restore preserves order and active index (clamping out-of-bounds).
+        let session = group.to_session();
+        assert_eq!(session.active, 2);
+        assert_eq!(session.tabs.len(), 3);
+        let restored = TabGroup::from_session(
+            Arc::clone(&fs),
+            Some(&PanelSession {
+                active: 99,
+                tabs: session.tabs.clone(),
+            }),
+            PathBuf::from("/fallback"),
+            "test-scroll",
+        );
+        assert_eq!(restored.tabs.len(), 3);
+        assert_eq!(restored.active, 2);
+
+        // Closing an earlier tab shifts active index left.
+        assert!(group.close(0));
+        assert_eq!(group.active, 1);
+        assert_eq!(group.active_tab().cwd, PathBuf::from("/beta"));
+
+        // Opening a specific folder path inserts right after active and focuses it.
+        group.open_path(PathBuf::from("/delta"), "test-scroll");
+        assert_eq!(group.active, 2);
+        assert_eq!(group.active_tab().cwd, PathBuf::from("/delta"));
     }
 }

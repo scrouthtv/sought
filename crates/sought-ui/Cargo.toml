@@ -20,6 +20,10 @@ freedesktop-icons = "0.4"
 dirs = "6"
 open = "5"
 
+[dev-dependencies]
+iced_runtime = "0.14"
+iced_test = "0.14"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",

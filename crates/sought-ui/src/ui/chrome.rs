@@ -208,13 +208,23 @@ pub fn view_help_dropdown<'a>(palette: AppPalette) -> Element<'a, Message> {
     mouse_area(overlay).on_press(Message::CloseMenus).into()
 }
 
-pub fn view_about_window<'a>(palette: AppPalette) -> Element<'a, Message> {
+pub fn view_about_window<'a>(palette: AppPalette, icons: &'a IconSet) -> Element<'a, Message> {
+    let icon = icons.app_icon.view(48.0);
+
     container(
         column![
-            text("sought").size(22),
-            text(format!("Version {}", env!("CARGO_PKG_VERSION")))
-                .size(13)
-                .color(to_color(palette.muted_fg)),
+            row![
+                icon,
+                column![
+                    text("sought").size(22),
+                    text(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                        .size(13)
+                        .color(to_color(palette.muted_fg)),
+                ]
+                .spacing(2),
+            ]
+            .spacing(12)
+            .align_y(Vertical::Center),
             Space::new().height(8),
             text("A cross-platform, keyboard-centered dual-panel file browser built in Rust with iced.")
                 .size(13),

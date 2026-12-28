@@ -1,0 +1,333 @@
+use crate::{
+    detect_mime_from_bytes, format_size, sort_entries, split_name_ext, EntryKind, FileEntry,
+    FileSystem,
+};
+use std::collections::{HashMap, HashSet};
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+/// Optional display metadata attached to a [`MockFs`] entry.
+#[derive(Debug, Clone, Default)]
+pub struct MockMeta {
+    pub date_text: String,
+    pub attr_text: String,
+    pub modified: Option<SystemTime>,
+    pub is_symlink: bool,
+    pub is_executable: bool,
+}
+
+#[derive(Default)]
+struct MockState {
+    dirs: HashSet<PathBuf>,
+    files: HashMap<PathBuf, Vec<u8>>,
+    meta: HashMap<PathBuf, MockMeta>,
+    rename_calls: usize,
+}
+
+/// Fully in-memory [`FileSystem`] implementation for deterministic unit tests,
+/// end-to-end UI tests, and headless screenshot generation.
+///
+/// Never reads or writes files on the host filesystem.
+#[derive(Clone, Default)]
+pub struct MockFs {
+    state: Arc<Mutex<MockState>>,
+    allow_rename: bool,
+}
+
+impl MockFs {
+    pub fn new(allow_rename: bool) -> Self {
+        let mut state = MockState::default();
+        state.dirs.insert(PathBuf::from("/"));
+        Self {
+            state: Arc::new(Mutex::new(state)),
+            allow_rename,
+        }
+    }
+
+    pub fn add_dir(&self, path: impl Into<PathBuf>) {
+        let path = path.into();
+        let mut state = self.state.lock().unwrap();
+        let mut cur = path.as_path();
+        loop {
+            state.dirs.insert(cur.to_path_buf());
+            match cur.parent() {
+                Some(p) if p != cur => cur = p,
+                _ => break,
+            }
+        }
+    }
+
+    pub fn add_dir_with_meta(&self, path: impl Into<PathBuf>, meta: MockMeta) {
+        let path = path.into();
+        self.add_dir(&path);
+        self.state.lock().unwrap().meta.insert(path, meta);
+    }
+
+    pub fn add_file(&self, path: impl Into<PathBuf>, content: impl Into<Vec<u8>>) {
+        let path = path.into();
+        if let Some(parent) = path.parent() {
+            self.add_dir(parent);
+        }
+        self.state.lock().unwrap().files.insert(path, content.into());
+    }
+
+    pub fn add_file_with_meta(
+        &self,
+        path: impl Into<PathBuf>,
+        content: impl Into<Vec<u8>>,
+        meta: MockMeta,
+    ) {
+        let path = path.into();
+        self.add_file(&path, content);
+        self.state.lock().unwrap().meta.insert(path, meta);
+    }
+
+    pub fn read_file_bytes(&self, path: &Path) -> Option<Vec<u8>> {
+        self.state.lock().unwrap().files.get(path).cloned()
+    }
+
+    pub fn rename_calls(&self) -> usize {
+        self.state.lock().unwrap().rename_calls
+    }
+}
+
+struct MockWriter {
+    state: Arc<Mutex<MockState>>,
+    path: PathBuf,
+    buf: Vec<u8>,
+}
+
+impl Write for MockWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        self.state
+            .lock()
+            .unwrap()
+            .files
+            .insert(self.path.clone(), self.buf.clone());
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl FileSystem for MockFs {
+    fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
+        let state = self.state.lock().unwrap();
+        if !state.dirs.contains(path) {
+            return Err(format!("not found: {}", path.display()));
+        }
+
+        let mut entries = Vec::new();
+        if let Some(parent) = path.parent() {
+            if parent != path {
+                entries.push(FileEntry::parent(parent.to_path_buf()));
+            }
+        }
+
+        for dir in &state.dirs {
+            if dir.parent() == Some(path) && dir != path {
+                let name = dir
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                let (stem, ext) = split_name_ext(&name, true);
+                let meta = state.meta.get(dir);
+                let kind = if meta.is_some_and(|m| m.is_symlink) {
+                    EntryKind::SymlinkDir
+                } else {
+                    EntryKind::Dir
+                };
+                entries.push(FileEntry {
+                    name: stem,
+                    ext,
+                    path: dir.clone(),
+                    kind,
+                    size_bytes: None,
+                    size_text: "<DIR>".to_string(),
+                    date_text: meta.map(|m| m.date_text.clone()).unwrap_or_default(),
+                    attr_text: meta.map(|m| m.attr_text.clone()).unwrap_or_default(),
+                    modified: meta.and_then(|m| m.modified),
+                    mime_type: None,
+                });
+            }
+        }
+
+        for (file, bytes) in &state.files {
+            if file.parent() == Some(path) {
+                let name = file
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                let (stem, ext) = split_name_ext(&name, false);
+                let len = bytes.len() as u64;
+                let meta = state.meta.get(file);
+                let kind = if meta.is_some_and(|m| m.is_symlink) {
+                    EntryKind::SymlinkFile
+                } else {
+                    EntryKind::File
+                };
+                let is_exec = meta.is_some_and(|m| m.is_executable);
+                let sample = &bytes[..bytes.len().min(512)];
+                entries.push(FileEntry {
+                    name: stem,
+                    ext,
+                    path: file.clone(),
+                    kind,
+                    size_bytes: Some(len),
+                    size_text: format_size(len),
+                    date_text: meta.map(|m| m.date_text.clone()).unwrap_or_default(),
+                    attr_text: meta.map(|m| m.attr_text.clone()).unwrap_or_default(),
+                    modified: meta.and_then(|m| m.modified),
+                    mime_type: detect_mime_from_bytes(&name, Some(sample), false, is_exec),
+                });
+            }
+        }
+
+        sort_entries(&mut entries);
+        Ok(entries)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        let state = self.state.lock().unwrap();
+        state.dirs.contains(path) || state.files.contains_key(path)
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        self.state.lock().unwrap().dirs.contains(path)
+    }
+
+    fn file_size(&self, path: &Path) -> Result<u64, String> {
+        self.state
+            .lock()
+            .unwrap()
+            .files
+            .get(path)
+            .map(|b| b.len() as u64)
+            .ok_or_else(|| format!("missing file: {}", path.display()))
+    }
+
+    fn create_dir(&self, path: &Path) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        if state.dirs.contains(path) || state.files.contains_key(path) {
+            return Err(format!("already exists: {}", path.display()));
+        }
+        state.dirs.insert(path.to_path_buf());
+        Ok(())
+    }
+
+    fn create_file(&self, path: &Path) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        if state.dirs.contains(path) || state.files.contains_key(path) {
+            return Err(format!("already exists: {}", path.display()));
+        }
+        state.files.insert(path.to_path_buf(), Vec::new());
+        Ok(())
+    }
+
+    fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, String> {
+        let data = self
+            .state
+            .lock()
+            .unwrap()
+            .files
+            .get(path)
+            .cloned()
+            .ok_or_else(|| format!("missing file: {}", path.display()))?;
+        Ok(Box::new(Cursor::new(data)))
+    }
+
+    fn create_write(&self, path: &Path) -> Result<Box<dyn Write + Send>, String> {
+        let mut state = self.state.lock().unwrap();
+        if state.dirs.contains(path) || state.files.contains_key(path) {
+            return Err(format!("already exists: {}", path.display()));
+        }
+        state.files.insert(path.to_path_buf(), Vec::new());
+        drop(state);
+        Ok(Box::new(MockWriter {
+            state: Arc::clone(&self.state),
+            path: path.to_path_buf(),
+            buf: Vec::new(),
+        }))
+    }
+
+    fn remove_file(&self, path: &Path) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        state.meta.remove(path);
+        state
+            .files
+            .remove(path)
+            .map(|_| ())
+            .ok_or_else(|| format!("missing file: {}", path.display()))
+    }
+
+    fn remove_dir_all(&self, path: &Path) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        if !state.dirs.contains(path) {
+            return Err(format!("missing dir: {}", path.display()));
+        }
+        state.dirs.retain(|d| !d.starts_with(path));
+        state.files.retain(|f, _| !f.starts_with(path));
+        state.meta.retain(|p, _| !p.starts_with(path));
+        Ok(())
+    }
+
+    fn try_rename(&self, src: &Path, dest: &Path) -> Result<bool, String> {
+        if !self.allow_rename {
+            return Ok(false);
+        }
+        let mut state = self.state.lock().unwrap();
+        state.rename_calls += 1;
+
+        if let Some(bytes) = state.files.remove(src) {
+            state.files.insert(dest.to_path_buf(), bytes);
+            if let Some(m) = state.meta.remove(src) {
+                state.meta.insert(dest.to_path_buf(), m);
+            }
+            return Ok(true);
+        }
+        if state.dirs.contains(src) {
+            let moved_dirs: Vec<PathBuf> = state
+                .dirs
+                .iter()
+                .filter(|d| d.starts_with(src))
+                .cloned()
+                .collect();
+            for d in moved_dirs {
+                state.dirs.remove(&d);
+                let rel = d.strip_prefix(src).unwrap();
+                state.dirs.insert(dest.join(rel));
+            }
+            let moved_files: Vec<(PathBuf, Vec<u8>)> = state
+                .files
+                .iter()
+                .filter(|(f, _)| f.starts_with(src))
+                .map(|(f, b)| (f.clone(), b.clone()))
+                .collect();
+            for (f, b) in moved_files {
+                state.files.remove(&f);
+                let rel = f.strip_prefix(src).unwrap();
+                state.files.insert(dest.join(rel), b);
+            }
+            let moved_meta: Vec<(PathBuf, MockMeta)> = state
+                .meta
+                .iter()
+                .filter(|(p, _)| p.starts_with(src))
+                .map(|(p, m)| (p.clone(), m.clone()))
+                .collect();
+            for (p, m) in moved_meta {
+                state.meta.remove(&p);
+                let rel = p.strip_prefix(src).unwrap();
+                state.meta.insert(dest.join(rel), m);
+            }
+            return Ok(true);
+        }
+        Err(format!("missing source: {}", src.display()))
+    }
+}

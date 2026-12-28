@@ -1,0 +1,300 @@
+use iced::futures::StreamExt;
+use iced::{Settings, Size, Task};
+use iced_test::simulator::Simulator;
+use sought_config::{MemoryConfigStore, MemorySessionStore, PanelSession, SessionState};
+use sought_fs::{FileSystem, MockFs, MockMeta};
+use sought_theme::AppPalette;
+use sought_ui::app::{AppDeps, Message, Side, Sought};
+use sought_ui::icons::IconSet;
+use sought_ui::launcher::MockLauncher;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
+
+const SCREENSHOT_SIZE: Size = Size::new(1280.0, 768.0);
+
+fn main() {
+    let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("docs/screenshots");
+    fs::create_dir_all(&out_dir).expect("create docs/screenshots directory");
+
+    capture_main_screen(
+        AppPalette::default_dark(),
+        &out_dir.join("main-dark.png"),
+    );
+    capture_main_screen(
+        AppPalette::default_light(),
+        &out_dir.join("main-light.png"),
+    );
+
+    println!(
+        "Generated screenshots in {}",
+        out_dir.canonicalize().unwrap_or(out_dir).display()
+    );
+}
+
+fn capture_main_screen(palette: AppPalette, output_path: &Path) {
+    let fs = Arc::new(build_showcase_fs());
+    let fs_dyn: Arc<dyn FileSystem> = fs as Arc<dyn FileSystem>;
+
+    let session = SessionState {
+        left: PanelSession {
+            active: 0,
+            tabs: vec![
+                PathBuf::from("/home/alex/projects/sought"),
+                PathBuf::from("/home/alex/projects/sought/crates"),
+            ],
+        },
+        right: PanelSession {
+            active: 0,
+            tabs: vec![
+                PathBuf::from("/home/alex/Documents"),
+                PathBuf::from("/home/alex/Downloads"),
+            ],
+        },
+    };
+
+    let (mut app, init_task) = Sought::with_deps(AppDeps {
+        left_fs: Arc::clone(&fs_dyn),
+        right_fs: fs_dyn,
+        left_start: PathBuf::from("/home/alex/projects/sought"),
+        right_start: PathBuf::from("/home/alex/Documents"),
+        config_store: Arc::new(MemoryConfigStore::new()),
+        session_store: Arc::new(MemorySessionStore::with_session(session)),
+        launcher: Arc::new(MockLauncher::new()),
+        palette,
+        icons: IconSet::embedded(palette.is_dark),
+        window_size: SCREENSHOT_SIZE,
+    });
+    drain_task(&mut app, init_task);
+
+    // Highlight `README.md` on the active left panel and mark two items to showcase
+    // both cursor selection and marked-row styling.
+    let left_entries = app.left_tabs().active_tab().entries.clone();
+    if let Some(idx) = left_entries
+        .iter()
+        .position(|e| e.display_file_name() == "Cargo.toml")
+    {
+        let _ = app.update(Message::RowRightClicked(Side::Left, idx));
+        let _ = app.update(Message::RightDragEnded);
+    }
+    if let Some(idx) = left_entries
+        .iter()
+        .position(|e| e.display_file_name() == "release-0.1.0.tar.gz")
+    {
+        let _ = app.update(Message::RowRightClicked(Side::Left, idx));
+        let _ = app.update(Message::RightDragEnded);
+    }
+    if let Some(idx) = left_entries
+        .iter()
+        .position(|e| e.display_file_name() == "README.md")
+    {
+        let _ = app.update(Message::RowClicked(Side::Left, idx));
+    }
+
+    let win = app.main_window_id();
+    let theme = app.theme(win);
+    let mut ui = Simulator::with_size(Settings::default(), SCREENSHOT_SIZE, app.view(win));
+    let snapshot = ui
+        .snapshot(&theme)
+        .expect("render main screen snapshot");
+
+    // `Snapshot::matches_image` writes `<stem>-<renderer>.png` when the target does not exist.
+    // Stage into a unique temporary prefix in the output directory, then rename to `output_path`.
+    let parent = output_path.parent().expect("output path has parent");
+    let tmp_stem = format!(
+        ".tmp-{}",
+        output_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("shot")
+    );
+    let tmp_base = parent.join(format!("{tmp_stem}.png"));
+
+    // Clean any leftover staged files from an earlier interrupted run.
+    for entry in fs::read_dir(parent).expect("read output dir").flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(&format!("{tmp_stem}-"))
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+
+    snapshot
+        .matches_image(&tmp_base)
+        .expect("write staged PNG snapshot");
+
+    let generated = fs::read_dir(parent)
+        .expect("read output dir")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().starts_with(&format!("{tmp_stem}-")))
+                .unwrap_or(false)
+        })
+        .expect("staged PNG file should exist");
+
+    if output_path.exists() {
+        fs::remove_file(output_path).expect("remove existing screenshot");
+    }
+    fs::rename(&generated, output_path).expect("move screenshot to final path");
+    println!("  wrote {}", output_path.display());
+}
+
+fn drain_task(app: &mut Sought, task: Task<Message>) {
+    let mut queue = vec![task];
+    while let Some(current) = queue.pop() {
+        let Some(mut stream) = iced_runtime::task::into_stream(current) else {
+            continue;
+        };
+        let messages: Vec<Message> = iced::futures::executor::block_on(async {
+            let mut out = Vec::new();
+            while let Some(action) = stream.next().await {
+                if let iced_runtime::Action::Output(msg) = action {
+                    out.push(msg);
+                }
+            }
+            out
+        });
+        for msg in messages {
+            queue.push(app.update(msg));
+        }
+    }
+}
+
+fn build_showcase_fs() -> MockFs {
+    let fs = MockFs::new(true);
+    let base = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+    let meta = |date: &str, attr: &str, offset_secs: u64, is_symlink: bool| MockMeta {
+        date_text: date.to_string(),
+        attr_text: attr.to_string(),
+        modified: Some(base + Duration::from_secs(offset_secs)),
+        is_symlink,
+        is_executable: attr.contains('x'),
+    };
+
+    // Left panel: /home/alex/projects/sought
+    fs.add_dir_with_meta(
+        "/home/alex/projects/sought/.github",
+        meta("3d ago", "drwxr-xr-x", 100, false),
+    );
+    fs.add_dir_with_meta(
+        "/home/alex/projects/sought/crates",
+        meta("12m ago", "drwxr-xr-x", 900, false),
+    );
+    fs.add_dir_with_meta(
+        "/home/alex/projects/sought/docs",
+        meta("2h ago", "drwxr-xr-x", 700, false),
+    );
+    fs.add_dir_with_meta(
+        "/home/alex/projects/sought/tests",
+        meta("1h ago", "drwxr-xr-x", 800, false),
+    );
+    fs.add_file_with_meta(
+        "/home/alex/projects/sought/crates/sought-ui.rs",
+        vec![0u8; 4_200],
+        meta("12m ago", "-rw-r--r--", 900, false),
+    );
+    fs.add_file_with_meta(
+        "/home/alex/projects/sought/Cargo.toml",
+        vec![0u8; 1_480],
+        meta("18m ago", "-rw-r--r--", 880, false),
+    );
+    fs.add_file_with_meta(
+        "/home/alex/projects/sought/Cargo.lock",
+        vec![0u8; 94_200],
+        meta("18m ago", "-rw-r--r--", 870, false),
+    );
+    fs.add_file_with_meta(
+        "/home/alex/projects/sought/README.md",
+        vec![0u8; 3_620],
+        meta("5m ago", "-rw-r--r--", 950, false),
+    );
+    fs.add_file_with_meta(
+        "/home/alex/projects/sought/LICENSE",
+        vec![0u8; 1_080],
+        meta("2w ago", "-rw-r--r--", 50, false),
+    );
+    fs.add_file_with_meta(
+        "/home/alex/projects/sought/build.sh",
+        b"#!/bin/sh\ncargo build --release\n".as_slice(),
+        meta("1d ago", "-rwxr-xr-x", 400, false),
+    );
+    fs.add_file_with_meta(
+        "/home/alex/projects/sought/architecture.pdf",
+        vec![0u8; 248_000],
+        meta("4d ago", "-rw-r--r--", 200, false),
+    );
+    fs.add_file_with_meta(
+        "/home/alex/projects/sought/preview.png",
+        vec![0u8; 186_400],
+        meta("2h ago", "-rw-r--r--", 690, false),
+    );
+    fs.add_file_with_meta(
+        "/home/alex/projects/sought/release-0.1.0.tar.gz",
+        vec![0u8; 4_820_000],
+        meta("6h ago", "-rw-r--r--", 500, false),
+    );
+    fs.add_file_with_meta(
+        "/home/alex/projects/sought/latest-docs",
+        vec![0u8; 32],
+        meta("1d ago", "lrwxrwxrwx", 380, true),
+    );
+
+    // Right panel: /home/alex/Documents & /home/alex/Downloads
+    fs.add_dir_with_meta(
+        "/home/alex/Documents/Archive",
+        meta("2w ago", "drwxr-xr-x", 60, false),
+    );
+    fs.add_dir_with_meta(
+        "/home/alex/Documents/Invoices",
+        meta("3d ago", "drwxr-xr-x", 220, false),
+    );
+    fs.add_dir_with_meta(
+        "/home/alex/Documents/Notes",
+        meta("4h ago", "drwxr-xr-x", 600, false),
+    );
+    fs.add_file_with_meta(
+        "/home/alex/Documents/budget-2026.csv",
+        vec![0u8; 18_900],
+        meta("1d ago", "-rw-r--r--", 390, false),
+    );
+    fs.add_file_with_meta(
+        "/home/alex/Documents/demo-recording.mp4",
+        vec![0u8; 28_400_000],
+        meta("5h ago", "-rw-r--r--", 540, false),
+    );
+    fs.add_file_with_meta(
+        "/home/alex/Documents/diagram.png",
+        vec![0u8; 312_000],
+        meta("2d ago", "-rw-r--r--", 310, false),
+    );
+    fs.add_file_with_meta(
+        "/home/alex/Documents/notes.md",
+        vec![0u8; 6_450],
+        meta("40m ago", "-rw-r--r--", 830, false),
+    );
+    fs.add_file_with_meta(
+        "/home/alex/Documents/podcast-ep12.mp3",
+        vec![0u8; 14_200_000],
+        meta("6d ago", "-rw-r--r--", 120, false),
+    );
+    fs.add_file_with_meta(
+        "/home/alex/Documents/project-plan.pdf",
+        vec![0u8; 512_000],
+        meta("3h ago", "-rw-r--r--", 640, false),
+    );
+    fs.add_file_with_meta(
+        "/home/alex/Downloads/sought-linux-x86_64.tar.gz",
+        vec![0u8; 5_100_000],
+        meta("1h ago", "-rw-r--r--", 780, false),
+    );
+
+    fs
+}

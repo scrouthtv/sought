@@ -1,5 +1,4 @@
 use crate::format::{format_attr, format_relative_date, format_size, split_name_ext};
-use crate::mime::detect_mime;
 use crate::{EntryKind, FileEntry, FileSystem, sort_entries};
 
 use std::fs::{self, File, OpenOptions};
@@ -74,9 +73,6 @@ impl FileSystem for LocalFs {
                 .map(format_attr)
                 .unwrap_or_else(|| "??????????".to_string());
 
-            let is_executable = is_file_executable(target_meta.as_ref());
-            let mime_type = detect_mime(&entry_path, &raw_name, kind.is_dir_like(), is_executable);
-
             entries.push(FileEntry {
                 name,
                 ext,
@@ -87,7 +83,9 @@ impl FileSystem for LocalFs {
                 date_text,
                 attr_text,
                 modified,
-                mime_type,
+                // MIME detection runs asynchronously in the UI layer so directory listing
+                // never blocks on MIME DB initialization, globbing, or content sniffing.
+                mime_type: None,
             });
         }
 
@@ -173,16 +171,8 @@ impl FileSystem for LocalFs {
     fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
         fs::canonicalize(path).ok()
     }
-}
 
-#[cfg(unix)]
-fn is_file_executable(meta: Option<&fs::Metadata>) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    meta.map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_file_executable(_meta: Option<&fs::Metadata>) -> bool {
-    false
+    fn is_local(&self) -> bool {
+        true
+    }
 }

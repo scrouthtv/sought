@@ -5,7 +5,7 @@ use crate::theme::{
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{button, column, container, mouse_area, progress_bar, row, text, Space};
 use iced::{Element, Length, Padding, Point, Size};
-use sought_fs::{detect_mime, format_size, EntryKind, FileEntry};
+use sought_fs::{detect_mime_from_bytes, format_size, EntryKind, FileEntry};
 use sought_theme::AppPalette;
 
 const MENU_WIDTH: f32 = 176.0;
@@ -72,6 +72,10 @@ pub fn view_context_menu<'a>(
     palette: AppPalette,
 ) -> Element<'a, Message> {
     let has_target = menu.target_entry.is_some();
+    let is_dir = menu
+        .target_entry
+        .as_ref()
+        .is_some_and(|e| e.kind.is_dir_like());
 
     let open_with_btn: Element<'a, Message> = if has_target {
         context_item("Open with...", palette, Message::ContextOpenWith)
@@ -123,20 +127,33 @@ pub fn view_context_menu<'a>(
     )
     .on_enter(Message::ContextShowNewSubmenu);
 
-    let main_menu = container(
-        column![
-            open_with_btn,
-            delete_btn,
-            container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)),
-            properties_btn,
-            container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)),
-            new_item,
-        ]
-        .spacing(1),
-    )
-    .width(MENU_WIDTH)
-    .padding(2)
-    .style(menu_dropdown_style(palette));
+    let mut menu_items = column![].spacing(1);
+    if is_dir {
+        menu_items = menu_items.push(context_item(
+            "Open in new tab",
+            palette,
+            Message::ContextOpenInNewTab,
+        ));
+    }
+    menu_items = menu_items
+        .push(open_with_btn)
+        .push(delete_btn)
+        .push(container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)))
+        .push(properties_btn)
+        .push(container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)))
+        .push(new_item);
+
+    let main_menu = container(menu_items)
+        .width(MENU_WIDTH)
+        .padding(2)
+        .style(menu_dropdown_style(palette));
+
+    let menu_height = if is_dir {
+        MENU_HEIGHT_ESTIMATE + 28.0
+    } else {
+        MENU_HEIGHT_ESTIMATE
+    };
+    let submenu_top = if is_dir { 120 } else { 92 };
 
     let left = menu
         .position
@@ -145,7 +162,7 @@ pub fn view_context_menu<'a>(
     let top = menu
         .position
         .y
-        .clamp(4.0, (window_size.height - MENU_HEIGHT_ESTIMATE - 4.0).max(4.0));
+        .clamp(4.0, (window_size.height - menu_height - 4.0).max(4.0));
 
     let menu_widget: Element<'a, Message> = if menu.new_submenu_open {
         let submenu = container(
@@ -165,7 +182,8 @@ pub fn view_context_menu<'a>(
             return mouse_area(
                 container(
                     row![
-                        container(column![Space::new().height(92), submenu]).width(SUBMENU_WIDTH),
+                        container(column![Space::new().height(submenu_top), submenu])
+                            .width(SUBMENU_WIDTH),
                         Space::new().width(2),
                         main_menu,
                     ]
@@ -187,7 +205,7 @@ pub fn view_context_menu<'a>(
         row![
             main_menu,
             Space::new().width(2),
-            container(column![Space::new().height(92), submenu]),
+            container(column![Space::new().height(submenu_top), submenu]),
         ]
         .align_y(Vertical::Top)
         .into()
@@ -226,7 +244,12 @@ pub fn view_properties_window<'a>(entry: &'a FileEntry, palette: AppPalette) -> 
     };
 
     let display_name = entry.display_file_name();
-    let mime_str = detect_mime(&entry.path, &display_name, entry.kind.is_dir_like(), false)
+    let mime_str = entry
+        .mime_type
+        .clone()
+        .or_else(|| {
+            detect_mime_from_bytes(&display_name, None, entry.kind.is_dir_like(), false)
+        })
         .unwrap_or_else(|| {
             if entry.kind.is_dir_like() {
                 "inode/directory".to_string()

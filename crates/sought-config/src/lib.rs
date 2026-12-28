@@ -1,8 +1,15 @@
+pub mod session;
+pub use session::{
+    MemorySessionStore, NullSessionStore, PanelSession, SessionState, SessionStore,
+    TomlSessionStore,
+};
+
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// Top-level application configuration. Each field maps to a top-level TOML table.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,7 +191,7 @@ pub struct LoadedConfig {
 }
 
 /// Abstract configuration persistence backend (allows mock stores in unit tests).
-pub trait ConfigStore {
+pub trait ConfigStore: Send + Sync {
     fn load(&self) -> Result<Option<LoadedConfig>, String>;
     fn save(&self, config: &Config) -> Result<(), String>;
 }
@@ -200,6 +207,42 @@ impl ConfigStore for NullConfigStore {
 
     fn save(&self, _config: &Config) -> Result<(), String> {
         Err("No platform configuration directory available".to_string())
+    }
+}
+
+/// Fully in-memory [`ConfigStore`] for hermetic tests and headless rendering.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryConfigStore {
+    inner: Arc<Mutex<Option<Config>>>,
+}
+
+impl MemoryConfigStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_config(config: Config) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Some(config))),
+        }
+    }
+
+    pub fn current(&self) -> Option<Config> {
+        self.inner.lock().unwrap().clone()
+    }
+}
+
+impl ConfigStore for MemoryConfigStore {
+    fn load(&self) -> Result<Option<LoadedConfig>, String> {
+        Ok(self.inner.lock().unwrap().clone().map(|config| LoadedConfig {
+            config,
+            warnings: Vec::new(),
+        }))
+    }
+
+    fn save(&self, config: &Config) -> Result<(), String> {
+        *self.inner.lock().unwrap() = Some(config.clone());
+        Ok(())
     }
 }
 
@@ -353,32 +396,31 @@ pub fn load_or_init(store: &dyn ConfigStore) -> (Config, Vec<String>, Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
 
     struct MockConfigStore {
         load_result: Result<Option<LoadedConfig>, String>,
-        saved: RefCell<Vec<Config>>,
+        saved: Mutex<Vec<Config>>,
     }
 
     impl MockConfigStore {
         fn missing() -> Self {
             Self {
                 load_result: Ok(None),
-                saved: RefCell::new(Vec::new()),
+                saved: Mutex::new(Vec::new()),
             }
         }
 
         fn existing(config: Config, warnings: Vec<String>) -> Self {
             Self {
                 load_result: Ok(Some(LoadedConfig { config, warnings })),
-                saved: RefCell::new(Vec::new()),
+                saved: Mutex::new(Vec::new()),
             }
         }
 
         fn corrupt(err: &str) -> Self {
             Self {
                 load_result: Err(err.to_string()),
-                saved: RefCell::new(Vec::new()),
+                saved: Mutex::new(Vec::new()),
             }
         }
     }
@@ -389,7 +431,7 @@ mod tests {
         }
 
         fn save(&self, config: &Config) -> Result<(), String> {
-            self.saved.borrow_mut().push(config.clone());
+            self.saved.lock().unwrap().push(config.clone());
             Ok(())
         }
     }
@@ -507,7 +549,7 @@ confirm_delete = true
         assert_eq!(cfg, Config::default());
         assert!(warnings.is_empty());
         assert!(err.is_none());
-        assert_eq!(store.saved.borrow().len(), 1);
+        assert_eq!(store.saved.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -519,14 +561,14 @@ confirm_delete = true
         assert_eq!(cfg, custom);
         assert_eq!(warnings, vec!["warn"]);
         assert!(err.is_none());
-        assert!(existing_store.saved.borrow().is_empty());
+        assert!(existing_store.saved.lock().unwrap().is_empty());
 
         let corrupt_store = MockConfigStore::corrupt("bad toml");
         let (cfg, warnings, err) = load_or_init(&corrupt_store);
         assert_eq!(cfg, Config::default());
         assert!(warnings.is_empty());
         assert_eq!(err.as_deref(), Some("bad toml"));
-        assert!(corrupt_store.saved.borrow().is_empty());
+        assert!(corrupt_store.saved.lock().unwrap().is_empty());
     }
 
     #[test]

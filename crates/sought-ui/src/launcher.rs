@@ -1,5 +1,103 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+/// Abstract external application and terminal launcher so E2E tests can verify
+/// launch actions without spawning real OS processes.
+pub trait Launcher: Send + Sync {
+    fn view_file(&self, path: &Path) -> Result<(), String>;
+    fn open_with(&self, app: &str, path: &Path) -> Result<(), String>;
+    fn edit_file(&self, path: &Path) -> Result<(), String>;
+    fn open_terminal(&self, cwd: &Path) -> Result<(), String>;
+}
+
+/// Production launcher that delegates to OS applications and terminals.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemLauncher;
+
+impl Launcher for SystemLauncher {
+    fn view_file(&self, path: &Path) -> Result<(), String> {
+        view_file(path)
+    }
+
+    fn open_with(&self, app: &str, path: &Path) -> Result<(), String> {
+        open_with(app, path)
+    }
+
+    fn edit_file(&self, path: &Path) -> Result<(), String> {
+        edit_file(path)
+    }
+
+    fn open_terminal(&self, cwd: &Path) -> Result<(), String> {
+        open_terminal(cwd)
+    }
+}
+
+/// Recorded launch invocation captured by [`MockLauncher`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchEvent {
+    View(PathBuf),
+    OpenWith { app: String, path: PathBuf },
+    Edit(PathBuf),
+    Terminal(PathBuf),
+}
+
+/// In-memory [`Launcher`] for tests that records calls without spawning processes.
+#[derive(Debug, Clone, Default)]
+pub struct MockLauncher {
+    events: Arc<Mutex<Vec<LaunchEvent>>>,
+}
+
+impl MockLauncher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn events(&self) -> Vec<LaunchEvent> {
+        self.events.lock().unwrap().clone()
+    }
+
+    pub fn take_events(&self) -> Vec<LaunchEvent> {
+        std::mem::take(&mut *self.events.lock().unwrap())
+    }
+}
+
+impl Launcher for MockLauncher {
+    fn view_file(&self, path: &Path) -> Result<(), String> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(LaunchEvent::View(path.to_path_buf()));
+        Ok(())
+    }
+
+    fn open_with(&self, app: &str, path: &Path) -> Result<(), String> {
+        if app.trim().is_empty() {
+            return Err("No application command specified".to_string());
+        }
+        self.events.lock().unwrap().push(LaunchEvent::OpenWith {
+            app: app.to_string(),
+            path: path.to_path_buf(),
+        });
+        Ok(())
+    }
+
+    fn edit_file(&self, path: &Path) -> Result<(), String> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(LaunchEvent::Edit(path.to_path_buf()));
+        Ok(())
+    }
+
+    fn open_terminal(&self, cwd: &Path) -> Result<(), String> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(LaunchEvent::Terminal(cwd.to_path_buf()));
+        Ok(())
+    }
+}
 
 /// Open a file using the OS default viewer (`F3`).
 pub fn view_file(path: &Path) -> Result<(), String> {

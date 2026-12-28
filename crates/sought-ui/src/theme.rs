@@ -77,6 +77,52 @@ pub fn panel_header_style(
     }
 }
 
+pub fn tab_bar_style(palette: AppPalette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(to_color(palette.window_bg))),
+        border: Border::default(),
+        text_color: Some(to_color(palette.window_fg)),
+        ..Default::default()
+    }
+}
+
+pub fn tab_item_style(
+    palette: AppPalette,
+    is_active_tab: bool,
+    is_active_panel: bool,
+) -> impl Fn(&Theme) -> container::Style {
+    move |_| {
+        let bg = if is_active_tab {
+            if is_active_panel {
+                to_color_alpha(palette.selection_bg, if palette.is_dark { 0.42 } else { 0.26 })
+            } else {
+                to_color(palette.button_bg)
+            }
+        } else {
+            to_color_alpha(palette.button_bg, if palette.is_dark { 0.45 } else { 0.55 })
+        };
+        let border_color = if is_active_tab && is_active_panel {
+            to_color(palette.accent)
+        } else {
+            to_color(palette.border)
+        };
+        container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: 3.0.into(),
+            },
+            text_color: Some(if is_active_tab {
+                to_color(palette.window_fg)
+            } else {
+                to_color(palette.muted_fg)
+            }),
+            ..Default::default()
+        }
+    }
+}
+
 pub fn col_header_style(palette: AppPalette) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(to_color(palette.button_bg))),

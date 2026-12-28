@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=sought
+Comment=Keyboard-centered dual-panel file browser
+Exec=sought
+Icon=sought
+Terminal=false
+Categories=System;FileTools;FileManager;
+StartupWMClass=sought

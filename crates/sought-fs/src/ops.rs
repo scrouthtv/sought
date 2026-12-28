@@ -366,7 +366,7 @@ fn copy_single_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::MockFs;
+    use crate::MockFs;
     use crate::LocalFs;
     use std::time::{SystemTime, UNIX_EPOCH};
 

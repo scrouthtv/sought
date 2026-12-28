@@ -1,9 +1,9 @@
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{OnceLock, RwLock};
 
 #[cfg(target_os = "linux")]
 use std::io::Read;
-#[cfg(target_os = "linux")]
-use std::sync::OnceLock;
 
 #[cfg(target_os = "linux")]
 fn mime_db() -> &'static xdg_mime::SharedMimeInfo {
@@ -11,11 +11,147 @@ fn mime_db() -> &'static xdg_mime::SharedMimeInfo {
     DB.get_or_init(xdg_mime::SharedMimeInfo::new)
 }
 
-/// Detect the MIME type for a file entry.
+/// Extract a normalized extension cache key for filename-based MIME lookup.
+/// Returns `None` for extensionless files and single-dot dotfiles like `.bashrc`.
+fn extension_key(raw_name: &str) -> Option<String> {
+    let dot_idx = raw_name.rfind('.')?;
+    if dot_idx == 0 || dot_idx + 1 >= raw_name.len() {
+        return None;
+    }
+
+    let ext = &raw_name[dot_idx + 1..];
+    // Preserve common compound archive extensions (e.g. `.tar.gz`, `.tar.xz`).
+    let prefix = &raw_name[..dot_idx];
+    if let Some(prev_dot) = prefix.rfind('.') {
+        if prev_dot > 0 && prefix[prev_dot + 1..].eq_ignore_ascii_case("tar") {
+            let mut key = String::with_capacity(4 + ext.len());
+            key.push_str("tar.");
+            for ch in ext.chars() {
+                for lc in ch.to_lowercase() {
+                    key.push(lc);
+                }
+            }
+            return Some(key);
+        }
+    }
+
+    Some(ext.to_lowercase())
+}
+
+fn known_extensionless_mime(raw_name: &str) -> Option<&'static str> {
+    match raw_name {
+        "Makefile" | "GNUmakefile" | "makefile" => Some("text/x-makefile"),
+        "Dockerfile" => Some("text/x-dockerfile"),
+        "README" | "LICENSE" | "COPYING" | "AUTHORS" | "INSTALL" | "NEWS" | "TODO"
+        | "ChangeLog" | "CHANGELOG" => Some("text/plain"),
+        _ => None,
+    }
+}
+
+/// Fast, cached filename-only MIME lookup (zero filesystem I/O after the first lookup per extension).
+fn lookup_mime_by_name(raw_name: &str) -> Option<String> {
+    if let Some(known) = known_extensionless_mime(raw_name) {
+        return Some(known.to_string());
+    }
+
+    let ext = extension_key(raw_name)?;
+
+    static EXT_CACHE: OnceLock<RwLock<HashMap<String, Option<String>>>> = OnceLock::new();
+    let cache = EXT_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+
+    if let Ok(guard) = cache.read() {
+        if let Some(cached) = guard.get(&ext) {
+            return cached.clone();
+        }
+    }
+
+    let resolved = resolve_mime_for_extension(&ext);
+
+    if let Ok(mut guard) = cache.write() {
+        guard.insert(ext, resolved.clone());
+    }
+
+    resolved
+}
+
+fn resolve_mime_for_extension(ext: &str) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let probe = format!("a.{ext}");
+        let by_name = mime_db().get_mime_types_from_file_name(&probe);
+        if let Some(mime) = by_name.first() {
+            let s = mime.to_string();
+            if s != "application/octet-stream" {
+                return Some(s);
+            }
+        }
+    }
+
+    if let Some(guess) = mime_guess::from_ext(ext).first_raw() {
+        if guess != "application/octet-stream" {
+            return Some(guess.to_string());
+        }
+    }
+
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn sniff_mime_from_sample(sample: &[u8]) -> Option<String> {
+    if sample.is_empty() {
+        return None;
+    }
+    if let Some((mime, _)) = mime_db().get_mime_type_for_data(sample) {
+        let s = mime.to_string();
+        if s != "application/octet-stream" {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// Detect the MIME type for a file entry without touching the local filesystem.
 /// - Returns `None` for directories.
-/// - On Linux, uses `/usr/share/mime` (`xdg-mime`) filename globbing first, then 512-byte
-///   content sniffing for extensionless local files, plus executable bit promotion.
-/// - Falls back to `mime_guess` cross-platform.
+/// - Uses cached extension-based MIME lookup (`xdg-mime` on Linux, `mime_guess` fallback),
+///   then optional in-memory byte sniffing on `sample`, plus executable bit promotion.
+pub fn detect_mime_from_bytes(
+    raw_name: &str,
+    sample: Option<&[u8]>,
+    is_dir: bool,
+    is_executable: bool,
+) -> Option<String> {
+    if is_dir {
+        return None;
+    }
+
+    // 1. Fast cached filename/extension lookup (zero I/O).
+    if let Some(mime) = lookup_mime_by_name(raw_name) {
+        return Some(mime);
+    }
+
+    // 2. Optional in-memory content sniffing.
+    #[cfg(target_os = "linux")]
+    if let Some(bytes) = sample {
+        if let Some(mime) = sniff_mime_from_sample(bytes) {
+            return Some(mime);
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    let _ = sample;
+
+    if is_executable {
+        return Some("application/x-executable".to_string());
+    }
+
+    None
+}
+
+/// Detect the MIME type for a local file entry, optionally sniffing up to 512 bytes
+/// for extensionless regular files on Linux.
+///
+/// Never opens special files (FIFOs, sockets, device nodes) or directories, so calling
+/// this on paths like `/tmp/mpd.fifo` or `/dev/*` will never block.
 pub fn detect_mime(
     path: &Path,
     raw_name: &str,
@@ -26,44 +162,38 @@ pub fn detect_mime(
         return None;
     }
 
+    // Fast path: check cached filename/extension lookup before touching the disk.
+    if let Some(mime) = lookup_mime_by_name(raw_name) {
+        return Some(mime);
+    }
+
     #[cfg(target_os = "linux")]
     {
-        let db = mime_db();
-
-        // 1. Fast filename globbing (zero I/O).
-        let by_name = db.get_mime_types_from_file_name(raw_name);
-        if let Some(mime) = by_name.first() {
-            let s = mime.to_string();
-            if s != "application/octet-stream" {
-                return Some(s);
-            }
-        }
-
-        // 2. Content sniffing (first 512 bytes) for extensionless / unknown local files.
-        if let Ok(mut file) = std::fs::File::open(path) {
+        // Only sniff regular files; opening a FIFO (named pipe) blocks indefinitely
+        // and opening device nodes can hang or trigger side effects.
+        let is_regular_file = std::fs::metadata(path)
+            .map(|m| m.is_file())
+            .unwrap_or(false);
+        if is_regular_file {
             let mut buf = [0u8; 512];
-            if let Ok(n) = file.read(&mut buf) {
-                if n > 0 {
-                    if let Some((mime, _)) = db.get_mime_type_for_data(&buf[..n]) {
-                        let s = mime.to_string();
-                        if s != "application/octet-stream" {
-                            return Some(s);
-                        }
-                    }
+            if let Some(sample) = std::fs::File::open(path)
+                .ok()
+                .and_then(|mut file| file.read(&mut buf).ok())
+                .filter(|&n| n > 0)
+                .map(|n| &buf[..n])
+            {
+                if let Some(mime) = sniff_mime_from_sample(sample) {
+                    return Some(mime);
                 }
             }
-        }
-
-        if is_executable {
-            return Some("application/x-executable".to_string());
         }
     }
 
     #[cfg(not(target_os = "linux"))]
-    let _ = (path, is_executable);
+    let _ = path;
 
-    if let Some(guess) = mime_guess::from_path(raw_name).first_raw() {
-        return Some(guess.to_string());
+    if is_executable {
+        return Some("application/x-executable".to_string());
     }
 
     None
@@ -188,5 +318,53 @@ mod tests {
             ),
             "unexpected shell script mime: {mime:?}"
         );
+    }
+
+    #[test]
+    fn detect_mime_handles_compound_and_known_extensionless_names() {
+        assert_eq!(
+            detect_mime_from_bytes("Makefile", None, false, false).as_deref(),
+            Some("text/x-makefile")
+        );
+        assert_eq!(
+            detect_mime_from_bytes("README", None, false, false).as_deref(),
+            Some("text/plain")
+        );
+        let tar_gz = detect_mime_from_bytes("archive.tar.gz", None, false, false);
+        assert!(
+            matches!(
+                tar_gz.as_deref(),
+                Some("application/x-compressed-tar") | Some("application/gzip")
+            ),
+            "unexpected tar.gz mime: {tar_gz:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_mime_and_read_directory_do_not_block_on_fifo() {
+        use crate::{FileSystem, LocalFs};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sought-fifo-test-{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("test.fifo");
+
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should be available on unix");
+        assert!(status.success(), "mkfifo failed");
+
+        // Must return immediately without blocking on the named pipe.
+        assert_eq!(detect_mime(&fifo, "test.fifo", false, false), None);
+
+        let entries = LocalFs.read_directory(&dir).expect("read_directory with fifo");
+        assert!(entries.iter().any(|e| e.display_file_name() == "test.fifo"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
