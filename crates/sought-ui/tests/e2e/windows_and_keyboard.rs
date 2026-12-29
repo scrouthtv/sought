@@ -247,3 +247,39 @@ fn non_local_fs_blocks_os_launchers_and_supports_breadcrumbs() {
     assert!(!crumbs.is_empty());
     assert_eq!(crumbs.last().unwrap().0, "sought");
 }
+
+#[test]
+fn config_warnings_clear_on_save_and_refresh() {
+    let mut h = TestHarness::new_with_fixture();
+    assert!(h.app.config_warnings().is_empty());
+
+    // Simulate a warning loaded from config.toml (e.g. an unknown key).
+    h.update(Message::ConfigWarningsRefreshed {
+        warnings: vec!["Unknown configuration key 'command_line.focus_on_type'".into()],
+        error: None,
+    });
+    assert_eq!(h.app.config_warnings().len(), 1);
+    h.update(Message::OpenOptions);
+    let opts_id = h.app.windows.options_window().expect("options window open");
+    h.assert_window_renders(opts_id, Size::new(680.0, 460.0));
+
+    // Saving config clears stale warnings because sought writes the canonical schema.
+    h.update(Message::ConfigSaved(Ok(())));
+    assert!(h.app.config_warnings().is_empty());
+    assert!(h.app.config_error().is_none());
+
+    // Refreshing after external cleanup clears warnings and errors.
+    h.update(Message::ConfigWarningsRefreshed {
+        warnings: vec!["Unknown configuration key 'old_key'".into()],
+        error: Some("parse error".into()),
+    });
+    assert_eq!(h.app.config_warnings().len(), 1);
+    assert_eq!(h.app.config_error(), Some("parse error"));
+
+    h.update(Message::ConfigWarningsRefreshed {
+        warnings: Vec::new(),
+        error: None,
+    });
+    assert!(h.app.config_warnings().is_empty());
+    assert!(h.app.config_error().is_none());
+}

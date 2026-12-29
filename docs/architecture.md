@@ -124,7 +124,7 @@ Spawned `Command` tools are detached with `stdin`/`stdout`/`stderr` redirected t
 
 ### Command Line & Built-ins (`crates/sought-console`, `app/command.rs`)
 
-Press `>` to focus the command line (`Escape` returns focus to the active panel; `Up`/`Down` navigate persistent history stored in `session.toml`, capped at 200 deduplicated entries). When `[command_line].focus_on_type` is enabled, typing any ASCII letter also focuses the command line (quick filtering always takes priority when active). The inline output strip automatically clears when changing directories or starting a file operation.
+Press `>` to focus the command line (`Escape` returns focus to the active panel; `Up`/`Down` navigate persistent history stored in `session.toml`, capped at 200 deduplicated entries). Direct typing of an ASCII letter in an active panel is controlled by `[file_browsing].direct_typing_action` (`"none"`, `"command_prompt"`, or `"quick_search_filter"`; quick filtering always takes priority when active). The inline output strip automatically clears when changing directories or starting a file operation.
 
 - **Built-ins**: `cd [path | ~ | -]` (works on non-local `FileSystem` backends too), `pwd`, `export [KEY=VALUE]`, `unset KEY`, `refresh` / `reload`, `history`, `clear` / `cls`, `help` (opens `command_help_window`), and `exit` / `quit`.
 - **External commands**: Guarded by `fs.local_path(&cwd)` and executed off the UI thread via `Launcher::run_command` (default inline output strip above the bar, auto-reloading matching panels) or `Launcher::run_command_in_terminal` (external terminal kept open after exit), controlled by `[command_line].execution_mode`.

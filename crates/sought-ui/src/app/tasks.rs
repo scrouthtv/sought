@@ -26,6 +26,10 @@ impl<S: ?Sized + Send + Sync + 'static> CoalescedWriter<S> {
         }
     }
 
+    pub(super) fn store(&self) -> Arc<S> {
+        Arc::clone(&self.store)
+    }
+
     pub(super) fn enqueue<M, F>(&self, superseded: M, save: F) -> Task<M>
     where
         M: Send + 'static,
@@ -341,6 +345,24 @@ impl Sought {
             .enqueue(Message::ConfigSaved(Ok(())), move |store| {
                 Message::ConfigSaved(store.save(&config))
             })
+    }
+
+    pub(super) fn refresh_config_warnings(&self) -> Task<Message> {
+        let store = self.config_writer.store();
+        spawn_blocking(move || match store.load() {
+            Ok(Some(loaded)) => Message::ConfigWarningsRefreshed {
+                warnings: loaded.warnings,
+                error: None,
+            },
+            Ok(None) => Message::ConfigWarningsRefreshed {
+                warnings: Vec::new(),
+                error: None,
+            },
+            Err(err) => Message::ConfigWarningsRefreshed {
+                warnings: Vec::new(),
+                error: Some(err),
+            },
+        })
     }
 
     pub(super) fn restore_tab_scroll(&self, side: Side) -> Task<Message> {

@@ -1,6 +1,7 @@
 use crate::common::TestHarness;
 use iced::keyboard::key::Named;
 use iced::keyboard::Modifiers;
+use sought_config::DirectTypingAction;
 use sought_ui::app::{Message, Side};
 use std::path::PathBuf;
 
@@ -178,7 +179,7 @@ fn console_external_commands_respect_execution_mode_and_local_guard() {
 }
 
 #[test]
-fn console_output_clears_on_dir_change_and_file_op_and_focus_on_type_respects_quick_filter() {
+fn console_output_clears_on_dir_change_and_file_op_and_direct_typing_actions() {
     let mut h = TestHarness::new_with_fixture();
 
     // Directory change via Backspace clears inline output.
@@ -217,25 +218,39 @@ fn console_output_clears_on_dir_change_and_file_op_and_focus_on_type_respects_qu
     }
     assert!(h.app.active_op_window().is_none());
 
-    // With focus_on_type disabled (default), typing a letter does not focus the console.
+    // With direct_typing_action = None (default), typing a letter does nothing.
     h.press_char_with_mods("g", Modifiers::empty());
     assert!(!h.app.console().focused);
+    assert!(!h.app.active_panel().filter_active);
 
-    // With focus_on_type enabled, typing a letter focuses the console and inserts it.
-    h.update(Message::SetCommandFocusOnType(true));
+    // With direct_typing_action = CommandPrompt, typing a letter focuses the console and inserts it.
+    h.update(Message::SetDirectTypingAction(
+        DirectTypingAction::CommandPrompt,
+    ));
     h.press_char_with_mods("l", Modifiers::empty());
     assert!(h.app.console().focused);
     assert_eq!(h.app.console().input, "l");
     h.press_named(Named::Escape);
     assert!(!h.app.console().focused);
 
-    // Quick filtering takes priority when active even with focus_on_type enabled.
+    // Quick filtering takes priority when active even with CommandPrompt enabled.
     h.update(Message::ConsoleChanged(String::new()));
     h.press_char_with_mods("r", Modifiers::CTRL | Modifiers::ALT);
     assert!(h.app.active_panel().filter_active);
     h.press_char_with_mods("x", Modifiers::empty());
     assert!(!h.app.console().focused);
     assert!(h.app.console().input.is_empty());
+    h.press_named(Named::Escape);
+    assert!(!h.app.active_panel().filter_active);
+
+    // With direct_typing_action = QuickSearchFilter, typing a letter starts quick filter.
+    h.update(Message::SetDirectTypingAction(
+        DirectTypingAction::QuickSearchFilter,
+    ));
+    h.press_char_with_mods("d", Modifiers::empty());
+    assert!(h.app.active_panel().filter_active);
+    assert_eq!(h.app.active_panel().filter, "d");
+    assert!(!h.app.console().focused);
 }
 
 #[test]

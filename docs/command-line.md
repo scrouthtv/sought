@@ -23,7 +23,7 @@ The `iced` integration layer lives in `crates/sought-ui/src/app/command.rs`, `cr
 | Shortcut | Action |
 | --- | --- |
 | `>` | Focus the command line (normalized from `modified_key`/`text` so layouts like German QWERTZ `Shift+<` and US `Shift+.` work consistently). |
-| Any ASCII letter (`a-z` / `A-Z`) | When `[command_line].focus_on_type = true`, focuses the command line and inserts that letter. Quick filtering always takes priority when active. |
+| Any ASCII letter (`a-z` / `A-Z`) | Controlled by `[file_browsing].direct_typing_action`: `"none"` (default) does nothing; `"command_prompt"` focuses the command line and inserts that letter; `"quick_search_filter"` opens quick filtering and inserts that letter. Quick filtering always takes priority when active. |
 | `Enter` | Submit the current command and return focus to the active panel. |
 | `Escape` | Return focus to the active panel (or close the **Command Line Help** popup when focused). |
 | `Up` / `Down` | Navigate command history, preserving any unsaved draft text when stepping back to the bottom. |
@@ -78,7 +78,8 @@ Configured under `[command_line]` in `config.toml` (see [Configuration](configur
 ```toml
 [command_line]
 execution_mode = "inline"   # "inline" | "external_terminal"
-focus_on_type = false       # true to start typing commands directly
 ```
+
+Direct-typing behavior in an active panel is configured under `[file_browsing].direct_typing_action` (`"none"` | `"command_prompt"` | `"quick_search_filter"`).
 
 Command history is persisted under `command_history` in `session.toml` (deduplicated move-to-end, capped at 200 entries).
