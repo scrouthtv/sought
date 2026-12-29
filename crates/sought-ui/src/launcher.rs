@@ -1,3 +1,6 @@
+pub use sought_console::CommandOutput;
+#[cfg(any(target_os = "macos", test))]
+use sought_console::shell_escape_posix;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -9,6 +12,18 @@ pub trait Launcher: Send + Sync {
     fn open_with(&self, app: &str, path: &Path) -> Result<(), String>;
     fn edit_file(&self, path: &Path) -> Result<(), String>;
     fn open_terminal(&self, cwd: &Path) -> Result<(), String>;
+    fn run_command(
+        &self,
+        command: &str,
+        cwd: &Path,
+        env: &[(String, String)],
+    ) -> Result<CommandOutput, String>;
+    fn run_command_in_terminal(
+        &self,
+        command: &str,
+        cwd: &Path,
+        env: &[(String, String)],
+    ) -> Result<(), String>;
 }
 
 /// Production launcher that delegates to OS applications and terminals.
@@ -31,6 +46,24 @@ impl Launcher for SystemLauncher {
     fn open_terminal(&self, cwd: &Path) -> Result<(), String> {
         open_terminal(cwd)
     }
+
+    fn run_command(
+        &self,
+        command: &str,
+        cwd: &Path,
+        env: &[(String, String)],
+    ) -> Result<CommandOutput, String> {
+        run_command(command, cwd, env)
+    }
+
+    fn run_command_in_terminal(
+        &self,
+        command: &str,
+        cwd: &Path,
+        env: &[(String, String)],
+    ) -> Result<(), String> {
+        run_command_in_terminal(command, cwd, env)
+    }
 }
 
 /// Recorded launch invocation captured by [`MockLauncher`].
@@ -40,12 +73,23 @@ pub enum LaunchEvent {
     OpenWith { app: String, path: PathBuf },
     Edit(PathBuf),
     Terminal(PathBuf),
+    RunCommand {
+        command: String,
+        cwd: PathBuf,
+        env: Vec<(String, String)>,
+    },
+    RunCommandInTerminal {
+        command: String,
+        cwd: PathBuf,
+        env: Vec<(String, String)>,
+    },
 }
 
 /// In-memory [`Launcher`] for tests that records calls without spawning processes.
 #[derive(Debug, Clone, Default)]
 pub struct MockLauncher {
     events: Arc<Mutex<Vec<LaunchEvent>>>,
+    next_command_result: Arc<Mutex<Option<Result<CommandOutput, String>>>>,
 }
 
 impl MockLauncher {
@@ -59,6 +103,11 @@ impl MockLauncher {
 
     pub fn take_events(&self) -> Vec<LaunchEvent> {
         std::mem::take(&mut *self.events.lock().unwrap())
+    }
+
+    /// Configure the result returned by the next [`Launcher::run_command`] call.
+    pub fn set_next_command_result(&self, result: Result<CommandOutput, String>) {
+        *self.next_command_result.lock().unwrap() = Some(result);
     }
 }
 
@@ -95,6 +144,44 @@ impl Launcher for MockLauncher {
             .lock()
             .unwrap()
             .push(LaunchEvent::Terminal(cwd.to_path_buf()));
+        Ok(())
+    }
+
+    fn run_command(
+        &self,
+        command: &str,
+        cwd: &Path,
+        env: &[(String, String)],
+    ) -> Result<CommandOutput, String> {
+        self.events.lock().unwrap().push(LaunchEvent::RunCommand {
+            command: command.to_string(),
+            cwd: cwd.to_path_buf(),
+            env: env.to_vec(),
+        });
+        if let Some(res) = self.next_command_result.lock().unwrap().take() {
+            return res;
+        }
+        Ok(CommandOutput {
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+
+    fn run_command_in_terminal(
+        &self,
+        command: &str,
+        cwd: &Path,
+        env: &[(String, String)],
+    ) -> Result<(), String> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(LaunchEvent::RunCommandInTerminal {
+                command: command.to_string(),
+                cwd: cwd.to_path_buf(),
+                env: env.to_vec(),
+            });
         Ok(())
     }
 }
@@ -216,6 +303,114 @@ pub fn open_terminal(cwd: &Path) -> Result<(), String> {
     }
 }
 
+/// Execute a command via the platform shell, capturing stdout, stderr, and exit code.
+pub fn run_command(
+    command: &str,
+    cwd: &Path,
+    env: &[(String, String)],
+) -> Result<CommandOutput, String> {
+    let (shell, args) = sought_console::build_shell_invocation(command);
+    let mut cmd = Command::new(&shell);
+    cmd.args(&args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let output = cmd
+        .output()
+        .map_err(|err| format!("Cannot run '{command}' via '{shell}': {err}"))?;
+    Ok(CommandOutput {
+        exit_code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+/// Launch a command in a new external terminal emulator, keeping it open after exit.
+pub fn run_command_in_terminal(
+    command: &str,
+    cwd: &Path,
+    env: &[(String, String)],
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let wrapped = sought_console::build_terminal_command_wrapper(command);
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(term) = std::env::var_os("TERMINAL") {
+            let s = term.to_string_lossy().trim().to_string();
+            if !s.is_empty() {
+                candidates.push(s);
+            }
+        }
+        for name in [
+            "konsole",
+            "x-terminal-emulator",
+            "alacritty",
+            "kitty",
+            "wezterm",
+            "gnome-terminal",
+            "xterm",
+        ] {
+            candidates.push(name.to_string());
+        }
+
+        for term in candidates {
+            let mut cmd = Command::new(&term);
+            cmd.current_dir(cwd).args(["-e", "/bin/sh", "-c", &wrapped]);
+            for (k, v) in env {
+                cmd.env(k, v);
+            }
+            if spawn_detached(&mut cmd).is_ok() {
+                return Ok(());
+            }
+        }
+        Err("No supported terminal emulator found".to_string())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut wt = Command::new("wt");
+        wt.arg("-d").arg(cwd).args(["cmd", "/K", command]);
+        for (k, v) in env {
+            wt.env(k, v);
+        }
+        if spawn_detached(&mut wt).is_ok() {
+            return Ok(());
+        }
+        let mut fallback = Command::new("cmd");
+        fallback
+            .args(["/C", "start", "cmd", "/K", command])
+            .current_dir(cwd);
+        for (k, v) in env {
+            fallback.env(k, v);
+        }
+        spawn_detached(&mut fallback)
+            .map_err(|err| format!("Cannot launch terminal for '{command}': {err}"))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = env;
+        let cd_part = format!("cd {} && ", shell_escape_posix(&cwd.to_string_lossy()));
+        let shell_cmd = format!("{cd_part}{command}");
+        let script = format!(
+            "tell application \"Terminal\"\n  do script \"{}\"\n  activate\nend tell",
+            applescript_escape(&shell_cmd)
+        );
+        spawn_detached(Command::new("osascript").arg("-e").arg(script))
+            .map_err(|err| format!("Cannot launch Terminal for '{command}': {err}"))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (command, cwd, env);
+        Err("Running commands in a terminal is not supported on this platform".to_string())
+    }
+}
+
 fn is_tui_editor(editor: &str) -> bool {
     let bin = Path::new(editor)
         .file_name()
@@ -295,21 +490,6 @@ fn windows_cmd_editor_args(editor: &str, path: &Path) -> Vec<std::ffi::OsString>
         editor.into(),
         path.as_os_str().to_os_string(),
     ]
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn shell_escape_posix(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for ch in s.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
 }
 
 #[cfg(any(target_os = "macos", test))]

@@ -6,9 +6,12 @@ use crate::theme::{
 };
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
-    button, column, container, mouse_area, progress_bar, row, text, text_input, tooltip, Space,
+    button, column, container, mouse_area, progress_bar, row, scrollable, text, text_input,
+    tooltip, Space,
 };
-use iced::{Element, Length, Padding};
+use iced::{Element, Font, Length, Padding};
+use sought_config::CommandExecutionMode;
+use sought_console::{Console, ConsoleOutput, BUILTIN_HELP};
 use sought_fs::{
     format_size, ConflictResolution, FileConflict, FileEntry, FileOpKind, FileOpProgress,
 };
@@ -98,7 +101,7 @@ pub fn view_icon_bar<'a>(palette: AppPalette, icons: &'a IconSet) -> Element<'a,
 
 pub fn view_console_bar<'a>(
     cwd: &str,
-    value: &'a str,
+    console: &'a Console,
     palette: AppPalette,
 ) -> Element<'a, Message> {
     let prompt = text(format!("{cwd} >"))
@@ -106,9 +109,10 @@ pub fn view_console_bar<'a>(
         .color(to_color(palette.muted_fg))
         .wrapping(text::Wrapping::None);
 
-    let input = text_input("Command line (placeholder)", value)
+    let input = text_input("Enter command...", &console.input)
         .id(CONSOLE_INPUT_ID)
         .on_input(Message::ConsoleChanged)
+        .on_submit(Message::ConsoleSubmit)
         .size(13)
         .padding(Padding::from([4, 8]))
         .style(console_input_style(palette));
@@ -124,10 +128,171 @@ pub fn view_console_bar<'a>(
     .padding(Padding::from([5, 8]))
     .style(toolbar_style(palette));
 
-    column![
+    let mut col = column![
         container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)),
-        bar,
+    ];
+
+    if let Some(output) = &console.output {
+        col = col.push(view_console_output(output, palette));
+        col = col.push(
+            container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)),
+        );
+    }
+
+    col.push(bar).into()
+}
+
+fn view_console_output<'a>(output: &'a ConsoleOutput, palette: AppPalette) -> Element<'a, Message> {
+    let (badge_text, badge_color) = if output.running {
+        ("running".to_string(), to_color(palette.warning_fg))
+    } else if output.error.is_some() {
+        ("error".to_string(), to_color(palette.danger_fg))
+    } else if output.in_terminal {
+        ("terminal".to_string(), to_color(palette.success_fg))
+    } else if let Some(code) = output.exit_code {
+        let color = if code == 0 {
+            to_color(palette.success_fg)
+        } else {
+            to_color(palette.danger_fg)
+        };
+        (format!("exit {code}"), color)
+    } else {
+        ("done".to_string(), to_color(palette.muted_fg))
+    };
+
+    let close_btn = button(text("×").size(13))
+        .padding(Padding::from([1, 6]))
+        .style(flat_button_style(palette))
+        .on_press(Message::ConsoleClearOutput);
+
+    let header = row![
+        text(format!("$ {}", output.command))
+            .size(12)
+            .font(Font::MONOSPACE)
+            .color(to_color(palette.window_fg))
+            .width(Length::Fill),
+        text(badge_text).size(12).color(badge_color),
+        close_btn,
     ]
+    .spacing(8)
+    .align_y(Vertical::Center);
+
+    let mut body = column![].spacing(4).width(Length::Fill);
+
+    if let Some(err) = &output.error {
+        body = body.push(
+            text(err)
+                .size(12)
+                .font(Font::MONOSPACE)
+                .color(to_color(palette.danger_fg)),
+        );
+    }
+
+    let stdout_trimmed = output.stdout.trim_end_matches(['\r', '\n']);
+    if !stdout_trimmed.is_empty() {
+        body = body.push(
+            text(stdout_trimmed)
+                .size(12)
+                .font(Font::MONOSPACE)
+                .color(to_color(palette.view_fg)),
+        );
+    }
+
+    let stderr_trimmed = output.stderr.trim_end_matches(['\r', '\n']);
+    if !stderr_trimmed.is_empty() {
+        body = body.push(
+            text(stderr_trimmed)
+                .size(12)
+                .font(Font::MONOSPACE)
+                .color(to_color(palette.danger_fg)),
+        );
+    }
+
+    let has_body = output.error.is_some()
+        || !stdout_trimmed.is_empty()
+        || !stderr_trimmed.is_empty();
+
+    let mut content = column![header].spacing(4).width(Length::Fill);
+    if has_body {
+        content = content.push(
+            scrollable(body)
+                .width(Length::Fill)
+                .height(Length::Shrink),
+        );
+    }
+
+    container(content)
+        .width(Length::Fill)
+        .max_height(150.0)
+        .padding(Padding::from([6, 10]))
+        .style(move |_| iced::widget::container::Style {
+            background: Some(iced::Background::Color(to_color(palette.view_bg))),
+            text_color: Some(to_color(palette.view_fg)),
+            ..Default::default()
+        })
+        .into()
+}
+
+pub fn view_command_help_window<'a>(
+    execution_mode: CommandExecutionMode,
+    palette: AppPalette,
+) -> Element<'a, Message> {
+    let mut list = column![].spacing(6).width(Length::Fill);
+    for entry in BUILTIN_HELP {
+        list = list.push(
+            row![
+                text(entry.usage)
+                    .size(12)
+                    .font(Font::MONOSPACE)
+                    .color(to_color(palette.window_fg))
+                    .width(190),
+                text(entry.description)
+                    .size(12)
+                    .color(to_color(palette.muted_fg))
+                    .width(Length::Fill),
+            ]
+            .spacing(12)
+            .align_y(Vertical::Top),
+        );
+    }
+
+    let close_btn = button(text("Close").size(13))
+        .padding(Padding::from([6, 18]))
+        .style(dialog_primary_button_style(palette))
+        .on_press(Message::CloseCommandHelp);
+
+    let header = column![
+        text("Command Line Built-ins").size(16),
+        text(format!(
+            "Shortcuts: > focus  •  Escape return to panel  •  Up/Down history  •  Mode: {execution_mode}"
+        ))
+        .size(12)
+        .color(to_color(palette.muted_fg)),
+    ]
+    .spacing(4);
+
+    let footer = row![Space::new().width(Length::Fill), close_btn]
+        .width(Length::Fill)
+        .align_y(Vertical::Center);
+
+    container(
+        column![
+            header,
+            container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)),
+            scrollable(list)
+                .width(Length::Fill)
+                .height(Length::Fill),
+            container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)),
+            footer,
+        ]
+        .spacing(10)
+        .width(Length::Fill)
+        .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .padding(16)
+    .style(toolbar_style(palette))
     .into()
 }
 

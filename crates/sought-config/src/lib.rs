@@ -1,7 +1,7 @@
 pub mod session;
 pub use session::{
     MemorySessionStore, NullSessionStore, PanelSession, SessionState, SessionStore,
-    TomlSessionStore,
+    TabHistorySession, TomlSessionStore,
 };
 
 use serde::{Deserialize, Serialize};
@@ -17,8 +17,43 @@ use std::sync::{Arc, Mutex};
 #[serde(default)]
 pub struct Config {
     pub color: ColorConfig,
+    pub command_line: CommandLineConfig,
     pub file_browsing: FileBrowsingConfig,
     pub file_operations: FileOperationsConfig,
+}
+
+/// Execution mode for third-party commands entered on the command line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandExecutionMode {
+    /// Run via OS shell in the background and show captured output inline above the bar.
+    #[default]
+    Inline,
+    /// Run in a new external terminal window kept open after the command exits.
+    ExternalTerminal,
+}
+
+impl CommandExecutionMode {
+    /// All selectable modes in display order.
+    pub const ALL: &'static [Self] = &[Self::Inline, Self::ExternalTerminal];
+}
+
+impl fmt::Display for CommandExecutionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Inline => f.write_str("Inline output"),
+            Self::ExternalTerminal => f.write_str("External terminal"),
+        }
+    }
+}
+
+/// `[command_line]` configuration section.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommandLineConfig {
+    pub execution_mode: CommandExecutionMode,
+    /// When `true`, typing any ASCII letter outside quick-filtering focuses the command line.
+    pub focus_on_type: bool,
 }
 
 /// `[color]` configuration section (currently reserved).
@@ -458,6 +493,14 @@ fn collect_unknown_keys(root: &toml::Table) -> Vec<String> {
     for (key, value) in root {
         match key.as_str() {
             "color" => check_section_keys("color", value, &[], &mut warnings),
+            "command_line" => {
+                check_section_keys(
+                    "command_line",
+                    value,
+                    &["execution_mode", "focus_on_type"],
+                    &mut warnings,
+                );
+            }
             "file_browsing" => {
                 check_section_keys(
                     "file_browsing",
@@ -567,6 +610,8 @@ mod tests {
     #[test]
     fn round_trip_toml_contains_top_level_category_tables() {
         let mut config = Config::default();
+        config.command_line.execution_mode = CommandExecutionMode::ExternalTerminal;
+        config.command_line.focus_on_type = true;
         config.file_browsing.open_folder_on_single_click = true;
         config.file_browsing.quick_filter_case_sensitivity = QuickFilterCase::Smart;
         config.file_browsing.quick_filter_shortcut = QuickFilterShortcut::Alt;
@@ -577,6 +622,9 @@ mod tests {
 
         let toml_text = toml::to_string_pretty(&config).expect("serialize config");
         assert!(toml_text.contains("[color]"));
+        assert!(toml_text.contains("[command_line]"));
+        assert!(toml_text.contains("execution_mode = \"external_terminal\""));
+        assert!(toml_text.contains("focus_on_type = true"));
         assert!(toml_text.contains("[file_browsing]"));
         assert!(toml_text.contains("[file_browsing.column_widths]"));
         assert!(toml_text.contains("[file_operations]"));

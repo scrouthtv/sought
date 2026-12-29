@@ -33,6 +33,10 @@ Each configuration category is a top-level TOML table:
 ```toml
 [color]
 
+[command_line]
+execution_mode = "inline"
+focus_on_type = false
+
 [file_browsing]
 open_folder_on_single_click = false
 quick_filter_case_sensitivity = "insensitive"
@@ -52,6 +56,14 @@ attr = 94
 
 #### `[color]`
 Currently reserved (no options yet).
+
+#### `[command_line]`
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `execution_mode` | `"inline"` \| `"external_terminal"` | `"inline"` | Controls how third-party commands entered on the command line are executed. `"inline"` runs via the OS shell in the background and shows captured stdout/stderr and exit code above the bar. `"external_terminal"` opens a new terminal window kept open after the command exits. |
+| `focus_on_type` | `bool` | `false` | When `true`, typing any ASCII letter (with no modifiers or `Shift`) focuses the command line and inserts that letter. Quick filtering always takes priority when active. |
+
+Command history (capped at 200 deduplicated entries) is persisted under `command_history` in `session.toml`.
 
 #### `[file_browsing]`
 | Key | Type | Default | Description |

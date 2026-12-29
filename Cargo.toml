@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/sought-config",
+    "crates/sought-console",
     "crates/sought-fs",
     "crates/sought-theme",
     "crates/sought-ui",

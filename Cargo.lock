@@ -4067,6 +4067,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sought-console"
+version = "0.1.0"
+
+[[package]]
 name = "sought-fs"
 version = "0.1.0"
 dependencies = [
@@ -4103,6 +4107,7 @@ dependencies = [
  "open",
  "raw-window-handle",
  "sought-config",
+ "sought-console",
  "sought-fs",
  "sought-theme",
  "wayland-backend",

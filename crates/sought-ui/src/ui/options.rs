@@ -8,8 +8,8 @@ use iced::widget::{
 };
 use iced::{Element, Length, Padding};
 use sought_config::{
-    BreadcrumbSeparator, Config, QuickFilterCase, QuickFilterShortcut, ResizableColumn,
-    MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH,
+    BreadcrumbSeparator, CommandExecutionMode, Config, QuickFilterCase, QuickFilterShortcut,
+    ResizableColumn, MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH,
 };
 use sought_theme::AppPalette;
 use std::collections::HashSet;
@@ -19,6 +19,7 @@ use std::collections::HashSet;
 pub enum CategoryId {
     Color,
     Columns,
+    CommandLine,
     FileBrowsing,
     FileOperations,
 }
@@ -29,6 +30,7 @@ impl CategoryId {
         match self {
             Self::Color => "Color",
             Self::Columns => "Columns",
+            Self::CommandLine => "Command Line",
             Self::FileBrowsing => "File Browsing",
             Self::FileOperations => "File Operations",
         }
@@ -52,6 +54,11 @@ pub const CATEGORY_TREE: &[CategoryNode] = &[
     CategoryNode {
         id: CategoryId::Columns,
         label: "Columns",
+        children: &[],
+    },
+    CategoryNode {
+        id: CategoryId::CommandLine,
+        label: "Command Line",
         children: &[],
     },
     CategoryNode {
@@ -132,6 +139,27 @@ pub fn view_options_window<'a>(
                 })
             )
             .spacing(6),
+        ]
+        .spacing(10)
+        .into(),
+        CategoryId::CommandLine => column![
+            row![
+                text("Command execution:").size(13).width(220),
+                pick_list(
+                    CommandExecutionMode::ALL,
+                    Some(config.command_line.execution_mode),
+                    Message::SetCommandExecutionMode,
+                )
+                .text_size(13)
+                .padding(Padding::from([4, 8])),
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center),
+            checkbox(config.command_line.focus_on_type)
+                .label("Focus command line when typing a letter")
+                .on_toggle(Message::SetCommandFocusOnType)
+                .size(16)
+                .text_size(13),
         ]
         .spacing(10)
         .into(),
