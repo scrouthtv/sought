@@ -98,11 +98,11 @@ flowchart TD
 
 ### Windows (`windows.rs`)
 - Inbound drops use `iced::window::Event`.
-- Outbound drags build an `HGLOBAL` `DROPFILES` buffer (`fWide = 1`, UTF-16 double-null-terminated paths) and pass minimal COM `IDataObject` and `IDropSource` implementations to `OleInitialize` + `DoDragDrop`.
+- Outbound drags build an `HGLOBAL` `DROPFILES` buffer (`fWide = 1`, UTF-16 double-null-terminated paths) and pass minimal COM `IDataObject` and `IDropSource` vtable implementations (with explicit `unsafe` blocks per Rust Edition 2024) to `OleInitialize` + `DoDragDrop`.
 
 ### macOS (`macos.rs`)
 - Inbound drops use `iced::window::Event`.
-- Outbound drags wrap each path in `NSURL::fileURLWithPath` → `NSDraggingItem`, instantiate `SoughtDragSource` (`NSDraggingSource` advertising `Copy | Move`), and call `NSView::beginDraggingSessionWithItems_event_source`, sending completion back over a `oneshot::Sender`.
+- Outbound drags wrap each path in `NSURL::fileURLWithPath` → `NSDraggingItem` (`AnyThread`), instantiate `SoughtDragSource` (`MainThreadOnly` `NSDraggingSource` advertising `Copy | Move`), and call `NSView::beginDraggingSessionWithItems_event_source`, sending completion back over a `oneshot::Sender`.
 
 ---
 
