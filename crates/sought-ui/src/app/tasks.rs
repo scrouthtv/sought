@@ -188,7 +188,7 @@ impl Sought {
             return Task::none();
         }
         if matches!(mode, LoadMode::Navigate | LoadMode::GoUp { .. }) {
-            self.console.clear_output();
+            self.console.clear_context();
         }
         let tab_id = self.panel_tabs(side).active_tab().id;
         self.start_load_tab(side, tab_id, target, mode)

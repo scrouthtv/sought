@@ -925,6 +925,30 @@ confirm_delete = true
     }
 
     #[test]
+    fn preview_config_round_trip_and_unknown_key_validation() {
+        let toml = r#"
+[preview]
+max_auto_load_mb = 128
+chunk_size_kb = 512
+quick_view_tab_behavior = "focus_preview"
+"#;
+        let parsed = parse_config_toml(toml).expect("valid preview toml");
+        assert!(parsed.warnings.is_empty(), "unexpected warnings: {:?}", parsed.warnings);
+        assert_eq!(parsed.config.preview.max_auto_load_mb, 128);
+        assert_eq!(parsed.config.preview.chunk_size_kb, 512);
+        assert_eq!(
+            parsed.config.preview.quick_view_tab_behavior,
+            QuickViewTabBehavior::FocusPreview
+        );
+
+        let unknown = parse_config_toml("[preview]\nbogus = 1\n").expect("valid toml");
+        assert!(unknown
+            .warnings
+            .iter()
+            .any(|w| w.contains("preview.bogus")));
+    }
+
+    #[test]
     fn auto_refresh_defaults_true_and_parses_without_warnings() {
         assert!(Config::default().file_browsing.auto_refresh);
 

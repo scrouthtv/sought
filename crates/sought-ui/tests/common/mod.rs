@@ -186,6 +186,10 @@ impl TestHarness {
         );
     }
 
+    pub fn press_char(&mut self, ch: &str) {
+        self.press_char_with_mods(ch, Modifiers::empty());
+    }
+
     pub fn press_char_with_mods(&mut self, ch: &str, mods: Modifiers) {
         self.press_key(
             Key::Character(ch.into()),

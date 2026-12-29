@@ -413,6 +413,7 @@ impl Sought {
         let mut subs = vec![keyboard, resizes, closes, global_events];
         if self.dialog.is_some()
             || (self.active_panel().filter_active && self.filter_focused)
+            || self.console.focused
         {
             subs.push(event::listen_with(|evt, status, _id| match evt {
                 Event::Keyboard(iced::keyboard::Event::KeyPressed {
@@ -538,6 +539,13 @@ impl Sought {
         self.panel_tabs_mut(self.active).active_tab_mut()
     }
 
+    pub(super) fn set_active_side(&mut self, side: Side) {
+        if self.active != side {
+            self.active = side;
+            self.console.clear_context();
+        }
+    }
+
     pub fn active_panel(&self) -> &PanelState {
         self.panel_tabs(self.active).active_tab()
     }
@@ -549,7 +557,7 @@ impl Sought {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::PanelFocused(side) => {
-                self.active = side;
+                self.set_active_side(side);
                 self.dismiss_transient_ui();
                 Task::none()
             }

@@ -133,7 +133,10 @@ impl Sought {
                 return panel.scroll_cursor_into_view(fallback_h);
             }
             self.menus.open = None;
-            self.console.focused = false;
+            if self.console.focused {
+                self.console.focused = false;
+                return super::command::unfocus_all();
+            }
             return Task::none();
         }
 
@@ -508,7 +511,10 @@ impl Sought {
 
         match key {
             Key::Named(Named::Tab) => {
-                self.active = self.active.toggle();
+                if self.preview.is_quick_view_active() {
+                    return self.handle_quick_view_tab();
+                }
+                self.set_active_side(self.active.toggle());
                 Task::none()
             }
             Key::Named(Named::ArrowUp) => {

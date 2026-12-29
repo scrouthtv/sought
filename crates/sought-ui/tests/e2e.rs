@@ -478,11 +478,15 @@ fn external_launchers_record_without_spawning_processes() {
     h.press_named(Named::F4);
     assert!(h.launch_events().is_empty());
 
-    // F3 on a file is now a no-op; Enter opens the file via OS default, F4 edits, F9 opens terminal.
+    // F3 on a file opens a standalone preview window (no OS launcher); close it before testing
+    // Enter (OS default open), F4 (edit), and F9 (terminal).
     let readme_idx = h.cursor_index_of(Side::Left, "README.md");
     h.update(Message::RowClicked(Side::Left, readme_idx));
     h.press_named(Named::F3);
+    assert_eq!(h.app.preview.windows.len(), 1);
     assert!(h.launch_events().is_empty());
+    h.press_named(Named::Escape);
+    assert!(h.app.preview.windows.is_empty());
 
     h.press_named(Named::Enter);
     h.press_named(Named::F4);
@@ -1522,10 +1526,18 @@ fn console_output_clears_on_dir_change_and_file_op_and_focus_on_type_respects_qu
     assert!(h.app.dialog().is_some());
     h.press_named(Named::Enter);
     assert!(h.app.console().output.is_none());
-    // Cancel/wait cleanup if still running.
+    // Cancel and poll until the active operation window closes so main-window keys are active.
     if h.app.active_op_window().is_some() {
         h.update(Message::CancelActiveOp);
+        for _ in 0..200 {
+            h.update(Message::PollActiveOp);
+            if h.app.active_op_window().is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
+    assert!(h.app.active_op_window().is_none());
 
     // With focus_on_type disabled (default), typing a letter does not focus the console.
     h.press_char_with_mods("g", Modifiers::empty());
