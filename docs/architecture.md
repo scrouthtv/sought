@@ -9,6 +9,7 @@ See also:
 - [Conflict Resolution](conflict-resolution.md) — interactive copy/move conflict protocol, auto-rename rules, and dialog UI
 - [Context Menu](context-menu.md) — right-click hold trigger, overlay rendering, and adding menu options
 - [Drag and Drop](drag-and-drop.md) — in-app and cross-platform (Wayland, X11, Windows, macOS) DnD architecture
+- [Drives & Drive Bar](drives.md) — `sought-drives`, UDisks2/Win32/macOS backends, UUID labeling, and `[drives]` config
 - [OS Icon Retrieval](icons.md) — cross-platform icon lookup, MIME detection, and caching
 - [File Previewer](previewer.md) — modular streaming `sought-preview` crate (`F3` windows & `Ctrl+Q` Quick View)
 - [Tabs & Session Persistence](tabs.md) — per-panel tab bars, `TabGroup`, shortcuts, and `session.toml` persistence
@@ -28,6 +29,7 @@ See also:
 | `sought-preview` | `crates/sought-preview` | Modular, streaming file previewer (`struct Previewer`, `PreviewRegistry`, Text, Hex, feature-gated Image/SVG, Markdown, and pure-Rust `hayro` PDF viewers). |
 | `sought-config` | `crates/sought-config` | TOML configuration schema, `ConfigStore` & `SessionStore` persistence traits (`config.toml` and `session.toml`), unknown-key validation. |
 | `sought-console` | `crates/sought-console` | GUI-free command line state (`Console`), quote-aware tokenizer, built-in parser & help metadata, `cd` path resolution, and shell/terminal invocation builders. |
+| `sought-drives` | `crates/sought-drives` | GUI-free `DriveManager` trait, `MockDriveManager`, UUID-aware labeling (`sought_fs::format_size`), and platform backends (Linux UDisks2 + `/proc/self/mountinfo`, Windows Win32 + `WM_DEVICECHANGE`, macOS `diskutil` + `/Volumes` watcher). |
 | `sought-theme` | `crates/sought-theme` | Toolkit-agnostic `AppPalette` (including semantic `danger_fg` / `warning_fg` / `success_fg`), KDE `kdeglobals`/`.colors` parsing (`rust-ini`), GTK `settings.ini` icon-theme fallback, Windows DWM accent / High Contrast detection, and `dark-light` fallback. |
 | `sought-ui` | `crates/sought-ui` | `iced` 0.14 multi-window desktop binary (`sought`), panels, menus, dialogs, context menu, icons, and external launcher. |
 

@@ -7,8 +7,8 @@ use crate::ui::chrome::{
     view_mark_dropdown, view_menu_bar, view_progress_window,
 };
 use crate::ui::context_menu::{
-    view_context_menu, view_drag_badge, view_history_dropdown, view_hold_indicator,
-    view_properties_window, view_tab_context_menu,
+    view_context_menu, view_drag_badge, view_drive_context_menu, view_history_dropdown,
+    view_hold_indicator, view_properties_window, view_tab_context_menu,
 };
 use crate::ui::options::view_options_window;
 use crate::ui::panel::{view_panel, DragViewState};
@@ -73,6 +73,7 @@ impl Sought {
         );
 
         let browsing = &self.config.file_browsing;
+        let show_drive_bar = self.config.drives.show_drive_bar;
         let drag_view_for = |side: Side| {
             let panel_fs = &self.panel_tabs(side).active_tab().fs;
             let hovered_row_target = self.dnd.active.as_ref().and_then(|d| match &d.hover_target {
@@ -124,6 +125,8 @@ impl Sought {
                 self.appearance.palette,
                 &self.appearance.icons,
                 browsing,
+                show_drive_bar,
+                &self.drives,
                 drag_view_for(Side::Left),
                 self.history_dropdown.map(|(s, _)| s) == Some(Side::Left),
                 self.clipboard.cut_paths_for(&self.left.active_tab().fs),
@@ -147,6 +150,8 @@ impl Sought {
                 self.appearance.palette,
                 &self.appearance.icons,
                 browsing,
+                show_drive_bar,
+                &self.drives,
                 drag_view_for(Side::Right),
                 self.history_dropdown.map(|(s, _)| s) == Some(Side::Right),
                 self.clipboard.cut_paths_for(&self.right.active_tab().fs),
@@ -186,6 +191,12 @@ impl Sought {
             stack![
                 with_menu,
                 view_tab_context_menu(menu, win_size, self.appearance.palette)
+            ]
+            .into()
+        } else if let Some(menu) = &self.menus.drive_context {
+            stack![
+                with_menu,
+                view_drive_context_menu(menu, win_size, self.appearance.palette)
             ]
             .into()
         } else if let Some((side, top_y)) = self.history_dropdown {

@@ -1,3 +1,4 @@
+use super::drives::DriveContextMenuState;
 use super::message::TopMenu;
 use super::pointer::{ContextMenuState, TabContextMenuState};
 use crate::icons::IconSet;
@@ -121,6 +122,7 @@ pub struct MenuState {
     pub(super) open: Option<TopMenu>,
     pub(super) context: Option<ContextMenuState>,
     pub(super) tab_context: Option<TabContextMenuState>,
+    pub(super) drive_context: Option<DriveContextMenuState>,
 }
 
 impl MenuState {
@@ -140,10 +142,15 @@ impl MenuState {
         self.tab_context.as_ref()
     }
 
+    pub fn drive_context_menu(&self) -> Option<&DriveContextMenuState> {
+        self.drive_context.as_ref()
+    }
+
     pub(super) fn close_all(&mut self) {
         self.open = None;
         self.context = None;
         self.tab_context = None;
+        self.drive_context = None;
     }
 }
 

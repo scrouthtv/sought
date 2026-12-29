@@ -2,6 +2,7 @@ mod clipboard;
 mod command;
 mod dialogs;
 mod dnd;
+mod drives;
 mod keyboard;
 mod message;
 mod panel;
@@ -15,6 +16,7 @@ mod watch;
 pub use clipboard::ClipboardState;
 pub use dialogs::{ActiveOp, Dialog};
 pub use dnd::{ActiveDrag, DndState, DragCandidate, DropTarget, ExternalHoverState};
+pub use drives::{DriveContextMenuState, DriveState};
 pub use message::{LoadMode, Message, Side, TopMenu, CONSOLE_INPUT_ID, DIALOG_INPUT_ID, FILTER_INPUT_ID};
 pub use panel::{DirHistory, PanelState, TabGroup, MAX_TAB_HISTORY};
 pub use pointer::{ContextMenuState, TabContextMenuState};
@@ -41,6 +43,7 @@ use sought_config::{
     TomlFileStore, TomlSessionStore,
 };
 use sought_console::Console;
+use sought_drives::{DriveManager, SystemDriveManager};
 use sought_fs::{FileOpKind, FileSystem, LocalFs};
 use sought_theme::{detect_theme, AppPalette};
 use std::collections::HashMap;
@@ -76,6 +79,7 @@ pub struct Sought {
     pub preview: PreviewState,
     pub dnd: DndState,
     pub clipboard: ClipboardState,
+    pub drives: DriveState,
     pub menus: MenuState,
     pub watch: WatchState,
     pointer: PointerState,
@@ -110,6 +114,7 @@ pub struct AppDeps {
     pub dnd: Arc<dyn DndPlatform>,
     pub gestures: Arc<dyn GesturePlatform>,
     pub clipboard: Arc<dyn Clipboard>,
+    pub drive_manager: Arc<dyn DriveManager>,
     pub palette: AppPalette,
     pub icons: IconSet,
     pub window_size: Size,
@@ -161,6 +166,7 @@ impl Sought {
             preview: PreviewState::new(deps.gestures),
             dnd: DndState::new(deps.dnd),
             clipboard: ClipboardState::new(deps.clipboard),
+            drives: DriveState::new(deps.drive_manager),
             menus: MenuState::new(),
             watch: WatchState::new(),
             pointer: PointerState::new(),
@@ -183,8 +189,9 @@ impl Sought {
         };
 
         let initial_loads = app.load_all_initial_tabs();
+        let initial_drives = app.refresh_drives();
         app.sync_watches();
-        (app, initial_loads)
+        (app, Task::batch([initial_loads, initial_drives]))
     }
 
     pub fn new() -> (Self, Task<Message>) {
@@ -231,6 +238,7 @@ impl Sought {
                 dnd,
                 gestures,
                 clipboard,
+                drive_manager: Arc::new(SystemDriveManager::new()),
                 palette,
                 icons,
                 window_size: Size::new(1280.0, 768.0),
@@ -506,6 +514,7 @@ impl Sought {
                 subs.push(time::every(WATCH_CREATE_TICK).map(|_| Message::FsWatchTick));
             }
         }
+        subs.push(self.drives.subscription());
         Subscription::batch(subs)
     }
 
@@ -773,6 +782,103 @@ impl Sought {
             Message::CloseTabContextMenu => {
                 self.menus.tab_context = None;
                 Task::none()
+            }
+            Message::DrivesLoaded { generation, result } => {
+                self.handle_drives_loaded(generation, result)
+            }
+            Message::DriveHotplugChanged => self.refresh_drives(),
+            Message::DriveClicked(side, id) => self.handle_drive_clicked(side, id, false),
+            Message::DriveMiddleClicked(side, id) => self.handle_drive_clicked(side, id, true),
+            Message::DriveRightClicked(side, id) => self.handle_drive_right_clicked(side, id),
+            Message::DriveMountFinished {
+                side,
+                id,
+                open_new_tab,
+                result,
+            } => self.handle_drive_mount_finished(side, id, open_new_tab, result),
+            Message::DriveUnmountFinished {
+                id,
+                mount_point,
+                result,
+            } => self.handle_drive_unmount_finished(id, mount_point, result),
+            Message::DriveEjectFinished {
+                id,
+                mount_point,
+                result,
+            } => self.handle_drive_eject_finished(id, mount_point, result),
+            Message::DriveContextOpen => {
+                let Some(menu) = self.menus.drive_context.take() else {
+                    return Task::none();
+                };
+                self.handle_drive_clicked(menu.side, menu.drive_id, false)
+            }
+            Message::DriveContextOpenNewTab => {
+                let Some(menu) = self.menus.drive_context.take() else {
+                    return Task::none();
+                };
+                self.handle_drive_clicked(menu.side, menu.drive_id, true)
+            }
+            Message::DriveContextMount => {
+                let Some(menu) = self.menus.drive_context.take() else {
+                    return Task::none();
+                };
+                self.handle_drive_clicked(menu.side, menu.drive_id, false)
+            }
+            Message::DriveContextUnmount => {
+                let Some(menu) = self.menus.drive_context.take() else {
+                    return Task::none();
+                };
+                self.handle_drive_unmount(menu.drive_id)
+            }
+            Message::DriveContextEject => {
+                let Some(menu) = self.menus.drive_context.take() else {
+                    return Task::none();
+                };
+                self.handle_drive_eject(menu.drive_id)
+            }
+            Message::DriveContextRefresh => {
+                self.menus.drive_context = None;
+                self.refresh_drives()
+            }
+            Message::CloseDriveContextMenu => {
+                self.menus.drive_context = None;
+                Task::none()
+            }
+            Message::SetShowDriveBar(enabled) => {
+                self.config.drives.show_drive_bar = enabled;
+                self.persist_config()
+            }
+            Message::SetShowHomeDrive(enabled) => {
+                self.config.drives.show_home = enabled;
+                let save = self.persist_config();
+                let refresh = self.refresh_drives();
+                Task::batch([save, refresh])
+            }
+            Message::SetShowUnmountedDrives(enabled) => {
+                self.config.drives.show_unmounted = enabled;
+                let save = self.persist_config();
+                let refresh = self.refresh_drives();
+                Task::batch([save, refresh])
+            }
+            Message::SetShowIgnoredDrives(enabled) => {
+                self.config.drives.show_ignored = enabled;
+                let save = self.persist_config();
+                let refresh = self.refresh_drives();
+                Task::batch([save, refresh])
+            }
+            Message::SetDriveClickBehavior(mode) => {
+                self.config.drives.click_behavior = mode;
+                self.persist_config()
+            }
+            Message::SetHiddenMountsInput(raw) => {
+                self.config.drives.hidden_mounts = raw
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let save = self.persist_config();
+                let refresh = self.refresh_drives();
+                Task::batch([save, refresh])
             }
             Message::ConsoleChanged(value) => {
                 self.console.input = value;
@@ -1067,7 +1173,16 @@ impl Sought {
                 mode,
                 result,
             } => {
+                let is_local = result.is_ok()
+                    && self
+                        .panel_tabs(side)
+                        .find_tab(tab_id)
+                        .is_some_and(|t| t.fs.local_path(&target).is_some());
+                let target_for_drive = target.clone();
                 let load_task = self.handle_directory_loaded(side, tab_id, generation, target, mode, result);
+                if is_local {
+                    self.drives.record_visited(side, &target_for_drive, true);
+                }
                 if side == self.active && self.preview.is_quick_view_active() {
                     let qv_task = self.sync_quick_view();
                     Task::batch([load_task, qv_task])

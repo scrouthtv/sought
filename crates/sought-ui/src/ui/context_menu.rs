@@ -1,4 +1,6 @@
-use crate::app::{ContextMenuState, DirHistory, Message, Side, TabContextMenuState};
+use crate::app::{
+    ContextMenuState, DirHistory, DriveContextMenuState, Message, Side, TabContextMenuState,
+};
 use crate::theme::{
     dialog_button_style, divider_style, flat_button_style, menu_dropdown_style, to_color,
     toolbar_style,
@@ -89,6 +91,89 @@ pub fn view_history_dropdown<'a>(
 
     mouse_area(overlay)
         .on_press(Message::CloseHistoryDropdown)
+        .into()
+}
+
+/// Floating context menu opened by right-clicking a drive button.
+pub fn view_drive_context_menu<'a>(
+    menu: &'a DriveContextMenuState,
+    window_size: Size,
+    palette: AppPalette,
+) -> Element<'a, Message> {
+    let mut items = column![].spacing(1).width(Length::Fill);
+
+    if menu.is_mounted {
+        items = items.push(context_item("Open", palette, Message::DriveContextOpen));
+        items = items.push(context_item(
+            "Open in New Tab",
+            palette,
+            Message::DriveContextOpenNewTab,
+        ));
+    } else if menu.can_mount {
+        items = items.push(context_item("Mount", palette, Message::DriveContextMount));
+    } else {
+        items = items.push(
+            container(text("Mount").size(13).color(to_color(palette.muted_fg)))
+                .width(Length::Fill)
+                .padding(Padding::from([6, 12])),
+        );
+    }
+
+    if menu.can_unmount || menu.can_eject {
+        items = items.push(
+            container(Space::new().width(Length::Fill).height(1))
+                .padding(Padding::from([2, 6]))
+                .style(divider_style(palette)),
+        );
+    }
+    if menu.can_unmount {
+        items = items.push(context_item("Unmount", palette, Message::DriveContextUnmount));
+    }
+    if menu.can_eject {
+        items = items.push(context_item(
+            "Safely Eject",
+            palette,
+            Message::DriveContextEject,
+        ));
+    }
+
+    items = items.push(
+        container(Space::new().width(Length::Fill).height(1))
+            .padding(Padding::from([2, 6]))
+            .style(divider_style(palette)),
+    );
+    items = items.push(context_item(
+        "Refresh Drives",
+        palette,
+        Message::DriveContextRefresh,
+    ));
+
+    let menu_box = container(items)
+        .width(TAB_MENU_WIDTH + 16.0)
+        .padding(2)
+        .style(menu_dropdown_style(palette));
+
+    let left = menu
+        .position
+        .x
+        .clamp(4.0, (window_size.width - TAB_MENU_WIDTH - 20.0).max(4.0));
+    let top = menu
+        .position
+        .y
+        .clamp(4.0, (window_size.height - 160.0).max(4.0));
+
+    let overlay = container(menu_box)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(Padding {
+            top,
+            left,
+            right: 0.0,
+            bottom: 0.0,
+        });
+
+    mouse_area(overlay)
+        .on_press(Message::CloseDriveContextMenu)
         .into()
 }
 

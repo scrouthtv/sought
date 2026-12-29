@@ -11,6 +11,11 @@ const FALLBACK_PARENT_DARK_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/
 const FALLBACK_FILE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#9ca3af" stroke-width="1.8" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>"##;
 const FALLBACK_SYMLINK_BADGE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="1" y="1" width="14" height="14" rx="3" fill="#232629" stroke="#3daee9" stroke-width="1.5"/><path d="M5 11L11 5M6.5 5H11v4.5" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 const FALLBACK_RELOAD_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#7f8c8d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>"##;
+const FALLBACK_DRIVE_HOME_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#3daee9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20h5v-6h4v6h5V9.5"/></svg>"##;
+const FALLBACK_DRIVE_INTERNAL_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#7f8c8d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><line x1="3" y1="14" x2="21" y2="14"/><circle cx="7" cy="16.5" r="0.8" fill="#7f8c8d"/></svg>"##;
+const FALLBACK_DRIVE_REMOVABLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#2ecc71" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="9" width="10" height="12" rx="2"/><path d="M9 9V4h6v5"/><line x1="11" y1="6.5" x2="11" y2="6.6"/><line x1="13" y1="6.5" x2="13" y2="6.6"/></svg>"##;
+const FALLBACK_DRIVE_OPTICAL_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#9ca3af" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/></svg>"##;
+const FALLBACK_DRIVE_NETWORK_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#3daee9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="3" width="14" height="7" rx="1.5"/><path d="M12 10v6"/><path d="M4 16h16"/><circle cx="12" cy="19" r="2"/></svg>"##;
 pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/sought.png");
 
 #[derive(Clone)]
@@ -174,6 +179,11 @@ pub struct IconSet {
     pub file: IconHandle,
     pub symlink_badge: IconHandle,
     pub reload: IconHandle,
+    drive_home: IconHandle,
+    drive_internal: IconHandle,
+    drive_removable: IconHandle,
+    drive_optical: IconHandle,
+    drive_network: IconHandle,
     #[allow(dead_code)]
     themes: Vec<String>,
     special_dirs: HashMap<PathBuf, IconHandle>,
@@ -201,6 +211,11 @@ impl IconSet {
             file: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_FILE_SVG)),
             symlink_badge: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_SYMLINK_BADGE_SVG)),
             reload: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_RELOAD_SVG)),
+            drive_home: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_DRIVE_HOME_SVG)),
+            drive_internal: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_DRIVE_INTERNAL_SVG)),
+            drive_removable: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_DRIVE_REMOVABLE_SVG)),
+            drive_optical: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_DRIVE_OPTICAL_SVG)),
+            drive_network: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_DRIVE_NETWORK_SVG)),
             themes: Vec::new(),
             special_dirs: HashMap::new(),
             mime_cache: HashMap::new(),
@@ -251,6 +266,21 @@ impl IconSet {
             FALLBACK_SYMLINK_BADGE_SVG,
         );
         let reload = load_named_icon(&["view-refresh", "reload"], &themes, &mut icon_name_cache, FALLBACK_RELOAD_SVG);
+        let drive_home = load_named_icon(&["user-home", "go-home"], &themes, &mut icon_name_cache, FALLBACK_DRIVE_HOME_SVG);
+        let drive_internal = load_named_icon(&["drive-harddisk"], &themes, &mut icon_name_cache, FALLBACK_DRIVE_INTERNAL_SVG);
+        let drive_removable = load_named_icon(
+            &["drive-removable-media-usb", "drive-removable-media"],
+            &themes,
+            &mut icon_name_cache,
+            FALLBACK_DRIVE_REMOVABLE_SVG,
+        );
+        let drive_optical = load_named_icon(&["media-optical", "drive-optical"], &themes, &mut icon_name_cache, FALLBACK_DRIVE_OPTICAL_SVG);
+        let drive_network = load_named_icon(
+            &["folder-remote", "network-server", "network-workgroup"],
+            &themes,
+            &mut icon_name_cache,
+            FALLBACK_DRIVE_NETWORK_SVG,
+        );
 
         let special_dirs = build_special_dirs(&themes, &mut icon_name_cache);
 
@@ -261,12 +291,32 @@ impl IconSet {
             file,
             symlink_badge,
             reload,
+            drive_home,
+            drive_internal,
+            drive_removable,
+            drive_optical,
+            drive_network,
             themes,
             special_dirs,
             mime_cache: HashMap::new(),
             icon_name_cache,
             path_cache: HashMap::new(),
             offline: false,
+        }
+    }
+
+    /// Return the pre-loaded icon handle for a drive classification (O(1), zero disk I/O).
+    pub fn drive_icon(&self, kind: sought_drives::DriveKind) -> &IconHandle {
+        match kind {
+            sought_drives::DriveKind::Home => &self.drive_home,
+            sought_drives::DriveKind::Internal | sought_drives::DriveKind::Virtual => {
+                &self.drive_internal
+            }
+            sought_drives::DriveKind::Removable => &self.drive_removable,
+            sought_drives::DriveKind::Optical => &self.drive_optical,
+            sought_drives::DriveKind::Network | sought_drives::DriveKind::Remote => {
+                &self.drive_network
+            }
         }
     }
 

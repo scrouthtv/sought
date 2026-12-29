@@ -8,10 +8,11 @@ use iced::widget::scrollable;
 use iced::{window, Point};
 use sought_clipboard::ClipboardContent;
 use sought_config::{
-    BreadcrumbSeparator, CommandExecutionMode, QuickFilterCase, QuickFilterShortcut,
-    QuickViewTabBehavior, ResizableColumn,
+    BreadcrumbSeparator, CommandExecutionMode, DriveClickBehavior, QuickFilterCase,
+    QuickFilterShortcut, QuickViewTabBehavior, ResizableColumn,
 };
 use sought_console::CommandOutput;
+use sought_drives::{DriveId, DriveInfo};
 use sought_fs::{ConflictResolution, DirWatchEvent, FileEntry, SortKey};
 use sought_preview::PreviewMessage;
 use std::fmt;
@@ -121,6 +122,43 @@ pub enum Message {
     TabContextClose,
     TabContextToggleLock,
     CloseTabContextMenu,
+    DrivesLoaded {
+        generation: u64,
+        result: Result<Vec<DriveInfo>, String>,
+    },
+    DriveHotplugChanged,
+    DriveClicked(Side, DriveId),
+    DriveMiddleClicked(Side, DriveId),
+    DriveRightClicked(Side, DriveId),
+    DriveMountFinished {
+        side: Side,
+        id: DriveId,
+        open_new_tab: bool,
+        result: Result<PathBuf, String>,
+    },
+    DriveUnmountFinished {
+        id: DriveId,
+        mount_point: Option<PathBuf>,
+        result: Result<(), String>,
+    },
+    DriveEjectFinished {
+        id: DriveId,
+        mount_point: Option<PathBuf>,
+        result: Result<(), String>,
+    },
+    DriveContextOpen,
+    DriveContextOpenNewTab,
+    DriveContextMount,
+    DriveContextUnmount,
+    DriveContextEject,
+    DriveContextRefresh,
+    CloseDriveContextMenu,
+    SetShowDriveBar(bool),
+    SetShowHomeDrive(bool),
+    SetShowUnmountedDrives(bool),
+    SetShowIgnoredDrives(bool),
+    SetDriveClickBehavior(DriveClickBehavior),
+    SetHiddenMountsInput(String),
     PanelFocused(Side),
     PanelScrolled(Side, scrollable::Viewport),
     WindowResized(window::Id, f32, f32),

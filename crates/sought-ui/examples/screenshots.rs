@@ -6,6 +6,9 @@ use iced_test::simulator::Simulator;
 use sought_clipboard::MockClipboard;
 use sought_config::{MemoryConfigStore, MemorySessionStore, PanelSession, SessionState};
 use sought_console::{CommandOutput, ConsoleOutput};
+use sought_drives::{
+    DriveId, DriveInfo, DriveKind, DriveManager, DriveState, DriveTarget, MockDriveManager,
+};
 use sought_fs::{FileSystem, MockFs, MockMeta};
 use sought_theme::AppPalette;
 use sought_ui::app::{AppDeps, Message, Side, Sought};
@@ -92,6 +95,104 @@ fn main() {
     );
 }
 
+fn showcase_drive_manager() -> Arc<dyn DriveManager> {
+    Arc::new(MockDriveManager::new(vec![
+        DriveInfo {
+            id: DriveId("home".into()),
+            label: "Home".into(),
+            volume_label: None,
+            kind: DriveKind::Home,
+            state: DriveState::Mounted {
+                mount_point: PathBuf::from("/home/alex"),
+            },
+            target: Some(DriveTarget::Local(PathBuf::from("/home/alex"))),
+            device: None,
+            fs_type: None,
+            total_bytes: None,
+            available_bytes: None,
+            is_removable: false,
+            can_mount: false,
+            can_unmount: false,
+            can_eject: false,
+            hint_ignore: false,
+        },
+        DriveInfo {
+            id: DriveId("root".into()),
+            label: "/".into(),
+            volume_label: None,
+            kind: DriveKind::Internal,
+            state: DriveState::Mounted {
+                mount_point: PathBuf::from("/"),
+            },
+            target: Some(DriveTarget::Local(PathBuf::from("/"))),
+            device: Some("/dev/nvme0n1p2".into()),
+            fs_type: Some("ext4".into()),
+            total_bytes: Some(256 * 1024 * 1024 * 1024),
+            available_bytes: Some(128 * 1024 * 1024 * 1024),
+            is_removable: false,
+            can_mount: false,
+            can_unmount: false,
+            can_eject: false,
+            hint_ignore: false,
+        },
+        DriveInfo {
+            id: DriveId("data".into()),
+            label: "data".into(),
+            volume_label: Some("Data".into()),
+            kind: DriveKind::Internal,
+            state: DriveState::Mounted {
+                mount_point: PathBuf::from("/data"),
+            },
+            target: Some(DriveTarget::Local(PathBuf::from("/data"))),
+            device: Some("/dev/nvme0n1p3".into()),
+            fs_type: Some("btrfs".into()),
+            total_bytes: Some(1024 * 1024 * 1024 * 1024),
+            available_bytes: Some(640 * 1024 * 1024 * 1024),
+            is_removable: false,
+            can_mount: false,
+            can_unmount: true,
+            can_eject: false,
+            hint_ignore: false,
+        },
+        DriveInfo {
+            id: DriveId("backup".into()),
+            label: "Backup".into(),
+            volume_label: Some("Backup".into()),
+            kind: DriveKind::Removable,
+            state: DriveState::Mounted {
+                mount_point: PathBuf::from("/run/media/alex/Backup"),
+            },
+            target: Some(DriveTarget::Local(PathBuf::from("/run/media/alex/Backup"))),
+            device: Some("/dev/sdb1".into()),
+            fs_type: Some("exfat".into()),
+            total_bytes: Some(128 * 1024 * 1024 * 1024),
+            available_bytes: Some(82 * 1024 * 1024 * 1024),
+            is_removable: true,
+            can_mount: false,
+            can_unmount: true,
+            can_eject: true,
+            hint_ignore: false,
+        },
+        DriveInfo {
+            id: DriveId("usb".into()),
+            label: "32G".into(),
+            volume_label: None,
+            kind: DriveKind::Removable,
+            state: DriveState::Unmounted,
+            target: None,
+            device: Some("/dev/sdc1".into()),
+            fs_type: Some("vfat".into()),
+            total_bytes: Some(32 * 1024 * 1024 * 1024),
+            available_bytes: None,
+            is_removable: true,
+            can_mount: true,
+            can_unmount: false,
+            can_eject: true,
+            hint_ignore: false,
+        },
+    ]))
+}
+
 fn capture_main_screen(palette: AppPalette, output_path: &Path) {
     let fs = Arc::new(build_showcase_fs());
     let fs_dyn: Arc<dyn FileSystem> = fs as Arc<dyn FileSystem>;
@@ -131,6 +232,7 @@ fn capture_main_screen(palette: AppPalette, output_path: &Path) {
         dnd: Arc::new(NoopDndPlatform),
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
+        drive_manager: showcase_drive_manager(),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,
@@ -189,6 +291,7 @@ fn capture_console_screenshot(
         dnd: Arc::new(NoopDndPlatform),
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
+        drive_manager: showcase_drive_manager(),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,
@@ -252,6 +355,7 @@ fn capture_quick_view_code(palette: AppPalette, output_path: &Path) {
         dnd: Arc::new(NoopDndPlatform),
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
+        drive_manager: showcase_drive_manager(),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,
@@ -309,6 +413,7 @@ fn capture_preview_image_window(palette: AppPalette, image_bytes: Vec<u8>, outpu
         dnd: Arc::new(NoopDndPlatform),
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
+        drive_manager: showcase_drive_manager(),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,
@@ -376,6 +481,7 @@ fn capture_conflict_dialog(palette: AppPalette, output_path: &Path) {
         dnd: Arc::new(NoopDndPlatform),
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
+        drive_manager: showcase_drive_manager(),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,

@@ -121,6 +121,7 @@ impl Sought {
             }
             if self.menus.context.take().is_some()
                 || self.menus.tab_context.take().is_some()
+                || self.menus.drive_context.take().is_some()
                 || self.history_dropdown.take().is_some()
             {
                 return Task::none();

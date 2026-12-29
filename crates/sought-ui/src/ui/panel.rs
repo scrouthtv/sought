@@ -1,16 +1,18 @@
-use crate::app::{Message, Side, TabGroup, FILTER_INPUT_ID};
+use crate::app::{DriveState, Message, Side, TabGroup, FILTER_INPUT_ID};
 use crate::icons::IconSet;
 use crate::theme::{
-    col_header_style, console_input_style, divider_style, flat_button_style, menu_dropdown_style,
-    panel_frame_style, panel_header_style, row_container_style, tab_bar_style, tab_item_style,
-    to_color,
+    col_header_style, console_input_style, divider_style, drive_bar_style, drive_button_style,
+    flat_button_style, menu_dropdown_style, panel_frame_style, panel_header_style,
+    row_container_style, tab_bar_style, tab_item_style, to_color,
 };
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
-    button, column, container, mouse_area, row, scrollable, stack, text, text_input, Space,
+    button, column, container, mouse_area, row, scrollable, stack, text, text_input, tooltip,
+    Space,
 };
 use iced::{font, mouse, Element, Font, Length, Padding};
 use sought_config::{BreadcrumbSeparator, FileBrowsingConfig, ResizableColumn};
+use sought_drives::format_drive_tooltip;
 use sought_fs::{EntryKind, SortKey, SortOrder, SortSpec};
 use sought_theme::AppPalette;
 use std::collections::HashSet;
@@ -50,6 +52,61 @@ pub struct DragViewState {
     pub is_panel_drop_target: bool,
     pub hovered_tab: Option<usize>,
     pub track_row_hover: bool,
+}
+
+fn view_drive_bar<'a>(
+    side: Side,
+    drives: &'a DriveState,
+    current_cwd: &'a Path,
+    is_local_panel: bool,
+    palette: AppPalette,
+    icons: &'a IconSet,
+) -> Element<'a, Message> {
+    let active_id = drives.active_drive_for_path(current_cwd, is_local_panel);
+    let mut items = row![].spacing(4).align_y(Vertical::Center);
+
+    for drive in drives.drives() {
+        let is_active = active_id == Some(&drive.id);
+        let is_mounted = drive.state.is_mounted();
+        let is_busy = drives.is_busy(&drive.id);
+        let label = if is_busy {
+            format!("{}…", drive.label)
+        } else {
+            drive.label.clone()
+        };
+
+        let icon = icons.drive_icon(drive.kind).view(14.0);
+        let text_el = text(label)
+            .size(FONT_SIZE - 1.5)
+            .wrapping(text::Wrapping::None);
+
+        let content = row![icon, text_el]
+            .spacing(4)
+            .align_y(Vertical::Center);
+
+        let btn = button(content)
+            .padding(Padding::from([2, 6]))
+            .style(drive_button_style(palette, is_active, is_mounted, is_busy))
+            .on_press(Message::DriveClicked(side, drive.id.clone()));
+
+        let interactive = mouse_area(btn)
+            .on_middle_press(Message::DriveMiddleClicked(side, drive.id.clone()))
+            .on_right_press(Message::DriveRightClicked(side, drive.id.clone()));
+
+        let tip_text = format_drive_tooltip(drive);
+        let tip = container(text(tip_text).size(FONT_SIZE - 1.5))
+            .padding(Padding::from([4, 8]))
+            .style(menu_dropdown_style(palette));
+
+        let with_tip = tooltip(interactive, tip, tooltip::Position::Bottom).gap(4.0);
+        items = items.push(with_tip);
+    }
+
+    container(items.wrap().vertical_spacing(3.0))
+        .width(Length::Fill)
+        .padding(Padding::from([3, 6]))
+        .style(drive_bar_style(palette))
+        .into()
 }
 
 fn view_tab_bar<'a>(
@@ -201,11 +258,26 @@ pub fn view_panel<'a>(
     palette: AppPalette,
     icons: &'a IconSet,
     browsing: &'a FileBrowsingConfig,
+    show_drive_bar: bool,
+    drives: &'a DriveState,
     drag_view: DragViewState,
     history_open: bool,
     cut_paths: Option<&'a HashSet<PathBuf>>,
 ) -> Element<'a, Message> {
     let panel = tab_group.active_tab();
+    let is_local_panel = panel.fs.local_path(&panel.cwd).is_some();
+    let drive_bar = if show_drive_bar && !drives.drives().is_empty() {
+        Some(view_drive_bar(
+            side,
+            drives,
+            &panel.cwd,
+            is_local_panel,
+            palette,
+            icons,
+        ))
+    } else {
+        None
+    };
     let tab_bar = view_tab_bar(side, tab_group, active, palette, drag_view.hovered_tab);
     let widths = &browsing.column_widths;
     let icon_w = widths.icon as f32;
@@ -218,7 +290,6 @@ pub fn view_panel<'a>(
         BreadcrumbSeparator::Chevron => ">",
         BreadcrumbSeparator::OsSpecific => panel.fs.path_separator(),
     };
-    let is_local_panel = panel.fs.local_path(&panel.cwd).is_some();
     let mut crumb_row = row![].spacing(1).align_y(Vertical::Center);
     for (idx, (label, target)) in crumbs.iter().enumerate() {
         if idx > 1 {
@@ -567,19 +638,22 @@ pub fn view_panel<'a>(
     .padding(Padding::from([3, 8]))
     .style(col_header_style(palette));
 
-    let body = column![
-        tab_bar,
-        container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)),
-        path_bar,
-        divider,
-        col_headers,
-        container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)),
-        list_area,
-        container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)),
-        footer,
-    ]
-    .width(Length::Fill)
-    .height(Length::Fill);
+    let mut body = column![].width(Length::Fill).height(Length::Fill);
+    if let Some(dbar) = drive_bar {
+        body = body.push(dbar).push(
+            container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)),
+        );
+    }
+    body = body
+        .push(tab_bar)
+        .push(container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)))
+        .push(path_bar)
+        .push(divider)
+        .push(col_headers)
+        .push(container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)))
+        .push(list_area)
+        .push(container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)))
+        .push(footer);
 
     let framed = container(body)
         .width(Length::Fill)

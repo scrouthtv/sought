@@ -4,13 +4,15 @@ use crate::theme::{
 };
 use iced::alignment::Vertical;
 use iced::widget::{
-    button, checkbox, column, container, pick_list, row, scrollable, slider, text, Space,
+    button, checkbox, column, container, pick_list, row, scrollable, slider, text, text_input,
+    Space,
 };
 use iced::{Element, Length, Padding};
 use sought_config::{
-    BreadcrumbSeparator, CommandExecutionMode, Config, QuickFilterCase, QuickFilterShortcut,
-    QuickViewTabBehavior, ResizableColumn, MAX_CHUNK_SIZE_KB, MAX_COLUMN_WIDTH,
-    MAX_MAX_AUTO_LOAD_MB, MIN_CHUNK_SIZE_KB, MIN_COLUMN_WIDTH, MIN_MAX_AUTO_LOAD_MB,
+    BreadcrumbSeparator, CommandExecutionMode, Config, DriveClickBehavior, QuickFilterCase,
+    QuickFilterShortcut, QuickViewTabBehavior, ResizableColumn, MAX_CHUNK_SIZE_KB,
+    MAX_COLUMN_WIDTH, MAX_MAX_AUTO_LOAD_MB, MIN_CHUNK_SIZE_KB, MIN_COLUMN_WIDTH,
+    MIN_MAX_AUTO_LOAD_MB,
 };
 use sought_theme::AppPalette;
 use std::collections::HashSet;
@@ -21,6 +23,7 @@ pub enum CategoryId {
     Color,
     Columns,
     CommandLine,
+    Drives,
     FileBrowsing,
     FileOperations,
     Preview,
@@ -33,6 +36,7 @@ impl CategoryId {
             Self::Color => "Color",
             Self::Columns => "Columns",
             Self::CommandLine => "Command Line",
+            Self::Drives => "Drives",
             Self::FileBrowsing => "File Browsing",
             Self::FileOperations => "File Operations",
             Self::Preview => "Preview",
@@ -62,6 +66,11 @@ pub const CATEGORY_TREE: &[CategoryNode] = &[
     CategoryNode {
         id: CategoryId::CommandLine,
         label: "Command Line",
+        children: &[],
+    },
+    CategoryNode {
+        id: CategoryId::Drives,
+        label: "Drives",
         children: &[],
     },
     CategoryNode {
@@ -171,6 +180,58 @@ pub fn view_options_window<'a>(
         ]
         .spacing(10)
         .into(),
+        CategoryId::Drives => {
+            let hidden_str = config.drives.hidden_mounts.join(", ");
+            column![
+                checkbox(config.drives.show_drive_bar)
+                    .label("Show drive bar above each tab row")
+                    .on_toggle(Message::SetShowDriveBar)
+                    .size(16)
+                    .text_size(13),
+                checkbox(config.drives.show_home)
+                    .label("Show Home shortcut button")
+                    .on_toggle(Message::SetShowHomeDrive)
+                    .size(16)
+                    .text_size(13),
+                checkbox(config.drives.show_unmounted)
+                    .label("Show unmounted drives")
+                    .on_toggle(Message::SetShowUnmountedDrives)
+                    .size(16)
+                    .text_size(13),
+                checkbox(config.drives.show_ignored)
+                    .label("Show ignored/system drives (override HintIgnore)")
+                    .on_toggle(Message::SetShowIgnoredDrives)
+                    .size(16)
+                    .text_size(13),
+                Space::new().height(4),
+                row![
+                    text("Clicking a mounted drive:").size(13).width(220),
+                    pick_list(
+                        DriveClickBehavior::ALL,
+                        Some(config.drives.click_behavior),
+                        Message::SetDriveClickBehavior,
+                    )
+                    .text_size(13)
+                    .padding(Padding::from([4, 8])),
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center),
+                row![
+                    text("Hidden mounts (comma-separated):")
+                        .size(13)
+                        .width(220),
+                    text_input("/boot/efi, /mnt/backup", &hidden_str)
+                        .on_input(Message::SetHiddenMountsInput)
+                        .size(13)
+                        .padding(Padding::from([4, 8]))
+                        .width(Length::Fill),
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center),
+            ]
+            .spacing(10)
+            .into()
+        }
         CategoryId::FileBrowsing => column![
             checkbox(config.file_browsing.open_folder_on_single_click)
                 .label("Open folders with single-click")

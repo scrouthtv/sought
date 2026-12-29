@@ -37,6 +37,14 @@ Each configuration category is a top-level TOML table:
 execution_mode = "inline"
 focus_on_type = false
 
+[drives]
+show_drive_bar = true
+show_home = true
+show_unmounted = true
+show_ignored = false
+click_behavior = "root"
+hidden_mounts = []
+
 [file_browsing]
 open_folder_on_single_click = false
 advance_cursor_on_select = false
@@ -56,6 +64,19 @@ attr = 94
 
 [file_operations]
 ```
+
+#### `[drives]`
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `show_drive_bar` | `bool` | `true` | Show the drive shortcut bar above each panel's tab row. |
+| `show_home` | `bool` | `true` | Include the synthetic `Home` shortcut button. |
+| `show_unmounted` | `bool` | `true` | Show unmounted block devices (e.g. newly inserted USB sticks) in a dimmed style. |
+| `show_ignored` | `bool` | `false` | Override OS `HintIgnore` flags so hidden/system volumes are also shown. |
+| `click_behavior` | `"root"` \| `"last_visited"` | `"root"` | Navigate to the drive's root mountpoint or restore the last visited directory on that drive. |
+| `hidden_mounts` | `Vec<String>` | `[]` | Mountpoints, drive IDs, or device paths to hide from the drive bar. |
+
+See [Drives & Drive Bar](drives.md) for backend and interaction details.
 
 #### `[color]`
 Currently reserved (no options yet).

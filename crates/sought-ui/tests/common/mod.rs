@@ -5,6 +5,7 @@ use iced::{window, Point, Settings, Size, Task};
 use iced_test::simulator::Simulator;
 use sought_clipboard::MockClipboard;
 use sought_config::{Config, MemoryConfigStore, MemorySessionStore};
+use sought_drives::{DriveId, DriveInfo, DriveKind, DriveState, DriveTarget, MockDriveManager};
 use sought_fs::{FileSystem, MockFs, MockMeta};
 use sought_theme::AppPalette;
 use sought_ui::app::{AppDeps, Message, Side, Sought};
@@ -26,6 +27,7 @@ pub struct TestHarness {
     pub session_store: MemorySessionStore,
     pub launcher: MockLauncher,
     pub clipboard: MockClipboard,
+    pub drives: Arc<MockDriveManager>,
     pub window_size: Size,
 }
 
@@ -63,6 +65,7 @@ impl TestHarness {
     ) -> Self {
         let launcher = MockLauncher::new();
         let clipboard = MockClipboard::new();
+        let drives = Arc::new(MockDriveManager::new(build_fixture_drives()));
         let fs_dyn: Arc<dyn FileSystem> = Arc::clone(&fs) as Arc<dyn FileSystem>;
         let (app, init_task) = Sought::with_deps(AppDeps {
             left_fs: Arc::clone(&fs_dyn),
@@ -75,6 +78,7 @@ impl TestHarness {
             dnd: Arc::new(NoopDndPlatform),
             gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
             clipboard: Arc::new(clipboard.clone()),
+            drive_manager: Arc::clone(&drives) as Arc<dyn sought_drives::DriveManager>,
             palette: AppPalette::default_dark(),
             icons: IconSet::embedded(true),
             window_size: TEST_WINDOW_SIZE,
@@ -87,6 +91,7 @@ impl TestHarness {
             session_store,
             launcher,
             clipboard,
+            drives,
             window_size: TEST_WINDOW_SIZE,
         };
         harness.run_task(init_task);
@@ -347,5 +352,113 @@ pub fn build_fixture_fs() -> MockFs {
         meta("3d ago", "-rw-r--r--", 120),
     );
 
+    // Extra mount target dirs for drive tests.
+    fs.add_dir_with_meta("/data", meta("1w ago", "drwxr-xr-x", 10));
+    fs.add_dir_with_meta("/data/backups", meta("2d ago", "drwxr-xr-x", 12));
+    fs.add_dir_with_meta("/run/media/mock/USB", meta("1h ago", "drwxr-xr-x", 15));
+    fs.add_file_with_meta(
+        "/run/media/mock/USB/usb-note.txt",
+        b"hello from usb\n".as_slice(),
+        meta("1h ago", "-rw-r--r--", 16),
+    );
+
     fs
+}
+
+pub fn build_fixture_drives() -> Vec<DriveInfo> {
+    vec![
+        DriveInfo {
+            id: DriveId("home".into()),
+            label: "Home".into(),
+            volume_label: None,
+            kind: DriveKind::Home,
+            state: DriveState::Mounted {
+                mount_point: PathBuf::from("/home/alex"),
+            },
+            target: Some(DriveTarget::Local(PathBuf::from("/home/alex"))),
+            device: None,
+            fs_type: None,
+            total_bytes: None,
+            available_bytes: None,
+            is_removable: false,
+            can_mount: false,
+            can_unmount: false,
+            can_eject: false,
+            hint_ignore: false,
+        },
+        DriveInfo {
+            id: DriveId("root".into()),
+            label: "/".into(),
+            volume_label: None,
+            kind: DriveKind::Internal,
+            state: DriveState::Mounted {
+                mount_point: PathBuf::from("/"),
+            },
+            target: Some(DriveTarget::Local(PathBuf::from("/"))),
+            device: Some("/dev/nvme0n1p2".into()),
+            fs_type: Some("ext4".into()),
+            total_bytes: Some(256 * 1024 * 1024 * 1024),
+            available_bytes: Some(120 * 1024 * 1024 * 1024),
+            is_removable: false,
+            can_mount: false,
+            can_unmount: false,
+            can_eject: false,
+            hint_ignore: false,
+        },
+        DriveInfo {
+            id: DriveId("data".into()),
+            label: "data".into(),
+            volume_label: Some("Data".into()),
+            kind: DriveKind::Internal,
+            state: DriveState::Mounted {
+                mount_point: PathBuf::from("/data"),
+            },
+            target: Some(DriveTarget::Local(PathBuf::from("/data"))),
+            device: Some("/dev/nvme0n1p3".into()),
+            fs_type: Some("btrfs".into()),
+            total_bytes: Some(1024 * 1024 * 1024 * 1024),
+            available_bytes: Some(640 * 1024 * 1024 * 1024),
+            is_removable: false,
+            can_mount: false,
+            can_unmount: true,
+            can_eject: false,
+            hint_ignore: false,
+        },
+        DriveInfo {
+            id: DriveId("usb".into()),
+            label: "USB".into(),
+            volume_label: Some("USB".into()),
+            kind: DriveKind::Removable,
+            state: DriveState::Unmounted,
+            target: None,
+            device: Some("/dev/sdb1".into()),
+            fs_type: Some("vfat".into()),
+            total_bytes: Some(32 * 1024 * 1024 * 1024),
+            available_bytes: None,
+            is_removable: true,
+            can_mount: true,
+            can_unmount: false,
+            can_eject: true,
+            hint_ignore: false,
+        },
+        DriveInfo {
+            id: DriveId("efi".into()),
+            label: "EFI".into(),
+            volume_label: Some("EFI".into()),
+            kind: DriveKind::Internal,
+            state: DriveState::Mounted {
+                mount_point: PathBuf::from("/boot/efi"),
+            },
+            target: Some(DriveTarget::Local(PathBuf::from("/boot/efi"))),
+            device: Some("/dev/nvme0n1p1".into()),
+            fs_type: Some("vfat".into()),
+            total_bytes: Some(512 * 1024 * 1024),
+            available_bytes: Some(400 * 1024 * 1024),
+            is_removable: false,
+            can_mount: false,
+            can_unmount: true,
+            can_eject: false,
+            hint_ignore: true,
+        },
+    ]
 }

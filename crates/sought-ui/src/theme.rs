@@ -369,6 +369,63 @@ pub fn menu_dropdown_style(palette: AppPalette) -> impl Fn(&Theme) -> container:
     }
 }
 
+pub fn drive_bar_style(palette: AppPalette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(to_color(palette.window_bg))),
+        border: Border {
+            color: to_color(palette.border),
+            width: 0.0,
+            radius: 0.0.into(),
+        },
+        text_color: Some(to_color(palette.window_fg)),
+        ..Default::default()
+    }
+}
+
+pub fn drive_button_style(
+    palette: AppPalette,
+    is_active: bool,
+    is_mounted: bool,
+    is_busy: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let bg = if is_active {
+            to_color_alpha(palette.accent, if palette.is_dark { 0.28 } else { 0.18 })
+        } else if hovered {
+            to_color_alpha(palette.accent, if palette.is_dark { 0.16 } else { 0.10 })
+        } else if is_mounted {
+            to_color(palette.button_bg)
+        } else {
+            Color::TRANSPARENT
+        };
+        let border_color = if is_active {
+            to_color(palette.accent)
+        } else if hovered {
+            to_color_alpha(palette.accent, 0.7)
+        } else if is_mounted {
+            to_color(palette.border)
+        } else {
+            to_color_alpha(palette.border, 0.6)
+        };
+        let text_color = if is_busy || !is_mounted {
+            to_color(palette.muted_fg)
+        } else {
+            to_color(palette.window_fg)
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color,
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: 3.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
 pub fn console_input_style(
     palette: AppPalette,
 ) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {

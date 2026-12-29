@@ -18,9 +18,67 @@ use std::sync::{Arc, Mutex};
 pub struct Config {
     pub color: ColorConfig,
     pub command_line: CommandLineConfig,
+    pub drives: DrivesConfig,
     pub file_browsing: FileBrowsingConfig,
     pub file_operations: FileOperationsConfig,
     pub preview: PreviewConfig,
+}
+
+/// Navigation target when left-clicking an already-mounted drive button.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriveClickBehavior {
+    /// Always navigate to the drive's root mountpoint (e.g. `C:\`, `/data`).
+    #[default]
+    Root,
+    /// Restore the last visited directory on that drive in the panel; clicking the
+    /// already-active drive returns to its root mountpoint.
+    LastVisited,
+}
+
+impl DriveClickBehavior {
+    /// All selectable modes in display order.
+    pub const ALL: &'static [Self] = &[Self::Root, Self::LastVisited];
+}
+
+impl fmt::Display for DriveClickBehavior {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Root => f.write_str("Root mountpoint"),
+            Self::LastVisited => f.write_str("Last visited directory"),
+        }
+    }
+}
+
+/// `[drives]` configuration section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DrivesConfig {
+    /// Show the drive shortcut bar above each panel's tab row.
+    pub show_drive_bar: bool,
+    /// Include the synthetic `Home` shortcut button.
+    pub show_home: bool,
+    /// Show unmounted block devices (e.g. newly inserted USB sticks).
+    pub show_unmounted: bool,
+    /// Override OS `HintIgnore` flags so hidden/system volumes are also shown.
+    pub show_ignored: bool,
+    /// Action when left-clicking a mounted drive button.
+    pub click_behavior: DriveClickBehavior,
+    /// Mountpoints, drive IDs, or device paths to hide from the drive bar.
+    pub hidden_mounts: Vec<String>,
+}
+
+impl Default for DrivesConfig {
+    fn default() -> Self {
+        Self {
+            show_drive_bar: true,
+            show_home: true,
+            show_unmounted: true,
+            show_ignored: false,
+            click_behavior: DriveClickBehavior::Root,
+            hidden_mounts: Vec::new(),
+        }
+    }
 }
 
 /// Execution mode for third-party commands entered on the command line.
@@ -595,6 +653,21 @@ fn collect_unknown_keys(root: &toml::Table) -> Vec<String> {
                     &mut warnings,
                 );
             }
+            "drives" => {
+                check_section_keys(
+                    "drives",
+                    value,
+                    &[
+                        "show_drive_bar",
+                        "show_home",
+                        "show_unmounted",
+                        "show_ignored",
+                        "click_behavior",
+                        "hidden_mounts",
+                    ],
+                    &mut warnings,
+                );
+            }
             "file_browsing" => {
                 check_section_keys(
                     "file_browsing",
@@ -959,6 +1032,41 @@ quick_view_follow_hover = false
             .warnings
             .iter()
             .any(|w| w.contains("preview.bogus")));
+    }
+
+    #[test]
+    fn drives_config_defaults_round_trip_and_unknown_key_validation() {
+        let def = Config::default().drives;
+        assert!(def.show_drive_bar);
+        assert!(def.show_home);
+        assert!(def.show_unmounted);
+        assert!(!def.show_ignored);
+        assert_eq!(def.click_behavior, DriveClickBehavior::Root);
+        assert!(def.hidden_mounts.is_empty());
+
+        let toml = r#"
+[drives]
+show_drive_bar = false
+show_home = false
+show_unmounted = true
+show_ignored = true
+click_behavior = "last_visited"
+hidden_mounts = ["/boot/efi", "/mnt/backup"]
+"#;
+        let parsed = parse_config_toml(toml).expect("valid drives toml");
+        assert!(parsed.warnings.is_empty(), "unexpected warnings: {:?}", parsed.warnings);
+        assert!(!parsed.config.drives.show_drive_bar);
+        assert!(!parsed.config.drives.show_home);
+        assert!(parsed.config.drives.show_unmounted);
+        assert!(parsed.config.drives.show_ignored);
+        assert_eq!(parsed.config.drives.click_behavior, DriveClickBehavior::LastVisited);
+        assert_eq!(parsed.config.drives.hidden_mounts, vec!["/boot/efi", "/mnt/backup"]);
+
+        let unknown = parse_config_toml("[drives]\nbogus = true\n").expect("valid toml");
+        assert!(unknown
+            .warnings
+            .iter()
+            .any(|w| w.contains("drives.bogus")));
     }
 
     #[test]

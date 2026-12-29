@@ -715,6 +715,9 @@ fn async_mime_sniffing_populates_extensionless_script() {
     // 2. Sought loads the directory and resolves MIME types asynchronously via background Tasks.
     let fs: Arc<dyn FileSystem> = mock_fs.clone();
     let clipboard = sought_clipboard::MockClipboard::new();
+    let drives = Arc::new(sought_drives::MockDriveManager::new(
+        common::build_fixture_drives(),
+    ));
     let (app, init_task) = Sought::with_deps(AppDeps {
         left_fs: Arc::clone(&fs),
         right_fs: fs,
@@ -726,6 +729,7 @@ fn async_mime_sniffing_populates_extensionless_script() {
         dnd: Arc::new(NoopDndPlatform),
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(clipboard.clone()),
+        drive_manager: Arc::clone(&drives) as Arc<dyn sought_drives::DriveManager>,
         palette: AppPalette::default_dark(),
         icons: IconSet::embedded(true),
         window_size: TEST_WINDOW_SIZE,
@@ -738,6 +742,7 @@ fn async_mime_sniffing_populates_extensionless_script() {
         session_store: MemorySessionStore::new(),
         launcher: MockLauncher::new(),
         clipboard,
+        drives,
         window_size: TEST_WINDOW_SIZE,
     };
     h.run_task(init_task);
@@ -2422,4 +2427,139 @@ fn clipboard_edit_menu_and_context_menu_render_and_text_inputs_isolated() {
         h.clipboard.snapshot(),
         sought_clipboard::ClipboardContent::Empty
     );
+}
+
+#[test]
+fn drive_bar_navigation_mount_unmount_hotplug_and_options() {
+    let mut h = TestHarness::new_with_local_mock_fixture();
+    let main_id = h.main_window();
+
+    // Default fixture hides `efi` (hint_ignore = true) and shows Home, /, data, and unmounted USB.
+    let labels: Vec<String> = h.app.drives.drives().iter().map(|d| d.label.clone()).collect();
+    assert!(labels.contains(&"Home".to_string()));
+    assert!(labels.contains(&"/".to_string()));
+    assert!(labels.contains(&"data".to_string()));
+    assert!(labels.contains(&"USB".to_string()));
+    assert!(!labels.contains(&"EFI".to_string()));
+    h.assert_window_renders(main_id, TEST_WINDOW_SIZE);
+
+    // Enabling show_ignored reveals the EFI volume and persists config.
+    h.update(Message::SetShowIgnoredDrives(true));
+    assert!(h.app.drives.drives().iter().any(|d| d.label == "EFI"));
+    assert!(h.config_store.current().expect("saved config").drives.show_ignored);
+
+    // Left-click mounted `data` drive navigates to `/data`.
+    h.update(Message::DriveClicked(
+        Side::Left,
+        sought_drives::DriveId("data".into()),
+    ));
+    assert_eq!(h.app.left_tabs().active_tab().cwd, PathBuf::from("/data"));
+
+    // Enter `/data/backups`, switch to `/`, then test LastVisited vs Root behavior.
+    h.update(Message::BreadcrumbClicked(
+        Side::Left,
+        PathBuf::from("/data/backups"),
+    ));
+    assert_eq!(
+        h.app.left_tabs().active_tab().cwd,
+        PathBuf::from("/data/backups")
+    );
+
+    h.update(Message::DriveClicked(
+        Side::Left,
+        sought_drives::DriveId("root".into()),
+    ));
+    assert_eq!(h.app.left_tabs().active_tab().cwd, PathBuf::from("/"));
+
+    // In default Root mode, clicking `data` returns to `/data`.
+    h.update(Message::DriveClicked(
+        Side::Left,
+        sought_drives::DriveId("data".into()),
+    ));
+    assert_eq!(h.app.left_tabs().active_tab().cwd, PathBuf::from("/data"));
+
+    // In LastVisited mode, switching away and back restores `/data/backups`.
+    h.update(Message::SetDriveClickBehavior(
+        sought_config::DriveClickBehavior::LastVisited,
+    ));
+    h.update(Message::BreadcrumbClicked(
+        Side::Left,
+        PathBuf::from("/data/backups"),
+    ));
+    assert_eq!(
+        h.app.left_tabs().active_tab().cwd,
+        PathBuf::from("/data/backups")
+    );
+    h.update(Message::DriveClicked(
+        Side::Left,
+        sought_drives::DriveId("root".into()),
+    ));
+    h.update(Message::DriveClicked(
+        Side::Left,
+        sought_drives::DriveId("data".into()),
+    ));
+    assert_eq!(
+        h.app.left_tabs().active_tab().cwd,
+        PathBuf::from("/data/backups")
+    );
+
+    // Left-click unmounted USB mounts asynchronously and navigates into it.
+    h.update(Message::DriveClicked(
+        Side::Left,
+        sought_drives::DriveId("usb".into()),
+    ));
+    assert_eq!(
+        h.app.left_tabs().active_tab().cwd,
+        PathBuf::from("/run/media/mock/USB")
+    );
+    assert!(h.drives.take_calls().contains(&"mount:usb".to_string()));
+
+    // Middle-clicking a drive opens it in a new tab.
+    let tabs_before = h.app.left_tabs().tabs.len();
+    h.update(Message::DriveMiddleClicked(
+        Side::Left,
+        sought_drives::DriveId("data".into()),
+    ));
+    assert_eq!(h.app.left_tabs().tabs.len(), tabs_before + 1);
+    assert_eq!(h.app.left_tabs().active_tab().cwd, PathBuf::from("/data"));
+
+    // Right-click context menu renders and unmounting the active USB drive falls back to Home.
+    h.update(Message::TabSelected(Side::Left, 0));
+    assert_eq!(
+        h.app.left_tabs().active_tab().cwd,
+        PathBuf::from("/run/media/mock/USB")
+    );
+    h.update(Message::DriveRightClicked(
+        Side::Left,
+        sought_drives::DriveId("usb".into()),
+    ));
+    assert!(h.app.menus.drive_context_menu().is_some());
+    h.assert_window_renders(main_id, TEST_WINDOW_SIZE);
+    h.update(Message::DriveContextUnmount);
+    assert_eq!(
+        h.app.left_tabs().active_tab().cwd,
+        PathBuf::from("/home/alex")
+    );
+    assert!(h.drives.take_calls().contains(&"unmount:usb".to_string()));
+
+    // Ejecting a drive removes it on hotplug refresh.
+    h.update(Message::DriveRightClicked(
+        Side::Left,
+        sought_drives::DriveId("usb".into()),
+    ));
+    h.update(Message::DriveContextEject);
+    assert!(!h.app.drives.drives().iter().any(|d| d.label == "USB"));
+
+    // Hotplug event reloads updated drive list.
+    let mut updated = common::build_fixture_drives();
+    updated.retain(|d| d.id.0 != "data");
+    h.drives.set_drives(updated);
+    h.update(Message::DriveHotplugChanged);
+    assert!(!h.app.drives.drives().iter().any(|d| d.label == "data"));
+
+    // Options → Drives category renders cleanly.
+    h.update(Message::OpenOptions);
+    h.update(Message::SelectOptionsCategory(CategoryId::Drives));
+    let opts_id = h.app.windows.options_window().expect("options window open");
+    h.assert_window_renders(opts_id, Size::new(720.0, 480.0));
 }
