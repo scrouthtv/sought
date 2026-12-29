@@ -31,7 +31,9 @@ impl MacosGestureBridge {
         let block = block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
             unsafe {
                 let ev = event.as_ref();
-                if let Some(win) = ev.window() {
+                if let Some(mtm) = objc2::MainThreadMarker::new()
+                    && let Some(win) = ev.window(mtm)
+                {
                     let win_addr = &*win as *const _ as usize;
                     if let Ok(map) = windows_cb.lock()
                         && let Some(&window_id) = map.get(&win_addr)

@@ -2,7 +2,7 @@ use super::ExternalDragOutcome;
 use iced::futures::channel::oneshot;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2::{define_class, msg_send, MainThreadOnly};
+use objc2::{define_class, msg_send, ClassType, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSDragOperation, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSView,
 };
@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 define_class!(
     #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
     #[name = "SoughtDragSource"]
     struct SoughtDragSource;
 
@@ -87,7 +88,7 @@ pub fn start_outbound_drag(
             let s = NSString::from_str(&path.to_string_lossy());
             let url = NSURL::fileURLWithPath(&s);
             let writer = ProtocolObject::from_retained(url);
-            let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), &writer);
+            let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(mtm), &writer);
             item.setDraggingFrame_contents(frame, None);
             items.push(item);
         }
