@@ -113,19 +113,19 @@ impl IconResolver {
                     "exe" | "ico" | "lnk" | "cur"
                 );
             if per_path {
-                if self.known_paths.insert(entry.path.clone()) {
-                    if let Some(handle) = crate::icons_win::extract_shell_icon(&local_path) {
-                        out.path_icons
-                            .push((entry.path.clone(), IconHandle::Rgba(handle)));
-                    }
+                if self.known_paths.insert(entry.path.clone())
+                    && let Some(handle) = crate::icons_win::extract_shell_icon(&local_path)
+                {
+                    out.path_icons
+                        .push((entry.path.clone(), IconHandle::Rgba(handle)));
                 }
                 continue;
             }
             let ext_key = format!("win-ext:{}", entry.ext.to_lowercase());
-            if self.known_mimes.insert(ext_key.clone()) {
-                if let Some(handle) = crate::icons_win::extract_shell_icon(&local_path) {
-                    out.mime_icons.push((ext_key, IconHandle::Rgba(handle)));
-                }
+            if self.known_mimes.insert(ext_key.clone())
+                && let Some(handle) = crate::icons_win::extract_shell_icon(&local_path)
+            {
+                out.mime_icons.push((ext_key, IconHandle::Rgba(handle)));
             }
         }
 
@@ -139,19 +139,19 @@ impl IconResolver {
             };
             let per_path = entry.kind.is_dir_like() || entry.ext.eq_ignore_ascii_case("app");
             if per_path {
-                if self.known_paths.insert(entry.path.clone()) {
-                    if let Some(handle) = crate::icons_mac::extract_nsworkspace_icon(&local_path) {
-                        out.path_icons
-                            .push((entry.path.clone(), IconHandle::Rgba(handle)));
-                    }
+                if self.known_paths.insert(entry.path.clone())
+                    && let Some(handle) = crate::icons_mac::extract_nsworkspace_icon(&local_path)
+                {
+                    out.path_icons
+                        .push((entry.path.clone(), IconHandle::Rgba(handle)));
                 }
                 continue;
             }
             let ext_key = format!("mac-ext:{}", entry.ext.to_lowercase());
-            if self.known_mimes.insert(ext_key.clone()) {
-                if let Some(handle) = crate::icons_mac::extract_nsworkspace_icon(&local_path) {
-                    out.mime_icons.push((ext_key, IconHandle::Rgba(handle)));
-                }
+            if self.known_mimes.insert(ext_key.clone())
+                && let Some(handle) = crate::icons_mac::extract_nsworkspace_icon(&local_path)
+            {
+                out.mime_icons.push((ext_key, IconHandle::Rgba(handle)));
             }
         }
 
@@ -378,20 +378,21 @@ impl IconSet {
                         "exe" | "ico" | "lnk" | "cur"
                     );
                 if per_path {
-                    if !self.path_cache.contains_key(&entry.path) {
-                        if let Some(handle) = crate::icons_win::extract_shell_icon(&entry.path) {
-                            self.path_cache
-                                .insert(entry.path.clone(), IconHandle::Rgba(handle));
-                        }
+                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                        self.path_cache.entry(entry.path.clone())
+                        && let Some(handle) = crate::icons_win::extract_shell_icon(&entry.path)
+                    {
+                        slot.insert(IconHandle::Rgba(handle));
                     }
                     continue;
                 }
                 let ext_key = format!("win-ext:{}", entry.ext.to_lowercase());
-                if !self.mime_cache.contains_key(&ext_key) {
-                    if let Some(handle) = crate::icons_win::extract_shell_icon(&entry.path) {
-                        self.mime_cache.insert(ext_key, IconHandle::Rgba(handle));
-                        continue;
-                    }
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    self.mime_cache.entry(ext_key)
+                    && let Some(handle) = crate::icons_win::extract_shell_icon(&entry.path)
+                {
+                    slot.insert(IconHandle::Rgba(handle));
+                    continue;
                 }
             }
 
@@ -399,22 +400,22 @@ impl IconSet {
             {
                 let per_path = entry.kind.is_dir_like() || entry.ext.eq_ignore_ascii_case("app");
                 if per_path {
-                    if !self.path_cache.contains_key(&entry.path) {
-                        if let Some(handle) =
+                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                        self.path_cache.entry(entry.path.clone())
+                        && let Some(handle) =
                             crate::icons_mac::extract_nsworkspace_icon(&entry.path)
-                        {
-                            self.path_cache
-                                .insert(entry.path.clone(), IconHandle::Rgba(handle));
-                        }
+                    {
+                        slot.insert(IconHandle::Rgba(handle));
                     }
                     continue;
                 }
                 let ext_key = format!("mac-ext:{}", entry.ext.to_lowercase());
-                if !self.mime_cache.contains_key(&ext_key) {
-                    if let Some(handle) = crate::icons_mac::extract_nsworkspace_icon(&entry.path) {
-                        self.mime_cache.insert(ext_key, IconHandle::Rgba(handle));
-                        continue;
-                    }
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    self.mime_cache.entry(ext_key)
+                    && let Some(handle) = crate::icons_mac::extract_nsworkspace_icon(&entry.path)
+                {
+                    slot.insert(IconHandle::Rgba(handle));
+                    continue;
                 }
             }
 
@@ -511,6 +512,7 @@ fn build_special_dirs(
     themes: &[String],
     icon_name_cache: &mut HashMap<(usize, String), Option<IconHandle>>,
 ) -> HashMap<PathBuf, IconHandle> {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut map = HashMap::new();
 
     #[cfg(target_os = "linux")]
