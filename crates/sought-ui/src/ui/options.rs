@@ -177,6 +177,11 @@ pub fn view_options_window<'a>(
                 .on_toggle(Message::SetOpenFolderOnSingleClick)
                 .size(16)
                 .text_size(13),
+            checkbox(config.file_browsing.advance_cursor_on_select)
+                .label("Advance cursor when selecting with Space")
+                .on_toggle(Message::SetAdvanceCursorOnSelect)
+                .size(16)
+                .text_size(13),
             checkbox(config.file_browsing.auto_refresh)
                 .label("Auto-refresh folders on external changes")
                 .on_toggle(Message::SetAutoRefresh)

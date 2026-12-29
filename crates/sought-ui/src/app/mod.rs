@@ -934,6 +934,10 @@ impl Sought {
                 self.config.file_browsing.open_folder_on_single_click = enabled;
                 self.persist_config()
             }
+            Message::SetAdvanceCursorOnSelect(enabled) => {
+                self.config.file_browsing.advance_cursor_on_select = enabled;
+                self.persist_config()
+            }
             Message::SetAutoRefresh(enabled) => {
                 self.config.file_browsing.auto_refresh = enabled;
                 self.sync_watches();

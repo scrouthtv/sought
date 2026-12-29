@@ -176,6 +176,7 @@ pub enum Message {
     CloseOptions,
     SelectOptionsCategory(CategoryId),
     SetOpenFolderOnSingleClick(bool),
+    SetAdvanceCursorOnSelect(bool),
     SetAutoRefresh(bool),
     SetQuickFilterCase(QuickFilterCase),
     SetQuickFilterShortcut(QuickFilterShortcut),

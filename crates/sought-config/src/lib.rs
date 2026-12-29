@@ -308,6 +308,7 @@ impl fmt::Display for BreadcrumbSeparator {
 #[serde(default)]
 pub struct FileBrowsingConfig {
     pub open_folder_on_single_click: bool,
+    pub advance_cursor_on_select: bool,
     pub auto_refresh: bool,
     pub quick_filter_case_sensitivity: QuickFilterCase,
     pub quick_filter_shortcut: QuickFilterShortcut,
@@ -321,6 +322,7 @@ impl Default for FileBrowsingConfig {
     fn default() -> Self {
         Self {
             open_folder_on_single_click: false,
+            advance_cursor_on_select: false,
             auto_refresh: true,
             quick_filter_case_sensitivity: QuickFilterCase::default(),
             quick_filter_shortcut: QuickFilterShortcut::default(),
@@ -599,6 +601,7 @@ fn collect_unknown_keys(root: &toml::Table) -> Vec<String> {
                     value,
                     &[
                         "open_folder_on_single_click",
+                        "advance_cursor_on_select",
                         "auto_refresh",
                         "quick_filter_case_sensitivity",
                         "quick_filter_shortcut",
@@ -720,6 +723,7 @@ mod tests {
         config.command_line.execution_mode = CommandExecutionMode::ExternalTerminal;
         config.command_line.focus_on_type = true;
         config.file_browsing.open_folder_on_single_click = true;
+        config.file_browsing.advance_cursor_on_select = true;
         config.file_browsing.quick_filter_case_sensitivity = QuickFilterCase::Smart;
         config.file_browsing.quick_filter_shortcut = QuickFilterShortcut::Alt;
         config.file_browsing.sort_ignore_leading_dot = true;
@@ -737,6 +741,7 @@ mod tests {
         assert!(toml_text.contains("[file_browsing.column_widths]"));
         assert!(toml_text.contains("[file_operations]"));
         assert!(toml_text.contains("open_folder_on_single_click = true"));
+        assert!(toml_text.contains("advance_cursor_on_select = true"));
         assert!(toml_text.contains("quick_filter_case_sensitivity = \"smart\""));
         assert!(toml_text.contains("quick_filter_shortcut = \"alt\""));
         assert!(toml_text.contains("sort_ignore_leading_dot = true"));
@@ -763,6 +768,7 @@ mod tests {
     fn partial_toml_uses_defaults() {
         let loaded = parse_config_toml("[file_browsing]\n").expect("parse partial");
         assert!(!loaded.config.file_browsing.open_folder_on_single_click);
+        assert!(!loaded.config.file_browsing.advance_cursor_on_select);
         assert_eq!(
             loaded.config.file_browsing.quick_filter_case_sensitivity,
             QuickFilterCase::Insensitive

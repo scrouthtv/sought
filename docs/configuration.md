@@ -39,6 +39,7 @@ focus_on_type = false
 
 [file_browsing]
 open_folder_on_single_click = false
+advance_cursor_on_select = false
 auto_refresh = true
 quick_filter_case_sensitivity = "insensitive"
 quick_filter_shortcut = "ctrl_alt"
@@ -71,6 +72,7 @@ Command history (capped at 200 deduplicated entries) is persisted under `command
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `open_folder_on_single_click` | `bool` | `false` | When `true`, clicking a folder or `..` once enters it immediately, and the cursor follows mouse hover in the active panel. When `false`, double-click is required to open folders. |
+| `advance_cursor_on_select` | `bool` | `false` | When `true`, pressing `Space` to toggle selection advances the cursor to the next row. When `false`, the cursor stays on the current row. |
 | `auto_refresh` | `bool` | `true` | When `true`, `sought` watches the currently visible folders (debounced non-recursively) and automatically refreshes panels when external changes occur, even while unfocused. |
 | `quick_filter_case_sensitivity` | `"insensitive"` \| `"sensitive"` \| `"smart"` | `"insensitive"` | Controls quick-filter matching. `"smart"` is case-insensitive when the filter text is all lowercase and case-sensitive as soon as any uppercase character is typed. |
 | `quick_filter_shortcut` | `"ctrl_alt"` \| `"alt"` \| `"none"` | `"ctrl_alt"` | Modifier shortcut combined with `[a-z]` to start quick filtering in the active panel. `"ctrl_alt"` matches exactly `Ctrl+Alt`; `"alt"` matches exactly `Alt`. `Shift` may also be held so the started character is uppercase. `"none"` disables the keyboard trigger. |

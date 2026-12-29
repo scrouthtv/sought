@@ -614,10 +614,11 @@ impl Sought {
             }
             Key::Named(Named::Space) => {
                 let fallback_h = self.fallback_viewport_height();
+                let advance = self.config.file_browsing.advance_cursor_on_select;
                 let panel = self.active_panel_mut();
                 let idx = panel.cursor;
                 panel.toggle_mark(idx);
-                if panel.cursor + 1 < panel.entries.len() {
+                if advance && panel.cursor + 1 < panel.entries.len() {
                     panel.cursor += 1;
                     let scroll = panel.scroll_cursor_into_view(fallback_h);
                     let qv = self.sync_quick_view();
