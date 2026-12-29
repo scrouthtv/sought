@@ -1,4 +1,4 @@
-use crate::common::TestHarness;
+use crate::common::{primary_mod, TestHarness};
 use iced::keyboard::key::Named;
 use iced::keyboard::Modifiers;
 use sought_config::DirectTypingAction;
@@ -16,14 +16,14 @@ fn console_focus_blocks_shortcuts_and_releases_on_focus_check() {
 
     // Ctrl+R is also suppressed while the console input has focus.
     h.fs.add_file("/home/alex/projects/sought/console_new.txt", b"hi".as_slice());
-    h.press_char_with_mods("r", Modifiers::CTRL);
+    h.press_char_with_mods("r", primary_mod());
     assert!(!h.active_entry_names().contains(&"console_new.txt".to_string()));
 
     // Once focus check reports the console input lost focus, shortcuts resume.
     h.update(Message::ConsoleFocusChecked(false));
     h.press_named(Named::ArrowDown);
     assert_eq!(h.app.active_panel().cursor, before_cursor + 1);
-    h.press_char_with_mods("r", Modifiers::CTRL);
+    h.press_char_with_mods("r", primary_mod());
     assert!(h.active_entry_names().contains(&"console_new.txt".to_string()));
 }
 

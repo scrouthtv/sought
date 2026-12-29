@@ -1,4 +1,4 @@
-use crate::common::{TestHarness, TEST_WINDOW_SIZE};
+use crate::common::{primary_mod, TestHarness, TEST_WINDOW_SIZE};
 use iced::keyboard::key::Named;
 use iced::keyboard::Modifiers;
 use sought_config::{
@@ -13,7 +13,7 @@ fn tabs_and_session_persistence_round_trip() {
     let mut h = TestHarness::new_with_fixture();
 
     // Open a duplicate tab via Ctrl+T and navigate it to `/home/alex/projects/sought/docs`.
-    h.press_char_with_mods("t", Modifiers::CTRL);
+    h.press_char_with_mods("t", primary_mod());
     assert_eq!(h.app.left_tabs().tabs.len(), 2);
     assert_eq!(h.app.left_tabs().active, 1);
 
@@ -56,9 +56,9 @@ fn tabs_and_session_persistence_round_trip() {
 
     // Close second tab with Ctrl+W, then verify last tab cannot be closed.
     h.update(Message::TabSelected(Side::Left, 1));
-    h.press_char_with_mods("w", Modifiers::CTRL);
+    h.press_char_with_mods("w", primary_mod());
     assert_eq!(h.app.left_tabs().tabs.len(), 1);
-    h.press_char_with_mods("w", Modifiers::CTRL);
+    h.press_char_with_mods("w", primary_mod());
     assert_eq!(h.app.left_tabs().tabs.len(), 1);
 }
 
@@ -113,7 +113,7 @@ fn tab_double_click_closes_tab_and_context_menu_locks_tab() {
     assert!(restored.app.left_tabs().tabs[1].locked);
 
     // Locked tab cannot be closed via Ctrl+W, TabClose, or double-click.
-    h.press_char_with_mods("w", Modifiers::CTRL);
+    h.press_char_with_mods("w", primary_mod());
     assert_eq!(h.app.left_tabs().tabs.len(), 2);
     h.update(Message::TabClose(Side::Left, 1));
     assert_eq!(h.app.left_tabs().tabs.len(), 2);
@@ -262,7 +262,7 @@ fn tab_sort_order_persists_in_session() {
     let mut h = TestHarness::new_with_fixture();
 
     // Open a second tab on the left panel.
-    h.press_char_with_mods("t", Modifiers::CTRL);
+    h.press_char_with_mods("t", primary_mod());
     assert_eq!(h.app.left_tabs().tabs.len(), 2);
 
     // Sort tab 0 by Size descending, tab 1 by Date ascending.
@@ -349,7 +349,7 @@ fn prevent_locked_tab_navigation_option_blocks_dir_changes() {
     h.press_named(Named::Escape);
     assert!(h.app.dialog().is_none());
 
-    h.press_named_with_mods(Named::ArrowLeft, Modifiers::CTRL);
+    h.press_named_with_mods(Named::ArrowLeft, primary_mod());
     assert_eq!(h.app.active_panel().cwd, crates_dir);
     assert!(matches!(h.app.dialog(), Some((_, Dialog::LockedTabNotice))));
     h.update(Message::DialogConfirm);
@@ -357,7 +357,7 @@ fn prevent_locked_tab_navigation_option_blocks_dir_changes() {
 
     // Reloading the current directory still works.
     h.fs.add_file(crates_dir.join("reload_check.txt"), b"ok");
-    h.press_char_with_mods("r", Modifiers::CTRL);
+    h.press_char_with_mods("r", primary_mod());
     assert!(h
         .active_entry_names()
         .contains(&"reload_check.txt".to_string()));
