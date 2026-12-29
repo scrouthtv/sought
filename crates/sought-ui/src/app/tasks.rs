@@ -1,3 +1,4 @@
+use super::dialogs::Dialog;
 use super::message::{LoadMode, Message, Side};
 use super::Sought;
 use crate::icons::ResolvedIcons;
@@ -185,7 +186,7 @@ impl Sought {
             && self.panel_tabs(side).active_tab().locked
             && self.panel_tabs(side).active_tab().cwd != target
         {
-            return Task::none();
+            return self.open_dialog(Dialog::LockedTabNotice);
         }
         if matches!(mode, LoadMode::Navigate | LoadMode::GoUp { .. }) {
             self.console.clear_context();

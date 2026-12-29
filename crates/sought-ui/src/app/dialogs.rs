@@ -34,6 +34,7 @@ pub enum Dialog {
     CreateFromClipboard { filename: String, data: ClipboardData },
     OpenWith { path: PathBuf, app: String },
     Delete { targets: Vec<PathBuf> },
+    LockedTabNotice,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +113,7 @@ impl Sought {
     pub(super) fn open_dialog(&mut self, dialog: Dialog) -> Task<Message> {
         self.menus.open = None;
         let selection = match &dialog {
-            Dialog::Delete { .. } => DialogSelection::None,
+            Dialog::Delete { .. } | Dialog::LockedTabNotice => DialogSelection::None,
             Dialog::CreateFromClipboard { filename, .. } => stem_selection(filename, false),
             Dialog::Rename { source, input } | Dialog::CopyToName { source, input } => {
                 let is_dir = self
@@ -191,7 +192,7 @@ impl Sought {
                 Dialog::OpenWith { app, .. } => {
                     *app = value;
                 }
-                Dialog::Delete { .. } => {}
+                Dialog::Delete { .. } | Dialog::LockedTabNotice => {}
             }
         }
         Task::none()
@@ -341,6 +342,12 @@ impl Sought {
                     Message::DeleteFinished { error: last_err }
                 });
                 Task::batch([close_task, delete_task])
+            }
+            Dialog::LockedTabNotice => {
+                if self.windows.focused == Some(win_id) {
+                    self.windows.focused = Some(self.windows.main);
+                }
+                close_task
             }
         }
     }

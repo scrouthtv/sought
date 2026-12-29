@@ -322,6 +322,7 @@ impl Sought {
                     Dialog::CreateFromClipboard { .. } => "New file from clipboard",
                     Dialog::OpenWith { .. } => "Open with",
                     Dialog::Delete { .. } => "Confirm delete",
+                    Dialog::LockedTabNotice => "Tab is locked",
                 }
                 .to_string();
             }

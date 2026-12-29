@@ -38,7 +38,7 @@ Notes:
 - New tabs are inserted immediately **after** the active tab (`active + 1`) and focused right away.
 - The last remaining tab in a panel cannot be closed (`TabGroup::close` is a no-op when `tabs.len() <= 1`).
 - Locking a tab renders its title in **bold**, hides its `×` button, and disables closing it via `Ctrl+W`, middle-click, double-click, or the context menu (`TabGroup::close` is a no-op when `locked` is `true`).
-- When `[file_browsing] prevent_locked_tab_navigation = true` in `config.toml`, locked tabs also ignore directory changes (entering folders, `..`, breadcrumbs, history, and `cd`). Reloading the current directory and opening folders in new tabs remain allowed.
+- When `[file_browsing] prevent_locked_tab_navigation = true` in `config.toml`, locked tabs also block directory changes (entering folders, `..`, breadcrumbs, history, and `cd`) and display a **Tab is locked** notice popup. Reloading the current directory and opening folders in new tabs remain allowed.
 - Middle-clicks on a tab are captured by the tab's own `mouse_area`, so middle-clicking the sole remaining tab does not bubble up to open a new tab on the bar.
 - Context menu items can also open a folder in a new tab via `Sought::open_path_in_new_tab`.
 - During drag-and-drop, hovering over a tab emits `TabDragHover` / `TabDragLeave`; dwelling for `350 ms` (`TAB_HOVER_DWELL` in `crates/sought-ui/src/app/dnd.rs`) switches to that tab.

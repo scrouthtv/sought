@@ -1927,15 +1927,24 @@ fn prevent_locked_tab_navigation_option_blocks_dir_changes() {
         .expect("config should be persisted");
     assert!(saved_cfg.file_browsing.prevent_locked_tab_navigation);
 
-    // Navigation via breadcrumb, Backspace (go up), and history back are all blocked.
+    // Navigation via breadcrumb, Backspace (go up), and history back are all blocked with a popup.
     h.update(Message::BreadcrumbClicked(Side::Left, start_dir.clone()));
     assert_eq!(h.app.active_panel().cwd, crates_dir);
+    assert!(matches!(h.app.dialog(), Some((_, Dialog::LockedTabNotice))));
+    h.press_named(Named::Enter);
+    assert!(h.app.dialog().is_none());
 
     h.press_named(Named::Backspace);
     assert_eq!(h.app.active_panel().cwd, crates_dir);
+    assert!(matches!(h.app.dialog(), Some((_, Dialog::LockedTabNotice))));
+    h.press_named(Named::Escape);
+    assert!(h.app.dialog().is_none());
 
-    h.press_named_with_mods(Named::ArrowLeft, Modifiers::ALT);
+    h.press_named_with_mods(Named::ArrowLeft, Modifiers::CTRL);
     assert_eq!(h.app.active_panel().cwd, crates_dir);
+    assert!(matches!(h.app.dialog(), Some((_, Dialog::LockedTabNotice))));
+    h.update(Message::DialogConfirm);
+    assert!(h.app.dialog().is_none());
 
     // Reloading the current directory still works.
     h.fs.add_file(crates_dir.join("reload_check.txt"), b"ok");

@@ -528,6 +528,34 @@ pub fn view_about_window<'a>(palette: AppPalette, icons: &'a IconSet) -> Element
 }
 
 pub fn view_dialog_window<'a>(dialog: &'a Dialog, palette: AppPalette) -> Element<'a, Message> {
+    if matches!(dialog, Dialog::LockedTabNotice) {
+        return container(
+            column![
+                text("Cannot change directory because this tab is locked.").size(13),
+                text(
+                    "Unlock the tab or disable \"Prevent changing directory in locked tabs\" in Options."
+                )
+                .size(12)
+                .color(to_color(palette.muted_fg)),
+                Space::new().height(Length::Fill),
+                row![
+                    Space::new().width(Length::Fill),
+                    button(text("OK").size(13))
+                        .padding(Padding::from([6, 16]))
+                        .style(dialog_primary_button_style(palette))
+                        .on_press(Message::DialogConfirm),
+                ],
+            ]
+            .spacing(10)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(18)
+        .style(toolbar_style(palette))
+        .into();
+    }
+
     if let Dialog::Delete { targets } = dialog {
         let prompt = if targets.len() == 1 {
             let name = targets[0]
@@ -676,7 +704,9 @@ pub fn view_dialog_window<'a>(dialog: &'a Dialog, palette: AppPalette) -> Elemen
                 "Open",
             )
         }
-        Dialog::CreateFromClipboard { .. } | Dialog::Delete { .. } => unreachable!(),
+        Dialog::CreateFromClipboard { .. } | Dialog::Delete { .. } | Dialog::LockedTabNotice => {
+            unreachable!()
+        }
     };
 
     let input = text_input(placeholder, value)
