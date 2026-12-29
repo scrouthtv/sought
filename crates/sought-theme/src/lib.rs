@@ -29,6 +29,37 @@ impl Rgb {
             b: lerp(self.b, other.b),
         }
     }
+
+    /// Parse a 6-digit hexadecimal color string (`#RRGGBB` or `RRGGBB`, case-insensitive).
+    pub fn from_hex(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+        if hex.len() != 6 || !hex.is_ascii() {
+            return None;
+        }
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        Some(Self { r, g, b })
+    }
+
+    /// Format this color as an uppercase `#RRGGBB` string.
+    pub fn to_hex(self) -> String {
+        format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
+    }
+}
+
+/// Optional per-role color overrides applied on top of a base [`AppPalette`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PaletteOverrides {
+    pub window_bg: Option<Rgb>,
+    pub window_fg: Option<Rgb>,
+    pub view_bg: Option<Rgb>,
+    pub view_alt_bg: Option<Rgb>,
+    pub view_fg: Option<Rgb>,
+    pub accent: Option<Rgb>,
+    pub selection_bg: Option<Rgb>,
+    pub selection_fg: Option<Rgb>,
 }
 
 /// Semantic color palette mapped from OS theme (KDE `kdeglobals` or light/dark fallback).
@@ -112,6 +143,54 @@ impl AppPalette {
             visited_fg: Rgb::new(142, 68, 173),
             active_fg: Rgb::new(233, 84, 32),
         }
+    }
+
+    /// Return a copy of this palette with any set [`PaletteOverrides`] applied and
+    /// dependent derived colors (`is_dark`, `border`, `muted_fg`, `active_fg`) updated.
+    pub fn with_overrides(mut self, overrides: &PaletteOverrides) -> Self {
+        let mut window_changed = false;
+        let mut view_changed = false;
+
+        if let Some(c) = overrides.window_bg {
+            self.window_bg = c;
+            self.is_dark = c.luminance() < 0.5;
+            window_changed = true;
+        }
+        if let Some(c) = overrides.window_fg {
+            self.window_fg = c;
+            self.button_fg = c;
+            window_changed = true;
+        }
+        if let Some(c) = overrides.view_bg {
+            self.view_bg = c;
+            view_changed = true;
+        }
+        if let Some(c) = overrides.view_alt_bg {
+            self.view_alt_bg = c;
+        }
+        if let Some(c) = overrides.view_fg {
+            self.view_fg = c;
+            view_changed = true;
+        }
+        if let Some(c) = overrides.accent {
+            self.accent = c;
+            self.active_fg = c;
+        }
+        if let Some(c) = overrides.selection_bg {
+            self.selection_bg = c;
+        }
+        if let Some(c) = overrides.selection_fg {
+            self.selection_fg = c;
+        }
+
+        if window_changed {
+            self.border = self.window_bg.blend(self.window_fg, 0.22);
+        }
+        if view_changed {
+            self.muted_fg = self.view_fg.blend(self.view_bg, 0.45);
+        }
+
+        self
     }
 }
 
@@ -665,5 +744,37 @@ gtk-icon-theme-name=Papirus-Dark
         assert_eq!(palette.accent, light_accent);
         assert_eq!(palette.selection_bg, light_accent);
         assert_eq!(palette.selection_fg, Rgb::new(20, 20, 20));
+    }
+
+    #[test]
+    fn rgb_hex_round_trip_and_validation() {
+        assert_eq!(Rgb::from_hex("#3daee9"), Some(Rgb::new(61, 174, 233)));
+        assert_eq!(Rgb::from_hex("3DAEE9"), Some(Rgb::new(61, 174, 233)));
+        assert_eq!(Rgb::from_hex("  #00ff0a  "), Some(Rgb::new(0, 255, 10)));
+        assert_eq!(Rgb::new(61, 174, 233).to_hex(), "#3DAEE9");
+
+        assert_eq!(Rgb::from_hex(""), None);
+        assert_eq!(Rgb::from_hex("#fff"), None);
+        assert_eq!(Rgb::from_hex("#gggggg"), None);
+        assert_eq!(Rgb::from_hex("#1234567"), None);
+    }
+
+    #[test]
+    fn palette_with_overrides_updates_roles_and_derived_colors() {
+        let base = AppPalette::default_dark();
+        let overrides = PaletteOverrides {
+            window_bg: Some(Rgb::new(240, 240, 240)),
+            accent: Some(Rgb::new(255, 128, 0)),
+            selection_bg: Some(Rgb::new(10, 20, 30)),
+            ..Default::default()
+        };
+        let customized = base.with_overrides(&overrides);
+        assert!(!customized.is_dark);
+        assert_eq!(customized.window_bg, Rgb::new(240, 240, 240));
+        assert_eq!(customized.accent, Rgb::new(255, 128, 0));
+        assert_eq!(customized.active_fg, Rgb::new(255, 128, 0));
+        assert_eq!(customized.selection_bg, Rgb::new(10, 20, 30));
+        assert_eq!(customized.view_bg, base.view_bg);
+        assert_ne!(customized.border, base.border);
     }
 }

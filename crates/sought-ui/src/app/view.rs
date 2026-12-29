@@ -10,7 +10,7 @@ use crate::ui::context_menu::{
     view_context_menu, view_drag_badge, view_drive_context_menu, view_history_dropdown,
     view_hold_indicator, view_properties_window, view_tab_context_menu,
 };
-use crate::ui::options::view_options_window;
+use crate::ui::options::{view_options_window, OptionsViewState};
 use crate::ui::panel::{view_panel, DragViewState};
 use iced::widget::{column, mouse_area, row, stack};
 use iced::{window, Element, Length, Padding, Point, Size};
@@ -32,14 +32,19 @@ impl Sought {
                 return view_properties_window(entry, self.appearance.palette);
             }
         if Some(window) == self.windows.options.window {
-            return view_options_window(
-                self.windows.options.category,
-                &self.windows.options.expanded_categories,
-                &self.config,
-                &self.config_warnings,
-                self.config_error.as_deref(),
-                self.appearance.palette,
-            );
+            let base_palette = self
+                .appearance
+                .base_palette(self.config.color.theme_mode);
+            return view_options_window(OptionsViewState {
+                selected: self.windows.options.category,
+                expanded: &self.windows.options.expanded_categories,
+                color_inputs: &self.windows.options.color_inputs,
+                config: &self.config,
+                config_warnings: &self.config_warnings,
+                config_error: self.config_error.as_deref(),
+                palette: self.appearance.palette,
+                base_palette,
+            });
         }
         if let Some((id, dialog)) = &self.dialog
             && window == *id {

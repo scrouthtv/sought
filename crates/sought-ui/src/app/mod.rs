@@ -45,7 +45,7 @@ use sought_config::{
 use sought_console::Console;
 use sought_drives::{DriveManager, SystemDriveManager};
 use sought_fs::{FileOpKind, FileSystem, LocalFs};
-use sought_theme::{detect_theme, AppPalette};
+use sought_theme::{detect_theme, AppPalette, Rgb};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -161,6 +161,9 @@ impl Sought {
             .map(|s| s.command_history.clone())
             .unwrap_or_default();
 
+        let mut appearance = Appearance::new(deps.palette, deps.icons);
+        appearance.apply_color_config(&config.color);
+
         let mut app = Self {
             windows: WindowState::new(main_window, deps.window_size),
             preview: PreviewState::new(deps.gestures),
@@ -170,7 +173,7 @@ impl Sought {
             menus: MenuState::new(),
             watch: WatchState::new(),
             pointer: PointerState::new(),
-            appearance: Appearance::new(deps.palette, deps.icons),
+            appearance,
             config_writer: CoalescedWriter::new(deps.config_store),
             session_writer: CoalescedWriter::new(deps.session_store),
             launcher: deps.launcher,
@@ -305,6 +308,10 @@ impl Sought {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub fn palette(&self) -> AppPalette {
+        self.appearance.palette
     }
 
     pub fn config_warnings(&self) -> &[String] {
@@ -451,6 +458,7 @@ impl Sought {
 
         let mut subs = vec![keyboard, resizes, closes, global_events];
         if self.dialog.is_some()
+            || self.windows.options.window.is_some()
             || (self.active_panel().filter_active && self.filter_focused)
             || self.console.focused
         {
@@ -1055,6 +1063,50 @@ impl Sought {
                 self.windows.options.category = category;
                 if !self.windows.options.expanded_categories.insert(category) {
                     self.windows.options.expanded_categories.remove(&category);
+                }
+                Task::none()
+            }
+            Message::SetThemeMode(mode) => {
+                self.config.color.theme_mode = mode;
+                self.appearance.apply_color_config(&self.config.color);
+                self.persist_config()
+            }
+            Message::SetCustomColorInput(slot, value) => {
+                if value.trim().is_empty() {
+                    self.windows.options.color_inputs.remove(&slot);
+                    if self.config.color.get_custom(slot).is_some() {
+                        self.config.color.set_custom(slot, None);
+                        self.appearance.apply_color_config(&self.config.color);
+                        return self.persist_config();
+                    }
+                    return Task::none();
+                }
+                self.windows.options.color_inputs.insert(slot, value.clone());
+                if let Some(rgb) = Rgb::from_hex(&value) {
+                    let normalized = rgb.to_hex();
+                    if self.config.color.get_custom(slot) != Some(normalized.as_str()) {
+                        self.config.color.set_custom(slot, Some(normalized));
+                        self.appearance.apply_color_config(&self.config.color);
+                        return self.persist_config();
+                    }
+                }
+                Task::none()
+            }
+            Message::ResetCustomColor(slot) => {
+                self.windows.options.color_inputs.remove(&slot);
+                if self.config.color.get_custom(slot).is_some() {
+                    self.config.color.set_custom(slot, None);
+                    self.appearance.apply_color_config(&self.config.color);
+                    return self.persist_config();
+                }
+                Task::none()
+            }
+            Message::ResetAllCustomColors => {
+                self.windows.options.color_inputs.clear();
+                if self.config.color.has_custom_colors() {
+                    self.config.color.clear_custom_colors();
+                    self.appearance.apply_color_config(&self.config.color);
+                    return self.persist_config();
                 }
                 Task::none()
             }

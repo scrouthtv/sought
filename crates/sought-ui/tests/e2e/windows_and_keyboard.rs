@@ -324,3 +324,57 @@ fn menu_bar_switches_on_single_click_and_hover() {
     h.click_main_point(iced::Point::new(700.0, 12.0));
     assert_eq!(h.app.menus.open_menu(), None);
 }
+
+#[test]
+fn color_options_switch_theme_mode_and_apply_custom_colors_live() {
+    use sought_config::{CustomColorSlot, ThemeMode};
+    use sought_theme::{AppPalette, Rgb};
+    use sought_ui::ui::options::CategoryId;
+
+    let mut h = TestHarness::new_with_fixture();
+    let main_id = h.main_window();
+
+    // Default test harness uses default_dark() as the detected system palette.
+    assert_eq!(h.app.config().color.theme_mode, ThemeMode::System);
+    assert!(h.app.palette().is_dark);
+
+    // Open Options and select the Color category.
+    h.update(Message::OpenOptions);
+    let opt_id = h.app.windows.options_window().expect("options window open");
+    h.update(Message::SelectOptionsCategory(CategoryId::Color));
+    h.assert_window_renders(opt_id, Size::new(680.0, 460.0));
+
+    // Switch to Light mode live without restart.
+    h.update(Message::SetThemeMode(ThemeMode::Light));
+    assert_eq!(h.app.config().color.theme_mode, ThemeMode::Light);
+    assert_eq!(h.app.palette(), AppPalette::default_light());
+    h.assert_window_renders(main_id, TEST_WINDOW_SIZE);
+    h.assert_window_renders(opt_id, Size::new(680.0, 460.0));
+
+    // Partial / invalid hex draft does not corrupt config or palette.
+    h.update(Message::SetCustomColorInput(
+        CustomColorSlot::Accent,
+        "#ff8".into(),
+    ));
+    assert_eq!(h.app.config().color.accent, None);
+    assert_eq!(h.app.palette().accent, AppPalette::default_light().accent);
+    h.assert_window_renders(opt_id, Size::new(680.0, 460.0));
+
+    // Valid hex applies live and persists normalized uppercase #RRGGBB.
+    h.update(Message::SetCustomColorInput(
+        CustomColorSlot::Accent,
+        "#ff8800".into(),
+    ));
+    assert_eq!(h.app.config().color.accent.as_deref(), Some("#FF8800"));
+    assert_eq!(h.app.palette().accent, Rgb::new(0xFF, 0x88, 0x00));
+    h.assert_window_renders(main_id, TEST_WINDOW_SIZE);
+
+    // Resetting all custom colors restores the active theme mode's base palette.
+    h.update(Message::ResetAllCustomColors);
+    assert!(!h.app.config().color.has_custom_colors());
+    assert_eq!(h.app.palette(), AppPalette::default_light());
+
+    // Switching back to System restores the original detected palette.
+    h.update(Message::SetThemeMode(ThemeMode::System));
+    assert_eq!(h.app.palette(), AppPalette::default_dark());
+}

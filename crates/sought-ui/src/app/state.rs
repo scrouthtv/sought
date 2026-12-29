@@ -6,9 +6,10 @@ use crate::theme::build_iced_theme;
 use crate::ui::options::CategoryId;
 use crate::ui::panel::ROW_HEIGHT;
 use iced::{window, Size, Theme};
+use sought_config::{ColorConfig, CustomColorSlot, ThemeMode};
 use sought_fs::FileEntry;
-use sought_theme::AppPalette;
-use std::collections::HashSet;
+use sought_theme::{AppPalette, PaletteOverrides, Rgb};
+use std::collections::{HashMap, HashSet};
 
 const CHROME_HEIGHT_ESTIMATE: f32 = 220.0;
 
@@ -16,6 +17,7 @@ pub struct OptionsState {
     pub(super) window: Option<window::Id>,
     pub(super) category: CategoryId,
     pub(super) expanded_categories: HashSet<CategoryId>,
+    pub(super) color_inputs: HashMap<CustomColorSlot, String>,
 }
 
 impl OptionsState {
@@ -24,6 +26,16 @@ impl OptionsState {
             window: None,
             category: CategoryId::FileBrowsing,
             expanded_categories: HashSet::new(),
+            color_inputs: HashMap::new(),
+        }
+    }
+
+    pub(super) fn sync_color_inputs(&mut self, color: &ColorConfig) {
+        self.color_inputs.clear();
+        for &slot in CustomColorSlot::ALL {
+            if let Some(hex) = color.get_custom(slot) {
+                self.color_inputs.insert(slot, hex.to_string());
+            }
         }
     }
 }
@@ -155,17 +167,43 @@ impl MenuState {
 }
 
 pub struct Appearance {
+    pub(super) system_palette: AppPalette,
     pub(super) palette: AppPalette,
     pub(super) theme: Theme,
     pub(super) icons: IconSet,
 }
 
 impl Appearance {
-    pub(super) fn new(palette: AppPalette, icons: IconSet) -> Self {
+    pub(super) fn new(system_palette: AppPalette, icons: IconSet) -> Self {
         Self {
-            palette,
-            theme: build_iced_theme(palette),
+            system_palette,
+            palette: system_palette,
+            theme: build_iced_theme(system_palette),
             icons,
         }
+    }
+
+    pub(super) fn base_palette(&self, mode: ThemeMode) -> AppPalette {
+        match mode {
+            ThemeMode::System => self.system_palette,
+            ThemeMode::Light => AppPalette::default_light(),
+            ThemeMode::Dark => AppPalette::default_dark(),
+        }
+    }
+
+    pub(super) fn apply_color_config(&mut self, color: &ColorConfig) {
+        let base = self.base_palette(color.theme_mode);
+        let overrides = PaletteOverrides {
+            window_bg: color.window_bg.as_deref().and_then(Rgb::from_hex),
+            window_fg: color.window_fg.as_deref().and_then(Rgb::from_hex),
+            view_bg: color.view_bg.as_deref().and_then(Rgb::from_hex),
+            view_alt_bg: color.view_alt_bg.as_deref().and_then(Rgb::from_hex),
+            view_fg: color.view_fg.as_deref().and_then(Rgb::from_hex),
+            accent: color.accent.as_deref().and_then(Rgb::from_hex),
+            selection_bg: color.selection_bg.as_deref().and_then(Rgb::from_hex),
+            selection_fg: color.selection_fg.as_deref().and_then(Rgb::from_hex),
+        };
+        self.palette = base.with_overrides(&overrides);
+        self.theme = build_iced_theme(self.palette);
     }
 }

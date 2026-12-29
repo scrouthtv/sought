@@ -9,13 +9,13 @@ use iced::widget::{
 };
 use iced::{Element, Length, Padding};
 use sought_config::{
-    BreadcrumbSeparator, CommandExecutionMode, Config, DirectTypingAction, DriveClickBehavior,
-    QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior, ResizableColumn, MAX_CHUNK_SIZE_KB,
-    MAX_COLUMN_WIDTH, MAX_MAX_AUTO_LOAD_MB, MIN_CHUNK_SIZE_KB, MIN_COLUMN_WIDTH,
-    MIN_MAX_AUTO_LOAD_MB,
+    BreadcrumbSeparator, CommandExecutionMode, Config, CustomColorSlot, DirectTypingAction,
+    DriveClickBehavior, QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior,
+    ResizableColumn, ThemeMode, MAX_CHUNK_SIZE_KB, MAX_COLUMN_WIDTH, MAX_MAX_AUTO_LOAD_MB,
+    MIN_CHUNK_SIZE_KB, MIN_COLUMN_WIDTH, MIN_MAX_AUTO_LOAD_MB,
 };
-use sought_theme::AppPalette;
-use std::collections::HashSet;
+use sought_theme::{AppPalette, Rgb};
+use std::collections::{HashMap, HashSet};
 
 /// Identifier for a settings category in the Options window tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -92,16 +92,31 @@ pub const CATEGORY_TREE: &[CategoryNode] = &[
 
 const TREE_PANE_WIDTH: f32 = 210.0;
 
+/// Borrowed inputs for rendering the native Options window.
+pub struct OptionsViewState<'a> {
+    pub selected: CategoryId,
+    pub expanded: &'a HashSet<CategoryId>,
+    pub color_inputs: &'a HashMap<CustomColorSlot, String>,
+    pub config: &'a Config,
+    pub config_warnings: &'a [String],
+    pub config_error: Option<&'a str>,
+    pub palette: AppPalette,
+    pub base_palette: AppPalette,
+}
+
 /// Render the native Options window with a category tree on the left, active settings
 /// controls on the right, and a bottom status/close bar for config warnings or errors.
-pub fn view_options_window<'a>(
-    selected: CategoryId,
-    expanded: &'a HashSet<CategoryId>,
-    config: &'a Config,
-    config_warnings: &'a [String],
-    config_error: Option<&'a str>,
-    palette: AppPalette,
-) -> Element<'a, Message> {
+pub fn view_options_window<'a>(state: OptionsViewState<'a>) -> Element<'a, Message> {
+    let OptionsViewState {
+        selected,
+        expanded,
+        color_inputs,
+        config,
+        config_warnings,
+        config_error,
+        palette,
+        base_palette,
+    } = state;
     let mut tree_col = column![].spacing(1).width(Length::Fill);
     render_tree_nodes(
         CATEGORY_TREE,
@@ -130,10 +145,98 @@ pub fn view_options_window<'a>(
         .style(divider_style(palette));
 
     let settings_body: Element<'a, Message> = match selected {
-        CategoryId::Color => text("No color options available yet.")
-            .size(13)
-            .color(to_color(palette.muted_fg))
-            .into(),
+        CategoryId::Color => {
+            let mut custom_header = row![
+                text("Custom colors (#RRGGBB)").size(14),
+                Space::new().width(Length::Fill),
+            ]
+            .align_y(Vertical::Center);
+            if config.color.has_custom_colors() || !color_inputs.is_empty() {
+                custom_header = custom_header.push(
+                    button(text("Reset all").size(12))
+                        .on_press(Message::ResetAllCustomColors)
+                        .padding(Padding::from([3, 10]))
+                        .style(dialog_button_style(palette)),
+                );
+            }
+
+            let color_rows = column(CustomColorSlot::ALL.iter().map(|&slot| {
+                let effective_rgb = palette_color_for_slot(palette, slot);
+                let base_hex = palette_color_for_slot(base_palette, slot).to_hex();
+                let draft = color_inputs
+                    .get(&slot)
+                    .map(String::as_str)
+                    .or_else(|| config.color.get_custom(slot))
+                    .unwrap_or("");
+                let is_invalid = !draft.trim().is_empty() && Rgb::from_hex(draft).is_none();
+                let has_value = !draft.is_empty() || config.color.get_custom(slot).is_some();
+
+                let swatch = container(Space::new().width(18).height(18)).style(move |_| {
+                    iced::widget::container::Style {
+                        background: Some(iced::Background::Color(to_color(effective_rgb))),
+                        border: iced::Border {
+                            color: to_color(palette.border),
+                            width: 1.0,
+                            radius: 3.0.into(),
+                        },
+                        ..Default::default()
+                    }
+                });
+
+                let mut r = row![
+                    swatch,
+                    text(format!("{}:", slot.label())).size(13).width(175),
+                    text_input(&base_hex, draft)
+                        .on_input(move |v| Message::SetCustomColorInput(slot, v))
+                        .size(13)
+                        .padding(Padding::from([4, 8]))
+                        .width(100),
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center);
+
+                if is_invalid {
+                    r = r.push(
+                        text("Invalid hex")
+                            .size(11)
+                            .color(to_color(palette.danger_fg)),
+                    );
+                }
+                if has_value {
+                    r = r.push(
+                        button(text("Reset").size(12))
+                            .on_press(Message::ResetCustomColor(slot))
+                            .padding(Padding::from([3, 8]))
+                            .style(dialog_button_style(palette)),
+                    );
+                }
+                r.into()
+            }))
+            .spacing(6);
+
+            column![
+                row![
+                    text("Theme mode:").size(13).width(201),
+                    pick_list(
+                        ThemeMode::ALL,
+                        Some(config.color.theme_mode),
+                        Message::SetThemeMode,
+                    )
+                    .text_size(13)
+                    .padding(Padding::from([4, 8])),
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center),
+                Space::new().height(6),
+                custom_header,
+                text("Leave blank to inherit from the selected theme mode.")
+                    .size(12)
+                    .color(to_color(palette.muted_fg)),
+                color_rows,
+            ]
+            .spacing(8)
+            .into()
+        }
         CategoryId::Columns => column![
             text("Column widths (px)").size(14),
             column(
@@ -471,5 +574,18 @@ fn render_tree_nodes<'a>(
         if has_children && is_expanded {
             render_tree_nodes(node.children, depth + 1, selected, expanded, palette, out);
         }
+    }
+}
+
+fn palette_color_for_slot(palette: AppPalette, slot: CustomColorSlot) -> Rgb {
+    match slot {
+        CustomColorSlot::WindowBg => palette.window_bg,
+        CustomColorSlot::WindowFg => palette.window_fg,
+        CustomColorSlot::ViewBg => palette.view_bg,
+        CustomColorSlot::ViewAltBg => palette.view_alt_bg,
+        CustomColorSlot::ViewFg => palette.view_fg,
+        CustomColorSlot::Accent => palette.accent,
+        CustomColorSlot::SelectionBg => palette.selection_bg,
+        CustomColorSlot::SelectionFg => palette.selection_fg,
     }
 }
