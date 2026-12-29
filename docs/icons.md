@@ -202,12 +202,26 @@ In `crates/sought-ui/src/ui/panel.rs`, `EntryKind::SymlinkDir` and `EntryKind::S
 
 ---
 
-## 6. Source File Reference
+## 6. Application Icon Integration (`app_icon.rs` & `build.rs`)
+
+[`docs/sought.svg`](sought.svg) is the single source of truth for the application icon:
+
+- **Compile-time rasterization (`crates/sought-ui/build.rs`)**: Rasterizes `docs/sought.svg` via `resvg` into a 256×256 PNG (`OUT_DIR/sought.png`) with no duplicate PNG committed to git. On Windows, it also wraps the PNG into a Vista+ `.ico` and embeds it as a PE icon resource in `sought.exe` (for File Explorer, Task Manager, Taskbar pinning, and Alt+Tab).
+- **All platforms**: Every window (main, Options, About, Properties, Progress, Preview, Command Help, and dialogs) is opened via `base_window_settings()`, which attaches `app_icon::window_icon()` and sets Linux `application_id = "sought"`. The About window renders `docs/sought.svg` directly as an SVG.
+- **Linux (Wayland & X11)**: Because Wayland compositors ignore `set_window_icon` and resolve icons via `.desktop` entries matching `app_id`, `app_icon::ensure_linux_desktop_integration()` runs once at production startup (`Sought::new()`, never in tests) before opening the main window. Unless a system-wide or user `sought.desktop` already exists, it installs `sought.desktop` and `hicolor/scalable/apps/sought.svg` into `$XDG_DATA_HOME`.
+- **Windows**: `app_icon::apply_windows_window_icon()` also sends `WM_SETICON` for both `ICON_BIG` and `ICON_SMALL` to the main `HWND`.
+- **macOS**: `app_icon::apply_macos_app_icon()` sets `NSApplication::sharedApplication().setApplicationIconImage(...)` on the main thread at startup so the Dock and Cmd+Tab switcher display the icon even when running unbundled (`cargo run`).
+
+---
+
+## 7. Source File Reference
 
 | File | Responsibility |
 | --- | --- |
 | [`crates/sought-fs/src/mime.rs`](../crates/sought-fs/src/mime.rs) | `detect_mime_from_bytes` (Linux `xdg-mime` + optional in-memory sniffing + `+x` bit, `mime_guess` fallback) and `icon_candidates_for_mime` |
 | [`crates/sought-fs/src/local.rs`](../crates/sought-fs/src/local.rs) | Lists local entries with `mime_type: None` (populated asynchronously via `FileSystem::detect_mime`) and guards regular files so FIFOs/devices never block |
+| [`crates/sought-ui/src/app_icon.rs`](../crates/sought-ui/src/app_icon.rs) | Cross-platform application icon (`window_icon`, Linux XDG desktop/SVG registration, Windows `WM_SETICON`, macOS `NSApplication` icon) |
+| [`crates/sought-ui/build.rs`](../crates/sought-ui/build.rs) | Rasterizes `docs/sought.svg` to `OUT_DIR/sought.png` and embeds `sought.ico` as a Win32 PE resource in `sought.exe` on Windows |
 | [`crates/sought-ui/src/icons.rs`](../crates/sought-ui/src/icons.rs) | `IconHandle`, `IconSet`, caching (`warm_cache` / `icon_for`), Linux theme lookup, special XDG folders, inline SVG fallbacks |
 | [`crates/sought-ui/src/icons_win.rs`](../crates/sought-ui/src/icons_win.rs) | Windows `SHGetFileInfoW` → RGBA extraction |
 | [`crates/sought-ui/src/icons_mac.rs`](../crates/sought-ui/src/icons_mac.rs) | macOS `NSWorkspace::iconForFile` → RGBA extraction |

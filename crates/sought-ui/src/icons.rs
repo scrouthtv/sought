@@ -16,7 +16,8 @@ const FALLBACK_DRIVE_INTERNAL_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/20
 const FALLBACK_DRIVE_REMOVABLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#2ecc71" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="9" width="10" height="12" rx="2"/><path d="M9 9V4h6v5"/><line x1="11" y1="6.5" x2="11" y2="6.6"/><line x1="13" y1="6.5" x2="13" y2="6.6"/></svg>"##;
 const FALLBACK_DRIVE_OPTICAL_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#9ca3af" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/></svg>"##;
 const FALLBACK_DRIVE_NETWORK_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#3daee9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="3" width="14" height="7" rx="1.5"/><path d="M12 10v6"/><path d="M4 16h16"/><circle cx="12" cy="19" r="2"/></svg>"##;
-pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/sought.png");
+pub const APP_ICON_SVG: &[u8] = include_bytes!("../../../docs/sought.svg");
+pub const APP_ICON_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sought.png"));
 
 #[derive(Clone)]
 pub enum IconHandle {
@@ -205,7 +206,7 @@ impl IconSet {
             FALLBACK_PARENT_LIGHT_SVG
         };
         Self {
-            app_icon: IconHandle::Rgba(image::Handle::from_bytes(APP_ICON_PNG)),
+            app_icon: IconHandle::Svg(svg::Handle::from_memory(APP_ICON_SVG)),
             folder: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_FOLDER_SVG)),
             parent: IconHandle::Svg(svg::Handle::from_memory(parent_svg)),
             file: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_FILE_SVG)),
@@ -245,7 +246,7 @@ impl IconSet {
         let themes = filter_existing_themes(themes);
 
         let mut icon_name_cache = HashMap::new();
-        let app_icon = IconHandle::Rgba(image::Handle::from_bytes(APP_ICON_PNG));
+        let app_icon = IconHandle::Svg(svg::Handle::from_memory(APP_ICON_SVG));
         let folder = load_named_icon(&["folder"], &themes, &mut icon_name_cache, FALLBACK_FOLDER_SVG);
         let parent_fallback = if is_dark {
             FALLBACK_PARENT_DARK_SVG

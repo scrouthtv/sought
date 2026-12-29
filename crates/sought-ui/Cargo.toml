@@ -28,6 +28,9 @@ raw-window-handle = "0.6"
 dirs = "6"
 open = "5"
 
+[build-dependencies]
+resvg = { version = "0.45", default-features = false }
+
 [dev-dependencies]
 iced_runtime = "0.14"
 iced_test = "0.14"
@@ -58,6 +61,7 @@ windows-sys = { version = "0.59", features = [
 block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = [
+    "NSData",
     "NSString",
     "NSGeometry",
     "NSArray",

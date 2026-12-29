@@ -40,7 +40,6 @@ On Wayland (including KDE Plasma), the taskbar matches windows by their `applica
 ```bash
 install -Dm644 crates/sought-ui/assets/sought.desktop ~/.local/share/applications/sought.desktop
 install -Dm644 docs/sought.svg ~/.local/share/icons/hicolor/scalable/apps/sought.svg
-install -Dm644 crates/sought-ui/assets/sought.png ~/.local/share/icons/hicolor/256x256/apps/sought.png
 gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor
 ```
 

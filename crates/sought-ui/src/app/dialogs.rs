@@ -1,7 +1,7 @@
 use super::message::{Message, Side, DIALOG_INPUT_ID};
 use super::tasks::spawn_blocking;
 use super::Sought;
-use crate::icons::APP_ICON_PNG;
+use crate::app_icon;
 use iced::widget::{operation, Id};
 use iced::{window, Size, Task};
 use sought_clipboard::ClipboardData;
@@ -75,12 +75,12 @@ fn is_single_name(name: &str) -> bool {
 pub(super) fn base_window_settings() -> window::Settings {
     #[allow(unused_mut)]
     let mut settings = window::Settings {
-        icon: window::icon::from_file_data(APP_ICON_PNG, None).ok(),
+        icon: app_icon::window_icon(),
         ..Default::default()
     };
     #[cfg(target_os = "linux")]
     {
-        settings.platform_specific.application_id = "sought".to_string();
+        settings.platform_specific.application_id = app_icon::APP_ID.to_string();
     }
     settings
 }

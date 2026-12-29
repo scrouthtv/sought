@@ -215,6 +215,9 @@ impl Sought {
         let left_start = dirs::home_dir().unwrap_or_else(|| fallback_cwd.clone());
         let right_start = root_dir().unwrap_or(fallback_cwd);
 
+        #[cfg(target_os = "linux")]
+        crate::app_icon::ensure_linux_desktop_integration();
+
         let (main_window, open_main) = window::open(window::Settings {
             maximized: true,
             ..base_window_settings()
@@ -247,12 +250,17 @@ impl Sought {
         );
 
         let attach_task = window::run(main_window, move |w| {
+            #[cfg(target_os = "macos")]
+            crate::app_icon::apply_macos_app_icon();
+
             let Ok(display) = w.display_handle() else {
                 return (None, None);
             };
             let Ok(handle) = w.window_handle() else {
                 return (None, None);
             };
+            #[cfg(windows)]
+            crate::app_icon::apply_windows_window_icon(handle.as_raw());
             #[cfg(target_os = "linux")]
             if let raw_window_handle::RawDisplayHandle::Wayland(d) = display.as_raw() {
                 clipboard_attach.attach_wayland_display(d.display.as_ptr());
