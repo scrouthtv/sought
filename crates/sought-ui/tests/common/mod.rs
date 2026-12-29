@@ -18,6 +18,15 @@ use std::time::{Duration, UNIX_EPOCH};
 
 pub const TEST_WINDOW_SIZE: Size = Size::new(1280.0, 768.0);
 
+/// Platform primary shortcut modifier (`Command` on macOS, `Ctrl` elsewhere).
+pub fn primary_mod() -> Modifiers {
+    if cfg!(target_os = "macos") {
+        Modifiers::COMMAND
+    } else {
+        Modifiers::CTRL
+    }
+}
+
 /// Hermetic E2E test harness wrapping [`Sought`] with in-memory filesystem, config,
 /// session, launcher, and embedded icons — never touching the host filesystem or spawning processes.
 pub struct TestHarness {
@@ -244,7 +253,7 @@ impl TestHarness {
             Key::Character("+".into()),
             Physical::Code(Code::NumpadAdd),
             Location::Numpad,
-            Modifiers::CTRL,
+            primary_mod(),
         );
     }
 

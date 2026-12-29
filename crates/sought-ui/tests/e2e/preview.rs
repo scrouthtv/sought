@@ -1,6 +1,5 @@
-use crate::common::{TestHarness, TEST_WINDOW_SIZE};
+use crate::common::{primary_mod, TestHarness, TEST_WINDOW_SIZE};
 use iced::keyboard::key::Named;
-use iced::keyboard::Modifiers;
 use iced::Size;
 use sought_ui::app::{Message, Side};
 use sought_ui::ui::options::CategoryId;
@@ -9,7 +8,7 @@ use sought_ui::ui::options::CategoryId;
 fn standalone_preview_window_and_quick_view_shortcuts() {
     let mut h = TestHarness::new_with_fixture();
     h.fs.add_file("/home/alex/projects/sought/binary.bin", vec![0u8, 1, 2, 3, 255]);
-    h.press_char_with_mods("r", Modifiers::CTRL);
+    h.press_char_with_mods("r", primary_mod());
 
     // Move cursor to README.md and open standalone preview window via F3.
     let readme_idx = h.cursor_index_of(Side::Left, "README.md");
@@ -28,7 +27,7 @@ fn standalone_preview_window_and_quick_view_shortcuts() {
     assert!(h.app.preview.windows.is_empty());
 
     // Open inline Quick View via Ctrl+Q, verify render, cursor tracking, and Tab swap.
-    h.press_char_with_mods("q", Modifiers::CTRL);
+    h.press_char_with_mods("q", primary_mod());
     assert!(h.app.preview.is_quick_view_active());
     h.assert_window_renders(h.main_window(), TEST_WINDOW_SIZE);
 
@@ -76,7 +75,7 @@ fn code_preview_viewer_defaults_for_rust_file_and_renders() {
         "/home/alex/projects/sought/sample.rs",
         b"/// Greeting helper\npub fn greet(name: &str) -> String {\n    format!(\"hello {name}\")\n}\n".to_vec(),
     );
-    h.press_char_with_mods("r", Modifiers::CTRL);
+    h.press_char_with_mods("r", primary_mod());
 
     let rs_idx = h.cursor_index_of(Side::Left, "sample.rs");
     h.update(Message::RowClicked(Side::Left, rs_idx));
@@ -122,7 +121,7 @@ fn preview_image_switched_to_text_viewer_renders_without_cosmic_text_panic() {
     ];
     png_bytes.extend_from_slice("שלום\x1Ehello\rworld\u{0085}abc\u{2029}xyz".as_bytes());
     h.fs.add_file("/home/alex/projects/sought/shot.png", png_bytes);
-    h.press_char_with_mods("r", Modifiers::CTRL);
+    h.press_char_with_mods("r", primary_mod());
 
     let shot_idx = h.cursor_index_of(Side::Left, "shot.png");
     h.update(Message::RowClicked(Side::Left, shot_idx));
@@ -211,7 +210,7 @@ fn native_pinch_zoom_routes_to_standalone_window_and_quick_view() {
         0xAE, 0x42, 0x60, 0x82,
     ];
     h.fs.add_file("/home/alex/projects/sought/zoom.png", png_bytes);
-    h.press_char_with_mods("r", Modifiers::CTRL);
+    h.press_char_with_mods("r", primary_mod());
 
     let idx = h.cursor_index_of(Side::Left, "zoom.png");
     h.update(Message::RowClicked(Side::Left, idx));

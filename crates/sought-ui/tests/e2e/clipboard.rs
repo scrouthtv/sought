@@ -1,4 +1,4 @@
-use crate::common::{TestHarness, TEST_WINDOW_SIZE};
+use crate::common::{primary_mod, TestHarness, TEST_WINDOW_SIZE};
 use iced::keyboard::key::Named;
 use iced::keyboard::Modifiers;
 use iced::Size;
@@ -14,7 +14,7 @@ fn clipboard_copy_paste_same_dir_and_different_dir_conflict() {
     h.update(Message::RowClicked(Side::Left, notes_idx));
 
     // Ctrl+C copies local paths to the OS MockClipboard.
-    h.press_char_with_mods("c", Modifiers::CTRL);
+    h.press_char_with_mods("c", primary_mod());
     assert_eq!(
         h.clipboard.snapshot(),
         ClipboardContent::Files(ClipboardFiles {
@@ -24,18 +24,18 @@ fn clipboard_copy_paste_same_dir_and_different_dir_conflict() {
     );
 
     // Ctrl+V in the same directory auto-renames using conflict numbering ("notes (1).txt").
-    h.press_char_with_mods("v", Modifiers::CTRL);
+    h.press_char_with_mods("v", primary_mod());
     h.wait_for_active_op();
     assert!(h.fs_exists("/home/alex/projects/sought/notes (1).txt"));
 
     // Switch to right panel (/home/alex/Documents) and paste -> copies cleanly.
     h.press_named(Named::Tab);
-    h.press_char_with_mods("v", Modifiers::CTRL);
+    h.press_char_with_mods("v", primary_mod());
     h.wait_for_active_op();
     assert!(h.fs_exists("/home/alex/Documents/notes.txt"));
 
     // Pasting again into a *different* directory collides and opens the interactive conflict dialog.
-    h.press_char_with_mods("v", Modifiers::CTRL);
+    h.press_char_with_mods("v", primary_mod());
     let conflict_win = h
         .app
         .active_op_window()
@@ -59,7 +59,7 @@ fn clipboard_cut_dims_source_and_clears_after_paste() {
     h.update(Message::RowClicked(Side::Left, idx));
 
     // Ctrl+X marks the item for cut and dims it only on the matching Arc<dyn FileSystem>.
-    h.press_char_with_mods("x", Modifiers::CTRL);
+    h.press_char_with_mods("x", primary_mod());
     let cut_paths = h
         .app
         .clipboard
@@ -69,7 +69,7 @@ fn clipboard_cut_dims_source_and_clears_after_paste() {
 
     // Paste into right panel moves the file and clears cut state + OS clipboard.
     h.press_named(Named::Tab);
-    h.press_char_with_mods("v", Modifiers::CTRL);
+    h.press_char_with_mods("v", primary_mod());
     h.wait_for_active_op();
     assert!(!h.fs_exists("/home/alex/projects/sought/notes.txt"));
     assert!(h.fs_exists("/home/alex/Documents/notes.txt"));
@@ -86,18 +86,18 @@ fn clipboard_non_local_fs_never_leaks_virtual_paths_and_copy_paths_works() {
     h.update(Message::RowClicked(Side::Left, idx));
 
     // Non-local MockFs must NOT write virtual paths to the OS MockClipboard.
-    h.press_char_with_mods("c", Modifiers::CTRL);
+    h.press_char_with_mods("c", primary_mod());
     assert_eq!(h.clipboard.snapshot(), ClipboardContent::Empty);
 
     // In-app paste still works via internal_clipboard streaming through FileSystem.
     h.press_named(Named::Tab);
-    h.press_char_with_mods("v", Modifiers::CTRL);
+    h.press_char_with_mods("v", primary_mod());
     h.wait_for_active_op();
     assert!(h.fs_exists("/home/alex/Documents/notes.txt"));
 
     // Ctrl+Shift+C copies path strings even on non-local backends.
     h.press_named(Named::Tab);
-    h.press_char_with_mods("c", Modifiers::CTRL | Modifiers::SHIFT);
+    h.press_char_with_mods("c", primary_mod() | Modifiers::SHIFT);
     match h.clipboard.snapshot() {
         ClipboardContent::Data(data) => {
             assert_eq!(
@@ -122,7 +122,7 @@ fn clipboard_create_file_from_png_and_text_data() {
     ));
 
     // Ctrl+V with image data opens CreateFromClipboard dialog and renders cleanly.
-    h.press_char_with_mods("v", Modifiers::CTRL);
+    h.press_char_with_mods("v", primary_mod());
     let (dlg_id, dlg) = h.app.dialog().expect("CreateFromClipboard dialog should open");
     match dlg {
         sought_ui::app::Dialog::CreateFromClipboard { filename, data } => {
@@ -146,7 +146,7 @@ fn clipboard_create_file_from_png_and_text_data() {
         ClipboardDataKind::Text,
         b"hello from clipboard".to_vec(),
     ));
-    h.press_char_with_mods("v", Modifiers::CTRL);
+    h.press_char_with_mods("v", primary_mod());
     assert!(h.app.dialog().is_some());
     h.press_named(Named::Escape);
     assert!(h.app.dialog().is_none());
@@ -181,7 +181,7 @@ fn clipboard_edit_menu_and_context_menu_render_and_text_inputs_isolated() {
     use sought_clipboard::Clipboard;
     h.clipboard.clear().unwrap();
     h.update(Message::ConsoleFocused);
-    h.press_char_with_mods("c", Modifiers::CTRL);
+    h.press_char_with_mods("c", primary_mod());
     assert_eq!(
         h.clipboard.snapshot(),
         sought_clipboard::ClipboardContent::Empty

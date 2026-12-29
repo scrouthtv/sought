@@ -1,4 +1,4 @@
-use crate::common::TestHarness;
+use crate::common::{primary_mod, TestHarness};
 use iced::keyboard::key::Named;
 use iced::keyboard::Modifiers;
 use sought_config::{
@@ -149,7 +149,7 @@ fn marking_selection_menus_and_right_drag() {
     );
 
     // Ctrl+Shift+A selects none.
-    h.press_char_with_mods("a", Modifiers::CTRL | Modifiers::SHIFT);
+    h.press_char_with_mods("a", primary_mod() | Modifiers::SHIFT);
     assert!(h.app.active_panel().marked.is_empty());
 
     // Ctrl+Numpad+ on `alpha.rs` selects both `alpha.rs` and `beta.RS`.

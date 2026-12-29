@@ -208,6 +208,10 @@ impl Write for MockWriter {
 }
 
 impl FileSystem for MockFs {
+    fn path_separator(&self) -> &'static str {
+        "/"
+    }
+
     fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
         let mut entries = self.read_directory_unsorted(path)?;
         sort_entries(&mut entries);

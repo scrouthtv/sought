@@ -1,4 +1,4 @@
-use crate::common::{TestHarness, TEST_WINDOW_SIZE};
+use crate::common::{primary_mod, TestHarness, TEST_WINDOW_SIZE};
 use iced::keyboard::key::Named;
 use iced::keyboard::Modifiers;
 use iced::Size;
@@ -82,7 +82,7 @@ fn startup_navigation_breadcrumbs_and_reload() {
 
     // External MockFs mutation picked up by Ctrl+R reload.
     h.fs.add_file("/home/alex/Documents/fresh.txt", b"hi".as_slice());
-    h.press_char_with_mods("r", Modifiers::CTRL);
+    h.press_char_with_mods("r", primary_mod());
     assert!(h.active_entry_names().contains(&"fresh.txt".to_string()));
 }
 
