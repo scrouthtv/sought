@@ -1,4 +1,5 @@
 use ini::Ini;
+#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 
 /// Toolkit-agnostic RGB color.
