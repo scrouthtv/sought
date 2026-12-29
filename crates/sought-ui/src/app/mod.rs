@@ -10,6 +10,7 @@ mod preview;
 mod state;
 mod tasks;
 mod view;
+mod watch;
 
 pub use clipboard::ClipboardState;
 pub use dialogs::{ActiveOp, Dialog};
@@ -19,7 +20,10 @@ pub use panel::{DirHistory, PanelState, TabGroup, MAX_TAB_HISTORY};
 pub use pointer::{ContextMenuState, TabContextMenuState};
 pub use preview::{PreviewState, QuickViewState};
 pub use state::{Appearance, MenuState, OptionsState, WindowState};
+pub use watch::{
+    WatchState, WATCH_CREATE_DEBOUNCE, WATCH_CREATE_TICK, WATCH_EVENT_DEBOUNCE,
     WATCH_EVENT_MAX_WAIT, WATCH_EVENT_TICK,
+};
 
 use crate::dnd::{DndPlatform, ExternalInboundEvent, SystemDndPlatform};
 use crate::icons::IconSet;
@@ -72,6 +76,7 @@ pub struct Sought {
     pub dnd: DndState,
     pub clipboard: ClipboardState,
     pub menus: MenuState,
+    pub watch: WatchState,
     pointer: PointerState,
     appearance: Appearance,
     config_writer: CoalescedWriter<dyn ConfigStore>,
@@ -155,6 +160,7 @@ impl Sought {
             dnd: DndState::new(deps.dnd),
             clipboard: ClipboardState::new(deps.clipboard),
             menus: MenuState::new(),
+            watch: WatchState::new(),
             pointer: PointerState::new(),
             appearance: Appearance::new(deps.palette, deps.icons),
             config_writer: CoalescedWriter::new(deps.config_store),
@@ -175,6 +181,7 @@ impl Sought {
         };
 
         let initial_loads = app.load_all_initial_tabs();
+        app.sync_watches();
         (app, initial_loads)
     }
 
@@ -474,6 +481,14 @@ impl Sought {
                 | Event::Window(window::Event::Unfocused) => Some(Message::ColumnResizeEnd),
                 _ => None,
             }));
+        }
+        if self.config.file_browsing.auto_refresh {
+            subs.push(self.watch.subscription());
+            if self.watch.has_pending_events() {
+                subs.push(time::every(WATCH_EVENT_TICK).map(|_| Message::FsWatchTick));
+            } else if self.watch.has_pending_creates() {
+                subs.push(time::every(WATCH_CREATE_TICK).map(|_| Message::FsWatchTick));
+            }
         }
         Subscription::batch(subs)
     }
@@ -888,6 +903,11 @@ impl Sought {
                 self.config.file_browsing.open_folder_on_single_click = enabled;
                 self.persist_config()
             }
+            Message::SetAutoRefresh(enabled) => {
+                self.config.file_browsing.auto_refresh = enabled;
+                self.sync_watches();
+                self.persist_config()
+            }
             Message::SetQuickFilterCase(mode) => {
                 self.config.file_browsing.quick_filter_case_sensitivity = mode;
                 self.left.apply_filter_all(mode);
@@ -1068,6 +1088,13 @@ impl Sought {
                 }
                 Task::none()
             }
+            Message::FsWatchTick => self.handle_fs_watch_tick(),
+            Message::FsWatchStarted {
+                watch_id,
+                key,
+                result,
+            } => self.handle_fs_watch_started(watch_id, key, result),
+            Message::FsWatchEvent { watch_id, event } => self.handle_fs_watch_event(watch_id, event),
         }
     }
 }

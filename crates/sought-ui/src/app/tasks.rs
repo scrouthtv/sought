@@ -122,7 +122,7 @@ impl Sought {
             let tab = self.panel_tabs(side).active_tab();
             (tab.id, tab.cwd.clone(), tab.stale)
         };
-        if is_stale {
+        let task = if is_stale {
             self.start_load_tab(
                 side,
                 tab_id,
@@ -135,7 +135,9 @@ impl Sought {
             )
         } else {
             self.start_mime_and_icons_task(side, tab_id)
-        }
+        };
+        self.sync_watches();
+        task
     }
 
     pub(super) fn start_load_tab(
@@ -469,6 +471,9 @@ impl Sought {
                     } => 0u8,
                 };
                 tab.apply_loaded(target, entries, mode, case_mode);
+                let needs_follow_up_reload = tab.reload_pending;
+                tab.reload_pending = false;
+                let follow_up_target = needs_follow_up_reload.then(|| tab.cwd.clone());
                 let scroll_task = if is_active_tab {
                     if scroll_kind != 0 {
                         self.suppress_hover_cursor();
@@ -486,6 +491,21 @@ impl Sought {
                 let mut tasks = vec![scroll_task, self.start_mime_and_icons_task(side, tab_id)];
                 if session_dirty {
                     tasks.push(self.persist_session());
+                }
+                if is_active_tab {
+                    self.sync_watches();
+                }
+                if let Some(reload_target) = follow_up_target {
+                    tasks.push(self.start_load_tab(
+                        side,
+                        tab_id,
+                        reload_target,
+                        LoadMode::Reload {
+                            select_name: None,
+                            scroll_into_view: false,
+                            preserve_error: true,
+                        },
+                    ));
                 }
                 Task::batch(tasks)
             }

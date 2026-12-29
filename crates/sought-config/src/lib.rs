@@ -301,16 +301,32 @@ impl fmt::Display for BreadcrumbSeparator {
 }
 
 /// `[file_browsing]` configuration section.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FileBrowsingConfig {
     pub open_folder_on_single_click: bool,
+    pub auto_refresh: bool,
     pub quick_filter_case_sensitivity: QuickFilterCase,
     pub quick_filter_shortcut: QuickFilterShortcut,
     pub sort_ignore_leading_dot: bool,
     pub prevent_locked_tab_navigation: bool,
     pub breadcrumb_separator: BreadcrumbSeparator,
     pub column_widths: ColumnWidthsConfig,
+}
+
+impl Default for FileBrowsingConfig {
+    fn default() -> Self {
+        Self {
+            open_folder_on_single_click: false,
+            auto_refresh: true,
+            quick_filter_case_sensitivity: QuickFilterCase::default(),
+            quick_filter_shortcut: QuickFilterShortcut::default(),
+            sort_ignore_leading_dot: false,
+            prevent_locked_tab_navigation: false,
+            breadcrumb_separator: BreadcrumbSeparator::default(),
+            column_widths: ColumnWidthsConfig::default(),
+        }
+    }
 }
 
 /// `[file_operations]` configuration section (currently reserved).
@@ -580,6 +596,7 @@ fn collect_unknown_keys(root: &toml::Table) -> Vec<String> {
                     value,
                     &[
                         "open_folder_on_single_click",
+                        "auto_refresh",
                         "quick_filter_case_sensitivity",
                         "quick_filter_shortcut",
                         "sort_ignore_leading_dot",
@@ -905,5 +922,19 @@ confirm_delete = true
             .map(|e| e.display_file_name())
             .collect();
         assert_eq!(entries, vec!["config.toml".to_string()]);
+    }
+
+    #[test]
+    fn auto_refresh_defaults_true_and_parses_without_warnings() {
+        assert!(Config::default().file_browsing.auto_refresh);
+
+        let parsed = parse_config_toml("[file_browsing]\nauto_refresh = false\n")
+            .expect("valid file_browsing toml");
+        assert!(
+            parsed.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            parsed.warnings
+        );
+        assert!(!parsed.config.file_browsing.auto_refresh);
     }
 }

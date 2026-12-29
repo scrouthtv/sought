@@ -1,10 +1,11 @@
 use crate::{
-    detect_mime_from_bytes, format_size, sort_entries, split_name_ext, EntryKind, FileEntry,
-    FileSystem, ReadSeek,
+    detect_mime_from_bytes, format_size, sort_entries, split_name_ext, DirWatchEvent, DirWatcher,
+    EntryKind, FileEntry, FileSystem, ReadSeek, WatchCallback,
 };
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -26,6 +27,43 @@ struct MockState {
     rename_calls: usize,
 }
 
+type WatcherList = Arc<Mutex<Vec<(u64, PathBuf, Arc<WatchCallback>)>>>;
+
+struct MockDirWatcher {
+    id: u64,
+    watchers: WatcherList,
+}
+
+impl DirWatcher for MockDirWatcher {}
+
+impl Drop for MockDirWatcher {
+    fn drop(&mut self) {
+        if let Ok(mut list) = self.watchers.lock() {
+            list.retain(|(id, _, _)| *id != self.id);
+        }
+    }
+}
+
+fn next_mock_watch_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn notify_watchers(watchers: &WatcherList, changed_dir: &Path) {
+    let callbacks: Vec<Arc<WatchCallback>> = watchers
+        .lock()
+        .map(|list| {
+            list.iter()
+                .filter(|(_, dir, _)| dir == changed_dir)
+                .map(|(_, _, cb)| Arc::clone(cb))
+                .collect()
+        })
+        .unwrap_or_default();
+    for cb in callbacks {
+        cb(DirWatchEvent::Changed(changed_dir.to_path_buf()));
+    }
+}
+
 /// Fully in-memory [`FileSystem`] implementation for deterministic unit tests,
 /// end-to-end UI tests, and headless screenshot generation.
 ///
@@ -33,6 +71,7 @@ struct MockState {
 #[derive(Clone, Default)]
 pub struct MockFs {
     state: Arc<Mutex<MockState>>,
+    watchers: WatcherList,
     allow_rename: bool,
     expose_local_paths: bool,
 }
@@ -43,6 +82,7 @@ impl MockFs {
         state.dirs.insert(PathBuf::from("/"));
         Self {
             state: Arc::new(Mutex::new(state)),
+            watchers: Arc::new(Mutex::new(Vec::new())),
             allow_rename,
             expose_local_paths: false,
         }
@@ -59,20 +99,33 @@ impl MockFs {
     pub fn add_dir(&self, path: impl Into<PathBuf>) {
         let path = path.into();
         let mut state = self.state.lock().unwrap();
+        let mut added_parents = Vec::new();
         let mut cur = path.as_path();
         loop {
-            state.dirs.insert(cur.to_path_buf());
+            if state.dirs.insert(cur.to_path_buf())
+                && let Some(parent) = cur.parent()
+                && parent != cur
+            {
+                added_parents.push(parent.to_path_buf());
+            }
             match cur.parent() {
                 Some(p) if p != cur => cur = p,
                 _ => break,
             }
+        }
+        drop(state);
+        for parent in added_parents {
+            notify_watchers(&self.watchers, &parent);
         }
     }
 
     pub fn add_dir_with_meta(&self, path: impl Into<PathBuf>, meta: MockMeta) {
         let path = path.into();
         self.add_dir(&path);
-        self.state.lock().unwrap().meta.insert(path, meta);
+        self.state.lock().unwrap().meta.insert(path.clone(), meta);
+        if let Some(parent) = path.parent() {
+            notify_watchers(&self.watchers, parent);
+        }
     }
 
     pub fn add_file(&self, path: impl Into<PathBuf>, content: impl Into<Vec<u8>>) {
@@ -80,7 +133,14 @@ impl MockFs {
         if let Some(parent) = path.parent() {
             self.add_dir(parent);
         }
-        self.state.lock().unwrap().files.insert(path, content.into());
+        self.state
+            .lock()
+            .unwrap()
+            .files
+            .insert(path.clone(), content.into());
+        if let Some(parent) = path.parent() {
+            notify_watchers(&self.watchers, parent);
+        }
     }
 
     pub fn add_file_with_meta(
@@ -91,7 +151,10 @@ impl MockFs {
     ) {
         let path = path.into();
         self.add_file(&path, content);
-        self.state.lock().unwrap().meta.insert(path, meta);
+        self.state.lock().unwrap().meta.insert(path.clone(), meta);
+        if let Some(parent) = path.parent() {
+            notify_watchers(&self.watchers, parent);
+        }
     }
 
     pub fn read_file_bytes(&self, path: &Path) -> Option<Vec<u8>> {
@@ -101,10 +164,26 @@ impl MockFs {
     pub fn rename_calls(&self) -> usize {
         self.state.lock().unwrap().rename_calls
     }
+
+    /// Number of active watchers currently registered on this mock filesystem.
+    pub fn active_watch_count(&self) -> usize {
+        self.watchers.lock().unwrap().len()
+    }
+
+    /// Directories currently watched on this mock filesystem.
+    pub fn watched_dirs(&self) -> Vec<PathBuf> {
+        self.watchers
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, p, _)| p.clone())
+            .collect()
+    }
 }
 
 struct MockWriter {
     state: Arc<Mutex<MockState>>,
+    watchers: WatcherList,
     path: PathBuf,
     buf: Vec<u8>,
 }
@@ -117,6 +196,9 @@ impl Write for MockWriter {
             .unwrap()
             .files
             .insert(self.path.clone(), self.buf.clone());
+        if let Some(parent) = self.path.parent() {
+            notify_watchers(&self.watchers, parent);
+        }
         Ok(data.len())
     }
 
@@ -232,6 +314,10 @@ impl FileSystem for MockFs {
             return Err(format!("already exists: {}", path.display()));
         }
         state.dirs.insert(path.to_path_buf());
+        drop(state);
+        if let Some(parent) = path.parent() {
+            notify_watchers(&self.watchers, parent);
+        }
         Ok(())
     }
 
@@ -241,6 +327,10 @@ impl FileSystem for MockFs {
             return Err(format!("already exists: {}", path.display()));
         }
         state.files.insert(path.to_path_buf(), Vec::new());
+        drop(state);
+        if let Some(parent) = path.parent() {
+            notify_watchers(&self.watchers, parent);
+        }
         Ok(())
     }
 
@@ -275,8 +365,12 @@ impl FileSystem for MockFs {
         }
         state.files.insert(path.to_path_buf(), Vec::new());
         drop(state);
+        if let Some(parent) = path.parent() {
+            notify_watchers(&self.watchers, parent);
+        }
         Ok(Box::new(MockWriter {
             state: Arc::clone(&self.state),
+            watchers: Arc::clone(&self.watchers),
             path: path.to_path_buf(),
             buf: Vec::new(),
         }))
@@ -285,11 +379,18 @@ impl FileSystem for MockFs {
     fn remove_file(&self, path: &Path) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
         state.meta.remove(path);
-        state
+        let removed = state
             .files
             .remove(path)
             .map(|_| ())
-            .ok_or_else(|| format!("missing file: {}", path.display()))
+            .ok_or_else(|| format!("missing file: {}", path.display()));
+        drop(state);
+        if removed.is_ok()
+            && let Some(parent) = path.parent()
+        {
+            notify_watchers(&self.watchers, parent);
+        }
+        removed
     }
 
     fn remove_dir_all(&self, path: &Path) -> Result<(), String> {
@@ -300,11 +401,31 @@ impl FileSystem for MockFs {
         state.dirs.retain(|d| !d.starts_with(path));
         state.files.retain(|f, _| !f.starts_with(path));
         state.meta.retain(|p, _| !p.starts_with(path));
+        drop(state);
+        if let Some(parent) = path.parent() {
+            notify_watchers(&self.watchers, parent);
+        }
         Ok(())
     }
 
     fn local_path(&self, path: &Path) -> Option<PathBuf> {
         self.expose_local_paths.then(|| path.to_path_buf())
+    }
+
+    fn watch_directory(
+        &self,
+        path: &Path,
+        on_event: WatchCallback,
+    ) -> Result<Option<Box<dyn DirWatcher>>, String> {
+        let id = next_mock_watch_id();
+        self.watchers
+            .lock()
+            .unwrap()
+            .push((id, path.to_path_buf(), Arc::new(on_event)));
+        Ok(Some(Box::new(MockDirWatcher {
+            id,
+            watchers: Arc::clone(&self.watchers),
+        })))
     }
 
     fn detect_mime(
@@ -342,6 +463,15 @@ impl FileSystem for MockFs {
             if let Some(m) = state.meta.remove(src) {
                 state.meta.insert(dest.to_path_buf(), m);
             }
+            drop(state);
+            if let Some(parent) = src.parent() {
+                notify_watchers(&self.watchers, parent);
+            }
+            if let Some(parent) = dest.parent()
+                && dest.parent() != src.parent()
+            {
+                notify_watchers(&self.watchers, parent);
+            }
             return Ok(true);
         }
         if state.dirs.contains(src) {
@@ -377,6 +507,15 @@ impl FileSystem for MockFs {
                 state.meta.remove(&p);
                 let rel = p.strip_prefix(src).unwrap();
                 state.meta.insert(dest.join(rel), m);
+            }
+            drop(state);
+            if let Some(parent) = src.parent() {
+                notify_watchers(&self.watchers, parent);
+            }
+            if let Some(parent) = dest.parent()
+                && dest.parent() != src.parent()
+            {
+                notify_watchers(&self.watchers, parent);
             }
             return Ok(true);
         }
@@ -434,5 +573,55 @@ impl FileSystem for MockFs {
             });
         }
         Err(format!("missing entry: {}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn mock_fs_watch_fires_on_mutations_and_unregisters_on_drop() {
+        let fs = MockFs::new(true);
+        fs.add_dir("/watched");
+        fs.add_dir("/other");
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        let watcher = fs
+            .watch_directory(
+                Path::new("/watched"),
+                Box::new(move |evt| {
+                    if matches!(evt, DirWatchEvent::Changed(p) if p == Path::new("/watched")) {
+                        hits_cb.fetch_add(1, Ordering::SeqCst);
+                    }
+                }),
+            )
+            .expect("watch should succeed")
+            .expect("mock fs supports watching");
+
+        assert_eq!(fs.active_watch_count(), 1);
+
+        // Mutation in another folder must not notify /watched.
+        fs.add_file("/other/ignore.txt", b"x");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Create, rename, remove in /watched should each notify.
+        fs.create_file(Path::new("/watched/a.txt")).unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        fs.try_rename(Path::new("/watched/a.txt"), Path::new("/watched/b.txt"))
+            .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        fs.remove_file(Path::new("/watched/b.txt")).unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        // Dropping the handle unregisters the watcher cleanly.
+        drop(watcher);
+        assert_eq!(fs.active_watch_count(), 0);
+        fs.create_file(Path::new("/watched/c.txt")).unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
     }
 }

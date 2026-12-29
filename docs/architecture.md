@@ -58,6 +58,7 @@ Every panel owns an `Arc<dyn FileSystem>` (`crates/sought-fs/src/lib.rs`). Imple
   - `local_path(&self, path) -> Option<PathBuf>`: returns `Some(path)` only for host-backed filesystems (`LocalFs`). Guards OS per-path icon extraction, XDG `special_dirs` matching, external app/terminal launching (`Enter`/`F4`/`F9`/`Open with...`), and outbound `file://` drag-and-drop.
   - `path_separator(&self) -> &'static str` and `breadcrumbs(&self, path) -> Vec<(String, PathBuf)>`: backend-defined path display separator and breadcrumb splitting.
   - `detect_mime(&self, path, raw_name, is_dir, is_executable) -> Option<String>`: defaults to zero-I/O filename/extension lookup; overridden by `LocalFs` and `MockFs` for 512-byte magic sniffing.
+  - `watch_directory(&self, path, on_event) -> Result<Option<Box<dyn DirWatcher>>, String>`: optional non-recursive directory watcher. `LocalFs` uses `notify` (`inotify` on Linux, `ReadDirectoryChangesW` on Windows, `FSEvents` on macOS) ignoring read-only `Access` events; `MockFs` fires in-memory events on mutations for hermetic tests.
   - `stat_entry(&self, path) -> Result<FileEntry, String>`: builds a metadata entry for conflict prompts. The default implementation supplies basic name, kind, and size information; `LocalFs` and `MockFs` provide richer backend-specific metadata.
 
 > [!WARNING]

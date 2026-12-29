@@ -7,6 +7,7 @@ edition.workspace = true
 humansize = "2.1"
 timeago = "0.4"
 mime_guess = "2"
+notify = "9"
 
 [target.'cfg(unix)'.dependencies]
 unix_mode = "0.1"

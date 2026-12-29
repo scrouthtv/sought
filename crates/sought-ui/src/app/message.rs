@@ -1,3 +1,4 @@
+use super::watch::{WatchHandle, WatchKey};
 use crate::dnd::{ExternalDragOutcome, ExternalInboundEvent};
 use crate::icons::ResolvedIcons;
 use crate::ui::options::CategoryId;
@@ -11,7 +12,7 @@ use sought_config::{
     QuickViewTabBehavior, ResizableColumn,
 };
 use sought_console::CommandOutput;
-use sought_fs::{ConflictResolution, FileEntry, SortKey};
+use sought_fs::{ConflictResolution, DirWatchEvent, FileEntry, SortKey};
 use sought_preview::PreviewMessage;
 use std::fmt;
 use std::path::PathBuf;
@@ -175,6 +176,7 @@ pub enum Message {
     CloseOptions,
     SelectOptionsCategory(CategoryId),
     SetOpenFolderOnSingleClick(bool),
+    SetAutoRefresh(bool),
     SetQuickFilterCase(QuickFilterCase),
     SetQuickFilterShortcut(QuickFilterShortcut),
     SetSortIgnoreLeadingDot(bool),
@@ -251,7 +253,14 @@ pub enum Message {
     ConfigSaved(Result<(), String>),
     SessionSaved(Result<(), String>),
     LaunchFinished(Result<(), String>),
+    FsWatchTick,
+    FsWatchStarted {
+        watch_id: u64,
+        key: WatchKey,
         result: Result<Option<WatchHandle>, String>,
     },
+    FsWatchEvent {
+        watch_id: u64,
+        event: DirWatchEvent,
     },
 }

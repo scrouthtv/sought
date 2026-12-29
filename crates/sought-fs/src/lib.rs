@@ -4,6 +4,7 @@ pub mod local;
 pub mod mime;
 pub mod mock;
 pub mod ops;
+pub mod watch;
 pub mod worker;
 
 pub use filter::{CompiledFilter, matches_filter, matches_filter_with_case};
@@ -16,7 +17,9 @@ pub use ops::{
     auto_rename_path, start_copy, start_copy_interactive, start_copy_to, start_copy_to_interactive,
     start_move, start_move_interactive, start_move_to, start_move_to_interactive,
     start_paste_copy_interactive, ConflictResolution, FileConflict, FileOpKind, FileOpProgress,
+    FileOpState, FileOperation,
 };
+pub use watch::{DirWatchEvent, DirWatcher, WatchCallback};
 pub use worker::spawn_worker;
 
 use std::io::{Read, Seek, Write};
@@ -149,6 +152,18 @@ pub trait FileSystem: Send + Sync {
     /// by the host filesystem (used to guard OS icon APIs, external launchers, and `file://` DnD).
     fn local_path(&self, _path: &Path) -> Option<PathBuf> {
         None
+    }
+
+    /// Start watching `path` (non-recursively) for directory entry changes.
+    ///
+    /// Returns `Ok(None)` if this backend does not support event-based watching.
+    /// Dropping the returned [`DirWatcher`] stops the watch.
+    fn watch_directory(
+        &self,
+        _path: &Path,
+        _on_event: WatchCallback,
+    ) -> Result<Option<Box<dyn DirWatcher>>, String> {
+        Ok(None)
     }
 
     /// Path separator used when displaying paths and breadcrumbs for this backend.

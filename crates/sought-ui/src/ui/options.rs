@@ -177,6 +177,11 @@ pub fn view_options_window<'a>(
                 .on_toggle(Message::SetOpenFolderOnSingleClick)
                 .size(16)
                 .text_size(13),
+            checkbox(config.file_browsing.auto_refresh)
+                .label("Auto-refresh folders on external changes")
+                .on_toggle(Message::SetAutoRefresh)
+                .size(16)
+                .text_size(13),
             checkbox(config.file_browsing.sort_ignore_leading_dot)
                 .label("Ignore leading \".\" when sorting by filename")
                 .on_toggle(Message::SetSortIgnoreLeadingDot)

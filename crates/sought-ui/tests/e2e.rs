@@ -1773,6 +1773,122 @@ fn standalone_preview_window_and_quick_view_shortcuts() {
     let opts_id = h.app.windows.options_window().expect("options window open");
     h.assert_window_renders(opts_id, Size::new(680.0, 460.0));
 }
+
+#[test]
+fn fs_watch_debounces_listener_creation_and_reloads_active_panel() {
+    use sought_ui::app::{WATCH_CREATE_DEBOUNCE, WATCH_EVENT_DEBOUNCE, WATCH_EVENT_MAX_WAIT};
+    use std::time::{Duration, Instant};
+
+    let mut h = TestHarness::new_with_fixture();
+    let left_dir = PathBuf::from("/home/alex/projects/sought");
+    let docs_dir = PathBuf::from("/home/alex/Documents");
+
+    // Immediately after startup, watches are queued for creation — none created yet.
+    assert_eq!(h.fs.active_watch_count(), 0);
+    assert_eq!(h.app.watch.active_watch_count(), 0);
+    assert_eq!(h.app.watch.pending_create_count(), 2);
+
+    // Navigating away before the 1s debounce cancels the queued watch without touching the FS.
+    let t0 = Instant::now();
+    h.app.sync_watches_at(t0);
+    let task = h.app.flush_watches_at(t0 + Duration::from_millis(500));
+    h.run_task(task);
+    assert_eq!(h.fs.active_watch_count(), 0);
+
+    // Staying in the directory past WATCH_CREATE_DEBOUNCE creates both watches.
+    let task = h
+        .app
+        .flush_watches_at(t0 + WATCH_CREATE_DEBOUNCE + Duration::from_millis(10));
+    h.run_task(task);
+    assert_eq!(h.fs.active_watch_count(), 2);
+    assert_eq!(h.app.watch.active_watch_count(), 2);
+
+    // Mutate the left directory externally; event is queued and debounced.
+    let new_file = left_dir.join("external_new.txt");
+    h.fs.add_file(&new_file, b"hello watch");
+    let t_evt = t0 + WATCH_CREATE_DEBOUNCE + Duration::from_millis(50);
+    h.app.drain_watch_notifications_for_test(t_evt);
+    assert_eq!(h.app.watch.pending_event_count(), 1);
+    assert!(!h.active_entry_names().contains(&"external_new.txt".to_string()));
+
+    // Before the 150ms quiet window, no reload fires yet.
+    let task = h.app.flush_watches_at(t_evt + Duration::from_millis(80));
+    h.run_task(task);
+    assert!(!h.active_entry_names().contains(&"external_new.txt".to_string()));
+
+    // Sustained burst keeps pushing last_event forward, but flushes at WATCH_EVENT_MAX_WAIT (500ms).
+    let second_file = left_dir.join("external_burst.txt");
+    h.fs.add_file(&second_file, b"burst");
+    h.app
+        .drain_watch_notifications_for_test(t_evt + Duration::from_millis(450));
+    let task = h
+        .app
+        .flush_watches_at(t_evt + WATCH_EVENT_MAX_WAIT + Duration::from_millis(1));
+    h.run_task(task);
+    let names = h.active_entry_names();
+    assert!(names.contains(&"external_new.txt".to_string()));
+    assert!(names.contains(&"external_burst.txt".to_string()));
+
+    // Also verify quiet-window flush (150ms after a single event).
+    let third_file = left_dir.join("external_single.txt");
+    h.fs.add_file(&third_file, b"single");
+    let t_single = t_evt + Duration::from_secs(1);
+    h.app.drain_watch_notifications_for_test(t_single);
+    let task = h
+        .app
+        .flush_watches_at(t_single + WATCH_EVENT_DEBOUNCE + Duration::from_millis(1));
+    h.run_task(task);
+    assert!(h.active_entry_names().contains(&"external_single.txt".to_string()));
+
+    // Disabling auto_refresh drops all active watches immediately and suppresses updates.
+    h.update(Message::SetAutoRefresh(false));
+    assert_eq!(h.fs.active_watch_count(), 0);
+    assert_eq!(h.app.watch.active_watch_count(), 0);
+    assert!(!h.saved_config().unwrap().file_browsing.auto_refresh);
+
+    // Re-enable and verify deduplication when both panels view the same directory.
+    h.update(Message::SetAutoRefresh(true));
+    h.update(Message::BreadcrumbClicked(Side::Right, left_dir.clone()));
+    let t_dedup = Instant::now();
+    h.app.sync_watches_at(t_dedup);
+    let task = h
+        .app
+        .flush_watches_at(t_dedup + WATCH_CREATE_DEBOUNCE + Duration::from_millis(10));
+    h.run_task(task);
+    assert_eq!(
+        h.fs.active_watch_count(),
+        1,
+        "left and right panels viewing the same dir should share one watch"
+    );
+    assert_ne!(left_dir, docs_dir);
+    let shared_file = left_dir.join("shared_update.txt");
+    h.fs.add_file(&shared_file, b"shared");
+    let t_shared = t_dedup + WATCH_CREATE_DEBOUNCE + Duration::from_millis(20);
+    h.app.drain_watch_notifications_for_test(t_shared);
+    let task = h
+        .app
+        .flush_watches_at(t_shared + WATCH_EVENT_DEBOUNCE + Duration::from_millis(1));
+    h.run_task(task);
+    let left_names: Vec<String> = h
+        .app
+        .left_tabs()
+        .active_tab()
+        .entries
+        .iter()
+        .map(|e| e.display_file_name())
+        .collect();
+    let right_names: Vec<String> = h
+        .app
+        .right_tabs()
+        .active_tab()
+        .entries
+        .iter()
+        .map(|e| e.display_file_name())
+        .collect();
+    assert!(left_names.contains(&"shared_update.txt".to_string()));
+    assert!(right_names.contains(&"shared_update.txt".to_string()));
+}
+
 #[test]
 fn prevent_locked_tab_navigation_option_blocks_dir_changes() {
     let mut h = TestHarness::new_with_fixture();

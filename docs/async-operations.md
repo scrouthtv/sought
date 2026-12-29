@@ -64,6 +64,14 @@ Recursive copies and moves (`start_copy_interactive`, `start_move_interactive`) 
 - While `tab.loading` is `true`, the panel footer displays `"Loading..."`.
 - After file mutations (`Delete`, `Copy`, `Move`), `reload_all_tabs` reloads only the **active** tab of each panel immediately and marks hidden tabs `tab.stale = true`. Hidden tabs reload lazily when activated via `on_tab_activated`.
 
+### Event-Based Filesystem Watching (`crates/sought-ui/src/app/watch.rs`)
+- When `file_browsing.auto_refresh` is enabled, `WatchState` watches only the **active** tab of each panel (at most 2 unique `(Arc::ptr_eq, cwd)` pairs — left and right panels showing the same directory share one watch).
+- **Listener-creation debounce (`1 s`)**: navigating away drops the previous watch handle immediately (freeing OS handles/Windows locks), while new watches are only created after remaining in a directory for `WATCH_CREATE_DEBOUNCE` (`1 s`) via `spawn_blocking`. Rapid browsing creates zero OS watches.
+- **Event coalescing (`150 ms` quiet window / `500 ms` max-wait)**: raw events arriving over `Subscription::run_with` mark the watched directory dirty and trigger a single `LoadMode::Reload` preserving cursor, selection, filter, and unchanged MIME/icon caches. If a reload is already in flight (`tab.loading == true`), `tab.reload_pending = true` coalesces one follow-up reload upon completion.
+- **Idle-free timers**: the debounce timer (`50 ms` for pending events, `250 ms` for pending listener creations) runs **only** while work is queued; otherwise `Sought::subscription()` parks on the async watch channel with zero polling.
+- Inactive tabs matching a changed watched directory are marked `tab.stale = true` and reload lazily when activated.
+- Refreshes continue while the window is unfocused. `Access` events are filtered out in `sought-fs::watch` so MIME content sniffing and preview reads never trigger reload loops.
+
 ### Two-Phase MIME Detection & Icon Resolution
 `LocalFs::read_directory` leaves `FileEntry::mime_type` as `None` so listing never blocks on MIME DB initialization, globbing, or file opens. Once a directory loads, `start_mime_and_icons_task` streams two phases off the UI thread:
 

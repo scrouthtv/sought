@@ -1,5 +1,8 @@
 use crate::format::{format_attr, format_relative_date, format_size, split_name_ext};
-use crate::{detect_mime_from_bytes, EntryKind, FileEntry, FileSystem, ReadSeek, sort_entries};
+use crate::{
+    detect_mime_from_bytes, sort_entries, watch, DirWatcher, EntryKind, FileEntry, FileSystem,
+    ReadSeek, WatchCallback,
+};
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -201,6 +204,14 @@ impl FileSystem for LocalFs {
 
     fn local_path(&self, path: &Path) -> Option<PathBuf> {
         Some(path.to_path_buf())
+    }
+
+    fn watch_directory(
+        &self,
+        path: &Path,
+        on_event: WatchCallback,
+    ) -> Result<Option<Box<dyn DirWatcher>>, String> {
+        watch::start_local_watch(path, on_event).map(Some)
     }
 
     fn detect_mime(
