@@ -6,7 +6,10 @@ use iced::widget::operation;
 use iced::widget::Id;
 use iced::{window, Size, Task};
 use sought_config::CommandExecutionMode;
-use sought_console::{parse_command, resolve_cd_target, CommandOutput, ConsoleOutput, ParsedCommand};
+use sought_console::{
+    parse_cd_history_offset, parse_command, resolve_cd_target, CommandOutput, ConsoleOutput,
+    ParsedCommand,
+};
 use sought_fs::FileSystem;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -143,6 +146,31 @@ impl Sought {
         let cwd = panel.cwd.clone();
         let prev_cwd = panel.prev_cwd.clone();
         let fs = Arc::clone(&panel.fs);
+
+        if let Some(raw_arg) = arg.as_deref()
+            && let Some(steps) = parse_cd_history_offset(raw_arg)
+        {
+            let Some((index, target)) = panel.history.back_by(steps) else {
+                let max_back = panel.history.index;
+                let msg = if max_back == 0 {
+                    "cd: no earlier directory in history".to_string()
+                } else {
+                    format!("cd: history offset -{steps} out of range (max -{max_back})")
+                };
+                self.console.set_output(ConsoleOutput::err(raw, msg));
+                return Task::none();
+            };
+            if !fs.exists(&target) || !fs.is_dir(&target) {
+                self.console.set_output(ConsoleOutput::err(
+                    raw,
+                    format!("cd: directory not found: {}", target.display()),
+                ));
+                return Task::none();
+            }
+            self.console.clear_output();
+            return self.start_load_active(side, target, LoadMode::History { index });
+        }
+
         let sep = fs.path_separator();
         let home = if fs.local_path(&cwd).is_some() {
             dirs::home_dir()

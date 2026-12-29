@@ -77,13 +77,16 @@ impl DirHistory {
         self.index + 1 < self.entries.len()
     }
 
-    pub fn back_target(&self) -> Option<(usize, PathBuf)> {
-        if self.index > 0 {
-            let idx = self.index - 1;
-            Some((idx, self.entries[idx].clone()))
-        } else {
-            None
+    pub fn back_by(&self, steps: usize) -> Option<(usize, PathBuf)> {
+        if steps == 0 || steps > self.index {
+            return None;
         }
+        let idx = self.index - steps;
+        Some((idx, self.entries[idx].clone()))
+    }
+
+    pub fn back_target(&self) -> Option<(usize, PathBuf)> {
+        self.back_by(1)
     }
 
     pub fn forward_target(&self) -> Option<(usize, PathBuf)> {
@@ -1460,6 +1463,10 @@ mod tests {
         h.push(PathBuf::from("/c"));
         assert_eq!(h.index, 2);
         assert_eq!(h.back_target(), Some((1, PathBuf::from("/b"))));
+        assert_eq!(h.back_by(1), Some((1, PathBuf::from("/b"))));
+        assert_eq!(h.back_by(2), Some((0, PathBuf::from("/a"))));
+        assert_eq!(h.back_by(3), None);
+        assert_eq!(h.back_by(0), None);
         assert_eq!(h.forward_target(), None);
 
         h.jump_to(1, Path::new("/b"));

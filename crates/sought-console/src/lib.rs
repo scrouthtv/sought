@@ -92,8 +92,8 @@ pub struct BuiltinHelpEntry {
 pub const BUILTIN_HELP: &[BuiltinHelpEntry] = &[
     BuiltinHelpEntry {
         name: "cd",
-        usage: "cd [path | ~ | -]",
-        description: "Change the active panel directory (no argument goes home).",
+        usage: "cd [path | ~ | - | -N]",
+        description: "Change the active panel directory (no argument goes home; -N moves N steps back in history).",
     },
     BuiltinHelpEntry {
         name: "pwd",
@@ -542,6 +542,17 @@ fn has_shell_operator(input: &str) -> bool {
     false
 }
 
+/// Parse a relative backward history offset like `"-1"` or `"-2"` into a positive step count.
+/// Returns `None` for non-offset arguments (such as `"-"`, `"-0"`, paths, or non-digits).
+pub fn parse_cd_history_offset(arg: &str) -> Option<usize> {
+    let digits = arg.strip_prefix('-')?;
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let steps: usize = digits.parse().ok()?;
+    (steps > 0).then_some(steps)
+}
+
 /// Resolve the target directory for `cd` without touching the host OS filesystem.
 ///
 /// Supports:
@@ -759,6 +770,20 @@ mod tests {
             resolve_cd_target(Some("/var/log"), cwd, Some(prev), Some(home), "/").unwrap(),
             PathBuf::from("/var/log")
         );
+    }
+
+    #[test]
+    fn parse_cd_history_offset_handles_positive_integers_only() {
+        assert_eq!(parse_cd_history_offset("-1"), Some(1));
+        assert_eq!(parse_cd_history_offset("-2"), Some(2));
+        assert_eq!(parse_cd_history_offset("-12"), Some(12));
+        assert_eq!(parse_cd_history_offset("-"), None);
+        assert_eq!(parse_cd_history_offset("-0"), None);
+        assert_eq!(parse_cd_history_offset("-abc"), None);
+        assert_eq!(parse_cd_history_offset("1"), None);
+        assert_eq!(parse_cd_history_offset(".."), None);
+        assert_eq!(parse_cd_history_offset("/tmp"), None);
+        assert_eq!(parse_cd_history_offset("-1foo"), None);
     }
 
     #[test]

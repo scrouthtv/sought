@@ -30,7 +30,7 @@ The tab bar is rendered directly above the breadcrumb bar inside each panel (`vi
 | Open tab context menu | Right-click a tab (`Close tab`, `Lock tab` / `Unlock tab`) |
 | Cycle to next tab (wraps) | `Ctrl+Tab` |
 | Cycle to previous tab (wraps) | `Ctrl+Shift+Tab` |
-| Navigate backward / forward in tab directory history | `Ctrl/Cmd+Left` / `Ctrl/Cmd+Right` |
+| Navigate backward / forward in tab directory history | `Ctrl/Cmd+Left` / `Ctrl/Cmd+Right` (or `cd -1`, `cd -2`, ... in the command line) |
 | Show tab directory history dropdown | Click `▾` at the right margin of the breadcrumb bar |
 | Switch focus between left and right panels | Plain `Tab` |
 

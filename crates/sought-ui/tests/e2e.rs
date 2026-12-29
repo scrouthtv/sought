@@ -1648,3 +1648,63 @@ fn tab_directory_history_keyboard_dropdown_and_session_persistence() {
         vec![start, parent, root]
     );
 }
+
+#[test]
+fn cd_history_offset_moves_back_without_truncating_forward() {
+    let mut h = TestHarness::new_with_fixture();
+    let start = h.app.active_panel().cwd.clone();
+    let parent = start.parent().unwrap().to_path_buf();
+    let grandparent = parent.parent().unwrap().to_path_buf();
+    let root = PathBuf::from("/");
+
+    h.update(Message::BreadcrumbClicked(Side::Left, parent.clone()));
+    h.update(Message::BreadcrumbClicked(Side::Left, grandparent.clone()));
+    h.update(Message::BreadcrumbClicked(Side::Left, root.clone()));
+    assert_eq!(
+        h.app.active_panel().history.entries,
+        vec![
+            start.clone(),
+            parent.clone(),
+            grandparent.clone(),
+            root.clone()
+        ]
+    );
+    assert_eq!(h.app.active_panel().history.index, 3);
+
+    // `cd -1` steps back one directory without truncating forward history.
+    h.update(Message::ConsoleChanged("cd -1".into()));
+    h.update(Message::ConsoleSubmit);
+    assert_eq!(h.app.active_panel().cwd, grandparent);
+    assert_eq!(h.app.active_panel().history.index, 2);
+    assert_eq!(h.app.active_panel().history.entries.len(), 4);
+
+    // `cd -2` steps back two more directories (to `start`).
+    h.update(Message::ConsoleChanged("cd -2".into()));
+    h.update(Message::ConsoleSubmit);
+    assert_eq!(h.app.active_panel().cwd, start);
+    assert_eq!(h.app.active_panel().history.index, 0);
+    assert_eq!(h.app.active_panel().history.entries.len(), 4);
+
+    // Out-of-range offset reports an error and leaves cwd/history unchanged.
+    h.update(Message::ConsoleChanged("cd -1".into()));
+    h.update(Message::ConsoleSubmit);
+    assert_eq!(h.app.active_panel().cwd, start);
+    let err = h
+        .app
+        .console()
+        .output
+        .as_ref()
+        .and_then(|o| o.error.as_deref())
+        .unwrap_or("");
+    assert!(err.contains("no earlier directory"));
+
+    // Forward history is still intact after `cd -N`.
+    let primary = if cfg!(target_os = "macos") {
+        Modifiers::COMMAND
+    } else {
+        Modifiers::CTRL
+    };
+    h.press_named_with_mods(Named::ArrowRight, primary);
+    assert_eq!(h.app.active_panel().cwd, parent);
+    assert_eq!(h.app.active_panel().history.index, 1);
+}

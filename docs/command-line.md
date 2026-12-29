@@ -11,7 +11,7 @@ GUI-free console logic lives in the dedicated `crates/sought-console` crate (zer
 - **`struct Console`**: Encapsulates input text, focus state, deduplicated command history (capped at `MAX_COMMAND_HISTORY = 200`), history navigation cursor/draft, session-scoped `env` (`BTreeMap<String, String>`), current `ConsoleOutput`, and a generation `run_id` to ignore stale completions.
 - **Tokenizer & parser**: `tokenize_command` (single quotes, double quotes, backslash escapes) and `parse_command` → `ParsedCommand`. Shell chaining/redirection operators (`|`, `;`, `>`, `<`, `&&`) fall through to the OS shell as `ParsedCommand::External`.
 - **Built-in help metadata**: `BUILTIN_HELP` provides the canonical list of built-in names, usage strings, and descriptions rendered in the native **Command Line Help** popup window (`command_help_window`).
-- **`cd` resolution**: `resolve_cd_target` handles bare `cd` (home directory), `~` / `~/...`, `-` (previous directory per tab), and relative/absolute paths without touching the host OS filesystem.
+- **`cd` resolution**: `resolve_cd_target` handles bare `cd` (home directory), `~` / `~/...`, `-` (previous directory per tab), and relative/absolute paths without touching the host OS filesystem. `parse_cd_history_offset` parses `-1`, `-2`, ... to jump backward in the active tab's directory history without truncating forward history.
 - **Shell & terminal helpers**: Pure cross-platform builders (`build_shell_invocation`, `build_terminal_command_wrapper`, `shell_escape_posix`) reused by `crates/sought-ui/src/launcher.rs`.
 
 The `iced` integration layer lives in `crates/sought-ui/src/app/command.rs`, `crates/sought-ui/src/ui/chrome.rs` (`view_console_bar`, `view_command_help_window`), and `crates/sought-ui/src/launcher.rs` (`Launcher::run_command`, `Launcher::run_command_in_terminal`).
@@ -34,7 +34,7 @@ The `iced` integration layer lives in `crates/sought-ui/src/app/command.rs`, `cr
 
 | Command | Usage | Description |
 | --- | --- | --- |
-| `cd` | `cd [path \| ~ \| -]` | Change the active panel directory (works on non-local `FileSystem` backends too; bare `cd` goes home on local backends). |
+| `cd` | `cd [path \| ~ \| - \| -N]` | Change the active panel directory (works on non-local `FileSystem` backends too; bare `cd` goes home on local backends; `-1`, `-2`, ... move backward in the active tab's directory history without truncating forward entries). |
 | `pwd` | `pwd` | Print the active panel working directory in the inline output strip. |
 | `export` | `export [KEY=VALUE]` | List or set session-scoped environment variables passed to commands executed from the command line. |
 | `unset` | `unset KEY` | Remove a session-scoped environment variable. |
