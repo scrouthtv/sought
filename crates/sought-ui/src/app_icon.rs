@@ -23,7 +23,7 @@ pub fn window_icon() -> Option<window::Icon> {
 #[cfg(target_os = "linux")]
 pub fn ensure_linux_desktop_integration() {
     use crate::icons::APP_ICON_SVG;
-    const DESKTOP_ENTRY: &[u8] = include_bytes!("../assets/sought.desktop");
+    const DESKTOP_TEMPLATE: &str = include_str!("../assets/sought.desktop");
 
     let Some(data_home) = dirs::data_local_dir() else {
         return;
@@ -37,10 +37,7 @@ pub fn ensure_linux_desktop_integration() {
         return;
     }
 
-    let write_if_missing = |path: &std::path::Path, bytes: &[u8]| {
-        if path.is_file() {
-            return;
-        }
+    let write_file = |path: &std::path::Path, bytes: &[u8]| {
         if let Some(parent) = path.parent()
             && let Err(err) = std::fs::create_dir_all(parent)
         {
@@ -52,14 +49,21 @@ pub fn ensure_linux_desktop_integration() {
         }
     };
 
-    write_if_missing(
-        &data_home.join("icons/hicolor/scalable/apps/sought.svg"),
-        APP_ICON_SVG,
-    );
-    write_if_missing(
-        &data_home.join("applications/sought.desktop"),
-        DESKTOP_ENTRY,
-    );
+    let icon_path = data_home.join("icons/hicolor/scalable/apps/sought.svg");
+    if std::fs::read(&icon_path).ok().as_deref() != Some(APP_ICON_SVG) {
+        write_file(&icon_path, APP_ICON_SVG);
+    }
+
+    // Use the absolute icon path so KDE Plasma's taskbar bypasses stale theme icon caches.
+    let desktop_entry = match icon_path.to_str() {
+        Some(p) => DESKTOP_TEMPLATE.replace("Icon=sought", &format!("Icon={p}")),
+        None => DESKTOP_TEMPLATE.to_string(),
+    };
+    let desktop_path = data_home.join("applications/sought.desktop");
+    match std::fs::read_to_string(&desktop_path) {
+        Ok(existing) if existing != DESKTOP_TEMPLATE => {}
+        _ => write_file(&desktop_path, desktop_entry.as_bytes()),
+    }
 }
 
 /// On Windows, `iced_winit` only sets `ICON_SMALL` (titlebar). Explicitly set both `ICON_BIG`
