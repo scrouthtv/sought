@@ -49,7 +49,13 @@ impl Sought {
             && window == active.window_id
         {
             if let Some(conflict) = &active.progress.conflict {
-                return view_conflict_window(conflict, self.appearance.palette, &self.appearance.icons);
+                let selected = super::dialogs::CONFLICT_OPTIONS[active.conflict_selected];
+                return view_conflict_window(
+                    conflict,
+                    selected,
+                    self.appearance.palette,
+                    &self.appearance.icons,
+                );
             }
             return view_progress_window(&active.progress, self.appearance.palette);
         }

@@ -795,9 +795,37 @@ fn conflict_entry_card<'a>(
     .into()
 }
 
+fn mnemonic_label<'a>(
+    prefix: &'a str,
+    mnemonic: &'a str,
+    suffix: &'a str,
+    palette: AppPalette,
+) -> Element<'a, Message> {
+    let underline_color = to_color(palette.button_fg);
+    let key_char = column![
+        text(mnemonic).size(13).wrapping(text::Wrapping::None),
+        container(Space::new().width(Length::Fill).height(1)).style(move |_| container::Style {
+            background: Some(iced::Background::Color(underline_color)),
+            ..Default::default()
+        }),
+    ]
+    .width(Length::Shrink);
+
+    let mut r = row![].spacing(0).align_y(Vertical::Top);
+    if !prefix.is_empty() {
+        r = r.push(text(prefix).size(13).wrapping(text::Wrapping::None));
+    }
+    r = r.push(key_char);
+    if !suffix.is_empty() {
+        r = r.push(text(suffix).size(13).wrapping(text::Wrapping::None));
+    }
+    r.into()
+}
+
 /// Interactive window shown when a copy/move operation encounters an existing destination path.
 pub fn view_conflict_window<'a>(
     conflict: &'a FileConflict,
+    selected: ConflictResolution,
     palette: AppPalette,
     icons: &'a IconSet,
 ) -> Element<'a, Message> {
@@ -806,11 +834,25 @@ pub fn view_conflict_window<'a>(
         FileOpKind::Move => "moving",
     };
 
+    let btn_el = |content: Element<'a, Message>, res: ConflictResolution| {
+        let mut b = button(content).padding(Padding::from([6, 14]));
+        b = if res == selected {
+            b.style(dialog_primary_button_style(palette))
+        } else {
+            b.style(dialog_button_style(palette))
+        };
+        b.on_press(Message::ResolveConflict(res))
+    };
+
     let btn = |label: &'static str, res: ConflictResolution| {
-        button(text(label).size(13))
-            .padding(Padding::from([6, 14]))
-            .style(dialog_button_style(palette))
-            .on_press(Message::ResolveConflict(res))
+        btn_el(text(label).size(13).into(), res)
+    };
+
+    let btn_mnemonic = |prefix: &'static str,
+                        mnemonic: &'static str,
+                        suffix: &'static str,
+                        res: ConflictResolution| {
+        btn_el(mnemonic_label(prefix, mnemonic, suffix, palette), res)
     };
 
     container(
@@ -827,14 +869,20 @@ pub fn view_conflict_window<'a>(
             .width(Length::Fill),
             Space::new().height(Length::Fill),
             row![
-                btn("Overwrite", ConflictResolution::Overwrite),
+                btn_mnemonic("Over", "w", "rite", ConflictResolution::Overwrite),
+                btn_mnemonic(
+                    "Overwrite ",
+                    "O",
+                    "lder",
+                    ConflictResolution::OverwriteOlder
+                ),
                 btn("Overwrite All", ConflictResolution::OverwriteAll),
-                btn("Auto-Rename", ConflictResolution::AutoRename),
+                btn_mnemonic("Auto-", "R", "ename", ConflictResolution::AutoRename),
             ]
             .spacing(8),
             row![
-                btn("Skip", ConflictResolution::Skip),
-                btn("Skip All", ConflictResolution::SkipAll),
+                btn_mnemonic("", "S", "kip", ConflictResolution::Skip),
+                btn_mnemonic("Skip ", "A", "ll", ConflictResolution::SkipAll),
                 Space::new().width(Length::Fill),
                 btn("Cancel", ConflictResolution::Cancel),
             ]

@@ -29,6 +29,8 @@ pub enum FileOpState {
 pub enum ConflictResolution {
     /// Replace the existing destination entry with the incoming one.
     Overwrite,
+    /// Replace the existing destination entry only if it is older than the incoming one; otherwise skip.
+    OverwriteOlder,
     /// Replace this and all subsequent conflicting entries.
     OverwriteAll,
     /// Leave the existing entry untouched and skip this incoming entry.
@@ -448,6 +450,8 @@ impl OpContext<'_> {
 
         let src_entry = src_fs.stat_entry(src)?;
         let dst_entry = dst_fs.stat_entry(dest)?;
+        let src_modified = src_entry.modified;
+        let dst_modified = dst_entry.modified;
         let conflict = FileConflict {
             kind: self.kind,
             src: src_entry,
@@ -470,6 +474,12 @@ impl OpContext<'_> {
             }
             if let Some(res) = slot.resolution.take() {
                 return Ok(match res {
+                    ConflictResolution::OverwriteOlder => match (src_modified, dst_modified) {
+                        (Some(src_time), Some(dst_time)) if dst_time < src_time => {
+                            ConflictResolution::Overwrite
+                        }
+                        _ => ConflictResolution::Skip,
+                    },
                     ConflictResolution::OverwriteAll => {
                         self.policy = Some(ConflictResolution::Overwrite);
                         ConflictResolution::Overwrite
@@ -578,7 +588,9 @@ fn run_operation(
                 }
                 match ctx.resolve_conflict(src_fs.as_ref(), dst_fs.as_ref(), &src, &dest)? {
                     ConflictResolution::Cancel => return Ok(()),
-                    ConflictResolution::Skip | ConflictResolution::SkipAll => continue,
+                    ConflictResolution::Skip
+                    | ConflictResolution::SkipAll
+                    | ConflictResolution::OverwriteOlder => continue,
                     ConflictResolution::AutoRename => {
                         dest = auto_rename_path(dst_fs.as_ref(), &dest, src_is_dir);
                     }
@@ -731,7 +743,9 @@ fn copy_dir_recursive(
         if !dst_fs.is_dir(&target_dir) {
             match ctx.resolve_conflict(src_fs, dst_fs, src, &target_dir)? {
                 ConflictResolution::Cancel => return Ok(()),
-                ConflictResolution::Skip | ConflictResolution::SkipAll => {
+                ConflictResolution::Skip
+                | ConflictResolution::SkipAll
+                | ConflictResolution::OverwriteOlder => {
                     *skipped_any = true;
                     return Ok(());
                 }
@@ -792,7 +806,9 @@ fn copy_single_file(
         } else {
             match ctx.resolve_conflict(src_fs, dst_fs, src, &target)? {
                 ConflictResolution::Cancel => return Ok(()),
-                ConflictResolution::Skip | ConflictResolution::SkipAll => {
+                ConflictResolution::Skip
+                | ConflictResolution::SkipAll
+                | ConflictResolution::OverwriteOlder => {
                     *skipped = true;
                     return Ok(());
                 }
@@ -1339,6 +1355,76 @@ mod tests {
         assert_eq!(
             fs_b.read_file_bytes(Path::new("/dir/doc.txt")).as_deref(),
             Some(b"from-b".as_slice())
+        );
+    }
+
+    #[test]
+    fn overwrite_older_respects_modification_time() {
+        use crate::mock::MockMeta;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let older = UNIX_EPOCH + Duration::from_secs(1_000);
+        let newer = UNIX_EPOCH + Duration::from_secs(2_000);
+
+        let fs = Arc::new(MockFs::new(true));
+        fs.add_file_with_meta(
+            "/src/replace.txt",
+            b"new-content".as_slice(),
+            MockMeta {
+                modified: Some(newer),
+                ..Default::default()
+            },
+        );
+        fs.add_file_with_meta(
+            "/dst/replace.txt",
+            b"old-content".as_slice(),
+            MockMeta {
+                modified: Some(older),
+                ..Default::default()
+            },
+        );
+        fs.add_file_with_meta(
+            "/src/keep.txt",
+            b"older-src".as_slice(),
+            MockMeta {
+                modified: Some(older),
+                ..Default::default()
+            },
+        );
+        fs.add_file_with_meta(
+            "/dst/keep.txt",
+            b"newer-dst".as_slice(),
+            MockMeta {
+                modified: Some(newer),
+                ..Default::default()
+            },
+        );
+
+        let op = start_copy_interactive(
+            fs.clone(),
+            fs.clone(),
+            vec![
+                PathBuf::from("/src/replace.txt"),
+                PathBuf::from("/src/keep.txt"),
+            ],
+            PathBuf::from("/dst"),
+        );
+        let c1 = wait_for_conflict(&op);
+        assert_eq!(c1.src.display_file_name(), "replace.txt");
+        op.resolve_conflict(ConflictResolution::OverwriteOlder);
+
+        let c2 = wait_for_conflict(&op);
+        assert_eq!(c2.src.display_file_name(), "keep.txt");
+        op.resolve_conflict(ConflictResolution::OverwriteOlder);
+
+        assert_eq!(op.wait().state, FileOpState::Completed);
+        assert_eq!(
+            fs.read_file_bytes(Path::new("/dst/replace.txt")).as_deref(),
+            Some(b"new-content".as_slice())
+        );
+        assert_eq!(
+            fs.read_file_bytes(Path::new("/dst/keep.txt")).as_deref(),
+            Some(b"newer-dst".as_slice())
         );
     }
 }

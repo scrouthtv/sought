@@ -72,8 +72,8 @@ All keyboard shortcuts are handled in `Sought::handle_key` (`crates/sought-ui/sr
   - Cancels an active conflict prompt (while leaving a running non-conflicting progress window guarded against accidental dismissal).
 - **`Enter`** (`modifiers.is_empty()`):
   - Confirms active `Dialog` (both via `text_input::on_submit(Message::DialogConfirm)` and via `handle_key` so non-input dialogs like `Delete` also confirm on Enter).
+  - Activates the currently selected option in the **File conflict** dialog (**Overwrite** is pre-selected; `Tab` / `Shift+Tab` cycles through all six options).
   - Closes `About` and `Properties`.
-  - Must be a no-op on the **File conflict** dialog to prevent accidental overwrite/skip.
 - **Modal gating & focused-window routing**: `Sought` tracks `focused_window: Option<window::Id>` via `window::Event::Focused` / `Unfocused` (and keeps it synced on open/close).
   - While a modal dialog (`self.dialog.is_some()`), progress window (`self.active_op.is_some()`), or a focused non-modal secondary window (`About`, `Properties`, `Options`) is active, main-window navigation and action shortcuts are ignored.
   - Non-modal `Enter` / `Escape` only close `About`, `Properties`, or `Options` when that window actually has focus — pressing `Enter` or `Escape` in the main window acts on the main window.
@@ -88,7 +88,7 @@ All keyboard shortcuts are handled in `Sought::handle_key` (`crates/sought-ui/sr
 | Text-input dialogs (`CreateDir`, `CreateFile`, `Copy`, `CopyToName`, `Move`, `Rename`, `OpenWith`) | `view_dialog_window` (`ui/chrome.rs`) | `460×150` (fixed) | Cancel (`dialog_button_style`), Confirm (`dialog_primary_button_style`) | Confirms | Closes |
 | `Dialog::CreateFromClipboard` | `view_dialog_window` (`ui/chrome.rs`) | `460×175` (fixed) | Cancel (`dialog_button_style`), Save (`dialog_primary_button_style`) | Confirms | Closes |
 | `Dialog::Delete` | `view_dialog_window` (`ui/chrome.rs`) | `460×150` (fixed) | Cancel (`dialog_button_style`), Delete (`dialog_primary_button_style`) | Confirms | Closes |
-| File conflict | `view_conflict_window` (`ui/chrome.rs`) | `560×290` (fixed) | All 6 actions (`dialog_button_style`) | No-op | Cancels op |
+| File conflict | `view_conflict_window` (`ui/chrome.rs`) | `620×290` (fixed) | Selected action (`dialog_primary_button_style`, default **Overwrite**), other 6 actions (`dialog_button_style`); underlined shortcuts `w`/`o`/`r`/`s`/`a` | Activates selected (`Tab`/`Shift+Tab`/arrow keys move; `w`/`o`/`r`/`s`/`a` act directly) | Cancels op |
 | Progress | `view_progress_window` (`ui/chrome.rs`) | `440×160` (fixed) | Cancel (`dialog_button_style`) | No-op | No-op (close window or click Cancel) |
 | About | `view_about_window` (`ui/chrome.rs`) | `400×190` (fixed) | Close (`dialog_button_style`) | Closes | Closes |
 | Properties | `view_properties_window` (`ui/context_menu.rs`) | `460×260` (fixed) | Close (`dialog_button_style`) | Closes | Closes |

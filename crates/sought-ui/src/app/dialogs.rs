@@ -13,6 +13,16 @@ use sought_fs::{
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+pub const CONFLICT_OPTIONS: [ConflictResolution; 7] = [
+    ConflictResolution::Overwrite,
+    ConflictResolution::OverwriteOlder,
+    ConflictResolution::OverwriteAll,
+    ConflictResolution::AutoRename,
+    ConflictResolution::Skip,
+    ConflictResolution::SkipAll,
+    ConflictResolution::Cancel,
+];
+
 pub struct ActiveOp {
     pub(super) window_id: window::Id,
     pub(super) op: FileOperation,
@@ -21,6 +31,7 @@ pub struct ActiveOp {
     pub(super) dst_fs: Arc<dyn FileSystem>,
     pub(super) select_on_complete: Option<(Side, String)>,
     pub(super) clear_cut_on_complete: bool,
+    pub(super) conflict_selected: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -549,6 +560,7 @@ impl Sought {
             dst_fs,
             select_on_complete,
             clear_cut_on_complete,
+            conflict_selected: 0,
         });
         open_task.then(window::gain_focus)
     }
@@ -647,7 +659,7 @@ impl Sought {
                 tasks.push(icon_task);
             }
             let (new_id, open_task) = window::open(window::Settings {
-                size: Size::new(560.0, 290.0),
+                size: Size::new(620.0, 290.0),
                 resizable: false,
                 position: window::Position::Centered,
                 ..base_window_settings()
@@ -660,6 +672,7 @@ impl Sought {
                 dst_fs,
                 select_on_complete,
                 clear_cut_on_complete,
+                conflict_selected: 0,
             });
             tasks.push(window::close(old_id));
             tasks.push(open_task.then(window::gain_focus));
@@ -678,6 +691,7 @@ impl Sought {
                 dst_fs,
                 select_on_complete,
                 clear_cut_on_complete,
+                conflict_selected: 0,
             });
             tasks.push(window::close(old_id));
             tasks.push(open_task.then(window::gain_focus));
@@ -704,8 +718,55 @@ impl Sought {
             ..base_window_settings()
         });
         active.window_id = new_id;
+        active.conflict_selected = 0;
         self.active_op = Some(active);
         Task::batch([window::close(old_id), open_task.then(window::gain_focus)])
+    }
+
+    pub(super) fn cycle_conflict_selection(&mut self, forward: bool) {
+        if let Some(active) = &mut self.active_op
+            && active.progress.conflict.is_some()
+        {
+            let len = CONFLICT_OPTIONS.len();
+            active.conflict_selected = if forward {
+                (active.conflict_selected + 1) % len
+            } else {
+                (active.conflict_selected + len - 1) % len
+            };
+        }
+    }
+
+    pub(super) fn move_conflict_selection_vertical(&mut self, down: bool) {
+        if let Some(active) = &mut self.active_op
+            && active.progress.conflict.is_some()
+        {
+            active.conflict_selected = if down {
+                match active.conflict_selected {
+                    0 => 4,
+                    1 => 5,
+                    2 | 3 => 6,
+                    4 => 0,
+                    5 => 1,
+                    _ => 3,
+                }
+            } else {
+                match active.conflict_selected {
+                    4 => 0,
+                    5 => 1,
+                    6 => 3,
+                    0 => 4,
+                    1 => 5,
+                    _ => 6,
+                }
+            };
+        }
+    }
+
+    pub fn selected_conflict_resolution(&self) -> Option<ConflictResolution> {
+        self.active_op
+            .as_ref()
+            .filter(|a| a.progress.conflict.is_some())
+            .map(|a| CONFLICT_OPTIONS[a.conflict_selected])
     }
 
     pub(super) fn cancel_active_op(&mut self) -> Task<Message> {

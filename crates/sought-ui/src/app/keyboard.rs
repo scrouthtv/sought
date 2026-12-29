@@ -144,6 +144,12 @@ impl Sought {
             if self.dialog.is_some() {
                 return self.confirm_dialog();
             }
+            if let Some(active) = &self.active_op
+                && active.progress.conflict.is_some()
+            {
+                let res = super::dialogs::CONFLICT_OPTIONS[active.conflict_selected];
+                return self.handle_resolve_conflict(res);
+            }
             if self.windows.focused.is_some() && self.windows.focused == self.windows.about {
                 return self.close_about();
             }
@@ -154,6 +160,53 @@ impl Sought {
                 && self.windows.focused == self.windows.properties.as_ref().map(|(id, _)| *id)
             {
                 return self.close_properties();
+            }
+        }
+
+        if self
+            .active_op
+            .as_ref()
+            .is_some_and(|a| a.progress.conflict.is_some())
+        {
+            if matches!(key, Key::Named(Named::Tab))
+                && (modifiers.is_empty() || modifiers == Modifiers::SHIFT)
+            {
+                self.cycle_conflict_selection(modifiers.is_empty());
+                return Task::none();
+            }
+            if modifiers.is_empty() {
+                match &key {
+                    Key::Named(Named::ArrowRight) => {
+                        self.cycle_conflict_selection(true);
+                        return Task::none();
+                    }
+                    Key::Named(Named::ArrowLeft) => {
+                        self.cycle_conflict_selection(false);
+                        return Task::none();
+                    }
+                    Key::Named(Named::ArrowDown) => {
+                        self.move_conflict_selection_vertical(true);
+                        return Task::none();
+                    }
+                    Key::Named(Named::ArrowUp) => {
+                        self.move_conflict_selection_vertical(false);
+                        return Task::none();
+                    }
+                    Key::Character(c) => {
+                        let res = match c.to_ascii_lowercase().as_str() {
+                            "w" => Some(sought_fs::ConflictResolution::Overwrite),
+                            "o" => Some(sought_fs::ConflictResolution::OverwriteOlder),
+                            "r" => Some(sought_fs::ConflictResolution::AutoRename),
+                            "s" => Some(sought_fs::ConflictResolution::Skip),
+                            "a" => Some(sought_fs::ConflictResolution::SkipAll),
+                            _ => None,
+                        };
+                        if let Some(res) = res {
+                            return self.handle_resolve_conflict(res);
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
 

@@ -367,8 +367,43 @@ fn file_operations_create_copy_move_delete_and_collision_guard() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let conflict_id = conflict_win.expect("conflict dialog should appear on collision");
-    h.assert_window_renders(conflict_id, Size::new(560.0, 290.0));
-    h.click_window(conflict_id, Size::new(560.0, 290.0), "Auto-Rename");
+    assert_eq!(
+        h.app.selected_conflict_resolution(),
+        Some(sought_fs::ConflictResolution::Overwrite)
+    );
+    h.assert_window_renders(conflict_id, Size::new(620.0, 290.0));
+    h.press_named(Named::Tab);
+    assert_eq!(
+        h.app.selected_conflict_resolution(),
+        Some(sought_fs::ConflictResolution::OverwriteOlder)
+    );
+    h.press_named(Named::ArrowRight);
+    assert_eq!(
+        h.app.selected_conflict_resolution(),
+        Some(sought_fs::ConflictResolution::OverwriteAll)
+    );
+    h.press_named(Named::ArrowDown);
+    assert_eq!(
+        h.app.selected_conflict_resolution(),
+        Some(sought_fs::ConflictResolution::Cancel)
+    );
+    h.press_named(Named::ArrowUp);
+    assert_eq!(
+        h.app.selected_conflict_resolution(),
+        Some(sought_fs::ConflictResolution::AutoRename)
+    );
+    h.press_named(Named::ArrowLeft);
+    assert_eq!(
+        h.app.selected_conflict_resolution(),
+        Some(sought_fs::ConflictResolution::OverwriteAll)
+    );
+    h.press_named_with_mods(Named::Tab, Modifiers::SHIFT);
+    assert_eq!(
+        h.app.selected_conflict_resolution(),
+        Some(sought_fs::ConflictResolution::OverwriteOlder)
+    );
+    // Direct shortcut `r` triggers Auto-Rename immediately.
+    h.press_char("r");
     h.wait_for_active_op();
     assert!(h.fs_exists("/home/alex/Documents/notes.txt"));
     assert!(h.fs_exists("/home/alex/Documents/notes (1).txt"));

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 const SCREENSHOT_SIZE: Size = Size::new(1280.0, 768.0);
-const CONFLICT_DIALOG_SIZE: Size = Size::new(560.0, 290.0);
+const CONFLICT_DIALOG_SIZE: Size = Size::new(620.0, 290.0);
 
 fn main() {
     let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

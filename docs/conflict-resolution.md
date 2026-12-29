@@ -60,6 +60,7 @@ sequenceDiagram
 | Action | `ConflictResolution` | Effect |
 | --- | --- | --- |
 | **Overwrite** | `Overwrite` | Removes the existing destination entry (`remove_file` / `remove_dir_all`) and writes/renames the incoming entry in its place. |
+| **Overwrite Older** | `OverwriteOlder` | Replaces the existing destination entry only if its modification time is strictly older than the incoming entry; otherwise skips it. |
 | **Overwrite All** | `OverwriteAll` | Applies **Overwrite** to the current conflict and all remaining conflicts in this operation. |
 | **Skip** | `Skip` | Leaves the existing destination untouched and skips the incoming item (on move, the source file is preserved). |
 | **Skip All** | `SkipAll` | Applies **Skip** to the current conflict and all remaining conflicts in this operation. |
@@ -97,8 +98,8 @@ Only a space followed by digits in parentheses (`" (N)"`) at the end of the stem
   - Full filename (`entry.display_file_name()`)
   - Date modified (`entry.date_text`, or `"Unknown date"` if unavailable)
   - File size (`entry.size_text`, or `"-"` if unavailable)
-- **Window sizing across WMs**: Because some window managers (such as KWin on Wayland) ignore `window::resize` on fixed-size (`resizable: false`) windows, `Sought` opens a fresh window at the target size whenever transitioning between progress (`440×160`) and conflict (`560×290`) and closes the previous one. Since `self.active_op` already holds the new `window::Id` before `window::close(old_id)` finishes, the resulting `Message::WindowClosed(old_id)` does not cancel the operation.
-- **Button styling**: All six action buttons use `dialog_button_style(palette)` (visible `button_bg` fill and 1 px `border`, accent highlight on hover/press) so they remain clearly distinguishable as clickable controls in both dark and light themes.
+- **Window sizing across WMs**: Because some window managers (such as KWin on Wayland) ignore `window::resize` on fixed-size (`resizable: false`) windows, `Sought` opens a fresh window at the target size whenever transitioning between progress (`440×160`) and conflict (`620×290`) and closes the previous one. Since `self.active_op` already holds the new `window::Id` before `window::close(old_id)` finishes, the resulting `Message::WindowClosed(old_id)` does not cancel the operation.
+- **Button styling & keyboard selection**: **Overwrite** is pre-selected when the dialog opens (`dialog_primary_button_style(palette)`), while the other six options use `dialog_button_style(palette)` (visible `button_bg` fill and 1 px `border`, accent highlight on hover/press). Pressing `Tab` / `Shift+Tab` or the arrow keys (`Left`/`Right`/`Up`/`Down`) moves the selection across the two button rows (**Overwrite → Overwrite Older → Overwrite All → Auto-Rename → Skip → Skip All → Cancel**), and `Enter` activates the selected option. Direct single-letter shortcuts are underlined on the buttons: `w` (**Overwrite**), `o` (**Overwrite Older**), `r` (**Auto-Rename**), `s` (**Skip**), and `a` (**Skip All**). `Escape` cancels.
 
 ---
 
