@@ -266,3 +266,13 @@ python3 docs/screenshots/combine.py
 ```
 
 You can also pass `--dark`, `--light`, and optionally `--output` to combine a single pair, or override `--dir`, `--slant`, `--line-width`, and `--line-color`.
+
+---
+
+## 3. Continuous Integration (`.github/workflows/ci.yml`)
+
+GitHub Actions runs on every push to `main` and every pull request:
+
+- **Cross-platform Test & Clippy (`ubuntu-latest`, `macos-latest`, `windows-latest`)**: runs `cargo test --workspace` and `cargo clippy --workspace --all-targets --no-deps -- -D warnings`.
+- **Screenshot freshness (Linux)**: runs `cargo run -p sought-ui --example screenshots --features papirus-icons` followed by `python3 docs/screenshots/combine.py` and fails if any file under `docs/screenshots/` is out of date.
+- **Documentation metric (PRs)**: verifies that at least 2% of changed non-lockfile text lines touch documentation (`docs/` or `*.md`).
