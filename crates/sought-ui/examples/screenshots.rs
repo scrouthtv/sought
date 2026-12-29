@@ -3,6 +3,7 @@ use iced::keyboard::{Key, Location, Modifiers};
 use iced::futures::StreamExt;
 use iced::{Settings, Size, Task};
 use iced_test::simulator::Simulator;
+use sought_clipboard::MockClipboard;
 use sought_config::{MemoryConfigStore, MemorySessionStore, PanelSession, SessionState};
 use sought_console::{CommandOutput, ConsoleOutput};
 use sought_fs::{FileSystem, MockFs, MockMeta};
@@ -96,6 +97,7 @@ fn capture_main_screen(palette: AppPalette, output_path: &Path) {
         session_store: Arc::new(MemorySessionStore::with_session(session)),
         launcher: Arc::new(MockLauncher::new()),
         dnd: Arc::new(NoopDndPlatform),
+        clipboard: Arc::new(MockClipboard::new()),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,
@@ -152,6 +154,7 @@ fn capture_console_screenshot(
         session_store: Arc::new(MemorySessionStore::new()),
         launcher: Arc::new(MockLauncher::new()),
         dnd: Arc::new(NoopDndPlatform),
+        clipboard: Arc::new(MockClipboard::new()),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,
@@ -202,6 +205,7 @@ fn capture_conflict_dialog(palette: AppPalette, output_path: &Path) {
         session_store: Arc::new(MemorySessionStore::new()),
         launcher: Arc::new(MockLauncher::new()),
         dnd: Arc::new(NoopDndPlatform),
+        clipboard: Arc::new(MockClipboard::new()),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,

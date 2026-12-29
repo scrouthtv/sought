@@ -4,6 +4,7 @@ use super::Sought;
 use crate::icons::APP_ICON_PNG;
 use iced::widget::{operation, Id};
 use iced::{window, Size, Task};
+use sought_clipboard::ClipboardData;
 use sought_fs::{
     split_name_ext, start_copy_interactive, start_copy_to_interactive, start_move_interactive,
     start_move_to_interactive, ConflictResolution, FileEntry, FileOpKind, FileOpProgress,
@@ -19,6 +20,7 @@ pub struct ActiveOp {
     pub(super) src_fs: Arc<dyn FileSystem>,
     pub(super) dst_fs: Arc<dyn FileSystem>,
     pub(super) select_on_complete: Option<(Side, String)>,
+    pub(super) clear_cut_on_complete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -29,6 +31,7 @@ pub enum Dialog {
     Move { sources: Vec<PathBuf>, dest: String },
     Rename { source: PathBuf, input: String },
     CopyToName { source: PathBuf, input: String },
+    CreateFromClipboard { filename: String, data: ClipboardData },
     OpenWith { path: PathBuf, app: String },
     Delete { targets: Vec<PathBuf> },
 }
@@ -88,6 +91,7 @@ impl Sought {
         } else if Some(id) == self.windows.options.window {
             self.windows.options.window = None;
             Task::none()
+            Task::none()
         } else if self.dialog.as_ref().map(|(w, _)| *w) == Some(id) {
             self.dialog = None;
             Task::none()
@@ -107,6 +111,7 @@ impl Sought {
         self.menus.open = None;
         let selection = match &dialog {
             Dialog::Delete { .. } => DialogSelection::None,
+            Dialog::CreateFromClipboard { filename, .. } => stem_selection(filename, false),
             Dialog::Rename { source, input } | Dialog::CopyToName { source, input } => {
                 let is_dir = self
                     .active_panel()
@@ -118,10 +123,15 @@ impl Sought {
             }
             _ => DialogSelection::All,
         };
+        let height = if matches!(dialog, Dialog::CreateFromClipboard { .. }) {
+            175.0
+        } else {
+            150.0
+        };
         let old_id = self.dialog.take().map(|(id, _)| id);
 
         let (id, open_task) = window::open(window::Settings {
-            size: Size::new(460.0, 150.0),
+            size: Size::new(460.0, height),
             resizable: false,
             position: window::Position::Centered,
             ..base_window_settings()
@@ -167,7 +177,10 @@ impl Sought {
                 Dialog::CreateDir { input }
                 | Dialog::CreateFile { input }
                 | Dialog::Rename { input, .. }
-                | Dialog::CopyToName { input, .. } => {
+                | Dialog::CopyToName { input, .. }
+                | Dialog::CreateFromClipboard {
+                    filename: input, ..
+                } => {
                     *input = value;
                 }
                 Dialog::Copy { dest, .. } | Dialog::Move { dest, .. } => {
@@ -288,6 +301,10 @@ impl Sought {
                     Some((side, new_name)),
                 );
                 Task::batch([close_task, op_task])
+            }
+            Dialog::CreateFromClipboard { filename, data } => {
+                let write_task = self.confirm_create_from_clipboard(filename, data);
+                Task::batch([close_task, write_task])
             }
             Dialog::OpenWith { path, app } => {
                 let cmd = app.trim().to_string();
@@ -471,7 +488,7 @@ impl Sought {
                 dest_dir,
             ),
         };
-        self.open_active_op_window(op, src_fs, dst_fs, None)
+        self.open_active_op_window(op, src_fs, dst_fs, None, false)
     }
 
     fn start_file_op_to(
@@ -494,15 +511,16 @@ impl Sought {
                 start_move_to_interactive(Arc::clone(&fs), Arc::clone(&fs), source, dest_path)
             }
         };
-        self.open_active_op_window(op, Arc::clone(&fs), fs, select_on_complete)
+        self.open_active_op_window(op, Arc::clone(&fs), fs, select_on_complete, false)
     }
 
-    fn open_active_op_window(
+    pub(super) fn open_active_op_window(
         &mut self,
         op: FileOperation,
         src_fs: Arc<dyn FileSystem>,
         dst_fs: Arc<dyn FileSystem>,
         select_on_complete: Option<(Side, String)>,
+        clear_cut_on_complete: bool,
     ) -> Task<Message> {
         self.console.clear_output();
         let initial_progress = op.progress();
@@ -520,6 +538,7 @@ impl Sought {
             src_fs,
             dst_fs,
             select_on_complete,
+            clear_cut_on_complete,
         });
         open_task.then(window::gain_focus)
     }
@@ -533,14 +552,24 @@ impl Sought {
         let src_fs = Arc::clone(&active.src_fs);
         let dst_fs = Arc::clone(&active.dst_fs);
         let select_on_complete = active.select_on_complete.clone();
+        let clear_cut_on_complete = active.clear_cut_on_complete;
         let had_conflict = active.progress.conflict.is_some();
         let prog = active.op.progress();
         if prog.is_finished() {
             self.active_op = None;
             let has_err = matches!(prog.state, FileOpState::Failed(_));
+            let mut clear_task = Task::none();
             let select_after = match prog.state {
                 FileOpState::Completed => {
                     self.active_panel_mut().select_none();
+                    if clear_cut_on_complete {
+                        self.clipboard.clear_cut();
+                        self.clipboard.internal = None;
+                        let platform = Arc::clone(&self.clipboard.platform);
+                        clear_task = spawn_blocking(move || Message::ClipboardWriteFinished {
+                            error: platform.clear().err(),
+                        });
+                    }
                     select_on_complete
                 }
                 FileOpState::Failed(err) => {
@@ -550,7 +579,7 @@ impl Sought {
                 FileOpState::Cancelled | FileOpState::Running => None,
             };
             let reload_task = self.reload_all_tabs(has_err, select_after);
-            return Task::batch([window::close(old_id), reload_task]);
+            return Task::batch([window::close(old_id), reload_task, clear_task]);
         }
 
         let mut tasks = Vec::new();
@@ -620,6 +649,7 @@ impl Sought {
                 src_fs,
                 dst_fs,
                 select_on_complete,
+                clear_cut_on_complete,
             });
             tasks.push(window::close(old_id));
             tasks.push(open_task.then(window::gain_focus));
@@ -637,6 +667,7 @@ impl Sought {
                 src_fs,
                 dst_fs,
                 select_on_complete,
+                clear_cut_on_complete,
             });
             tasks.push(window::close(old_id));
             tasks.push(open_task.then(window::gain_focus));

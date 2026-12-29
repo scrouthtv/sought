@@ -195,6 +195,7 @@ pub fn start_copy(
         sources,
         OpTarget::IntoDir(dest_dir),
         false,
+        false,
     )
 }
 
@@ -212,6 +213,29 @@ pub fn start_copy_interactive(
         sources,
         OpTarget::IntoDir(dest_dir),
         true,
+        false,
+    )
+}
+
+/// Start a non-blocking clipboard paste copy:
+/// - When `Arc::ptr_eq(&src_fs, &dst_fs)` and a source already lives in `dest_dir`,
+///   automatically renames the copy via [`auto_rename_path`] (e.g. `report (1).txt`).
+/// - For collisions in a different directory (or across different filesystems), pauses and
+///   reports [`FileOpProgress::conflict`] using the standard interactive conflict protocol.
+pub fn start_paste_copy_interactive(
+    src_fs: Arc<dyn FileSystem>,
+    dst_fs: Arc<dyn FileSystem>,
+    sources: Vec<PathBuf>,
+    dest_dir: PathBuf,
+) -> FileOperation {
+    spawn_op(
+        FileOpKind::Copy,
+        src_fs,
+        dst_fs,
+        sources,
+        OpTarget::IntoDir(dest_dir),
+        true,
+        true,
     )
 }
 
@@ -228,6 +252,7 @@ pub fn start_copy_to(
         dst_fs,
         vec![source],
         OpTarget::ExactPath(dest_path),
+        false,
         false,
     )
 }
@@ -247,6 +272,7 @@ pub fn start_copy_to_interactive(
         vec![source],
         OpTarget::ExactPath(dest_path),
         true,
+        false,
     )
 }
 
@@ -267,6 +293,7 @@ pub fn start_move(
         sources,
         OpTarget::IntoDir(dest_dir),
         false,
+        false,
     )
 }
 
@@ -284,6 +311,7 @@ pub fn start_move_interactive(
         sources,
         OpTarget::IntoDir(dest_dir),
         true,
+        false,
     )
 }
 
@@ -300,6 +328,7 @@ pub fn start_move_to(
         dst_fs,
         vec![source],
         OpTarget::ExactPath(dest_path),
+        false,
         false,
     )
 }
@@ -319,6 +348,7 @@ pub fn start_move_to_interactive(
         vec![source],
         OpTarget::ExactPath(dest_path),
         true,
+        false,
     )
 }
 
@@ -334,6 +364,7 @@ fn spawn_op(
     sources: Vec<PathBuf>,
     target: OpTarget,
     interactive: bool,
+    auto_rename_same_dir: bool,
 ) -> FileOperation {
     let progress = Arc::new(Mutex::new(FileOpProgress {
         kind,
@@ -358,6 +389,7 @@ fn spawn_op(
         let mut ctx = OpContext {
             kind,
             interactive,
+            auto_rename_same_dir,
             intra_fs,
             policy: None,
             progress: &p,
@@ -389,6 +421,7 @@ fn spawn_op(
 struct OpContext<'a> {
     kind: FileOpKind,
     interactive: bool,
+    auto_rename_same_dir: bool,
     intra_fs: bool,
     policy: Option<ConflictResolution>,
     progress: &'a Arc<Mutex<FileOpProgress>>,
@@ -527,20 +560,31 @@ fn run_operation(
         }
 
         if dst_fs.exists(&dest) {
-            let dst_is_dir = dst_fs.is_dir(&dest);
-            // If both are directories in interactive mode, merge recursively so each file conflict is handled.
-            if ctx.interactive && src_is_dir && dst_is_dir {
-                streaming_sources.push((src, dest, true));
-                continue;
-            }
-            match ctx.resolve_conflict(src_fs.as_ref(), dst_fs.as_ref(), &src, &dest)? {
-                ConflictResolution::Cancel => return Ok(()),
-                ConflictResolution::Skip | ConflictResolution::SkipAll => continue,
-                ConflictResolution::AutoRename => {
-                    dest = auto_rename_path(dst_fs.as_ref(), &dest, src_is_dir);
+            // Same-directory clipboard copy auto-renames (including folders) instead of
+            // prompting or merging into itself.
+            if kind == FileOpKind::Copy
+                && ctx.auto_rename_same_dir
+                && intra_fs
+                && let OpTarget::IntoDir(dest_dir) = &target
+                && is_same_parent(src_fs.as_ref(), &src, dest_dir)
+            {
+                dest = auto_rename_path(dst_fs.as_ref(), &dest, src_is_dir);
+            } else {
+                let dst_is_dir = dst_fs.is_dir(&dest);
+                // If both are directories in interactive mode, merge recursively so each file conflict is handled.
+                if ctx.interactive && src_is_dir && dst_is_dir {
+                    streaming_sources.push((src, dest, true));
+                    continue;
                 }
-                ConflictResolution::Overwrite | ConflictResolution::OverwriteAll => {
-                    overwrite_existing = true;
+                match ctx.resolve_conflict(src_fs.as_ref(), dst_fs.as_ref(), &src, &dest)? {
+                    ConflictResolution::Cancel => return Ok(()),
+                    ConflictResolution::Skip | ConflictResolution::SkipAll => continue,
+                    ConflictResolution::AutoRename => {
+                        dest = auto_rename_path(dst_fs.as_ref(), &dest, src_is_dir);
+                    }
+                    ConflictResolution::Overwrite | ConflictResolution::OverwriteAll => {
+                        overwrite_existing = true;
+                    }
                 }
             }
         }
@@ -632,6 +676,17 @@ fn same_path(fs: &dyn FileSystem, a: &Path, b: &Path) -> bool {
     let a_canon = fs.canonicalize(a).unwrap_or_else(|| a.to_path_buf());
     let b_canon = fs.canonicalize(b).unwrap_or_else(|| b.to_path_buf());
     a_canon == b_canon
+}
+
+fn is_same_parent(fs: &dyn FileSystem, src: &Path, dest_dir: &Path) -> bool {
+    let src_canon = fs.canonicalize(src).unwrap_or_else(|| src.to_path_buf());
+    let Some(parent) = src_canon.parent() else {
+        return false;
+    };
+    let dest_canon = fs
+        .canonicalize(dest_dir)
+        .unwrap_or_else(|| dest_dir.to_path_buf());
+    parent == dest_canon
 }
 
 fn is_same_or_descendant(fs: &dyn FileSystem, dir: &Path, candidate: &Path) -> bool {
@@ -1195,6 +1250,95 @@ mod tests {
         assert_eq!(
             fs.read_file_bytes(Path::new("/dir/alpha.txt")).as_deref(),
             Some(b"hello".as_slice())
+        );
+    }
+
+    #[test]
+    fn paste_copy_auto_renames_same_dir_using_conflict_numbering() {
+        let fs = Arc::new(MockFs::new(true));
+        fs.add_file("/dir/note.txt", b"hello".as_slice());
+        fs.add_dir("/dir/sub");
+        fs.add_file("/dir/sub/inner.txt", b"inside".as_slice());
+
+        let op1 = start_paste_copy_interactive(
+            fs.clone(),
+            fs.clone(),
+            vec![PathBuf::from("/dir/note.txt")],
+            PathBuf::from("/dir"),
+        );
+        assert_eq!(op1.wait().state, FileOpState::Completed);
+        assert_eq!(
+            fs.read_file_bytes(Path::new("/dir/note (1).txt")).as_deref(),
+            Some(b"hello".as_slice())
+        );
+
+        let op2 = start_paste_copy_interactive(
+            fs.clone(),
+            fs.clone(),
+            vec![PathBuf::from("/dir/note.txt")],
+            PathBuf::from("/dir"),
+        );
+        assert_eq!(op2.wait().state, FileOpState::Completed);
+        assert_eq!(
+            fs.read_file_bytes(Path::new("/dir/note (2).txt")).as_deref(),
+            Some(b"hello".as_slice())
+        );
+
+        // Same-dir folder paste creates "sub (1)" instead of merging into itself.
+        let op_dir = start_paste_copy_interactive(
+            fs.clone(),
+            fs.clone(),
+            vec![PathBuf::from("/dir/sub")],
+            PathBuf::from("/dir"),
+        );
+        assert_eq!(op_dir.wait().state, FileOpState::Completed);
+        assert_eq!(
+            fs.read_file_bytes(Path::new("/dir/sub (1)/inner.txt"))
+                .as_deref(),
+            Some(b"inside".as_slice())
+        );
+    }
+
+    #[test]
+    fn paste_copy_prompts_conflict_for_different_dir_and_inter_fs() {
+        let fs = Arc::new(MockFs::new(true));
+        fs.add_file("/src/note.txt", b"new".as_slice());
+        fs.add_file("/dst/note.txt", b"old".as_slice());
+
+        let op = start_paste_copy_interactive(
+            fs.clone(),
+            fs.clone(),
+            vec![PathBuf::from("/src/note.txt")],
+            PathBuf::from("/dst"),
+        );
+        let conflict = wait_for_conflict(&op);
+        assert_eq!(conflict.dst.display_file_name(), "note.txt");
+        op.resolve_conflict(ConflictResolution::Overwrite);
+        assert_eq!(op.wait().state, FileOpState::Completed);
+        assert_eq!(
+            fs.read_file_bytes(Path::new("/dst/note.txt")).as_deref(),
+            Some(b"new".as_slice())
+        );
+
+        // Inter-FS paste never assumes same parent even if path strings match.
+        let fs_a = Arc::new(MockFs::new(true));
+        let fs_b = Arc::new(MockFs::new(true));
+        fs_a.add_file("/dir/doc.txt", b"from-a".as_slice());
+        fs_b.add_file("/dir/doc.txt", b"from-b".as_slice());
+
+        let inter_op = start_paste_copy_interactive(
+            fs_a.clone(),
+            fs_b.clone(),
+            vec![PathBuf::from("/dir/doc.txt")],
+            PathBuf::from("/dir"),
+        );
+        let inter_conflict = wait_for_conflict(&inter_op);
+        assert_eq!(inter_conflict.dst.display_file_name(), "doc.txt");
+        inter_op.resolve_conflict(ConflictResolution::Skip);
+        assert_eq!(inter_op.wait().state, FileOpState::Completed);
+        assert_eq!(
+            fs_b.read_file_bytes(Path::new("/dir/doc.txt")).as_deref(),
+            Some(b"from-b".as_slice())
         );
     }
 }

@@ -12,8 +12,8 @@ use sought_fs::{format_size, EntryKind, FileEntry};
 use sought_theme::AppPalette;
 
 const MENU_WIDTH: f32 = 176.0;
-const SUBMENU_WIDTH: f32 = 140.0;
-const MENU_HEIGHT_ESTIMATE: f32 = 132.0;
+const SUBMENU_WIDTH: f32 = 156.0;
+const MENU_HEIGHT_ESTIMATE: f32 = 248.0;
 const TAB_MENU_WIDTH: f32 = 148.0;
 const TAB_MENU_HEIGHT_ESTIMATE: f32 = 64.0;
 const HISTORY_MENU_WIDTH: f32 = 300.0;
@@ -315,6 +315,39 @@ pub fn view_context_menu<'a>(
     )
     .on_enter(Message::ContextShowNewSubmenu);
 
+    let copy_btn: Element<'a, Message> = if has_target {
+        context_item("Copy", palette, Message::ContextCopy)
+    } else {
+        container(text("Copy").size(13).color(to_color(palette.muted_fg)))
+            .width(Length::Fill)
+            .padding(Padding::from([6, 12]))
+            .into()
+    };
+
+    let cut_btn: Element<'a, Message> = if has_target {
+        context_item("Cut", palette, Message::ContextCut)
+    } else {
+        container(text("Cut").size(13).color(to_color(palette.muted_fg)))
+            .width(Length::Fill)
+            .padding(Padding::from([6, 12]))
+            .into()
+    };
+
+    let copy_path_btn: Element<'a, Message> = if has_target {
+        context_item("Copy Path", palette, Message::ContextCopyPaths)
+    } else {
+        container(
+            text("Copy Path")
+                .size(13)
+                .color(to_color(palette.muted_fg)),
+        )
+        .width(Length::Fill)
+        .padding(Padding::from([6, 12]))
+        .into()
+    };
+
+    let paste_btn = context_item("Paste", palette, Message::ContextPaste);
+
     let mut menu_items = column![].spacing(1);
     if is_dir {
         menu_items = menu_items.push(context_item(
@@ -322,9 +355,19 @@ pub fn view_context_menu<'a>(
             palette,
             Message::ContextOpenInNewTab,
         ));
+    } else if has_target {
+        menu_items = menu_items.push(context_item(
+            palette,
+        ));
     }
     menu_items = menu_items
         .push(open_with_btn)
+        .push(container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)))
+        .push(copy_btn)
+        .push(cut_btn)
+        .push(copy_path_btn)
+        .push(paste_btn)
+        .push(container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)))
         .push(delete_btn)
         .push(container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)))
         .push(properties_btn)
@@ -336,12 +379,13 @@ pub fn view_context_menu<'a>(
         .padding(2)
         .style(menu_dropdown_style(palette));
 
-    let menu_height = if is_dir {
+    let extra_top = has_target;
+    let menu_height = if extra_top {
         MENU_HEIGHT_ESTIMATE + 28.0
     } else {
         MENU_HEIGHT_ESTIMATE
     };
-    let submenu_top = if is_dir { 120 } else { 92 };
+    let submenu_top = if extra_top { 244 } else { 216 };
 
     let left = menu
         .position
@@ -357,6 +401,11 @@ pub fn view_context_menu<'a>(
             column![
                 context_item("Folder...", palette, Message::ContextNewFolder),
                 context_item("File...", palette, Message::ContextNewFile),
+                context_item(
+                    "From Clipboard...",
+                    palette,
+                    Message::ContextNewFromClipboard,
+                ),
             ]
             .spacing(1),
         )

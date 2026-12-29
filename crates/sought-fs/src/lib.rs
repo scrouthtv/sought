@@ -14,7 +14,7 @@ pub use mock::{MockFs, MockMeta};
 pub use ops::{
     auto_rename_path, start_copy, start_copy_interactive, start_copy_to, start_copy_to_interactive,
     start_move, start_move_interactive, start_move_to, start_move_to_interactive,
-    ConflictResolution, FileConflict, FileOpKind, FileOpProgress, FileOpState, FileOperation,
+    start_paste_copy_interactive, ConflictResolution, FileConflict, FileOpKind, FileOpProgress,
 };
 
 use std::io::{Read, Write};

@@ -13,7 +13,8 @@ use iced::{font, mouse, Element, Font, Length, Padding};
 use sought_config::{BreadcrumbSeparator, FileBrowsingConfig, ResizableColumn};
 use sought_fs::{EntryKind, SortKey, SortOrder, SortSpec};
 use sought_theme::AppPalette;
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 /// Fixed height (in logical pixels) of each file row, used for exact keyboard scroll offsets.
 pub const ROW_HEIGHT: f32 = 24.0;
@@ -202,6 +203,7 @@ pub fn view_panel<'a>(
     browsing: &'a FileBrowsingConfig,
     drag_view: DragViewState,
     history_open: bool,
+    cut_paths: Option<&'a HashSet<PathBuf>>,
 ) -> Element<'a, Message> {
     let panel = tab_group.active_tab();
     let tab_bar = view_tab_bar(side, tab_group, active, palette, drag_view.hovered_tab);
@@ -389,7 +391,55 @@ pub fn view_panel<'a>(
 
         let is_selected = idx == panel.cursor;
         let is_marked = panel.marked.contains(&entry.path);
+        let is_cut = cut_paths.is_some_and(|set| set.contains(&entry.path));
         let is_alt = idx % 2 == 1;
+        let row_fg = if is_cut {
+            Some(to_color(palette.muted_fg))
+        } else {
+            None
+        };
+
+        let name_text = {
+            let t = text(entry.name.as_str())
+                .size(FONT_SIZE)
+                .width(Length::Fill)
+                .align_x(Horizontal::Left)
+                .wrapping(text::Wrapping::None);
+            if let Some(fg) = row_fg { t.color(fg) } else { t }
+        };
+        let ext_text = {
+            let t = text(entry.ext.as_str())
+                .size(FONT_SIZE)
+                .width(ext_w)
+                .align_x(Horizontal::Left)
+                .wrapping(text::Wrapping::None);
+            if let Some(fg) = row_fg { t.color(fg) } else { t }
+        };
+        let size_text = {
+            let t = text(entry.size_text.as_str())
+                .size(FONT_SIZE)
+                .width(size_w)
+                .align_x(Horizontal::Right)
+                .wrapping(text::Wrapping::None);
+            if let Some(fg) = row_fg { t.color(fg) } else { t }
+        };
+        let date_text = {
+            let t = text(entry.date_text.as_str())
+                .size(FONT_SIZE)
+                .width(date_w)
+                .align_x(Horizontal::Right)
+                .wrapping(text::Wrapping::None);
+            if let Some(fg) = row_fg { t.color(fg) } else { t }
+        };
+        let attr_text = {
+            let t = text(entry.attr_text.as_str())
+                .font(iced::Font::MONOSPACE)
+                .size(FONT_SIZE)
+                .width(attr_w)
+                .align_x(Horizontal::Left)
+                .wrapping(text::Wrapping::None);
+            if let Some(fg) = row_fg { t.color(fg) } else { t }
+        };
 
         let line = row![
             container(icon_widget)
@@ -398,36 +448,15 @@ pub fn view_panel<'a>(
                 .align_x(Horizontal::Center)
                 .align_y(Vertical::Center),
             Space::new().width(SEP_W),
-            text(entry.name.as_str())
-                .size(FONT_SIZE)
-                .width(Length::Fill)
-                .align_x(Horizontal::Left)
-                .wrapping(text::Wrapping::None),
+            name_text,
             Space::new().width(SEP_W),
-            text(entry.ext.as_str())
-                .size(FONT_SIZE)
-                .width(ext_w)
-                .align_x(Horizontal::Left)
-                .wrapping(text::Wrapping::None),
+            ext_text,
             Space::new().width(SEP_W),
-            text(entry.size_text.as_str())
-                .size(FONT_SIZE)
-                .width(size_w)
-                .align_x(Horizontal::Right)
-                .wrapping(text::Wrapping::None),
+            size_text,
             Space::new().width(SEP_W),
-            text(entry.date_text.as_str())
-                .size(FONT_SIZE)
-                .width(date_w)
-                .align_x(Horizontal::Right)
-                .wrapping(text::Wrapping::None),
+            date_text,
             Space::new().width(SEP_W),
-            text(entry.attr_text.as_str())
-                .font(iced::Font::MONOSPACE)
-                .size(FONT_SIZE)
-                .width(attr_w)
-                .align_x(Horizontal::Left)
-                .wrapping(text::Wrapping::None),
+            attr_text,
         ]
         .spacing(0)
         .height(Length::Fill)

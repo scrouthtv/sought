@@ -1,3 +1,4 @@
+mod clipboard;
 mod command;
 mod dialogs;
 mod dnd;
@@ -9,12 +10,14 @@ mod state;
 mod tasks;
 mod view;
 
+pub use clipboard::ClipboardState;
 pub use dialogs::{ActiveOp, Dialog};
 pub use dnd::{ActiveDrag, DndState, DragCandidate, DropTarget, ExternalHoverState};
 pub use message::{LoadMode, Message, Side, TopMenu, CONSOLE_INPUT_ID, DIALOG_INPUT_ID, FILTER_INPUT_ID};
 pub use panel::{DirHistory, PanelState, TabGroup, MAX_TAB_HISTORY};
 pub use pointer::{ContextMenuState, TabContextMenuState};
 pub use state::{Appearance, MenuState, OptionsState, WindowState};
+    WATCH_EVENT_MAX_WAIT, WATCH_EVENT_TICK,
 
 use crate::dnd::{DndPlatform, ExternalInboundEvent, SystemDndPlatform};
 use crate::icons::IconSet;
@@ -25,6 +28,7 @@ use iced::keyboard::Modifiers;
 use iced::widget::{operation, Id};
 use iced::{event, mouse, time, window, Event, Point, Size, Subscription, Task, Theme};
 use pointer::{PointerState, RIGHT_HOLD_TICK};
+use sought_clipboard::{Clipboard, SystemClipboard};
 use sought_config::{
     load_or_init, Config, ConfigStore, NullConfigStore, NullSessionStore, SessionStore,
     TomlFileStore, TomlSessionStore,
@@ -63,6 +67,7 @@ pub(super) fn remove_cursor_pos(id: window::Id) {
 pub struct Sought {
     pub windows: WindowState,
     pub dnd: DndState,
+    pub clipboard: ClipboardState,
     pub menus: MenuState,
     pointer: PointerState,
     appearance: Appearance,
@@ -94,6 +99,7 @@ pub struct AppDeps {
     pub session_store: Arc<dyn SessionStore>,
     pub launcher: Arc<dyn Launcher>,
     pub dnd: Arc<dyn DndPlatform>,
+    pub clipboard: Arc<dyn Clipboard>,
     pub palette: AppPalette,
     pub icons: IconSet,
     pub window_size: Size,
@@ -143,6 +149,7 @@ impl Sought {
         let mut app = Self {
             windows: WindowState::new(main_window, deps.window_size),
             dnd: DndState::new(deps.dnd),
+            clipboard: ClipboardState::new(deps.clipboard),
             menus: MenuState::new(),
             pointer: PointerState::new(),
             appearance: Appearance::new(deps.palette, deps.icons),
@@ -195,6 +202,8 @@ impl Sought {
 
         let dnd: Arc<dyn DndPlatform> = Arc::new(SystemDndPlatform::new());
         let dnd_attach = Arc::clone(&dnd);
+        let clipboard: Arc<dyn Clipboard> = Arc::new(SystemClipboard::new());
+        let clipboard_attach = Arc::clone(&clipboard);
         let (app, initial_loads) = Self::from_deps(
             AppDeps {
                 left_fs,
@@ -205,6 +214,7 @@ impl Sought {
                 session_store,
                 launcher: Arc::new(SystemLauncher),
                 dnd,
+                clipboard,
                 palette,
                 icons,
                 window_size: Size::new(1280.0, 768.0),
@@ -219,6 +229,11 @@ impl Sought {
             let Ok(handle) = w.window_handle() else {
                 return None;
             };
+            #[cfg(target_os = "linux")]
+            if let raw_window_handle::RawDisplayHandle::Wayland(d) = display.as_raw() {
+                clipboard_attach.attach_wayland_display(d.display.as_ptr());
+            }
+            let _ = &clipboard_attach;
             dnd_attach.attach_window(display.as_raw(), handle.as_raw())
         })
         .then(|maybe_rx| {
@@ -259,6 +274,12 @@ impl Sought {
         self.active_op.as_ref().map(|a| a.window_id)
     }
 
+    pub fn has_active_conflict(&self) -> bool {
+        self.active_op
+            .as_ref()
+            .is_some_and(|a| a.progress.conflict.is_some())
+    }
+
     pub fn console(&self) -> &Console {
         &self.console
     }
@@ -284,6 +305,7 @@ impl Sought {
                     Dialog::Move { .. } => "Move",
                     Dialog::Rename { .. } => "Rename",
                     Dialog::CopyToName { .. } => "Copy",
+                    Dialog::CreateFromClipboard { .. } => "New file from clipboard",
                     Dialog::OpenWith { .. } => "Open with",
                     Dialog::Delete { .. } => "Confirm delete",
                 }
@@ -571,8 +593,45 @@ impl Sought {
             }
             Message::ContextOpenInNewTab => self.handle_context_open_in_new_tab(),
             Message::ContextOpenWith => self.handle_context_open_with(),
+                self.menus.context = None;
+            }
             Message::ContextDelete => self.handle_context_delete(),
             Message::ContextProperties => self.handle_context_properties(),
+            Message::ContextCopy => {
+                if let Some(menu) = self.menus.context.take() {
+                    self.active = menu.side;
+                    return self.handle_clipboard_copy();
+                }
+                Task::none()
+            }
+            Message::ContextCut => {
+                if let Some(menu) = self.menus.context.take() {
+                    self.active = menu.side;
+                    return self.handle_clipboard_cut();
+                }
+                Task::none()
+            }
+            Message::ContextCopyPaths => {
+                if let Some(menu) = self.menus.context.take() {
+                    self.active = menu.side;
+                    return self.handle_clipboard_copy_paths();
+                }
+                Task::none()
+            }
+            Message::ContextPaste => {
+                if let Some(menu) = self.menus.context.take() {
+                    self.active = menu.side;
+                    return self.handle_clipboard_paste(false);
+                }
+                Task::none()
+            }
+            Message::ContextNewFromClipboard => {
+                if let Some(menu) = self.menus.context.take() {
+                    self.active = menu.side;
+                    return self.handle_clipboard_paste(true);
+                }
+                Task::none()
+            }
             Message::ContextNewFolder => {
                 if let Some(menu) = self.menus.context.take() {
                     self.active = menu.side;
@@ -757,6 +816,53 @@ impl Sought {
             Message::SelectSameExtension => {
                 self.menus.open = None;
                 self.active_panel_mut().select_same_extension();
+                Task::none()
+            }
+            Message::ClipboardCopy => {
+                self.menus.open = None;
+                self.handle_clipboard_copy()
+            }
+            Message::ClipboardCut => {
+                self.menus.open = None;
+                self.handle_clipboard_cut()
+            }
+            Message::ClipboardCopyPaths => {
+                self.menus.open = None;
+                self.handle_clipboard_copy_paths()
+            }
+            Message::ClipboardPaste => {
+                self.menus.open = None;
+                self.handle_clipboard_paste(false)
+            }
+            Message::ClipboardNewFromClipboard => {
+                self.menus.open = None;
+                self.handle_clipboard_paste(true)
+            }
+            Message::ClipboardReadFinished {
+                side,
+                tab_id,
+                dest_dir,
+                dst_fs,
+                result,
+                force_new_file,
+            } => self.handle_clipboard_read_finished(
+                side,
+                tab_id,
+                dest_dir,
+                dst_fs.0,
+                result,
+                force_new_file,
+            ),
+            Message::ClipboardFileWritten {
+                side,
+                tab_id,
+                name,
+                result,
+            } => self.handle_clipboard_file_written(side, tab_id, name, result),
+            Message::ClipboardWriteFinished { error } => {
+                if let Some(err) = error {
+                    self.active_panel_mut().error = Some(err);
+                }
                 Task::none()
             }
             Message::OpenOptions => self.open_options(),

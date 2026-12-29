@@ -354,6 +354,26 @@ impl Sought {
             }
         }
 
+        // Primary+Shift+C: Copy path(s); Primary+C: Copy files; Primary+X: Cut files; Primary+V: Paste.
+        if matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("c")) {
+            if modifiers == primary {
+                return self.handle_clipboard_copy();
+            }
+            if modifiers == (primary | Modifiers::SHIFT) {
+                return self.handle_clipboard_copy_paths();
+            }
+        }
+        if modifiers == primary
+            && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("x"))
+        {
+            return self.handle_clipboard_cut();
+        }
+        if modifiers == primary
+            && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("v"))
+        {
+            return self.handle_clipboard_paste(false);
+        }
+
         // Primary+Shift+A: Select None; Primary+A: Select All.
         if matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("a")) {
             if modifiers == primary {

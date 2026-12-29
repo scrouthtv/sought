@@ -5,6 +5,7 @@ use crate::ui::chrome::{
     view_about_window, view_command_help_window, view_configuration_dropdown, view_conflict_window,
     view_console_bar, view_dialog_window, view_help_dropdown, view_icon_bar, view_mark_dropdown,
     view_menu_bar, view_progress_window,
+    view_console_bar, view_dialog_window, view_edit_dropdown, view_help_dropdown, view_icon_bar,
 };
 use crate::ui::context_menu::{
     view_context_menu, view_drag_badge, view_history_dropdown, view_hold_indicator,
@@ -109,6 +110,8 @@ impl Sought {
             drag_view_for(Side::Right),
             self.history_dropdown.map(|(s, _)| s) == Some(Side::Right),
         );
+                self.clipboard.cut_paths_for(&self.left.active_tab().fs),
+                self.clipboard.cut_paths_for(&self.right.active_tab().fs),
 
         let panels = row![left_panel, right_panel]
             .spacing(6)
@@ -128,6 +131,7 @@ impl Sought {
         let win_size = Size::new(self.windows.width, self.windows.height);
 
         let with_menu: Element<'_, Message> = match self.menus.open {
+            Some(TopMenu::Edit) => stack![base, view_edit_dropdown(self.appearance.palette)].into(),
             Some(TopMenu::Mark) => stack![base, view_mark_dropdown(self.appearance.palette)].into(),
             Some(TopMenu::Configuration) => {
                 stack![base, view_configuration_dropdown(self.appearance.palette)].into()

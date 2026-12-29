@@ -12,6 +12,7 @@ default = []
 papirus-icons = []
 
 [dependencies]
+sought-clipboard = { path = "../sought-clipboard" }
 sought-config = { path = "../sought-config" }
 sought-console = { path = "../sought-console" }
 sought-fs = { path = "../sought-fs" }

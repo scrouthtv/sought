@@ -5,6 +5,7 @@ use iced::keyboard::key::Physical;
 use iced::keyboard::{Key, Location, Modifiers};
 use iced::widget::scrollable;
 use iced::{window, Point};
+use sought_clipboard::ClipboardContent;
 use sought_config::{
     BreadcrumbSeparator, CommandExecutionMode, QuickFilterCase, QuickFilterShortcut,
     ResizableColumn,
@@ -46,6 +47,7 @@ impl Side {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopMenu {
+    Edit,
     Mark,
     Configuration,
     Help,
@@ -96,8 +98,13 @@ pub enum Message {
     ContextOpenWith,
     ContextDelete,
     ContextProperties,
+    ContextCopy,
+    ContextCut,
+    ContextCopyPaths,
+    ContextPaste,
     ContextNewFolder,
     ContextNewFile,
+    ContextNewFromClipboard,
     CloseProperties,
     SortColumnClicked(Side, SortKey),
     BreadcrumbClicked(Side, PathBuf),
@@ -140,6 +147,28 @@ pub enum Message {
     SelectAll,
     SelectNone,
     SelectSameExtension,
+    ClipboardCopy,
+    ClipboardCut,
+    ClipboardCopyPaths,
+    ClipboardPaste,
+    ClipboardNewFromClipboard,
+    ClipboardReadFinished {
+        side: Side,
+        tab_id: u64,
+        dest_dir: PathBuf,
+        dst_fs: FsRef,
+        result: Result<ClipboardContent, String>,
+        force_new_file: bool,
+    },
+    ClipboardFileWritten {
+        side: Side,
+        tab_id: u64,
+        name: String,
+        result: Result<(), String>,
+    },
+    ClipboardWriteFinished {
+        error: Option<String>,
+    },
     OpenOptions,
     CloseOptions,
     SelectOptionsCategory(CategoryId),
@@ -213,4 +242,7 @@ pub enum Message {
     ConfigSaved(Result<(), String>),
     SessionSaved(Result<(), String>),
     LaunchFinished(Result<(), String>),
+        result: Result<Option<WatchHandle>, String>,
+    },
+    },
 }

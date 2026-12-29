@@ -37,7 +37,32 @@ const SHORTCUT_SELECT_SAME_EXT: &str = "⌘Num+";
 #[cfg(not(target_os = "macos"))]
 const SHORTCUT_SELECT_SAME_EXT: &str = "Ctrl+Num+";
 
+#[cfg(target_os = "macos")]
+const SHORTCUT_COPY: &str = "⌘C";
+#[cfg(not(target_os = "macos"))]
+const SHORTCUT_COPY: &str = "Ctrl+C";
+
+#[cfg(target_os = "macos")]
+const SHORTCUT_CUT: &str = "⌘X";
+#[cfg(not(target_os = "macos"))]
+const SHORTCUT_CUT: &str = "Ctrl+X";
+
+#[cfg(target_os = "macos")]
+const SHORTCUT_PASTE: &str = "⌘V";
+#[cfg(not(target_os = "macos"))]
+const SHORTCUT_PASTE: &str = "Ctrl+V";
+
+#[cfg(target_os = "macos")]
+const SHORTCUT_COPY_PATHS: &str = "⌘⇧C";
+#[cfg(not(target_os = "macos"))]
+const SHORTCUT_COPY_PATHS: &str = "Ctrl+Shift+C";
+
 pub fn view_menu_bar<'a>(palette: AppPalette) -> Element<'a, Message> {
+    let edit_btn = button(text("Edit").size(13))
+        .padding(Padding::from([4, 10]))
+        .style(flat_button_style(palette))
+        .on_press(Message::ToggleMenu(TopMenu::Edit));
+
     let mark_btn = button(text("Mark").size(13))
         .padding(Padding::from([4, 10]))
         .style(flat_button_style(palette))
@@ -54,7 +79,7 @@ pub fn view_menu_bar<'a>(palette: AppPalette) -> Element<'a, Message> {
         .on_press(Message::ToggleMenu(TopMenu::Help));
 
     let bar = container(
-        row![mark_btn, config_btn, help_btn, Space::new().width(Length::Fill)]
+        row![edit_btn, mark_btn, config_btn, help_btn, Space::new().width(Length::Fill)]
             .spacing(2)
             .align_y(Vertical::Center),
     )
@@ -69,7 +94,10 @@ pub fn view_menu_bar<'a>(palette: AppPalette) -> Element<'a, Message> {
     .into()
 }
 
-pub fn view_icon_bar<'a>(palette: AppPalette, icons: &'a IconSet) -> Element<'a, Message> {
+pub fn view_icon_bar<'a>(
+    palette: AppPalette,
+    icons: &'a IconSet,
+) -> Element<'a, Message> {
     let reload_btn = button(icons.reload.view(18.0))
         .padding(Padding::from([5, 7]))
         .style(flat_button_style(palette))
@@ -83,8 +111,22 @@ pub fn view_icon_bar<'a>(palette: AppPalette, icons: &'a IconSet) -> Element<'a,
         tooltip::Position::Bottom,
     );
 
+        palette.accent
+    } else {
+        palette.window_fg
+    })))
+    .padding(Padding::from([5, 8]))
+    .style(flat_button_style(palette))
+
+        container(text(if cfg!(target_os = "macos") {
+        } else {
+        }).size(12))
+        .padding(Padding::from([4, 8]))
+        .style(menu_dropdown_style(palette)),
+        tooltip::Position::Bottom,
+    );
+
     let bar = container(
-        row![reload_with_tip, Space::new().width(Length::Fill)]
             .spacing(4)
             .align_y(Vertical::Center),
     )
@@ -321,6 +363,43 @@ fn menu_item_row<'a>(
     .into()
 }
 
+pub fn view_edit_dropdown<'a>(palette: AppPalette) -> Element<'a, Message> {
+    let items = column![
+        menu_item_row("Copy", SHORTCUT_COPY, 260.0, palette, Message::ClipboardCopy),
+        menu_item_row("Cut", SHORTCUT_CUT, 260.0, palette, Message::ClipboardCut),
+        menu_item_row("Paste", SHORTCUT_PASTE, 260.0, palette, Message::ClipboardPaste),
+        menu_item_row(
+            "Copy Path(s)",
+            SHORTCUT_COPY_PATHS,
+            260.0,
+            palette,
+            Message::ClipboardCopyPaths
+        ),
+        container(Space::new().width(260.0).height(1)).style(divider_style(palette)),
+        menu_item_row(
+            "New File from Clipboard...",
+            "",
+            260.0,
+            palette,
+            Message::ClipboardNewFromClipboard
+        ),
+    ];
+
+    let menu = container(items).padding(2).style(menu_dropdown_style(palette));
+
+    let overlay = container(menu)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(Padding {
+            top: 28.0,
+            left: 6.0,
+            right: 0.0,
+            bottom: 0.0,
+        });
+
+    mouse_area(overlay).on_press(Message::CloseMenus).into()
+}
+
 pub fn view_mark_dropdown<'a>(palette: AppPalette) -> Element<'a, Message> {
     let items = column![
         menu_item_row(
@@ -353,7 +432,7 @@ pub fn view_mark_dropdown<'a>(palette: AppPalette) -> Element<'a, Message> {
         .height(Length::Fill)
         .padding(Padding {
             top: 28.0,
-            left: 6.0,
+            left: 52.0,
             right: 0.0,
             bottom: 0.0,
         });
@@ -373,7 +452,7 @@ pub fn view_configuration_dropdown<'a>(palette: AppPalette) -> Element<'a, Messa
         .height(Length::Fill)
         .padding(Padding {
             top: 28.0,
-            left: 58.0,
+            left: 104.0,
             right: 0.0,
             bottom: 0.0,
         });
@@ -393,7 +472,7 @@ pub fn view_help_dropdown<'a>(palette: AppPalette) -> Element<'a, Message> {
         .height(Length::Fill)
         .padding(Padding {
             top: 28.0,
-            left: 162.0,
+            left: 208.0,
             right: 0.0,
             bottom: 0.0,
         });
@@ -482,6 +561,52 @@ pub fn view_dialog_window<'a>(dialog: &'a Dialog, palette: AppPalette) -> Elemen
         .into();
     }
 
+    if let Dialog::CreateFromClipboard { filename, data } = dialog {
+        let size_str = format_size(data.bytes.len() as u64);
+        let summary = match data.dimensions {
+            Some((w, h)) => format!("{} — {}×{} ({size_str})", data.kind.label(), w, h),
+            None => format!("{} ({size_str})", data.kind.label()),
+        };
+
+        let input = text_input("File name", filename.as_str())
+            .id(DIALOG_INPUT_ID)
+            .on_input(Message::DialogInputChanged)
+            .on_submit(Message::DialogConfirm)
+            .size(13)
+            .padding(Padding::from([6, 8]))
+            .style(console_input_style(palette));
+
+        return container(
+            column![
+                text("Save clipboard content as:").size(13),
+                text(summary)
+                    .size(12)
+                    .color(to_color(palette.muted_fg)),
+                input,
+                Space::new().height(Length::Fill),
+                row![
+                    Space::new().width(Length::Fill),
+                    button(text("Cancel").size(13))
+                        .padding(Padding::from([6, 16]))
+                        .style(dialog_button_style(palette))
+                        .on_press(Message::DialogCancel),
+                    button(text("Save").size(13))
+                        .padding(Padding::from([6, 16]))
+                        .style(dialog_primary_button_style(palette))
+                        .on_press(Message::DialogConfirm),
+                ]
+                .spacing(8),
+            ]
+            .spacing(8)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(18)
+        .style(toolbar_style(palette))
+        .into();
+    }
+
     let (label, placeholder, value, confirm_label) = match dialog {
         Dialog::CreateDir { input } => (
             "Enter new folder name:".to_string(),
@@ -543,7 +668,7 @@ pub fn view_dialog_window<'a>(dialog: &'a Dialog, palette: AppPalette) -> Elemen
                 "Open",
             )
         }
-        Dialog::Delete { .. } => unreachable!(),
+        Dialog::CreateFromClipboard { .. } | Dialog::Delete { .. } => unreachable!(),
     };
 
     let input = text_input(placeholder, value)

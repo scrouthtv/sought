@@ -3,6 +3,7 @@ use iced::keyboard::key::{Code, Named, Physical};
 use iced::keyboard::{Key, Location, Modifiers};
 use iced::{window, Point, Settings, Size, Task};
 use iced_test::simulator::Simulator;
+use sought_clipboard::MockClipboard;
 use sought_config::{Config, MemoryConfigStore, MemorySessionStore};
 use sought_fs::{FileSystem, MockFs, MockMeta};
 use sought_theme::AppPalette;
@@ -24,6 +25,7 @@ pub struct TestHarness {
     pub config_store: MemoryConfigStore,
     pub session_store: MemorySessionStore,
     pub launcher: MockLauncher,
+    pub clipboard: MockClipboard,
     pub window_size: Size,
 }
 
@@ -60,6 +62,7 @@ impl TestHarness {
         session_store: MemorySessionStore,
     ) -> Self {
         let launcher = MockLauncher::new();
+        let clipboard = MockClipboard::new();
         let fs_dyn: Arc<dyn FileSystem> = Arc::clone(&fs) as Arc<dyn FileSystem>;
         let (app, init_task) = Sought::with_deps(AppDeps {
             left_fs: Arc::clone(&fs_dyn),
@@ -70,6 +73,7 @@ impl TestHarness {
             session_store: Arc::new(session_store.clone()),
             launcher: Arc::new(launcher.clone()),
             dnd: Arc::new(NoopDndPlatform),
+            clipboard: Arc::new(clipboard.clone()),
             palette: AppPalette::default_dark(),
             icons: IconSet::embedded(true),
             window_size: TEST_WINDOW_SIZE,
@@ -81,6 +85,7 @@ impl TestHarness {
             config_store,
             session_store,
             launcher,
+            clipboard,
             window_size: TEST_WINDOW_SIZE,
         };
         harness.run_task(init_task);
