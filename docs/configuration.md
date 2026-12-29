@@ -42,6 +42,7 @@ open_folder_on_single_click = false
 quick_filter_case_sensitivity = "insensitive"
 quick_filter_shortcut = "ctrl_alt"
 sort_ignore_leading_dot = false
+prevent_locked_tab_navigation = false
 breadcrumb_separator = "chevron"
 
 [file_browsing.column_widths]
@@ -72,6 +73,7 @@ Command history (capped at 200 deduplicated entries) is persisted under `command
 | `quick_filter_case_sensitivity` | `"insensitive"` \| `"sensitive"` \| `"smart"` | `"insensitive"` | Controls quick-filter matching. `"smart"` is case-insensitive when the filter text is all lowercase and case-sensitive as soon as any uppercase character is typed. |
 | `quick_filter_shortcut` | `"ctrl_alt"` \| `"alt"` \| `"none"` | `"ctrl_alt"` | Modifier shortcut combined with `[a-z]` to start quick filtering in the active panel. `"ctrl_alt"` matches exactly `Ctrl+Alt`; `"alt"` matches exactly `Alt`. `Shift` may also be held so the started character is uppercase. `"none"` disables the keyboard trigger. |
 | `sort_ignore_leading_dot` | `bool` | `false` | When `true`, ignore a single leading `.` when sorting entries by filename (e.g. `.dotfiles` sorts between `Documents` and `Downloads`). |
+| `prevent_locked_tab_navigation` | `bool` | `false` | When `true`, locked tabs cannot change directory (navigation, `..`, breadcrumbs, history, and `cd` are ignored). Reloading the current directory and opening folders in new tabs remain allowed. |
 | `breadcrumb_separator` | `"chevron"` \| `"os_specific"` | `"chevron"` | Separator displayed between breadcrumb path segments: `"chevron"` renders `>`, and `"os_specific"` renders the active backend/OS path separator (`/` on Linux/macOS, `\` on Windows). |
 
 #### `[file_browsing.column_widths]`

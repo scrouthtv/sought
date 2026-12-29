@@ -14,6 +14,13 @@ use sought_fs::FileSystem;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// Unfocus every focusable widget. `iced` 0.14's `widget::operation` does not
+/// re-export `iced_core::widget::operation::focusable::unfocus`, while
+/// `operation::focus(id)` calls `state.unfocus()` on every non-matching widget.
+pub(super) fn unfocus_all() -> Task<Message> {
+    operation::focus(Id::new("__sought_unfocus__"))
+}
+
 impl Sought {
     pub(super) fn focus_console(&mut self) -> Task<Message> {
         self.console.focused = true;
@@ -45,7 +52,7 @@ impl Sought {
 
         // Return focus to the file browser after running any command (including parse errors).
         self.console.focused = false;
-        let unfocus_task = operation::unfocus();
+        let unfocus_task = unfocus_all();
 
         let parsed = match parse_command(&raw) {
             Ok(cmd) => cmd,

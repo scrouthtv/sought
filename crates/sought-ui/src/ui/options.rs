@@ -174,6 +174,11 @@ pub fn view_options_window<'a>(
                 .on_toggle(Message::SetSortIgnoreLeadingDot)
                 .size(16)
                 .text_size(13),
+            checkbox(config.file_browsing.prevent_locked_tab_navigation)
+                .label("Prevent changing directory in locked tabs")
+                .on_toggle(Message::SetPreventLockedTabNavigation)
+                .size(16)
+                .text_size(13),
             Space::new().height(4),
             row![
                 text("Breadcrumb separator:").size(13).width(220),

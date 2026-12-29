@@ -236,6 +236,7 @@ pub struct FileBrowsingConfig {
     pub quick_filter_case_sensitivity: QuickFilterCase,
     pub quick_filter_shortcut: QuickFilterShortcut,
     pub sort_ignore_leading_dot: bool,
+    pub prevent_locked_tab_navigation: bool,
     pub breadcrumb_separator: BreadcrumbSeparator,
     pub column_widths: ColumnWidthsConfig,
 }
@@ -510,6 +511,7 @@ fn collect_unknown_keys(root: &toml::Table) -> Vec<String> {
                         "quick_filter_case_sensitivity",
                         "quick_filter_shortcut",
                         "sort_ignore_leading_dot",
+                        "prevent_locked_tab_navigation",
                         "breadcrumb_separator",
                         "column_widths",
                     ],
@@ -616,6 +618,7 @@ mod tests {
         config.file_browsing.quick_filter_case_sensitivity = QuickFilterCase::Smart;
         config.file_browsing.quick_filter_shortcut = QuickFilterShortcut::Alt;
         config.file_browsing.sort_ignore_leading_dot = true;
+        config.file_browsing.prevent_locked_tab_navigation = true;
         config.file_browsing.breadcrumb_separator = BreadcrumbSeparator::OsSpecific;
         config.file_browsing.column_widths.ext = 110;
         config.file_browsing.column_widths.attr = 120;
@@ -632,6 +635,7 @@ mod tests {
         assert!(toml_text.contains("quick_filter_case_sensitivity = \"smart\""));
         assert!(toml_text.contains("quick_filter_shortcut = \"alt\""));
         assert!(toml_text.contains("sort_ignore_leading_dot = true"));
+        assert!(toml_text.contains("prevent_locked_tab_navigation = true"));
         assert!(toml_text.contains("breadcrumb_separator = \"os_specific\""));
         assert!(toml_text.contains("ext = 110"));
         assert!(toml_text.contains("attr = 120"));

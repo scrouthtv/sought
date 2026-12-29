@@ -206,6 +206,17 @@ impl Sought {
         target: PathBuf,
         mode: LoadMode,
     ) -> Task<Message> {
+        let is_dir_change = matches!(
+            mode,
+            LoadMode::Navigate | LoadMode::GoUp { .. } | LoadMode::History { .. }
+        );
+        if is_dir_change
+            && self.config.file_browsing.prevent_locked_tab_navigation
+            && self.panel_tabs(side).active_tab().locked
+            && self.panel_tabs(side).active_tab().cwd != target
+        {
+            return Task::none();
+        }
         if matches!(mode, LoadMode::Navigate | LoadMode::GoUp { .. }) {
             self.console.clear_output();
         }

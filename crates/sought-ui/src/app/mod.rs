@@ -789,6 +789,10 @@ impl Sought {
                 self.right.apply_sort_ignore_leading_dot_all(ignore, case_mode);
                 self.persist_config()
             }
+            Message::SetPreventLockedTabNavigation(enabled) => {
+                self.config.file_browsing.prevent_locked_tab_navigation = enabled;
+                self.persist_config()
+            }
             Message::SetBreadcrumbSeparator(separator) => {
                 self.config.file_browsing.breadcrumb_separator = separator;
                 self.persist_config()

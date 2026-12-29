@@ -1708,3 +1708,55 @@ fn cd_history_offset_moves_back_without_truncating_forward() {
     assert_eq!(h.app.active_panel().cwd, parent);
     assert_eq!(h.app.active_panel().history.index, 1);
 }
+
+#[test]
+fn prevent_locked_tab_navigation_option_blocks_dir_changes() {
+    let mut h = TestHarness::new_with_fixture();
+    let start_dir = h.app.active_panel().cwd.clone();
+    let crates_dir = start_dir.join("crates");
+    assert!(h.fs.exists(&crates_dir));
+
+    // Lock the active tab.
+    h.update(Message::TabRightClicked(Side::Left, 0));
+    h.click_main("Lock tab");
+    assert!(h.app.left_tabs().tabs[0].locked);
+
+    // With the option disabled (default), locked tabs can still navigate.
+    assert!(!h.app.config().file_browsing.prevent_locked_tab_navigation);
+    h.update(Message::BreadcrumbClicked(Side::Left, crates_dir.clone()));
+    assert_eq!(h.app.active_panel().cwd, crates_dir);
+
+    // Enable the option and verify it persists to config.
+    h.update(Message::SetPreventLockedTabNavigation(true));
+    assert!(h.app.config().file_browsing.prevent_locked_tab_navigation);
+    let saved_cfg = h
+        .config_store
+        .current()
+        .expect("config should be persisted");
+    assert!(saved_cfg.file_browsing.prevent_locked_tab_navigation);
+
+    // Navigation via breadcrumb, Backspace (go up), and history back are all blocked.
+    h.update(Message::BreadcrumbClicked(Side::Left, start_dir.clone()));
+    assert_eq!(h.app.active_panel().cwd, crates_dir);
+
+    h.press_named(Named::Backspace);
+    assert_eq!(h.app.active_panel().cwd, crates_dir);
+
+    h.press_named_with_mods(Named::ArrowLeft, Modifiers::ALT);
+    assert_eq!(h.app.active_panel().cwd, crates_dir);
+
+    // Reloading the current directory still works.
+    h.fs.add_file(crates_dir.join("reload_check.txt"), b"ok");
+    h.press_char_with_mods("r", Modifiers::CTRL);
+    assert!(h
+        .active_entry_names()
+        .contains(&"reload_check.txt".to_string()));
+
+    // Unlocking the tab re-enables directory changes.
+    h.update(Message::TabRightClicked(Side::Left, 0));
+    h.click_main("Unlock tab");
+    assert!(!h.app.left_tabs().tabs[0].locked);
+
+    h.update(Message::BreadcrumbClicked(Side::Left, start_dir.clone()));
+    assert_eq!(h.app.active_panel().cwd, start_dir);
+}

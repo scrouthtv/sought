@@ -147,6 +147,7 @@ pub enum Message {
     SetQuickFilterCase(QuickFilterCase),
     SetQuickFilterShortcut(QuickFilterShortcut),
     SetSortIgnoreLeadingDot(bool),
+    SetPreventLockedTabNavigation(bool),
     SetBreadcrumbSeparator(BreadcrumbSeparator),
     SetColumnWidth(ResizableColumn, u32),
     SetCommandExecutionMode(CommandExecutionMode),

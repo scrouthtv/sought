@@ -68,7 +68,7 @@ All keyboard shortcuts are handled in `Sought::handle_key` (`crates/sought-ui/sr
   - Closes active modal `Dialog`, `About`, `Properties`, or `Options`.
   - **Why double-Escape happens & how to prevent it**: `iced::widget::text_input` captures `Escape` (returning `event::Status::Captured`) to unfocus itself, so `iced::keyboard::listen()` never receives the first press. Therefore:
     1. `Sought::subscription()` **must** include every state that can hold a focused `text_input` (`self.dialog.is_some()`, `self.active_panel().filter_active && self.filter_focused`, `self.console.focused`, and any future text-input overlay/window) in its `event::listen_with` listener forwarding **captured** unmodified `Escape` presses to `Message::KeyPressed`.
-    2. Clearing an app-side `*_focused = false` flag alone does **not** release focus inside `iced`; the `Escape` handler must also return `operation::unfocus()` (or close the window containing the input).
+    2. Clearing an app-side `*_focused = false` flag alone does **not** release focus inside `iced`; the `Escape` handler must also return `command::unfocus_all()` (since `iced` 0.14 does not re-export `operation::unfocus()`, targeting a non-matching `Id` via `operation::focus` unfocuses every widget) or close the window containing the input.
   - Cancels an active conflict prompt (while leaving a running non-conflicting progress window guarded against accidental dismissal).
 - **`Enter`** (`modifiers.is_empty()`):
   - Confirms active `Dialog` (both via `text_input::on_submit(Message::DialogConfirm)` and via `handle_key` so non-input dialogs like `Delete` also confirm on Enter).
@@ -86,6 +86,7 @@ All keyboard shortcuts are handled in `Sought::handle_key` (`crates/sought-ui/sr
 | Window / Dialog | View function | Size | Buttons | Enter | Escape |
 | --- | --- | --- | --- | --- | --- |
 | Text-input dialogs (`CreateDir`, `CreateFile`, `Copy`, `CopyToName`, `Move`, `Rename`, `OpenWith`) | `view_dialog_window` (`ui/chrome.rs`) | `460×150` (fixed) | Cancel (`dialog_button_style`), Confirm (`dialog_primary_button_style`) | Confirms | Closes |
+| `Dialog::CreateFromClipboard` | `view_dialog_window` (`ui/chrome.rs`) | `460×175` (fixed) | Cancel (`dialog_button_style`), Save (`dialog_primary_button_style`) | Confirms | Closes |
 | `Dialog::Delete` | `view_dialog_window` (`ui/chrome.rs`) | `460×150` (fixed) | Cancel (`dialog_button_style`), Delete (`dialog_primary_button_style`) | Confirms | Closes |
 | File conflict | `view_conflict_window` (`ui/chrome.rs`) | `560×290` (fixed) | All 6 actions (`dialog_button_style`) | No-op | Cancels op |
 | Progress | `view_progress_window` (`ui/chrome.rs`) | `440×160` (fixed) | Cancel (`dialog_button_style`) | No-op | No-op (close window or click Cancel) |
