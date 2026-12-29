@@ -35,9 +35,9 @@ fn statvfs_space(path: &Path) -> (Option<u64>, Option<u64>) {
     }
     let stat = unsafe { buf.assume_init() };
     let frsize = if stat.f_frsize > 0 {
-        stat.f_frsize as u64
+        stat.f_frsize
     } else {
-        stat.f_bsize as u64
+        stat.f_bsize
     };
     let total = (stat.f_blocks as u64).saturating_mul(frsize);
     let avail = (stat.f_bavail as u64).saturating_mul(frsize);
