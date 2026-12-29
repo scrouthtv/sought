@@ -299,6 +299,14 @@ impl Sought {
         &self.config
     }
 
+    pub fn config_warnings(&self) -> &[String] {
+        &self.config_warnings
+    }
+
+    pub fn config_error(&self) -> Option<&str> {
+        self.config_error.as_deref()
+    }
+
     pub fn dialog(&self) -> Option<(window::Id, &Dialog)> {
         self.dialog.as_ref().map(|(id, d)| (*id, d))
     }
@@ -1082,8 +1090,8 @@ impl Sought {
                 self.config.command_line.execution_mode = mode;
                 self.persist_config()
             }
-            Message::SetCommandFocusOnType(enabled) => {
-                self.config.command_line.focus_on_type = enabled;
+            Message::SetDirectTypingAction(action) => {
+                self.config.file_browsing.direct_typing_action = action;
                 self.persist_config()
             }
             Message::SetPreviewMaxAutoLoadMb(mb) => {
@@ -1248,7 +1256,15 @@ impl Sought {
             } => self.handle_create_file_finished(side, tab_id, target, name, result),
             Message::DeleteFinished { error } => self.handle_delete_finished(error),
             Message::ConfigSaved(result) => {
+                if result.is_ok() {
+                    self.config_warnings.clear();
+                }
                 self.config_error = result.err();
+                Task::none()
+            }
+            Message::ConfigWarningsRefreshed { warnings, error } => {
+                self.config_warnings = warnings;
+                self.config_error = error;
                 Task::none()
             }
             Message::SessionSaved(result) => {

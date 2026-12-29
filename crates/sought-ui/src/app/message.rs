@@ -8,8 +8,8 @@ use iced::widget::scrollable;
 use iced::{window, Point};
 use sought_clipboard::ClipboardContent;
 use sought_config::{
-    BreadcrumbSeparator, CommandExecutionMode, DriveClickBehavior, QuickFilterCase,
-    QuickFilterShortcut, QuickViewTabBehavior, ResizableColumn,
+    BreadcrumbSeparator, CommandExecutionMode, DirectTypingAction, DriveClickBehavior,
+    QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior, ResizableColumn,
 };
 use sought_console::CommandOutput;
 use sought_drives::{DriveId, DriveInfo};
@@ -223,7 +223,7 @@ pub enum Message {
     SetBreadcrumbSeparator(BreadcrumbSeparator),
     SetColumnWidth(ResizableColumn, u32),
     SetCommandExecutionMode(CommandExecutionMode),
-    SetCommandFocusOnType(bool),
+    SetDirectTypingAction(DirectTypingAction),
     SetPreviewMaxAutoLoadMb(u32),
     SetPreviewChunkSizeKb(u32),
     SetQuickViewTabBehavior(QuickViewTabBehavior),
@@ -295,6 +295,10 @@ pub enum Message {
         error: Option<String>,
     },
     ConfigSaved(Result<(), String>),
+    ConfigWarningsRefreshed {
+        warnings: Vec<String>,
+        error: Option<String>,
+    },
     SessionSaved(Result<(), String>),
     LaunchFinished(Result<(), String>),
     FsWatchTick,

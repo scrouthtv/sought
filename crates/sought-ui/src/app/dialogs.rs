@@ -366,9 +366,10 @@ impl Sought {
 
     pub(super) fn open_options(&mut self) -> Task<Message> {
         self.menus.open = None;
+        let refresh = self.refresh_config_warnings();
         if let Some(id) = self.windows.options.window {
             self.windows.focused = Some(id);
-            window::gain_focus(id)
+            Task::batch([window::gain_focus(id), refresh])
         } else {
             let (id, task) = window::open(window::Settings {
                 size: Size::new(680.0, 460.0),
@@ -377,7 +378,7 @@ impl Sought {
             });
             self.windows.options.window = Some(id);
             self.windows.focused = Some(id);
-            task.then(window::gain_focus)
+            Task::batch([task.then(window::gain_focus), refresh])
         }
     }
 

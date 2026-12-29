@@ -9,8 +9,8 @@ use iced::widget::{
 };
 use iced::{Element, Length, Padding};
 use sought_config::{
-    BreadcrumbSeparator, CommandExecutionMode, Config, DriveClickBehavior, QuickFilterCase,
-    QuickFilterShortcut, QuickViewTabBehavior, ResizableColumn, MAX_CHUNK_SIZE_KB,
+    BreadcrumbSeparator, CommandExecutionMode, Config, DirectTypingAction, DriveClickBehavior,
+    QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior, ResizableColumn, MAX_CHUNK_SIZE_KB,
     MAX_COLUMN_WIDTH, MAX_MAX_AUTO_LOAD_MB, MIN_CHUNK_SIZE_KB, MIN_COLUMN_WIDTH,
     MIN_MAX_AUTO_LOAD_MB,
 };
@@ -172,11 +172,6 @@ pub fn view_options_window<'a>(
             ]
             .spacing(8)
             .align_y(Vertical::Center),
-            checkbox(config.command_line.focus_on_type)
-                .label("Focus command line when typing a letter")
-                .on_toggle(Message::SetCommandFocusOnType)
-                .size(16)
-                .text_size(13),
         ]
         .spacing(10)
         .into(),
@@ -265,6 +260,18 @@ pub fn view_options_window<'a>(
                     BreadcrumbSeparator::ALL,
                     Some(config.file_browsing.breadcrumb_separator),
                     Message::SetBreadcrumbSeparator,
+                )
+                .text_size(13)
+                .padding(Padding::from([4, 8])),
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center),
+            row![
+                text("Direct typing in panel:").size(13).width(220),
+                pick_list(
+                    DirectTypingAction::ALL,
+                    Some(config.file_browsing.direct_typing_action),
+                    Message::SetDirectTypingAction,
                 )
                 .text_size(13)
                 .padding(Padding::from([4, 8])),
