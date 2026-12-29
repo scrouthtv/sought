@@ -10,7 +10,7 @@ use iced::widget::{
     button, column, container, mouse_area, row, scrollable, stack, text, text_input, Space,
 };
 use iced::{mouse, Element, Length, Padding};
-use sought_config::{ColumnWidthsConfig, ResizableColumn};
+use sought_config::{BreadcrumbSeparator, FileBrowsingConfig, ResizableColumn};
 use sought_fs::{EntryKind, SortKey, SortOrder, SortSpec};
 use sought_theme::AppPalette;
 use std::path::Path;
@@ -189,18 +189,22 @@ pub fn view_panel<'a>(
     active: bool,
     palette: AppPalette,
     icons: &'a IconSet,
-    widths: &'a ColumnWidthsConfig,
+    browsing: &'a FileBrowsingConfig,
     drag_view: DragViewState,
 ) -> Element<'a, Message> {
     let panel = tab_group.active_tab();
     let tab_bar = view_tab_bar(side, tab_group, active, palette, drag_view.hovered_tab);
+    let widths = &browsing.column_widths;
     let icon_w = widths.icon as f32;
     let ext_w = widths.ext as f32;
     let size_w = widths.size as f32;
     let date_w = widths.date as f32;
     let attr_w = widths.attr as f32;
     let crumbs = &panel.cached_breadcrumbs;
-    let sep = panel.fs.path_separator();
+    let sep = match browsing.breadcrumb_separator {
+        BreadcrumbSeparator::Chevron => ">",
+        BreadcrumbSeparator::OsSpecific => panel.fs.path_separator(),
+    };
     let is_local_panel = panel.fs.local_path(&panel.cwd).is_some();
     let mut crumb_row = row![].spacing(1).align_y(Vertical::Center);
     for (idx, (label, target)) in crumbs.iter().enumerate() {
@@ -299,7 +303,7 @@ pub fn view_panel<'a>(
             container(
                 text(err.as_str())
                     .size(FONT_SIZE)
-                    .color(iced::Color::from_rgb8(218, 68, 83)),
+                    .color(to_color(palette.danger_fg)),
             )
             .padding(Padding::from([6, 8]))
             .width(Length::Fill),
@@ -361,35 +365,56 @@ pub fn view_panel<'a>(
                 .align_x(Horizontal::Center)
                 .align_y(Vertical::Center),
             Space::new().width(SEP_W),
-            text(entry.name.as_str())
-                .size(FONT_SIZE)
-                .width(Length::Fill)
-                .align_x(Horizontal::Left)
-                .wrapping(text::Wrapping::None),
+            container(
+                text(entry.name.as_str())
+                    .size(FONT_SIZE)
+                    .width(Length::Fill)
+                    .align_x(Horizontal::Left)
+                    .wrapping(text::Wrapping::None),
+            )
+            .width(Length::Fill)
+            .clip(true),
             Space::new().width(SEP_W),
-            text(entry.ext.as_str())
-                .size(FONT_SIZE)
-                .width(ext_w)
-                .align_x(Horizontal::Left)
-                .wrapping(text::Wrapping::None),
+            container(
+                text(entry.ext.as_str())
+                    .size(FONT_SIZE)
+                    .width(Length::Fill)
+                    .align_x(Horizontal::Left)
+                    .wrapping(text::Wrapping::None),
+            )
+            .width(ext_w)
+            .clip(true),
             Space::new().width(SEP_W),
-            text(entry.size_text.as_str())
-                .size(FONT_SIZE)
-                .width(size_w)
-                .align_x(Horizontal::Right)
-                .wrapping(text::Wrapping::None),
+            container(
+                text(entry.size_text.as_str())
+                    .size(FONT_SIZE)
+                    .width(Length::Fill)
+                    .align_x(Horizontal::Right)
+                    .wrapping(text::Wrapping::None),
+            )
+            .width(size_w)
+            .clip(true),
             Space::new().width(SEP_W),
-            text(entry.date_text.as_str())
-                .size(FONT_SIZE)
-                .width(date_w)
-                .align_x(Horizontal::Right)
-                .wrapping(text::Wrapping::None),
+            container(
+                text(entry.date_text.as_str())
+                    .size(FONT_SIZE)
+                    .width(Length::Fill)
+                    .align_x(Horizontal::Right)
+                    .wrapping(text::Wrapping::None),
+            )
+            .width(date_w)
+            .clip(true),
             Space::new().width(SEP_W),
-            text(entry.attr_text.as_str())
-                .size(FONT_SIZE)
-                .width(attr_w)
-                .align_x(Horizontal::Left)
-                .wrapping(text::Wrapping::None),
+            container(
+                text(entry.attr_text.as_str())
+                    .font(iced::Font::MONOSPACE)
+                    .size(FONT_SIZE)
+                    .width(Length::Fill)
+                    .align_x(Horizontal::Left)
+                    .wrapping(text::Wrapping::None),
+            )
+            .width(attr_w)
+            .clip(true),
         ]
         .spacing(0)
         .height(Length::Fill)

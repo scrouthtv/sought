@@ -248,11 +248,14 @@ impl SortOrder {
     }
 }
 
-/// Active sort column and direction for a panel.
+/// Active sort column, direction, and options for a panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SortSpec {
     pub key: SortKey,
     pub order: SortOrder,
+    /// When `true`, ignore a single leading `.` when comparing filenames
+    /// (e.g. `.dotfiles` sorts between `Documents` and `Downloads`).
+    pub ignore_leading_dot: bool,
 }
 
 impl Default for SortSpec {
@@ -260,6 +263,7 @@ impl Default for SortSpec {
         Self {
             key: SortKey::Name,
             order: SortOrder::Asc,
+            ignore_leading_dot: false,
         }
     }
 }
@@ -270,10 +274,16 @@ pub fn sort_entries(entries: &mut [FileEntry]) {
 }
 
 /// Zero-allocation iterator over `entry.display_file_name()` characters.
-fn entry_name_chars(entry: &FileEntry) -> impl Iterator<Item = char> + '_ {
-    entry
-        .name
-        .chars()
+fn entry_name_chars(
+    entry: &FileEntry,
+    ignore_leading_dot: bool,
+) -> impl Iterator<Item = char> + '_ {
+    let name = if ignore_leading_dot {
+        entry.name.strip_prefix('.').unwrap_or(&entry.name)
+    } else {
+        entry.name.as_str()
+    };
+    name.chars()
         .chain((!entry.ext.is_empty()).then_some('.'))
         .chain(entry.ext.chars())
 }
@@ -303,8 +313,15 @@ pub fn sort_entries_by(entries: &mut [FileEntry], spec: SortSpec) {
         }
 
         let cmp_name = || {
-            cmp_chars_ci(entry_name_chars(a), entry_name_chars(b))
-                .then_with(|| entry_name_chars(a).cmp(entry_name_chars(b)))
+            cmp_chars_ci(
+                entry_name_chars(a, spec.ignore_leading_dot),
+                entry_name_chars(b, spec.ignore_leading_dot),
+            )
+            .then_with(|| {
+                entry_name_chars(a, spec.ignore_leading_dot)
+                    .cmp(entry_name_chars(b, spec.ignore_leading_dot))
+            })
+            .then_with(|| entry_name_chars(a, false).cmp(entry_name_chars(b, false)))
         };
 
         let ord = match spec.key {
@@ -416,6 +433,7 @@ mod tests {
             SortSpec {
                 key: SortKey::Size,
                 order: SortOrder::Asc,
+                ignore_leading_dot: false,
             },
         );
         assert_eq!(entries[0].name, "..");
@@ -429,6 +447,7 @@ mod tests {
             SortSpec {
                 key: SortKey::Size,
                 order: SortOrder::Desc,
+                ignore_leading_dot: false,
             },
         );
         assert_eq!(
@@ -441,6 +460,7 @@ mod tests {
             SortSpec {
                 key: SortKey::Ext,
                 order: SortOrder::Asc,
+                ignore_leading_dot: false,
             },
         );
         assert_eq!(
@@ -453,6 +473,7 @@ mod tests {
             SortSpec {
                 key: SortKey::Date,
                 order: SortOrder::Desc,
+                ignore_leading_dot: false,
             },
         );
         assert_eq!(
@@ -465,11 +486,67 @@ mod tests {
             SortSpec {
                 key: SortKey::Attr,
                 order: SortOrder::Asc,
+                ignore_leading_dot: false,
             },
         );
         assert_eq!(
             entries[1..].iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
             vec!["c", "b", "a"]
+        );
+    }
+
+    #[test]
+    fn sort_entries_ignore_leading_dot() {
+        let fs = MockFs::new(true);
+        fs.add_dir("/mock/Documents");
+        fs.add_dir("/mock/Downloads");
+        fs.add_dir("/mock/.dotfiles");
+        fs.add_file("/mock/alpha.txt", b"a".as_slice());
+        fs.add_file("/mock/.beta", b"b".as_slice());
+        fs.add_file("/mock/beta", b"b".as_slice());
+        fs.add_file("/mock/gamma.txt", b"g".as_slice());
+
+        let mut entries = fs.read_directory_unsorted(Path::new("/mock")).unwrap();
+        sort_entries_by(
+            &mut entries,
+            SortSpec {
+                key: SortKey::Name,
+                order: SortOrder::Asc,
+                ignore_leading_dot: false,
+            },
+        );
+        let names_default: Vec<String> = entries.iter().map(|e| e.display_file_name()).collect();
+        assert_eq!(
+            names_default,
+            vec!["..", ".dotfiles", "Documents", "Downloads", ".beta", "alpha.txt", "beta", "gamma.txt"]
+        );
+
+        sort_entries_by(
+            &mut entries,
+            SortSpec {
+                key: SortKey::Name,
+                order: SortOrder::Asc,
+                ignore_leading_dot: true,
+            },
+        );
+        let names_ignored: Vec<String> = entries.iter().map(|e| e.display_file_name()).collect();
+        assert_eq!(
+            names_ignored,
+            vec!["..", "Documents", ".dotfiles", "Downloads", "alpha.txt", ".beta", "beta", "gamma.txt"]
+        );
+
+        sort_entries_by(
+            &mut entries,
+            SortSpec {
+                key: SortKey::Name,
+                order: SortOrder::Desc,
+                ignore_leading_dot: true,
+            },
+        );
+        let names_desc: Vec<String> = entries.iter().map(|e| e.display_file_name()).collect();
+        assert_eq!(
+            names_desc,
+            vec!["..", "Downloads", ".dotfiles", "Documents", "gamma.txt", "beta", ".beta", "alpha.txt"]
         );
     }
 }

@@ -72,6 +72,13 @@ fn entry_category(entry: &FileEntry, sort_key: SortKey) -> CategoryKey {
     CategoryKey::Group { is_file, bucket }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LastPageMove {
+    to: usize,
+    step: usize,
+    down: bool,
+}
+
 pub struct PanelState {
     pub id: u64,
     pub fs: Arc<dyn FileSystem>,
@@ -95,6 +102,7 @@ pub struct PanelState {
     pub scroll_id: Id,
     pub(crate) scroll_y: f32,
     pub(crate) viewport_height: f32,
+    last_page_move: Option<LastPageMove>,
 }
 
 impl PanelState {
@@ -123,6 +131,7 @@ impl PanelState {
             scroll_id: Id::new(scroll_id),
             scroll_y: 0.0,
             viewport_height: 0.0,
+            last_page_move: None,
         }
     }
 
@@ -150,6 +159,7 @@ impl PanelState {
             scroll_id: Id::new(scroll_id),
             scroll_y: 0.0,
             viewport_height: other.viewport_height,
+            last_page_move: None,
         }
     }
 
@@ -190,6 +200,7 @@ impl PanelState {
     ) {
         self.loading = false;
         self.stale = false;
+        self.last_page_move = None;
         match mode {
             LoadMode::Navigate => {
                 self.error = None;
@@ -233,9 +244,44 @@ impl PanelState {
                 }
                 let prev_name = select_name
                     .or_else(|| self.entries.get(self.cursor).map(|e| e.display_file_name()));
-                let existing: HashSet<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
+                struct CachedEntryMeta {
+                    size_bytes: Option<u64>,
+                    modified: Option<std::time::SystemTime>,
+                    mime_type: Option<String>,
+                }
+                let prev_meta: HashMap<PathBuf, CachedEntryMeta> = self
+                    .all_entries
+                    .iter()
+                    .map(|e| {
+                        (
+                            e.path.clone(),
+                            CachedEntryMeta {
+                                size_bytes: e.size_bytes,
+                                modified: e.modified,
+                                mime_type: e.mime_type.clone(),
+                            },
+                        )
+                    })
+                    .collect();
+                let mut entries = entries;
+                let mut unchanged_sniffed: HashSet<PathBuf> = HashSet::new();
+                let mut existing: HashSet<PathBuf> = HashSet::with_capacity(entries.len());
+                for entry in &mut entries {
+                    existing.insert(entry.path.clone());
+                    if let Some(prev) = prev_meta.get(&entry.path)
+                        && prev.size_bytes == entry.size_bytes
+                        && prev.modified == entry.modified
+                    {
+                        if entry.mime_type.is_none() {
+                            entry.mime_type = prev.mime_type.clone();
+                        }
+                        if self.sniffed_paths.contains(&entry.path) {
+                            unchanged_sniffed.insert(entry.path.clone());
+                        }
+                    }
+                }
                 self.marked.retain(|p| existing.contains(p));
-                self.sniffed_paths.retain(|p| existing.contains(p));
+                self.sniffed_paths = unchanged_sniffed;
                 self.all_entries = entries;
                 self.apply_filter(case_mode);
                 if let Some(name) = prev_name {
@@ -282,6 +328,20 @@ impl PanelState {
         }
     }
 
+    pub(super) fn set_sort_ignore_leading_dot(
+        &mut self,
+        ignore: bool,
+        case_mode: QuickFilterCase,
+    ) {
+        self.sort.ignore_leading_dot = ignore;
+        let prev_name = self.entries.get(self.cursor).map(|e| e.display_file_name());
+        sort_entries_by(&mut self.all_entries, self.sort);
+        self.apply_filter(case_mode);
+        if let Some(name) = prev_name {
+            self.select_by_name(&name);
+        }
+    }
+
     pub fn apply_filter(&mut self, case_mode: QuickFilterCase) {
         let prev_path = self.entries.get(self.cursor).map(|e| e.path.clone());
         if self.filter.is_empty() {
@@ -308,6 +368,15 @@ impl PanelState {
             .and_then(|path| self.entries.iter().position(|e| e.path == path))
             .unwrap_or(0)
             .min(self.entries.len().saturating_sub(1));
+        if !self.filter.is_empty()
+            && self
+                .entries
+                .get(self.cursor)
+                .is_some_and(|e| e.kind == EntryKind::Parent)
+            && self.entries.len() > 1
+        {
+            self.cursor += 1;
+        }
         self.refresh_counts();
     }
 
@@ -456,14 +525,35 @@ impl PanelState {
             .max(1)
     }
 
+    fn effective_page_step(&mut self, fallback_view_h: f32, down: bool) -> (usize, bool) {
+        let current_step = self.page_step(fallback_view_h);
+        if let Some(last) = self.last_page_move
+            && last.to == self.cursor
+            && last.down != down
+            && current_step != last.step
+        {
+            return (last.step, true);
+        }
+        (current_step, false)
+    }
+
     pub fn move_cursor_page_up(&mut self, fallback_view_h: f32) -> bool {
         if self.entries.is_empty() {
             return false;
         }
-        let step = self.page_step(fallback_view_h);
+        let (step, used_last) = self.effective_page_step(fallback_view_h, false);
         let next = self.cursor.saturating_sub(step);
         if next != self.cursor {
             self.cursor = next;
+            self.last_page_move = if used_last {
+                None
+            } else {
+                Some(LastPageMove {
+                    to: next,
+                    step,
+                    down: false,
+                })
+            };
             true
         } else {
             false
@@ -474,10 +564,19 @@ impl PanelState {
         if self.entries.is_empty() {
             return false;
         }
-        let step = self.page_step(fallback_view_h);
+        let (step, used_last) = self.effective_page_step(fallback_view_h, true);
         let next = (self.cursor + step).min(self.entries.len() - 1);
         if next != self.cursor {
             self.cursor = next;
+            self.last_page_move = if used_last {
+                None
+            } else {
+                Some(LastPageMove {
+                    to: next,
+                    step,
+                    down: true,
+                })
+            };
             true
         } else {
             false
@@ -611,8 +710,11 @@ impl TabGroup {
     /// inserted right after the active tab and immediately focused.
     /// Returns the new tab's ID so the caller can trigger an async directory load.
     pub fn open_path(&mut self, path: PathBuf, scroll_id: &'static str) -> u64 {
-        let fs = Arc::clone(&self.active_tab().fs);
-        let tab = PanelState::new_empty(fs, path, scroll_id);
+        let active = self.active_tab();
+        let fs = Arc::clone(&active.fs);
+        let ignore_leading_dot = active.sort.ignore_leading_dot;
+        let mut tab = PanelState::new_empty(fs, path, scroll_id);
+        tab.sort.ignore_leading_dot = ignore_leading_dot;
         let tab_id = tab.id;
         let insert_idx = self.active + 1;
         self.tabs.insert(insert_idx, tab);
@@ -678,6 +780,12 @@ impl TabGroup {
     pub fn apply_filter_all(&mut self, case_mode: QuickFilterCase) {
         for tab in &mut self.tabs {
             tab.apply_filter(case_mode);
+        }
+    }
+
+    pub fn apply_sort_ignore_leading_dot_all(&mut self, ignore: bool, case_mode: QuickFilterCase) {
+        for tab in &mut self.tabs {
+            tab.set_sort_ignore_leading_dot(ignore, case_mode);
         }
     }
 
@@ -774,19 +882,33 @@ mod tests {
         p.entries = p.all_entries.clone();
 
         p.filter_active = true;
+        assert_eq!(p.cursor, 0);
         p.set_filter("do".to_string(), QuickFilterCase::Insensitive);
         let names: Vec<String> = p.entries.iter().map(|e| e.display_file_name()).collect();
         assert_eq!(names, vec!["..", "Downloads", "Documents"]);
+        // Cursor was on `..` (index 0) and should move down to the first matching entry.
+        assert_eq!(p.cursor, 1);
+        assert_eq!(p.entries[p.cursor].display_file_name(), "Downloads");
         assert_eq!(p.filtered_count(), 2);
         assert_eq!(p.total_count(), 8);
 
-        // Smart case: all-lowercase is insensitive, uppercase triggers sensitive matching.
+        // Cursor on a matching entry stays on that entry when refining the filter.
+        p.cursor = 2;
+        p.set_filter("doc".to_string(), QuickFilterCase::Insensitive);
+        assert_eq!(p.cursor, 1);
+        assert_eq!(p.entries[p.cursor].display_file_name(), "Documents");
+
+        // Reset to `do` for smart case checks.
+        p.cursor = 0;
         p.set_filter("do".to_string(), QuickFilterCase::Smart);
         assert_eq!(p.filtered_count(), 2);
+        assert_eq!(p.cursor, 1);
         p.set_filter("Do".to_string(), QuickFilterCase::Smart);
         assert_eq!(p.filtered_count(), 2);
         p.set_filter("dO".to_string(), QuickFilterCase::Smart);
         assert_eq!(p.filtered_count(), 0);
+        // With only `..` remaining, cursor stays at 0.
+        assert_eq!(p.cursor, 0);
 
         p.clear_filter();
         assert!(!p.filter_active);
@@ -968,6 +1090,32 @@ mod tests {
     }
 
     #[test]
+    fn page_down_then_up_does_not_drift_when_viewport_height_arrives() {
+        let mut p =
+            PanelState::new_empty(Arc::new(DummyFs), PathBuf::from("/test"), "test-scroll");
+        p.entries = (0..60)
+            .map(|i| make_entry(&format!("file_{i:02}.txt"), EntryKind::File))
+            .collect();
+        p.all_entries = p.entries.clone();
+        // Before the first scroll event, viewport_height is 0.0 so PageDown uses fallback_view_h.
+        let fallback_h = ROW_HEIGHT * 12.0; // step = 11
+        assert_eq!(p.viewport_height, 0.0);
+        assert!(p.move_cursor_page_down(fallback_h));
+        assert_eq!(p.cursor, 11);
+
+        // Simulate PanelScrolled reporting a smaller real viewport height.
+        p.viewport_height = ROW_HEIGHT * 9.0; // step = 8
+        assert!(p.move_cursor_page_up(fallback_h));
+        assert_eq!(p.cursor, 0);
+
+        // Subsequent page moves use the real viewport height symmetrically.
+        assert!(p.move_cursor_page_down(fallback_h));
+        assert_eq!(p.cursor, 8);
+        assert!(p.move_cursor_page_up(fallback_h));
+        assert_eq!(p.cursor, 0);
+    }
+
+    #[test]
     fn category_navigation_by_name_and_extension() {
         let mut p =
             PanelState::new_empty(Arc::new(DummyFs), PathBuf::from("/test"), "test-scroll");
@@ -1057,6 +1205,7 @@ mod tests {
         p.sort = SortSpec {
             key: SortKey::Date,
             order: SortOrder::Asc,
+            ignore_leading_dot: false,
         };
         p.cursor = 0;
         let mut dates = vec![p.entries[p.cursor].display_file_name()];
@@ -1073,5 +1222,50 @@ mod tests {
             attrs.push(p.entries[p.cursor].display_file_name());
         }
         assert_eq!(attrs, vec!["a.bin", "c.bin"]);
+    }
+
+    #[test]
+    fn reload_preserves_mime_for_unchanged_and_resniffs_changed_entries() {
+        let mut p =
+            PanelState::new_empty(Arc::new(DummyFs), PathBuf::from("/test"), "test-scroll");
+        let mut a = make_entry("a.txt", EntryKind::File);
+        a.size_bytes = Some(10);
+        a.mime_type = Some("text/plain".into());
+        let mut b = make_entry("b.bin", EntryKind::File);
+        b.size_bytes = Some(20);
+        b.mime_type = Some("application/octet-stream".into());
+
+        p.sniffed_paths.insert(a.path.clone());
+        p.sniffed_paths.insert(b.path.clone());
+        p.all_entries = vec![a.clone(), b.clone()];
+        p.entries = p.all_entries.clone();
+
+        // Reload returns fresh entries with mime_type: None; b.bin changed size.
+        let mut a_new = make_entry("a.txt", EntryKind::File);
+        a_new.size_bytes = Some(10);
+        let mut b_new = make_entry("b.bin", EntryKind::File);
+        b_new.size_bytes = Some(99);
+        let mut c_new = make_entry("c.txt", EntryKind::File);
+        c_new.size_bytes = Some(5);
+
+        p.apply_loaded(
+            PathBuf::from("/test"),
+            vec![a_new, b_new, c_new],
+            LoadMode::Reload {
+                select_name: None,
+                scroll_into_view: false,
+                preserve_error: false,
+            },
+            QuickFilterCase::Smart,
+        );
+
+        assert_eq!(p.entries[0].mime_type.as_deref(), Some("text/plain"));
+        assert!(p.sniffed_paths.contains(&a.path));
+
+        assert_eq!(p.entries[1].mime_type, None);
+        assert!(!p.sniffed_paths.contains(&b.path));
+
+        assert_eq!(p.entries[2].mime_type, None);
+        assert!(!p.sniffed_paths.contains(&p.entries[2].path));
     }
 }

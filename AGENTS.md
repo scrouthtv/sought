@@ -41,7 +41,7 @@ cargo run -r -p sought-ui
 
 ### 1. Hermetic Tests — Never Touch Host Files or Spawn OS Processes
 - `cargo test --workspace` must **never** read/write the user's local filesystem (`~/.config/sought`, real directories, disk MIME sniffing, OS icon lookups) or spawn external processes.
-- Any new OS/IO integration must live behind a trait injected via `AppDeps` (`crates/sought-ui/src/app.rs`) with a matching in-memory mock/noop implementation (`MockFs`, `MemoryConfigStore`, `MemorySessionStore`, `MockLauncher`, `NoopDndPlatform`, `IconSet::embedded`).
+- Any new OS/IO integration must live behind a trait injected via `AppDeps` (`crates/sought-ui/src/app/mod.rs`) with a matching in-memory mock/noop implementation (`MockFs`, `MemoryConfigStore`, `MemorySessionStore`, `MockLauncher`, `NoopDndPlatform`, `IconSet::embedded`).
 - In non-local/mock code paths, call `fs.detect_mime(...)` (via `FileSystem::detect_mime`) or `sought_fs::detect_mime_from_bytes` — never perform direct `std::fs` MIME sniffing outside `LocalFs`.
 
 ### 2. Docs and Screenshots
@@ -60,7 +60,9 @@ cargo run -r -p sought-ui
 - Register every new section and key in `collect_unknown_keys()` (`crates/sought-config/src/lib.rs`), or valid configs will emit false `"Unknown configuration key"` warnings.
 
 ### 5. UI Responsiveness & Threading
-- Never perform disk I/O or OS shell calls inside `view()`. Use two-phase caching (`IconSet::warm_cache` on state changes → O(1) `IconSet::icon_for` in `view()`).
+- Never block the UI thread (`update()`, `handle_key()`, or `view()`) with filesystem I/O, MIME sniffing, OS icon lookups, config/session persistence, or external process launching. Dispatch blocking work off the UI thread via `spawn_blocking` / `spawn_blocking_stream` (`crates/sought-ui/src/app/tasks.rs`) with generation/cancellation guards (or `sought-fs::ops` for progress-tracked transfers). See [`docs/async-operations.md`](docs/async-operations.md).
+- Never call `std::thread::spawn` directly for one-shot background jobs — route them through `spawn_blocking` so they run on the bounded shared worker pool (`2..=8` named `sought-worker-*` threads with `catch_unwind`). Only long-running, streaming, `Condvar`-blocking, or event-loop work (e.g. `spawn_blocking_stream`, `sought-fs::ops`, DnD loops/pipe reads) should use a dedicated thread.
+- Resolve OS icons asynchronously via `IconResolver` → `IconSet::apply_resolved` so `IconSet::icon_for` in `view()` stays O(1) with zero disk I/O.
 - Keep `Sought::subscription()` idle-free: only subscribe timers and drag/resize listeners while the corresponding state is active.
 - Keep file operations (`sought-fs::ops`) and platform DnD loops off the UI thread.
 
@@ -86,6 +88,7 @@ cargo run -r -p sought-ui
 | Topic | Documentation |
 | --- | --- |
 | Workspace, `FileSystem`, `ops`, launcher, multi-window daemon, keybindings | [`docs/architecture.md`](docs/architecture.md) |
+| Background `Task`s, async MIME/icons, cancellation, coalesced saves | [`docs/async-operations.md`](docs/async-operations.md) |
 | `config.toml` schema, persistence, adding options/categories | [`docs/configuration.md`](docs/configuration.md) |
 | Right-click hold trigger, floating overlay, adding context menu items | [`docs/context-menu.md`](docs/context-menu.md) |
 | In-app & cross-app DnD (Wayland, X11, Windows, macOS) | [`docs/drag-and-drop.md`](docs/drag-and-drop.md) |

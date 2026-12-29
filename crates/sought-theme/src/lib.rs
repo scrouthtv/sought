@@ -46,6 +46,9 @@ pub struct AppPalette {
     pub accent: Rgb,
     pub border: Rgb,
     pub muted_fg: Rgb,
+    pub danger_fg: Rgb,
+    pub warning_fg: Rgb,
+    pub success_fg: Rgb,
 }
 
 impl AppPalette {
@@ -69,6 +72,9 @@ impl AppPalette {
             accent: selection_bg,
             border: window_bg.blend(window_fg, 0.22),
             muted_fg: window_fg.blend(window_bg, 0.45),
+            danger_fg: Rgb::new(218, 68, 83),
+            warning_fg: Rgb::new(246, 116, 0),
+            success_fg: Rgb::new(39, 174, 96),
         }
     }
 
@@ -92,6 +98,9 @@ impl AppPalette {
             accent: selection_bg,
             border: window_bg.blend(window_fg, 0.22),
             muted_fg: window_fg.blend(window_bg, 0.45),
+            danger_fg: Rgb::new(218, 68, 83),
+            warning_fg: Rgb::new(246, 116, 0),
+            success_fg: Rgb::new(39, 174, 96),
         }
     }
 }
@@ -102,22 +111,189 @@ pub struct ThemeInfo {
     pub icon_theme: Option<String>,
 }
 
-/// Detect the OS color palette and optional KDE icon theme name.
+/// Detect the OS color palette and optional icon theme name.
 pub fn detect_theme() -> ThemeInfo {
     #[cfg(target_os = "linux")]
-    if let Some(info) = detect_kde_theme() {
+    if let Some(mut info) = detect_kde_theme() {
+        if info.icon_theme.is_none() {
+            info.icon_theme = detect_gtk_icon_theme();
+        }
         return info;
     }
 
-    let palette = match dark_light::detect() {
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
+    let mut palette = match dark_light::detect() {
         dark_light::Mode::Dark => AppPalette::default_dark(),
         _ => AppPalette::default_light(),
     };
 
+    #[cfg(windows)]
+    apply_windows_theme(&mut palette);
+
+    #[cfg(target_os = "macos")]
+    apply_macos_theme(&mut palette);
+
+    #[cfg(target_os = "linux")]
+    let icon_theme = detect_gtk_icon_theme();
+    #[cfg(not(target_os = "linux"))]
+    let icon_theme = None;
+
     ThemeInfo {
         palette,
-        icon_theme: None,
+        icon_theme,
     }
+}
+
+/// Convert a Windows `COLORREF` / DWM `AccentColor` DWORD (`0xAABBGGRR`) to [`Rgb`].
+pub const fn abgr_dword_to_rgb(abgr: u32) -> Rgb {
+    Rgb::new(
+        (abgr & 0xFF) as u8,
+        ((abgr >> 8) & 0xFF) as u8,
+        ((abgr >> 16) & 0xFF) as u8,
+    )
+}
+
+/// Apply a native OS accent color to `accent` and `selection_bg`, choosing a
+/// contrasting `selection_fg` based on luminance.
+pub fn apply_accent_color(palette: &mut AppPalette, accent: Rgb) {
+    palette.accent = accent;
+    palette.selection_bg = accent;
+    palette.selection_fg = if accent.luminance() > 0.5 {
+        Rgb::new(20, 20, 20)
+    } else {
+        Rgb::new(255, 255, 255)
+    };
+}
+
+/// Parse `gtk-icon-theme-name` from a GTK `settings.ini` file's `[Settings]` section.
+pub fn parse_gtk_icon_theme(content: &str) -> Option<String> {
+    let ini = Ini::load_from_str_noescape(content).ok()?;
+    ini.get_from(Some("Settings"), "gtk-icon-theme-name")
+        .map(|s| s.trim().trim_matches('"').trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+#[cfg(target_os = "linux")]
+fn detect_gtk_icon_theme() -> Option<String> {
+    let config_dir = dirs::config_dir()?;
+    for rel in ["gtk-3.0/settings.ini", "gtk-4.0/settings.ini"] {
+        let path = config_dir.join(rel);
+        if let Ok(content) = std::fs::read_to_string(path)
+            && let Some(theme) = parse_gtk_icon_theme(&content)
+        {
+            return Some(theme);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn apply_windows_theme(palette: &mut AppPalette) {
+    use windows_sys::Win32::Graphics::Gdi::{
+        COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,
+        COLOR_WINDOWTEXT, GetSysColor,
+    };
+    use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
+
+    let mut hc = HIGHCONTRASTW {
+        cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+        dwFlags: 0,
+        lpszDefaultScheme: std::ptr::null_mut(),
+    };
+
+    // SAFETY: `hc` is initialized with the correct `cbSize` and outlives the call.
+    let hc_ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.cbSize,
+            (&mut hc as *mut HIGHCONTRASTW).cast(),
+            0,
+        )
+    };
+    if hc_ok != 0 && (hc.dwFlags & HCF_HIGHCONTRASTON) != 0 {
+        // SAFETY: `GetSysColor` is safe to call with valid `COLOR_*` indices.
+        unsafe {
+            let window_bg = abgr_dword_to_rgb(GetSysColor(COLOR_WINDOW));
+            let window_fg = abgr_dword_to_rgb(GetSysColor(COLOR_WINDOWTEXT));
+            let highlight = abgr_dword_to_rgb(GetSysColor(COLOR_HIGHLIGHT));
+            let highlight_fg = abgr_dword_to_rgb(GetSysColor(COLOR_HIGHLIGHTTEXT));
+            let btn_bg = abgr_dword_to_rgb(GetSysColor(COLOR_BTNFACE));
+            let btn_fg = abgr_dword_to_rgb(GetSysColor(COLOR_BTNTEXT));
+
+            palette.is_dark = window_bg.luminance() < 0.5;
+            palette.window_bg = window_bg;
+            palette.window_fg = window_fg;
+            palette.view_bg = window_bg;
+            palette.view_alt_bg = window_bg;
+            palette.view_fg = window_fg;
+            palette.button_bg = btn_bg;
+            palette.button_fg = btn_fg;
+            palette.selection_bg = highlight;
+            palette.selection_fg = highlight_fg;
+            palette.accent = highlight;
+            palette.border = window_fg;
+            palette.muted_fg = window_fg.blend(window_bg, 0.35);
+        }
+        return;
+    }
+
+    if let Some(accent) = read_windows_dwm_accent() {
+        apply_accent_color(palette, accent);
+    }
+}
+
+#[cfg(windows)]
+fn read_windows_dwm_accent() -> Option<Rgb> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW,
+    };
+
+    fn read_dword(subkey: &str, value: &str) -> Option<u32> {
+        let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+        let value_w: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut data: u32 = 0;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        // SAFETY: Both strings are null-terminated UTF-16 and `data`/`size` are valid stack pointers.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                value_w.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                (&mut data as *mut u32).cast(),
+                &mut size,
+            )
+        };
+        if status == ERROR_SUCCESS {
+            Some(data)
+        } else {
+            None
+        }
+    }
+
+    const DWM_KEY: &str = "Software\\Microsoft\\Windows\\DWM";
+    if let Some(abgr) = read_dword(DWM_KEY, "AccentColor") {
+        return Some(abgr_dword_to_rgb(abgr));
+    }
+    // `ColorizationColor` is stored as `0xAARRGGBB`, so swap R and B.
+    read_dword(DWM_KEY, "ColorizationColor").map(|argb| {
+        Rgb::new(
+            ((argb >> 16) & 0xFF) as u8,
+            ((argb >> 8) & 0xFF) as u8,
+            (argb & 0xFF) as u8,
+        )
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_theme(_palette: &mut AppPalette) {
+    // Hook for macOS native semantic colors (e.g. `NSColor::controlAccentColor`).
+    // Intentionally left as a no-op here to avoid adding unverified `objc2-app-kit`
+    // unsafe bindings without a macOS toolchain to compile-check them.
 }
 
 #[cfg(target_os = "linux")]
@@ -222,6 +398,21 @@ fn apply_ini_palette(ini: &Ini, palette: &mut AppPalette) {
     if let Some(c) = get_rgb(ini, "Colors:Selection", "ForegroundNormal") {
         palette.selection_fg = c;
     }
+    if let Some(c) = get_rgb(ini, "Colors:View", "ForegroundNegative")
+        .or_else(|| get_rgb(ini, "Colors:Window", "ForegroundNegative"))
+    {
+        palette.danger_fg = c;
+    }
+    if let Some(c) = get_rgb(ini, "Colors:View", "ForegroundNeutral")
+        .or_else(|| get_rgb(ini, "Colors:Window", "ForegroundNeutral"))
+    {
+        palette.warning_fg = c;
+    }
+    if let Some(c) = get_rgb(ini, "Colors:View", "ForegroundPositive")
+        .or_else(|| get_rgb(ini, "Colors:Window", "ForegroundPositive"))
+    {
+        palette.success_fg = c;
+    }
 
     palette.accent = get_rgb(ini, "Colors:View", "DecorationFocus")
         .or_else(|| get_rgb(ini, "Colors:Selection", "BackgroundNormal"))
@@ -276,5 +467,70 @@ Theme=breeze-dark
     #[test]
     fn parse_kde_ini_returns_none_without_theme_sections() {
         assert!(parse_kde_ini("[General]\nName=Foo\n").is_none());
+    }
+
+    #[test]
+    fn parse_kde_ini_extracts_semantic_status_colors_with_window_fallback() {
+        let sample = r#"
+[Colors:Window]
+BackgroundNormal=42,46,50
+ForegroundNormal=252,252,252
+ForegroundNegative=200,50,60
+ForegroundNeutral=220,140,20
+ForegroundPositive=40,180,90
+
+[Colors:View]
+BackgroundNormal=27,30,32
+ForegroundNegative=230,70,80
+"#;
+
+        let info = parse_kde_ini(sample).expect("should parse sample kdeglobals");
+        assert_eq!(info.palette.danger_fg, Rgb::new(230, 70, 80));
+        assert_eq!(info.palette.warning_fg, Rgb::new(220, 140, 20));
+        assert_eq!(info.palette.success_fg, Rgb::new(40, 180, 90));
+    }
+
+    #[test]
+    fn parse_gtk_icon_theme_extracts_name() {
+        let ini = r#"
+[Settings]
+gtk-theme-name=Adwaita-dark
+gtk-icon-theme-name=Papirus-Dark
+"#;
+        assert_eq!(
+            parse_gtk_icon_theme(ini).as_deref(),
+            Some("Papirus-Dark")
+        );
+        assert_eq!(
+            parse_gtk_icon_theme("[Settings]\ngtk-icon-theme-name=  \n"),
+            None
+        );
+        assert_eq!(
+            parse_gtk_icon_theme("[Other]\ngtk-icon-theme-name=Papirus\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn abgr_dword_to_rgb_unpacks_channels() {
+        assert_eq!(abgr_dword_to_rgb(0xFF_CC_BB_AA), Rgb::new(0xAA, 0xBB, 0xCC));
+        assert_eq!(abgr_dword_to_rgb(0xFF_D4_78_00), Rgb::new(0, 120, 212));
+    }
+
+    #[test]
+    fn apply_accent_color_picks_contrasting_selection_fg() {
+        let mut palette = AppPalette::default_dark();
+
+        let dark_accent = Rgb::new(0, 100, 200);
+        apply_accent_color(&mut palette, dark_accent);
+        assert_eq!(palette.accent, dark_accent);
+        assert_eq!(palette.selection_bg, dark_accent);
+        assert_eq!(palette.selection_fg, Rgb::new(255, 255, 255));
+
+        let light_accent = Rgb::new(240, 220, 100);
+        apply_accent_color(&mut palette, light_accent);
+        assert_eq!(palette.accent, light_accent);
+        assert_eq!(palette.selection_bg, light_accent);
+        assert_eq!(palette.selection_fg, Rgb::new(20, 20, 20));
     }
 }

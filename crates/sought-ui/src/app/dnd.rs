@@ -143,9 +143,7 @@ impl Sought {
     pub(super) fn handle_row_left_pressed(&mut self, side: Side, idx: usize) -> Task<Message> {
         self.sync_cursor_pos();
         self.active = side;
-        self.console_focused = false;
-        self.open_menu = None;
-        self.context_menu = None;
+        self.dismiss_transient_ui();
 
         let panel = self.active_panel_mut();
         if idx < panel.entries.len() {

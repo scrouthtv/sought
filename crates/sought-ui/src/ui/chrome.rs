@@ -14,6 +14,26 @@ use sought_fs::{
 };
 use sought_theme::AppPalette;
 
+#[cfg(target_os = "macos")]
+const RELOAD_TOOLTIP: &str = "Reload (⌘R)";
+#[cfg(not(target_os = "macos"))]
+const RELOAD_TOOLTIP: &str = "Reload (Ctrl+R)";
+
+#[cfg(target_os = "macos")]
+const SHORTCUT_SELECT_ALL: &str = "⌘A";
+#[cfg(not(target_os = "macos"))]
+const SHORTCUT_SELECT_ALL: &str = "Ctrl+A";
+
+#[cfg(target_os = "macos")]
+const SHORTCUT_SELECT_NONE: &str = "⌘⇧A";
+#[cfg(not(target_os = "macos"))]
+const SHORTCUT_SELECT_NONE: &str = "Ctrl+Shift+A";
+
+#[cfg(target_os = "macos")]
+const SHORTCUT_SELECT_SAME_EXT: &str = "⌘Num+";
+#[cfg(not(target_os = "macos"))]
+const SHORTCUT_SELECT_SAME_EXT: &str = "Ctrl+Num+";
+
 pub fn view_menu_bar<'a>(palette: AppPalette) -> Element<'a, Message> {
     let mark_btn = button(text("Mark").size(13))
         .padding(Padding::from([4, 10]))
@@ -54,7 +74,7 @@ pub fn view_icon_bar<'a>(palette: AppPalette, icons: &'a IconSet) -> Element<'a,
 
     let reload_with_tip = tooltip(
         reload_btn,
-        container(text("Reload (Ctrl+R)").size(12))
+        container(text(RELOAD_TOOLTIP).size(12))
             .padding(Padding::from([4, 8]))
             .style(menu_dropdown_style(palette)),
         tooltip::Position::Bottom,
@@ -138,17 +158,23 @@ fn menu_item_row<'a>(
 
 pub fn view_mark_dropdown<'a>(palette: AppPalette) -> Element<'a, Message> {
     let items = column![
-        menu_item_row("Select All", "Ctrl+A", 280.0, palette, Message::SelectAll),
+        menu_item_row(
+            "Select All",
+            SHORTCUT_SELECT_ALL,
+            280.0,
+            palette,
+            Message::SelectAll
+        ),
         menu_item_row(
             "Select None",
-            "Ctrl+Shift+A",
+            SHORTCUT_SELECT_NONE,
             280.0,
             palette,
             Message::SelectNone
         ),
         menu_item_row(
             "Select all with same extension",
-            "Ctrl+Num+",
+            SHORTCUT_SELECT_SAME_EXT,
             280.0,
             palette,
             Message::SelectSameExtension

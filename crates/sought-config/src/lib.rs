@@ -168,6 +168,31 @@ impl ColumnWidthsConfig {
     }
 }
 
+/// Separator character displayed between breadcrumb path segments.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BreadcrumbSeparator {
+    /// Chevron separator `>` (default).
+    #[default]
+    Chevron,
+    /// Backend/OS-specific path separator (`/` on Linux/macOS, `\` on Windows).
+    OsSpecific,
+}
+
+impl BreadcrumbSeparator {
+    /// All selectable separator styles in display order.
+    pub const ALL: &'static [Self] = &[Self::Chevron, Self::OsSpecific];
+}
+
+impl fmt::Display for BreadcrumbSeparator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Chevron => f.write_str("> (default)"),
+            Self::OsSpecific => f.write_str("OS-specific (/ or \\)"),
+        }
+    }
+}
+
 /// `[file_browsing]` configuration section.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -175,6 +200,8 @@ pub struct FileBrowsingConfig {
     pub open_folder_on_single_click: bool,
     pub quick_filter_case_sensitivity: QuickFilterCase,
     pub quick_filter_shortcut: QuickFilterShortcut,
+    pub sort_ignore_leading_dot: bool,
+    pub breadcrumb_separator: BreadcrumbSeparator,
     pub column_widths: ColumnWidthsConfig,
 }
 
@@ -439,6 +466,8 @@ fn collect_unknown_keys(root: &toml::Table) -> Vec<String> {
                         "open_folder_on_single_click",
                         "quick_filter_case_sensitivity",
                         "quick_filter_shortcut",
+                        "sort_ignore_leading_dot",
+                        "breadcrumb_separator",
                         "column_widths",
                     ],
                     &mut warnings,
@@ -541,6 +570,8 @@ mod tests {
         config.file_browsing.open_folder_on_single_click = true;
         config.file_browsing.quick_filter_case_sensitivity = QuickFilterCase::Smart;
         config.file_browsing.quick_filter_shortcut = QuickFilterShortcut::Alt;
+        config.file_browsing.sort_ignore_leading_dot = true;
+        config.file_browsing.breadcrumb_separator = BreadcrumbSeparator::OsSpecific;
         config.file_browsing.column_widths.ext = 110;
         config.file_browsing.column_widths.attr = 120;
 
@@ -552,6 +583,8 @@ mod tests {
         assert!(toml_text.contains("open_folder_on_single_click = true"));
         assert!(toml_text.contains("quick_filter_case_sensitivity = \"smart\""));
         assert!(toml_text.contains("quick_filter_shortcut = \"alt\""));
+        assert!(toml_text.contains("sort_ignore_leading_dot = true"));
+        assert!(toml_text.contains("breadcrumb_separator = \"os_specific\""));
         assert!(toml_text.contains("ext = 110"));
         assert!(toml_text.contains("attr = 120"));
 
@@ -580,6 +613,11 @@ mod tests {
         assert_eq!(
             loaded.config.file_browsing.quick_filter_shortcut,
             QuickFilterShortcut::CtrlAlt
+        );
+        assert!(!loaded.config.file_browsing.sort_ignore_leading_dot);
+        assert_eq!(
+            loaded.config.file_browsing.breadcrumb_separator,
+            BreadcrumbSeparator::Chevron
         );
         assert_eq!(
             loaded.config.file_browsing.column_widths,

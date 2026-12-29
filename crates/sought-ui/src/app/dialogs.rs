@@ -5,7 +5,7 @@ use crate::icons::APP_ICON_PNG;
 use iced::widget::{operation, Id};
 use iced::{window, Size, Task};
 use sought_fs::{
-    start_copy_interactive, start_copy_to_interactive, start_move_interactive,
+    split_name_ext, start_copy_interactive, start_copy_to_interactive, start_move_interactive,
     start_move_to_interactive, ConflictResolution, FileEntry, FileOpKind, FileOpProgress,
     FileOpState, FileOperation, FileSystem,
 };
@@ -33,6 +33,22 @@ pub enum Dialog {
     Delete { targets: Vec<PathBuf> },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DialogSelection {
+    None,
+    All,
+    Range(usize, usize),
+}
+
+fn stem_selection(input: &str, is_dir: bool) -> DialogSelection {
+    let (stem, ext) = split_name_ext(input, is_dir);
+    if ext.is_empty() {
+        DialogSelection::All
+    } else {
+        DialogSelection::Range(0, stem.chars().count())
+    }
+}
+
 fn is_single_name(name: &str) -> bool {
     if name.is_empty() || name.contains('/') || name.contains('\\') {
         return false;
@@ -56,6 +72,10 @@ pub(super) fn base_window_settings() -> window::Settings {
 
 impl Sought {
     pub(super) fn handle_window_closed(&mut self, id: window::Id) -> Task<Message> {
+        super::remove_cursor_pos(id);
+        if self.focused_window == Some(id) && id != self.main_window {
+            self.focused_window = Some(self.main_window);
+        }
         if Some(id) == self.about_window {
             self.about_window = None;
             Task::none()
@@ -82,7 +102,19 @@ impl Sought {
 
     pub(super) fn open_dialog(&mut self, dialog: Dialog) -> Task<Message> {
         self.open_menu = None;
-        let has_input = !matches!(dialog, Dialog::Delete { .. });
+        let selection = match &dialog {
+            Dialog::Delete { .. } => DialogSelection::None,
+            Dialog::Rename { source, input } | Dialog::CopyToName { source, input } => {
+                let is_dir = self
+                    .active_panel()
+                    .entries
+                    .iter()
+                    .find(|e| e.path == *source)
+                    .is_some_and(|e| e.kind.is_dir_like());
+                stem_selection(input, is_dir)
+            }
+            _ => DialogSelection::All,
+        };
         let old_id = self.dialog.take().map(|(id, _)| id);
 
         let (id, open_task) = window::open(window::Settings {
@@ -92,17 +124,20 @@ impl Sought {
             ..base_window_settings()
         });
         self.dialog = Some((id, dialog));
+        self.focused_window = Some(id);
 
-        let focus_task = open_task.then(move |opened_id| {
-            if has_input {
-                Task::batch([
-                    window::gain_focus(opened_id),
-                    operation::focus(Id::new(DIALOG_INPUT_ID)),
-                    operation::select_all(Id::new(DIALOG_INPUT_ID)),
-                ])
-            } else {
-                window::gain_focus(opened_id)
-            }
+        let focus_task = open_task.then(move |opened_id| match selection {
+            DialogSelection::None => window::gain_focus(opened_id),
+            DialogSelection::All => Task::batch([
+                window::gain_focus(opened_id),
+                operation::focus(Id::new(DIALOG_INPUT_ID)),
+                operation::select_all(Id::new(DIALOG_INPUT_ID)),
+            ]),
+            DialogSelection::Range(start, end) => Task::batch([
+                window::gain_focus(opened_id),
+                operation::focus(Id::new(DIALOG_INPUT_ID)),
+                operation::select_range(Id::new(DIALOG_INPUT_ID), start, end),
+            ]),
         });
 
         if let Some(old_id) = old_id {
@@ -114,6 +149,9 @@ impl Sought {
 
     pub(super) fn close_dialog(&mut self) -> Task<Message> {
         if let Some((id, _)) = self.dialog.take() {
+            if self.focused_window == Some(id) {
+                self.focused_window = Some(self.main_window);
+            }
             window::close(id)
         } else {
             Task::none()
@@ -288,6 +326,7 @@ impl Sought {
     pub(super) fn open_options(&mut self) -> Task<Message> {
         self.open_menu = None;
         if let Some(id) = self.options_window {
+            self.focused_window = Some(id);
             window::gain_focus(id)
         } else {
             let (id, task) = window::open(window::Settings {
@@ -296,12 +335,16 @@ impl Sought {
                 ..base_window_settings()
             });
             self.options_window = Some(id);
+            self.focused_window = Some(id);
             task.then(window::gain_focus)
         }
     }
 
     pub(super) fn close_options(&mut self) -> Task<Message> {
         if let Some(id) = self.options_window.take() {
+            if self.focused_window == Some(id) {
+                self.focused_window = Some(self.main_window);
+            }
             window::close(id)
         } else {
             Task::none()
@@ -311,6 +354,7 @@ impl Sought {
     pub(super) fn open_about(&mut self) -> Task<Message> {
         self.open_menu = None;
         if let Some(id) = self.about_window {
+            self.focused_window = Some(id);
             window::gain_focus(id)
         } else {
             let (id, task) = window::open(window::Settings {
@@ -320,12 +364,16 @@ impl Sought {
                 ..base_window_settings()
             });
             self.about_window = Some(id);
+            self.focused_window = Some(id);
             task.then(window::gain_focus)
         }
     }
 
     pub(super) fn close_about(&mut self) -> Task<Message> {
         if let Some(id) = self.about_window.take() {
+            if self.focused_window == Some(id) {
+                self.focused_window = Some(self.main_window);
+            }
             window::close(id)
         } else {
             Task::none()
@@ -354,6 +402,7 @@ impl Sought {
                 ..base_window_settings()
             });
             self.properties_window = Some((id, entry));
+            self.focused_window = Some(id);
             return Task::batch([
                 window::close(old_id),
                 open_task.then(window::gain_focus),
@@ -367,11 +416,15 @@ impl Sought {
             ..base_window_settings()
         });
         self.properties_window = Some((id, entry));
+        self.focused_window = Some(id);
         Task::batch([open_task.then(window::gain_focus), sniff_task])
     }
 
     pub(super) fn close_properties(&mut self) -> Task<Message> {
         if let Some((id, _)) = self.properties_window.take() {
+            if self.focused_window == Some(id) {
+                self.focused_window = Some(self.main_window);
+            }
             window::close(id)
         } else {
             Task::none()
@@ -611,9 +664,28 @@ impl Sought {
     }
 
     pub(super) fn cancel_active_op(&mut self) -> Task<Message> {
-        if let Some(active) = &self.active_op {
+        if let Some(active) = &mut self.active_op {
+            active.progress.conflict = None;
             active.op.cancel();
         }
         Task::none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stem_selection_excludes_extension_only_for_files_with_ext() {
+        assert_eq!(stem_selection("notes.txt", false), DialogSelection::Range(0, 5));
+        assert_eq!(
+            stem_selection("archive.tar.gz", false),
+            DialogSelection::Range(0, 11)
+        );
+        assert_eq!(stem_selection("README", false), DialogSelection::All);
+        assert_eq!(stem_selection(".bashrc", false), DialogSelection::All);
+        assert_eq!(stem_selection("my.folder", true), DialogSelection::All);
+        assert_eq!(stem_selection("café.txt", false), DialogSelection::Range(0, 4));
     }
 }

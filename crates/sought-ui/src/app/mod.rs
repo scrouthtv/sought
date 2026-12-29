@@ -22,6 +22,7 @@ use crate::ui::panel::ROW_HEIGHT;
 use dialogs::base_window_settings;
 use dnd::TAB_HOVER_TICK;
 use iced::keyboard::Modifiers;
+use iced::widget::{operation, Id};
 use iced::{event, mouse, time, window, Event, Point, Size, Subscription, Task, Theme};
 use pointer::{ColResizeState, RightDragState, RIGHT_HOLD_TICK};
 use sought_config::{
@@ -30,32 +31,39 @@ use sought_config::{
 };
 use sought_fs::{FileEntry, FileOpKind, FileSystem, LocalFs};
 use sought_theme::{detect_theme, AppPalette};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const CHROME_HEIGHT_ESTIMATE: f32 = 150.0;
+const CHROME_HEIGHT_ESTIMATE: f32 = 220.0;
 
-static LAST_CURSOR_BITS: AtomicU64 = AtomicU64::new(0);
-static LAST_CURSOR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn record_cursor_pos(pos: Point) {
-    let bits = (u64::from(pos.x.to_bits()) << 32) | u64::from(pos.y.to_bits());
-    LAST_CURSOR_BITS.store(bits, Ordering::Relaxed);
-    LAST_CURSOR_SEQ.fetch_add(1, Ordering::Release);
+fn cursor_positions() -> &'static Mutex<HashMap<window::Id, (Point, u64)>> {
+    static MAP: OnceLock<Mutex<HashMap<window::Id, (Point, u64)>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn load_cursor_pos() -> Point {
-    let bits = LAST_CURSOR_BITS.load(Ordering::Relaxed);
-    let x = f32::from_bits((bits >> 32) as u32);
-    let y = f32::from_bits(bits as u32);
-    Point::new(x, y)
+fn record_cursor_pos(id: window::Id, pos: Point) {
+    if let Ok(mut map) = cursor_positions().lock() {
+        let next_seq = map.get(&id).map_or(1, |(_, seq)| seq.wrapping_add(1));
+        map.insert(id, (pos, next_seq));
+    }
+}
+
+fn load_cursor_pos(id: window::Id) -> Option<(Point, u64)> {
+    cursor_positions().lock().ok()?.get(&id).copied()
+}
+
+pub(super) fn remove_cursor_pos(id: window::Id) {
+    if let Ok(mut map) = cursor_positions().lock() {
+        map.remove(&id);
+    }
 }
 
 pub struct Sought {
     main_window: window::Id,
+    focused_window: Option<window::Id>,
     about_window: Option<window::Id>,
     properties_window: Option<(window::Id, FileEntry)>,
     options_window: Option<window::Id>,
@@ -79,6 +87,7 @@ pub struct Sought {
     active: Side,
     console_input: String,
     console_focused: bool,
+    filter_focused: bool,
     open_menu: Option<TopMenu>,
     palette: AppPalette,
     theme: Theme,
@@ -94,6 +103,7 @@ pub struct Sought {
     context_menu: Option<ContextMenuState>,
     last_cursor_pos: Point,
     last_cursor_seq: u64,
+    hover_suppressed_at: Option<Point>,
     col_resize: Option<ColResizeState>,
     window_width: f32,
     window_height: f32,
@@ -135,21 +145,26 @@ impl Sought {
             }
         };
 
-        let left = TabGroup::from_session(
+        let mut left = TabGroup::from_session(
             deps.left_fs,
             saved_session.as_ref().map(|s| &s.left),
             deps.left_start,
             "panel-left-scroll",
         );
-        let right = TabGroup::from_session(
+        let mut right = TabGroup::from_session(
             deps.right_fs,
             saved_session.as_ref().map(|s| &s.right),
             deps.right_start,
             "panel-right-scroll",
         );
+        let ignore_dot = config.file_browsing.sort_ignore_leading_dot;
+        let case_mode = config.file_browsing.quick_filter_case_sensitivity;
+        left.apply_sort_ignore_leading_dot_all(ignore_dot, case_mode);
+        right.apply_sort_ignore_leading_dot_all(ignore_dot, case_mode);
 
         let mut app = Self {
             main_window,
+            focused_window: Some(main_window),
             about_window: None,
             properties_window: None,
             options_window: None,
@@ -173,6 +188,7 @@ impl Sought {
             active: Side::Left,
             console_input: String::new(),
             console_focused: false,
+            filter_focused: false,
             open_menu: None,
             palette: deps.palette,
             theme,
@@ -188,6 +204,7 @@ impl Sought {
             context_menu: None,
             last_cursor_pos: Point::ORIGIN,
             last_cursor_seq: 0,
+            hover_suppressed_at: None,
             col_resize: None,
             window_width: deps.window_size.width,
             window_height: deps.window_size.height,
@@ -267,6 +284,10 @@ impl Sought {
 
     pub fn main_window_id(&self) -> window::Id {
         self.main_window
+    }
+
+    pub fn focused_window(&self) -> Option<window::Id> {
+        self.focused_window
     }
 
     pub fn active_side(&self) -> Side {
@@ -366,7 +387,7 @@ impl Sought {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let keys = iced::keyboard::listen().filter_map(|event| match event {
+        let keyboard = iced::keyboard::listen().filter_map(|event| match event {
             iced::keyboard::Event::KeyPressed {
                 key,
                 physical_key,
@@ -374,32 +395,26 @@ impl Sought {
                 modifiers,
                 ..
             } => Some(Message::KeyPressed(key, physical_key, location, modifiers)),
+            iced::keyboard::Event::ModifiersChanged(mods) => Some(Message::ModifiersChanged(mods)),
             _ => None,
         });
 
         let resizes = window::resize_events()
             .map(|(id, size)| Message::WindowResized(id, size.width, size.height));
         let closes = window::close_events().map(Message::WindowClosed);
-        let cursor = event::listen_with(|evt, _status, _id| {
-            if let Event::Mouse(mouse::Event::CursorMoved { position }) = evt {
-                record_cursor_pos(position);
+
+        let global_events = event::listen_with(|evt, status, id| match evt {
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                record_cursor_pos(id, position);
+                None
             }
-            None
-        });
-        let touchpad_scroll = event::listen_with(|evt, status, id| match evt {
             Event::Mouse(mouse::Event::WheelScrolled {
                 delta: mouse::ScrollDelta::Pixels { y, .. },
             }) if matches!(status, event::Status::Captured) => {
                 Some(Message::TouchpadScrolled(id, y))
             }
-            _ => None,
-        });
-
-        let mod_changes = iced::keyboard::listen().filter_map(|event| match event {
-            iced::keyboard::Event::ModifiersChanged(mods) => Some(Message::ModifiersChanged(mods)),
-            _ => None,
-        });
-        let ext_drops = event::listen_with(|evt, _status, _id| match evt {
+            Event::Window(window::Event::Focused) => Some(Message::WindowFocused(id)),
+            Event::Window(window::Event::Unfocused) => Some(Message::WindowUnfocused(id)),
             Event::Window(window::Event::FileHovered(path)) => {
                 Some(Message::ExternalInbound(ExternalInboundEvent::Hovered {
                     paths: vec![path],
@@ -418,16 +433,33 @@ impl Sought {
             _ => None,
         });
 
-        let mut subs = vec![
-            keys,
-            mod_changes,
-            resizes,
-            closes,
-            cursor,
-            touchpad_scroll,
-            ext_drops,
-        ];
-        if self.active_op.is_some() {
+        let mut subs = vec![keyboard, resizes, closes, global_events];
+        if self.dialog.is_some()
+            || (self.active_panel().filter_active && self.filter_focused)
+        {
+            subs.push(event::listen_with(|evt, status, _id| match evt {
+                Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                    physical_key,
+                    location,
+                    modifiers,
+                    ..
+                }) if modifiers.is_empty() && matches!(status, event::Status::Captured) => {
+                    Some(Message::KeyPressed(
+                        iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                        physical_key,
+                        location,
+                        modifiers,
+                    ))
+                }
+                _ => None,
+            }));
+        }
+        if self
+            .active_op
+            .as_ref()
+            .is_some_and(|op| op.progress.conflict.is_none())
+        {
             subs.push(time::every(Duration::from_millis(50)).map(|_| Message::PollActiveOp));
         }
         if self.drag_candidate.is_some() || self.active_drag.is_some() {
@@ -459,6 +491,14 @@ impl Sought {
                 subs.push(time::every(RIGHT_HOLD_TICK).map(|_| Message::RightHoldTick));
             }
         }
+        if self.console_focused || (self.active_panel().filter_active && !self.filter_focused) {
+            subs.push(event::listen_with(|evt, _status, id| match evt {
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                    Some(Message::CheckInputFocus(id))
+                }
+                _ => None,
+            }));
+        }
         if self.col_resize.is_some() {
             subs.push(event::listen_with(|evt, _status, _id| match evt {
                 Event::Mouse(mouse::Event::CursorMoved { position }) => {
@@ -473,11 +513,24 @@ impl Sought {
     }
 
     pub(super) fn sync_cursor_pos(&mut self) {
-        let seq = LAST_CURSOR_SEQ.load(Ordering::Acquire);
-        if seq != self.last_cursor_seq {
+        if let Some((pos, seq)) = load_cursor_pos(self.main_window)
+            && seq != self.last_cursor_seq
+        {
             self.last_cursor_seq = seq;
-            self.last_cursor_pos = load_cursor_pos();
+            self.last_cursor_pos = pos;
         }
+    }
+
+    pub(super) fn dismiss_transient_ui(&mut self) {
+        self.console_focused = false;
+        self.filter_focused = false;
+        self.open_menu = None;
+        self.context_menu = None;
+    }
+
+    pub(super) fn suppress_hover_cursor(&mut self) {
+        self.sync_cursor_pos();
+        self.hover_suppressed_at = Some(self.last_cursor_pos);
     }
 
     fn fallback_viewport_height(&self) -> f32 {
@@ -521,8 +574,7 @@ impl Sought {
         match message {
             Message::PanelFocused(side) => {
                 self.active = side;
-                self.console_focused = false;
-                self.open_menu = None;
+                self.dismiss_transient_ui();
                 Task::none()
             }
             Message::PanelScrolled(side, viewport) => {
@@ -535,6 +587,16 @@ impl Sought {
                 if id == self.main_window {
                     self.window_width = width;
                     self.window_height = height;
+                }
+                Task::none()
+            }
+            Message::WindowFocused(id) => {
+                self.focused_window = Some(id);
+                Task::none()
+            }
+            Message::WindowUnfocused(id) => {
+                if self.focused_window == Some(id) {
+                    self.focused_window = None;
                 }
                 Task::none()
             }
@@ -606,8 +668,7 @@ impl Sought {
             Message::CloseProperties => self.close_properties(),
             Message::SortColumnClicked(side, key) => {
                 self.active = side;
-                self.console_focused = false;
-                self.open_menu = None;
+                self.dismiss_transient_ui();
                 let fallback_h = self.fallback_viewport_height();
                 let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
                 let panel = self.active_panel_mut();
@@ -616,14 +677,12 @@ impl Sought {
             }
             Message::BreadcrumbClicked(side, target) => {
                 self.active = side;
-                self.console_focused = false;
-                self.open_menu = None;
+                self.dismiss_transient_ui();
                 self.start_load_active(side, target, LoadMode::Navigate)
             }
             Message::TabSelected(side, idx) => {
                 self.active = side;
-                self.console_focused = false;
-                self.open_menu = None;
+                self.dismiss_transient_ui();
                 if self.panel_tabs_mut(side).select(idx) {
                     let mime_task = self.on_tab_activated(side);
                     let save_task = self.persist_session();
@@ -634,8 +693,7 @@ impl Sought {
             }
             Message::TabNew(side) => {
                 self.active = side;
-                self.console_focused = false;
-                self.open_menu = None;
+                self.dismiss_transient_ui();
                 let scroll_id = Self::scroll_id_for(side);
                 let tab_id = self.panel_tabs_mut(side).open_duplicate(scroll_id);
                 let target = self.panel_tabs(side).active_tab().cwd.clone();
@@ -654,8 +712,7 @@ impl Sought {
                 Task::batch([scroll_task, load_task, save_task])
             }
             Message::TabClose(side, idx) => {
-                self.console_focused = false;
-                self.open_menu = None;
+                self.dismiss_transient_ui();
                 if self.panel_tabs_mut(side).close(idx) {
                     let mime_task = self.on_tab_activated(side);
                     let save_task = self.persist_session();
@@ -670,20 +727,50 @@ impl Sought {
             }
             Message::ConsoleFocused => {
                 self.console_focused = true;
+                self.filter_focused = false;
                 self.open_menu = None;
                 Task::none()
             }
+            Message::ConsoleFocusChecked(focused) => {
+                self.console_focused = focused;
+                Task::none()
+            }
             Message::FilterChanged(value) => {
+                self.filter_focused = true;
                 let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
                 let panel = self.active_panel_mut();
                 panel.set_filter(value, case_mode);
                 panel.scroll_to_top()
             }
             Message::FilterClose => {
+                self.filter_focused = false;
                 let fallback_h = self.fallback_viewport_height();
                 let panel = self.active_panel_mut();
                 panel.clear_filter();
                 panel.scroll_cursor_into_view(fallback_h)
+            }
+            Message::CheckInputFocus(id) => {
+                if id != self.main_window {
+                    return Task::none();
+                }
+                let mut tasks = Vec::new();
+                if self.active_panel().filter_active && !self.filter_focused {
+                    tasks.push(
+                        operation::is_focused(Id::new(FILTER_INPUT_ID))
+                            .map(Message::FilterFocusChecked),
+                    );
+                }
+                if self.console_focused {
+                    tasks.push(
+                        operation::is_focused(Id::new(CONSOLE_INPUT_ID))
+                            .map(Message::ConsoleFocusChecked),
+                    );
+                }
+                Task::batch(tasks)
+            }
+            Message::FilterFocusChecked(focused) => {
+                self.filter_focused = self.active_panel().filter_active && focused;
+                Task::none()
             }
             Message::ToggleMenu(menu) => {
                 self.open_menu = if self.open_menu == Some(menu) {
@@ -735,10 +822,22 @@ impl Sought {
                 self.config.file_browsing.quick_filter_shortcut = shortcut;
                 self.persist_config()
             }
-            Message::SetColumnWidth(col, width) => {
-                self.config.file_browsing.column_widths.set(col, width);
+            Message::SetSortIgnoreLeadingDot(ignore) => {
+                self.config.file_browsing.sort_ignore_leading_dot = ignore;
+                let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
+                self.left.apply_sort_ignore_leading_dot_all(ignore, case_mode);
+                self.right.apply_sort_ignore_leading_dot_all(ignore, case_mode);
                 self.persist_config()
             }
+            Message::SetBreadcrumbSeparator(separator) => {
+                self.config.file_browsing.breadcrumb_separator = separator;
+                self.persist_config()
+            }
+            Message::SetColumnWidth(col, width) => {
+                self.config.file_browsing.column_widths.set(col, width);
+                Task::none()
+            }
+            Message::PersistConfig => self.persist_config(),
             Message::ColumnResizeStart(col, dir) => self.handle_column_resize_start(col, dir),
             Message::ColumnResizeMove(x) => self.handle_column_resize_move(x),
             Message::ColumnResizeEnd => self.handle_column_resize_end(),
@@ -765,6 +864,7 @@ impl Sought {
                 )
             }
             Message::KeyPressed(key, physical_key, location, modifiers) => {
+                self.suppress_hover_cursor();
                 self.handle_key(key, physical_key, location, modifiers)
             }
             Message::DirectoryLoaded {
@@ -844,13 +944,45 @@ impl Sought {
     }
 }
 
+#[cfg(any(windows, test))]
+fn normalize_windows_drive(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    let mut chars = trimmed.chars();
+    let letter = chars.next()?;
+    if !letter.is_ascii_alphabetic() {
+        return None;
+    }
+    match chars.as_str() {
+        ":" | ":\\" | ":/" => Some(PathBuf::from(format!("{letter}:\\"))),
+        _ => None,
+    }
+}
+
 fn root_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        Some(PathBuf::from("C:\\"))
+        std::env::var_os("SystemDrive")
+            .and_then(|v| v.to_str().and_then(normalize_windows_drive))
+            .or_else(|| Some(PathBuf::from("C:\\")))
     }
     #[cfg(not(windows))]
     {
         Some(PathBuf::from("/"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_windows_drive_ensures_trailing_backslash() {
+        assert_eq!(normalize_windows_drive("D:"), Some(PathBuf::from("D:\\")));
+        assert_eq!(normalize_windows_drive("C:\\"), Some(PathBuf::from("C:\\")));
+        assert_eq!(normalize_windows_drive("e:/"), Some(PathBuf::from("e:\\")));
+        assert_eq!(normalize_windows_drive("  D:  "), Some(PathBuf::from("D:\\")));
+        assert_eq!(normalize_windows_drive(""), None);
+        assert_eq!(normalize_windows_drive("1:"), None);
+        assert_eq!(normalize_windows_drive("D:\\Windows"), None);
     }
 }

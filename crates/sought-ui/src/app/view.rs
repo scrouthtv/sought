@@ -49,7 +49,7 @@ impl Sought {
         let menu_bar = view_menu_bar(self.palette);
         let icon_bar = view_icon_bar(self.palette, &self.icons);
 
-        let widths = &self.config.file_browsing.column_widths;
+        let browsing = &self.config.file_browsing;
         let drag_view_for = |side: Side| {
             let panel_fs = &self.panel_tabs(side).active_tab().fs;
             let hovered_row_target = self.active_drag.as_ref().and_then(|d| match &d.hover_target {
@@ -87,7 +87,7 @@ impl Sought {
             self.active == Side::Left,
             self.palette,
             &self.icons,
-            widths,
+            browsing,
             drag_view_for(Side::Left),
         );
         let right_panel = view_panel(
@@ -96,7 +96,7 @@ impl Sought {
             self.active == Side::Right,
             self.palette,
             &self.icons,
-            widths,
+            browsing,
             drag_view_for(Side::Right),
         );
 

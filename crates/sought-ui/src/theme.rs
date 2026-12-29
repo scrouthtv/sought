@@ -17,9 +17,9 @@ pub fn build_iced_theme(palette: AppPalette) -> Theme {
             background: to_color(palette.window_bg),
             text: to_color(palette.window_fg),
             primary: to_color(palette.accent),
-            success: Color::from_rgb8(39, 174, 96),
-            warning: Color::from_rgb8(246, 116, 0),
-            danger: Color::from_rgb8(218, 68, 83),
+            success: to_color(palette.success_fg),
+            warning: to_color(palette.warning_fg),
+            danger: to_color(palette.danger_fg),
         },
     )
 }

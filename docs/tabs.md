@@ -4,6 +4,7 @@ Both the left and right browsing panels in `sought` maintain independent tab bar
 
 See also:
 - [Architecture](architecture.md) — workspace structure, multi-window daemon, and exact modifier matching
+- [Async Operations & UI Threading](async-operations.md) — background directory loads, cancellation, and coalesced session saves
 - [Configuration](configuration.md) — `config.toml` schema (kept separate from `session.toml`)
 - [Drag and Drop](drag-and-drop.md) — dragging items onto tab headers and auto-switching tabs
 
@@ -55,7 +56,7 @@ pub struct TabGroup {
 Each tab is an independent `PanelState` with its own:
 - Stable numeric `id` (used to route async directory loads and MIME/icon results to the right tab even after tabs are inserted or closed)
 - Filesystem handle (`Arc<dyn FileSystem>`), `cwd`, entries (`all_entries`, `entries`), `sort`, `cursor`, `marked`, and quick-filter state (`filter`, `filter_active`)
-- Loading state (`loading`, `generation`), cancellation token (`mime_cancel`), error message (`error`), and scroll position (`scroll_y`, `viewport_height`)
+- Loading state (`loading`, `stale`, `generation`), cancellation token (`mime_cancel`), error message (`error`), and scroll position (`scroll_y`, `viewport_height`)
 
 Key operations on `TabGroup`:
 - **`from_session(fs, session, default_path, scroll_id)`**: Creates one `PanelState` per saved path (or a single default tab if the session is missing or empty) and clamps `active` to a valid index.

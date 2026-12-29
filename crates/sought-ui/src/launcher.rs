@@ -257,11 +257,85 @@ fn spawn_editor_in_terminal(editor: &str, path: &Path) -> Result<(), String> {
         Err(format!("No terminal found to launch '{editor}'"))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
     {
-        spawn_detached(Command::new(editor).arg(path))
+        if spawn_detached(Command::new("wt").args(windows_wt_editor_args(editor, path))).is_ok() {
+            return Ok(());
+        }
+        spawn_detached(Command::new("cmd").args(windows_cmd_editor_args(editor, path)))
             .map_err(|err| format!("Cannot launch editor '{editor}': {err}"))
     }
+
+    #[cfg(target_os = "macos")]
+    {
+        let script = macos_terminal_editor_script(editor, path);
+        spawn_detached(Command::new("osascript").arg("-e").arg(script))
+            .map_err(|err| format!("Cannot launch editor '{editor}' in Terminal: {err}"))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        Err(format!(
+            "No terminal integration available to launch '{editor}'"
+        ))
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_wt_editor_args(editor: &str, path: &Path) -> Vec<std::ffi::OsString> {
+    vec!["--".into(), editor.into(), path.as_os_str().to_os_string()]
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_cmd_editor_args(editor: &str, path: &Path) -> Vec<std::ffi::OsString> {
+    vec![
+        "/C".into(),
+        "start".into(),
+        "".into(),
+        editor.into(),
+        path.as_os_str().to_os_string(),
+    ]
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn shell_escape_posix(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn applescript_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_terminal_editor_script(editor: &str, path: &Path) -> String {
+    let shell_cmd = format!(
+        "{} {}",
+        shell_escape_posix(editor),
+        shell_escape_posix(&path.to_string_lossy())
+    );
+    format!(
+        "tell application \"Terminal\"\n  do script \"{}\"\n  activate\nend tell",
+        applescript_escape(&shell_cmd)
+    )
 }
 
 fn spawn_detached(cmd: &mut Command) -> std::io::Result<()> {
@@ -270,4 +344,69 @@ fn spawn_detached(cmd: &mut Command) -> std::io::Result<()> {
         .stderr(Stdio::null())
         .spawn()
         .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_escape_posix_quotes_plain_and_special_strings() {
+        assert_eq!(shell_escape_posix(""), "''");
+        assert_eq!(shell_escape_posix("nvim"), "'nvim'");
+        assert_eq!(
+            shell_escape_posix("/tmp/my file.txt"),
+            "'/tmp/my file.txt'"
+        );
+        assert_eq!(shell_escape_posix("it's"), "'it'\\''s'");
+        assert_eq!(
+            shell_escape_posix("a'b'c"),
+            "'a'\\''b'\\''c'"
+        );
+    }
+
+    #[test]
+    fn applescript_escape_escapes_backslashes_and_quotes() {
+        assert_eq!(applescript_escape("simple"), "simple");
+        assert_eq!(applescript_escape(r#"say "hi""#), r#"say \"hi\""#);
+        assert_eq!(applescript_escape(r"a\b"), r"a\\b");
+        assert_eq!(
+            applescript_escape(r#"'it'\''s'"#),
+            r#"'it'\\''s'"#
+        );
+    }
+
+    #[test]
+    fn macos_terminal_editor_script_escapes_shell_and_applescript() {
+        let script = macos_terminal_editor_script("nvim", Path::new("/tmp/it's a \"test\".txt"));
+        assert!(script.contains("tell application \"Terminal\""));
+        assert!(script.contains("activate"));
+        assert!(script.contains(r#"do script "'nvim' '/tmp/it'\\''s a \"test\".txt'""#));
+    }
+
+    #[test]
+    fn windows_editor_args_build_expected_wt_and_cmd_invocations() {
+        let path = Path::new("/tmp/notes.txt");
+        let wt = windows_wt_editor_args("nvim", path);
+        assert_eq!(
+            wt,
+            vec![
+                std::ffi::OsString::from("--"),
+                std::ffi::OsString::from("nvim"),
+                path.as_os_str().to_os_string(),
+            ]
+        );
+
+        let cmd = windows_cmd_editor_args("nvim", path);
+        assert_eq!(
+            cmd,
+            vec![
+                std::ffi::OsString::from("/C"),
+                std::ffi::OsString::from("start"),
+                std::ffi::OsString::from(""),
+                std::ffi::OsString::from("nvim"),
+                path.as_os_str().to_os_string(),
+            ]
+        );
+    }
 }

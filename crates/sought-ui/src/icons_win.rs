@@ -1,12 +1,44 @@
 use iced::widget::image;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
-use windows_sys::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON};
+use windows_sys::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+};
+use windows_sys::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init() -> Self {
+        let hr = unsafe {
+            CoInitializeEx(
+                std::ptr::null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
+        Self {
+            should_uninit: hr == S_OK || hr == S_FALSE,
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
 
 struct GdiObjectGuard(HBITMAP);
 
@@ -23,6 +55,8 @@ impl Drop for GdiObjectGuard {
 /// Extract the native Windows Shell icon (including Windows 11 special folders like
 /// Documents, Downloads, OneDrive, and file associations) as a 32-bit RGBA `image::Handle`.
 pub fn extract_shell_icon(path: &Path) -> Option<image::Handle> {
+    let _com_guard = ComGuard::init();
+
     let wide: Vec<u16> = path
         .as_os_str()
         .encode_wide()
@@ -36,7 +70,7 @@ pub fn extract_shell_icon(path: &Path) -> Option<image::Handle> {
             0,
             &mut shfi,
             std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_SMALLICON,
+            SHGFI_ICON | SHGFI_LARGEICON,
         );
         if res == 0 || shfi.hIcon.is_null() {
             return None;

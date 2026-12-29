@@ -41,7 +41,9 @@ let focus_task = open_task.then(move |opened_id| {
 
 Rules:
 - **Every secondary window** must call `window::gain_focus(opened_id)` inside `open_task.then(...)` (and when bringing an already-open singleton window like **Options** or **About** to the front).
-- **Text-input dialogs** must also call `operation::focus(Id::new(DIALOG_INPUT_ID))` and `operation::select_all(Id::new(DIALOG_INPUT_ID))` so typing immediately replaces any pre-filled value (e.g. destination path or filename) and the focused accent border is visible right away.
+- **Text-input dialogs** must also call `operation::focus(Id::new(DIALOG_INPUT_ID))` and pre-select the value:
+  - For **`Dialog::Rename`** and **`Dialog::CopyToName`**, select the filename stem *without* the extension via `sought_fs::split_name_ext` and `operation::select_range(Id::new(DIALOG_INPUT_ID), 0, stem.chars().count())` (falling back to `select_all` for directories, dotfiles, and extensionless names).
+  - For other text-input dialogs (`Copy`, `Move`, `CreateDir`, `CreateFile`, `OpenWith`), call `operation::select_all(Id::new(DIALOG_INPUT_ID))` so typing immediately replaces any pre-filled value and the focused accent border is visible right away.
 - **Non-input dialogs** (e.g. `Dialog::Delete`) must **not** emit `operation::focus(DIALOG_INPUT_ID)` because the widget does not exist.
 
 ---
@@ -64,12 +66,16 @@ All keyboard shortcuts are handled in `Sought::handle_key` (`crates/sought-ui/sr
 
 - **`Escape`** (`modifiers.is_empty()`):
   - Closes active modal `Dialog`, `About`, `Properties`, or `Options`.
+  - Because `iced::widget::text_input` captures `Escape` to unfocus itself (so `iced::keyboard::listen()` never receives it on the first press), `Sought::subscription()` adds a conditional `event::listen_with` listener while `self.dialog.is_some()` that forwards **captured** unmodified `Escape` presses to `Message::KeyPressed`, closing the dialog on the first press.
   - Cancels an active conflict prompt (while leaving a running non-conflicting progress window guarded against accidental dismissal).
 - **`Enter`** (`modifiers.is_empty()`):
   - Confirms active `Dialog` (both via `text_input::on_submit(Message::DialogConfirm)` and via `handle_key` so non-input dialogs like `Delete` also confirm on Enter).
   - Closes `About` and `Properties`.
   - Must be a no-op on the **File conflict** dialog to prevent accidental overwrite/skip.
-- **Modal gating**: While `self.dialog.is_some()` or `self.active_op.is_some()`, main-window navigation and action shortcuts are ignored.
+- **Modal gating & focused-window routing**: `Sought` tracks `focused_window: Option<window::Id>` via `window::Event::Focused` / `Unfocused` (and keeps it synced on open/close).
+  - While a modal dialog (`self.dialog.is_some()`), progress window (`self.active_op.is_some()`), or a focused non-modal secondary window (`About`, `Properties`, `Options`) is active, main-window navigation and action shortcuts are ignored.
+  - Non-modal `Enter` / `Escape` only close `About`, `Properties`, or `Options` when that window actually has focus — pressing `Enter` or `Escape` in the main window acts on the main window.
+  - While `self.console_focused` is active, main-window shortcuts (including `Ctrl+R`) are suppressed; left-clicks in the main window (captured or uncaptured) check `operation::is_focused` so clicking empty chrome never leaves `console_focused` stuck.
 
 ---
 

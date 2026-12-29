@@ -6,10 +6,10 @@ use iced::alignment::Vertical;
 use iced::widget::{
     button, checkbox, column, container, pick_list, row, scrollable, slider, text, Space,
 };
-use iced::{Color, Element, Length, Padding};
+use iced::{Element, Length, Padding};
 use sought_config::{
-    Config, QuickFilterCase, QuickFilterShortcut, ResizableColumn, MAX_COLUMN_WIDTH,
-    MIN_COLUMN_WIDTH,
+    BreadcrumbSeparator, Config, QuickFilterCase, QuickFilterShortcut, ResizableColumn,
+    MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH,
 };
 use sought_theme::AppPalette;
 use std::collections::HashSet;
@@ -18,6 +18,7 @@ use std::collections::HashSet;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CategoryId {
     Color,
+    Columns,
     FileBrowsing,
     FileOperations,
 }
@@ -27,6 +28,7 @@ impl CategoryId {
     pub fn title(self) -> &'static str {
         match self {
             Self::Color => "Color",
+            Self::Columns => "Columns",
             Self::FileBrowsing => "File Browsing",
             Self::FileOperations => "File Operations",
         }
@@ -45,6 +47,11 @@ pub const CATEGORY_TREE: &[CategoryNode] = &[
     CategoryNode {
         id: CategoryId::Color,
         label: "Color",
+        children: &[],
+    },
+    CategoryNode {
+        id: CategoryId::Columns,
+        label: "Columns",
         children: &[],
     },
     CategoryNode {
@@ -103,13 +110,55 @@ pub fn view_options_window<'a>(
             .size(13)
             .color(to_color(palette.muted_fg))
             .into(),
+        CategoryId::Columns => column![
+            text("Column widths (px)").size(14),
+            column(
+                ResizableColumn::ALL.iter().map(|&col| {
+                    let val = config.file_browsing.column_widths.get(col);
+                    row![
+                        text(format!("{}:", col.label())).size(13).width(80),
+                        slider(
+                            MIN_COLUMN_WIDTH..=MAX_COLUMN_WIDTH,
+                            val,
+                            move |v| Message::SetColumnWidth(col, v),
+                        )
+                        .on_release(Message::PersistConfig)
+                        .width(200),
+                        text(format!("{val} px")).size(13).width(60),
+                    ]
+                    .spacing(10)
+                    .align_y(Vertical::Center)
+                    .into()
+                })
+            )
+            .spacing(6),
+        ]
+        .spacing(10)
+        .into(),
         CategoryId::FileBrowsing => column![
             checkbox(config.file_browsing.open_folder_on_single_click)
                 .label("Open folders with single-click")
                 .on_toggle(Message::SetOpenFolderOnSingleClick)
                 .size(16)
                 .text_size(13),
+            checkbox(config.file_browsing.sort_ignore_leading_dot)
+                .label("Ignore leading \".\" when sorting by filename")
+                .on_toggle(Message::SetSortIgnoreLeadingDot)
+                .size(16)
+                .text_size(13),
             Space::new().height(4),
+            row![
+                text("Breadcrumb separator:").size(13).width(220),
+                pick_list(
+                    BreadcrumbSeparator::ALL,
+                    Some(config.file_browsing.breadcrumb_separator),
+                    Message::SetBreadcrumbSeparator,
+                )
+                .text_size(13)
+                .padding(Padding::from([4, 8])),
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center),
             row![
                 text("Quick filter case sensitivity:").size(13).width(220),
                 pick_list(
@@ -134,27 +183,6 @@ pub fn view_options_window<'a>(
             ]
             .spacing(8)
             .align_y(Vertical::Center),
-            Space::new().height(8),
-            text("Column widths (px)").size(14),
-            column(
-                ResizableColumn::ALL.iter().map(|&col| {
-                    let val = config.file_browsing.column_widths.get(col);
-                    row![
-                        text(format!("{}:", col.label())).size(13).width(80),
-                        slider(
-                            MIN_COLUMN_WIDTH..=MAX_COLUMN_WIDTH,
-                            val,
-                            move |v| Message::SetColumnWidth(col, v),
-                        )
-                        .width(200),
-                        text(format!("{val} px")).size(13).width(60),
-                    ]
-                    .spacing(10)
-                    .align_y(Vertical::Center)
-                    .into()
-                })
-            )
-            .spacing(6),
         ]
         .spacing(10)
         .into(),
@@ -187,7 +215,7 @@ pub fn view_options_window<'a>(
     let status_element: Element<'a, Message> = if let Some(err) = config_error {
         text(err)
             .size(12)
-            .color(Color::from_rgb8(218, 68, 83))
+            .color(to_color(palette.danger_fg))
             .into()
     } else if !config_warnings.is_empty() {
         let summary = if config_warnings.len() == 1 {
@@ -197,7 +225,7 @@ pub fn view_options_window<'a>(
         };
         text(summary)
             .size(12)
-            .color(Color::from_rgb8(246, 116, 0))
+            .color(to_color(palette.warning_fg))
             .into()
     } else {
         Space::new().width(Length::Fill).into()

@@ -5,7 +5,8 @@ use iced::keyboard::key::Named;
 use iced::keyboard::Modifiers;
 use iced::Size;
 use sought_config::{
-    MemoryConfigStore, MemorySessionStore, QuickFilterCase, QuickFilterShortcut, ResizableColumn,
+    BreadcrumbSeparator, MemoryConfigStore, MemorySessionStore, QuickFilterCase,
+    QuickFilterShortcut, ResizableColumn,
 };
 use sought_fs::{FileSystem, MockFs, SortKey, SortOrder};
 use sought_ui::app::{Dialog, Message, Side, TopMenu};
@@ -245,11 +246,12 @@ fn quick_filter_and_case_sensitivity_modes() {
     h.press_char_with_mods("r", Modifiers::CTRL | Modifiers::ALT);
     assert!(h.app.active_panel().filter_active);
     assert_eq!(h.app.active_panel().filter, "r");
-    // Should keep `..` and match `README.md` (case-insensitive by default).
+    // Should keep `..`, match `README.md` (case-insensitive by default), and move cursor off `..`.
     let names = h.active_entry_names();
     assert_eq!(names[0], "..");
     assert!(names.contains(&"README.md".to_string()));
     assert!(!names.contains(&"Cargo.toml".to_string()));
+    assert_eq!(h.app.active_panel().cursor, 1);
 
     // Smart case: uppercase letter triggers case-sensitive match.
     h.update(Message::SetQuickFilterCase(QuickFilterCase::Smart));
@@ -257,11 +259,42 @@ fn quick_filter_and_case_sensitivity_modes() {
     assert!(!h.active_entry_names().contains(&"README.md".to_string()));
     h.update(Message::FilterChanged("RE".to_string()));
     assert!(h.active_entry_names().contains(&"README.md".to_string()));
+    assert_eq!(h.app.active_panel().cursor, 1);
 
     // Escape clears quick filter and restores all entries.
     h.press_named(Named::Escape);
     assert!(!h.app.active_panel().filter_active);
     assert!(h.active_entry_names().contains(&"Cargo.toml".to_string()));
+
+    // Unfocusing the filter input (e.g. clicking empty panel space) stops key capture
+    // while keeping the filter active until Escape/close or navigation.
+    let start_cwd = h.app.active_panel().cwd.clone();
+    h.press_char_with_mods("r", Modifiers::CTRL | Modifiers::ALT);
+    assert!(h.app.active_panel().filter_active);
+    // While focused, Backspace must not move up one folder.
+    h.press_named(Named::Backspace);
+    assert_eq!(h.app.active_panel().cwd, start_cwd);
+    assert!(h.app.active_panel().filter_active);
+    // Clicking empty space in the panel unfocuses the filter input.
+    h.update(Message::PanelFocused(Side::Left));
+    assert!(h.app.active_panel().filter_active);
+    // Escape still clears the filter even when unfocused.
+    h.press_named(Named::Escape);
+    assert!(!h.app.active_panel().filter_active);
+    // Start again, unfocus, re-focus via FilterFocusChecked(true), confirm Backspace is captured again.
+    h.press_char_with_mods("r", Modifiers::CTRL | Modifiers::ALT);
+    h.update(Message::PanelFocused(Side::Left));
+    h.update(Message::FilterFocusChecked(true));
+    h.press_named(Named::Backspace);
+    assert_eq!(h.app.active_panel().cwd, start_cwd);
+    // Now unfocus again and confirm Backspace moves up one folder!
+    h.update(Message::PanelFocused(Side::Left));
+    h.press_named(Named::Backspace);
+    assert_eq!(
+        h.app.active_panel().cwd,
+        start_cwd.parent().unwrap().to_path_buf()
+    );
+    assert!(!h.app.active_panel().filter_active);
 
     // Switching shortcut to Alt works with Alt+<letter>, and None disables trigger.
     h.update(Message::SetQuickFilterShortcut(QuickFilterShortcut::Alt));
@@ -411,6 +444,14 @@ fn context_menu_properties_options_and_about_windows() {
         "Open folders with single-click",
     );
     assert!(h.app.config().file_browsing.open_folder_on_single_click);
+    h.interact_window(opt_id, Size::new(680.0, 460.0), |ui| {
+        assert!(ui.find("Column widths (px)").is_err());
+    });
+    h.click_window(opt_id, Size::new(680.0, 460.0), "Columns");
+    h.assert_window_renders(opt_id, Size::new(680.0, 460.0));
+    h.interact_window(opt_id, Size::new(680.0, 460.0), |ui| {
+        assert!(ui.find("Column widths (px)").is_ok());
+    });
     h.update(Message::SelectOptionsCategory(CategoryId::Color));
     h.assert_window_renders(opt_id, Size::new(680.0, 460.0));
     h.click_window(opt_id, Size::new(680.0, 460.0), "Close");
@@ -878,8 +919,30 @@ fn shift_f6_rename_and_shift_f5_copy_to_new_name_in_same_folder() {
     h.press_named_with_mods(Named::F5, Modifiers::SHIFT);
     assert!(h.app.dialog().is_none());
 
-    // Shift+F5 on `notes.txt` -> copy to `notes_backup.txt` in the same folder.
+    // Shift+F5 on `notes.txt` -> Escape closes the dialog.
     let notes_idx = h.cursor_index_of(Side::Left, "notes.txt");
+    h.update(Message::RowClicked(Side::Left, notes_idx));
+    h.press_named_with_mods(Named::F5, Modifiers::SHIFT);
+    assert!(matches!(h.app.dialog(), Some((_, Dialog::CopyToName { .. }))));
+    h.press_named(Named::Escape);
+    assert!(h.app.dialog().is_none());
+
+    // Normal F5 Copy dialog -> Escape closes the dialog.
+    h.press_named(Named::F5);
+    assert!(matches!(h.app.dialog(), Some((_, Dialog::Copy { .. }))));
+    h.press_named(Named::Escape);
+    assert!(h.app.dialog().is_none());
+
+    // Shift+F5 on `notes.txt` -> copy to `notes_backup.txt` in the same folder.
+    let readme_idx = h.cursor_index_of(Side::Left, "README.md");
+    assert!(
+        h.app.active_panel().entries[notes_idx].mime_type.is_some(),
+        "notes.txt should have a MIME type before Shift+F5"
+    );
+    assert!(
+        h.app.active_panel().entries[readme_idx].mime_type.is_some(),
+        "README.md should have a MIME type before Shift+F5"
+    );
     h.update(Message::RowClicked(Side::Left, notes_idx));
     h.press_named_with_mods(Named::F5, Modifiers::SHIFT);
     let (dlg_win, dlg) = h.app.dialog().expect("CopyToName dialog should open");
@@ -894,6 +957,14 @@ fn shift_f6_rename_and_shift_f5_copy_to_new_name_in_same_folder() {
         h.app.active_panel().entries[h.app.active_panel().cursor].display_file_name(),
         "notes_backup.txt"
     );
+    // Existing and newly copied files must retain/receive their MIME types after reload.
+    for name in ["notes.txt", "README.md", "notes_backup.txt"] {
+        let idx = h.cursor_index_of(Side::Left, name);
+        assert!(
+            h.app.active_panel().entries[idx].mime_type.is_some(),
+            "{name} should retain its MIME type after Shift+F5 reload"
+        );
+    }
 
     // Shift+F6 on `notes_backup.txt` -> rename to `notes_renamed.txt` in the same folder.
     h.press_named_with_mods(Named::F6, Modifiers::SHIFT);
@@ -985,4 +1056,197 @@ fn page_up_down_and_ctrl_category_navigation() {
     assert_eq!(h.app.active_panel().entries[h.app.active_panel().cursor].ext, "txt");
     h.press_named_with_mods(Named::ArrowUp, Modifiers::CTRL);
     assert_eq!(h.app.active_panel().entries[h.app.active_panel().cursor].ext, "rs");
+}
+
+#[test]
+fn backspace_go_up_preserves_cursor_against_synthetic_hover() {
+    let fs = Arc::new(MockFs::new(true));
+    for i in 0..45 {
+        fs.add_dir(format!("/home/test/dir_{i:02}"));
+    }
+    fs.add_dir("/home/test/Videos");
+    fs.add_file("/home/test/Videos/clip.mp4", b"video".as_slice());
+
+    let mut h = TestHarness::with_fs_and_stores(
+        fs,
+        PathBuf::from("/home/test/Videos"),
+        PathBuf::from("/home/test"),
+        MemoryConfigStore::new(),
+        MemorySessionStore::new(),
+    );
+    h.update(Message::SetOpenFolderOnSingleClick(true));
+    assert!(h.app.config().file_browsing.open_folder_on_single_click);
+
+    // Go up via Backspace: cursor should land on `Videos` (well past the first page).
+    h.press_named(Named::Backspace);
+    assert_eq!(h.app.active_panel().cwd, PathBuf::from("/home/test"));
+    let videos_idx = h.cursor_index_of(Side::Left, "Videos");
+    assert!(videos_idx > 20);
+    assert_eq!(h.app.active_panel().cursor, videos_idx);
+
+    // A synthetic RowHovered fired by scroll_to while the mouse stays still must NOT steal cursor.
+    h.update(Message::RowHovered(Side::Left, 30));
+    assert_eq!(h.app.active_panel().cursor, videos_idx);
+
+    // Once the mouse actually moves, hover selection resumes normally.
+    h.update(Message::CursorMoved(iced::Point::new(120.0, 240.0)));
+    h.update(Message::RowHovered(Side::Left, 30));
+    assert_eq!(h.app.active_panel().cursor, 30);
+}
+
+#[test]
+fn sort_ignore_leading_dot_option_resorts_and_persists() {
+    let fs = Arc::new(MockFs::new(true));
+    fs.add_dir("/home/test/Documents");
+    fs.add_dir("/home/test/Downloads");
+    fs.add_dir("/home/test/.dotfiles");
+    fs.add_file("/home/test/alpha.txt", b"a".as_slice());
+    fs.add_file("/home/test/.beta", b"b".as_slice());
+    fs.add_file("/home/test/gamma.txt", b"g".as_slice());
+
+    let mut h = TestHarness::with_fs_and_stores(
+        fs,
+        PathBuf::from("/home/test"),
+        PathBuf::from("/home/test"),
+        MemoryConfigStore::new(),
+        MemorySessionStore::new(),
+    );
+    let names = |h: &TestHarness| -> Vec<String> {
+        h.app
+            .active_panel()
+            .entries
+            .iter()
+            .map(|e| e.display_file_name())
+            .collect()
+    };
+
+    assert!(!h.app.config().file_browsing.sort_ignore_leading_dot);
+    assert_eq!(
+        names(&h),
+        vec!["..", ".dotfiles", "Documents", "Downloads", ".beta", "alpha.txt", "gamma.txt"]
+    );
+
+    h.update(Message::SetSortIgnoreLeadingDot(true));
+    assert!(h.app.config().file_browsing.sort_ignore_leading_dot);
+    assert_eq!(
+        names(&h),
+        vec!["..", "Documents", ".dotfiles", "Downloads", "alpha.txt", ".beta", "gamma.txt"]
+    );
+    assert!(
+        h.config_store
+            .current()
+            .unwrap()
+            .file_browsing
+            .sort_ignore_leading_dot
+    );
+
+    // Turning it back off restores dot-first ordering.
+    h.update(Message::SetSortIgnoreLeadingDot(false));
+    assert!(!h.app.config().file_browsing.sort_ignore_leading_dot);
+    assert_eq!(
+        names(&h),
+        vec!["..", ".dotfiles", "Documents", "Downloads", ".beta", "alpha.txt", "gamma.txt"]
+    );
+}
+
+#[test]
+fn breadcrumb_separator_option_renders_and_persists() {
+    let mut h = TestHarness::new_with_fixture();
+    let win = h.main_window();
+
+    assert_eq!(
+        h.app.config().file_browsing.breadcrumb_separator,
+        BreadcrumbSeparator::Chevron
+    );
+    h.interact_window(win, TEST_WINDOW_SIZE, |ui| {
+        assert!(ui.find(">").is_ok());
+    });
+
+    h.update(Message::SetBreadcrumbSeparator(BreadcrumbSeparator::OsSpecific));
+    assert_eq!(
+        h.app.config().file_browsing.breadcrumb_separator,
+        BreadcrumbSeparator::OsSpecific
+    );
+    assert_eq!(
+        h.config_store
+            .current()
+            .unwrap()
+            .file_browsing
+            .breadcrumb_separator,
+        BreadcrumbSeparator::OsSpecific
+    );
+    h.interact_window(win, TEST_WINDOW_SIZE, |ui| {
+        assert!(ui.find(">").is_err());
+        assert!(ui.find("/").is_ok());
+    });
+}
+
+#[test]
+fn focused_window_routes_enter_and_escape_without_hijacking() {
+    let mut h = TestHarness::new_with_fixture();
+    let main_id = h.main_window();
+
+    // Open non-modal About window: it receives focus, so navigation keys are suppressed
+    // and Enter closes About.
+    h.click_main("Help");
+    h.click_main("About");
+    let about_id = h.app.about_window().expect("About window should open");
+    assert_eq!(h.app.focused_window(), Some(about_id));
+    let before_cursor = h.app.active_panel().cursor;
+    h.press_named(Named::ArrowDown);
+    assert_eq!(h.app.active_panel().cursor, before_cursor);
+    h.press_named(Named::Enter);
+    assert!(h.app.about_window().is_none());
+    assert_eq!(h.app.focused_window(), Some(main_id));
+
+    // Re-open About, then focus the main window: Enter must enter the selected folder
+    // instead of closing About, and Escape must dismiss main-window menus first.
+    h.click_main("Help");
+    h.click_main("About");
+    assert!(h.app.about_window().is_some());
+    h.update(Message::WindowFocused(main_id));
+    assert_eq!(h.app.focused_window(), Some(main_id));
+
+    h.click_main("Mark");
+    assert_eq!(h.app.open_menu(), Some(TopMenu::Mark));
+    h.press_named(Named::Escape);
+    assert_eq!(h.app.open_menu(), None);
+    assert!(h.app.about_window().is_some());
+
+    let crates_idx = h.cursor_index_of(Side::Left, "crates");
+    h.update(Message::RowClicked(Side::Left, crates_idx));
+    h.press_named(Named::Enter);
+    assert!(h.app.about_window().is_some());
+    assert_eq!(
+        h.app.active_panel().cwd,
+        PathBuf::from("/home/alex/projects/sought/crates")
+    );
+
+    // Focusing About again lets Escape close it.
+    let about_id = h.app.about_window().unwrap();
+    h.update(Message::WindowFocused(about_id));
+    h.press_named(Named::Escape);
+    assert!(h.app.about_window().is_none());
+}
+
+#[test]
+fn console_focus_blocks_shortcuts_and_releases_on_focus_check() {
+    let mut h = TestHarness::new_with_fixture();
+
+    h.update(Message::ConsoleFocused);
+    let before_cursor = h.app.active_panel().cursor;
+    h.press_named(Named::ArrowDown);
+    assert_eq!(h.app.active_panel().cursor, before_cursor);
+
+    // Ctrl+R is also suppressed while the console input has focus.
+    h.fs.add_file("/home/alex/projects/sought/console_new.txt", b"hi".as_slice());
+    h.press_char_with_mods("r", Modifiers::CTRL);
+    assert!(!h.active_entry_names().contains(&"console_new.txt".to_string()));
+
+    // Once focus check reports the console input lost focus, shortcuts resume.
+    h.update(Message::ConsoleFocusChecked(false));
+    h.press_named(Named::ArrowDown);
+    assert_eq!(h.app.active_panel().cursor, before_cursor + 1);
+    h.press_char_with_mods("r", Modifiers::CTRL);
+    assert!(h.active_entry_names().contains(&"console_new.txt".to_string()));
 }

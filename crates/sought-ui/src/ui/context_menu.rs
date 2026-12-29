@@ -66,7 +66,7 @@ pub fn view_drag_badge<'a>(
 
     let action_label = if is_move { "Move" } else { "Copy" };
     let action_color = if is_move {
-        iced::Color::from_rgb8(246, 116, 0)
+        to_color(palette.warning_fg)
     } else if valid_target {
         to_color(palette.accent)
     } else {

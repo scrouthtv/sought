@@ -37,6 +37,8 @@ Each configuration category is a top-level TOML table:
 open_folder_on_single_click = false
 quick_filter_case_sensitivity = "insensitive"
 quick_filter_shortcut = "ctrl_alt"
+sort_ignore_leading_dot = false
+breadcrumb_separator = "chevron"
 
 [file_browsing.column_widths]
 icon = 26
@@ -57,6 +59,8 @@ Currently reserved (no options yet).
 | `open_folder_on_single_click` | `bool` | `false` | When `true`, clicking a folder or `..` once enters it immediately, and the cursor follows mouse hover in the active panel. When `false`, double-click is required to open folders. |
 | `quick_filter_case_sensitivity` | `"insensitive"` \| `"sensitive"` \| `"smart"` | `"insensitive"` | Controls quick-filter matching. `"smart"` is case-insensitive when the filter text is all lowercase and case-sensitive as soon as any uppercase character is typed. |
 | `quick_filter_shortcut` | `"ctrl_alt"` \| `"alt"` \| `"none"` | `"ctrl_alt"` | Modifier shortcut combined with `[a-z]` to start quick filtering in the active panel. `"ctrl_alt"` matches exactly `Ctrl+Alt`; `"alt"` matches exactly `Alt`. `Shift` may also be held so the started character is uppercase. `"none"` disables the keyboard trigger. |
+| `sort_ignore_leading_dot` | `bool` | `false` | When `true`, ignore a single leading `.` when sorting entries by filename (e.g. `.dotfiles` sorts between `Documents` and `Downloads`). |
+| `breadcrumb_separator` | `"chevron"` \| `"os_specific"` | `"chevron"` | Separator displayed between breadcrumb path segments: `"chevron"` renders `>`, and `"os_specific"` renders the active backend/OS path separator (`/` on Linux/macOS, `\` on Windows). |
 
 #### `[file_browsing.column_widths]`
 Fixed-width columns in logical pixels; values changed through the Options sliders or by dragging separators are clamped to `24..=400`. `Name` always fills the remaining space. Width values loaded directly from TOML are not automatically re-clamped; keep them within the supported range.

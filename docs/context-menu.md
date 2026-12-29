@@ -55,7 +55,7 @@ In `Sought::view()`, when `self.context_menu` is `Some`, `view_context_menu` is 
 | **Open in new tab** | Shown only when `target_entry` is a directory (`kind.is_dir_like()`) | `ContextOpenInNewTab` | Opens the target directory in a new tab in the same panel (inserted right after the active tab and focused). |
 | **Open with...** | Enabled when `target_entry.is_some()` (no-op on `..`) | `ContextOpenWith` | Opens the `Dialog::OpenWith` prompt to launch the entry with a custom command. |
 | **Delete** | Enabled when `target_entry.is_some()` | `ContextDelete` | Opens `Dialog::Delete` for all marked items in `menu.side` (or `target_entry` if nothing is marked). |
-| **Properties** | Enabled when `target_entry.is_some()` | `ContextProperties` | Opens the native Properties window displaying type, path, size, modified date, attributes, and MIME type. |
+| **Properties** | Enabled when `target_entry.is_some()` | `ContextProperties` | Opens the native Properties window displaying type, path, size, modified date, attributes, and MIME type (triggering an async single-file `fs.detect_mime` lookup if `mime_type` is not yet populated). |
 | **New ▸ Folder...** | Always available | `ContextNewFolder` | Opens `Dialog::CreateDir` in `menu.side`. |
 | **New ▸ File...** | Always available | `ContextNewFile` | Opens `Dialog::CreateFile` in `menu.side`. |
 

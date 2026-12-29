@@ -5,7 +5,9 @@ use iced::keyboard::key::Physical;
 use iced::keyboard::{Key, Location, Modifiers};
 use iced::widget::scrollable;
 use iced::{window, Point};
-use sought_config::{QuickFilterCase, QuickFilterShortcut, ResizableColumn};
+use sought_config::{
+    BreadcrumbSeparator, QuickFilterCase, QuickFilterShortcut, ResizableColumn,
+};
 use sought_fs::{ConflictResolution, FileEntry, SortKey};
 use std::path::PathBuf;
 
@@ -88,11 +90,16 @@ pub enum Message {
     PanelFocused(Side),
     PanelScrolled(Side, scrollable::Viewport),
     WindowResized(window::Id, f32, f32),
+    WindowFocused(window::Id),
+    WindowUnfocused(window::Id),
     WindowClosed(window::Id),
     ConsoleChanged(String),
     ConsoleFocused,
+    ConsoleFocusChecked(bool),
     FilterChanged(String),
     FilterClose,
+    CheckInputFocus(window::Id),
+    FilterFocusChecked(bool),
     ToggleMenu(TopMenu),
     CloseMenus,
     SelectAll,
@@ -104,7 +111,10 @@ pub enum Message {
     SetOpenFolderOnSingleClick(bool),
     SetQuickFilterCase(QuickFilterCase),
     SetQuickFilterShortcut(QuickFilterShortcut),
+    SetSortIgnoreLeadingDot(bool),
+    SetBreadcrumbSeparator(BreadcrumbSeparator),
     SetColumnWidth(ResizableColumn, u32),
+    PersistConfig,
     ColumnResizeStart(ResizableColumn, f32),
     ColumnResizeMove(f32),
     ColumnResizeEnd,

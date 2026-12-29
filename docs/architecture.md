@@ -3,6 +3,7 @@
 This document describes `sought`'s workspace architecture, filesystem abstraction, asynchronous file operations, external application launcher, multi-window UI model, and dev build configuration.
 
 See also:
+- [Async Operations & UI Threading](async-operations.md) — background `Task` helpers, two-phase MIME/icon resolution, cancellation, and serialized persistence
 - [Configuration](configuration.md) — `config.toml` schema, persistence, and adding new options
 - [Conflict Resolution](conflict-resolution.md) — interactive copy/move conflict protocol, auto-rename rules, and dialog UI
 - [Context Menu](context-menu.md) — right-click hold trigger, overlay rendering, and adding menu options
@@ -10,6 +11,7 @@ See also:
 - [OS Icon Retrieval](icons.md) — cross-platform icon lookup, MIME detection, and caching
 - [Tabs & Session Persistence](tabs.md) — per-panel tab bars, `TabGroup`, shortcuts, and `session.toml` persistence
 - [Testing & Screenshots](testing-and-screenshots.md) — hermetic `MockFs` E2E tests and automated headless screenshot generation
+- [Windows & Dialogs](windows-and-dialogs.md) — secondary window lifecycle, focus/select-all, and dialog styling conventions
 
 ---
 
@@ -21,7 +23,7 @@ See also:
 | --- | --- | --- |
 | `sought-fs` | `crates/sought-fs` | `FileSystem` trait, `LocalFs`, `FileEntry`, sorting, wildcard filtering, MIME sniffing, formatting (`humansize`, `timeago`, `unix_mode`), and background copy/move (`ops`). Zero GUI dependencies. |
 | `sought-config` | `crates/sought-config` | TOML configuration schema, `ConfigStore` & `SessionStore` persistence traits (`config.toml` and `session.toml`), unknown-key validation. |
-| `sought-theme` | `crates/sought-theme` | Toolkit-agnostic `AppPalette`, KDE `kdeglobals`/`.colors` parsing (`rust-ini`), and `dark-light` fallback. |
+| `sought-theme` | `crates/sought-theme` | Toolkit-agnostic `AppPalette` (including semantic `danger_fg` / `warning_fg` / `success_fg`), KDE `kdeglobals`/`.colors` parsing (`rust-ini`), GTK `settings.ini` icon-theme fallback, Windows DWM accent / High Contrast detection, and `dark-light` fallback. |
 | `sought-ui` | `crates/sought-ui` | `iced` 0.14 multi-window desktop binary (`sought`), panels, menus, dialogs, context menu, icons, and external launcher. |
 
 ### Dev Build Profile
@@ -90,7 +92,7 @@ Spawned `Command` tools are detached with `stdin`/`stdout`/`stderr` redirected t
 | `edit_file` | `F4`, `Shift+F4` | `$VISUAL` → `$EDITOR` → platform fallback (`kate` → `kwrite` → `open::that_detached` on Linux; `notepad` on Windows; `open -t` on macOS). |
 | `open_terminal` | `F9` | Linux: `$TERMINAL` → `konsole` → `x-terminal-emulator` → `alacritty` → `kitty` → `wezterm` → `gnome-terminal` → `xterm`, with `cwd` set as the terminal's working directory. Windows: `wt -d <cwd>` → `cmd /C start cmd`. macOS: `open -a Terminal <cwd>`; other platforms return unsupported. |
 
-**TUI editor wrapping**: If `$VISUAL` or `$EDITOR` resolves to a terminal-based editor (`vi`, `vim`, `nvim`, `nano`, `hx`, `helix`, `micro`, `emacs`, `joe`, `ne`), `edit_file` automatically launches it inside the first available terminal emulator (`<terminal> -e <editor> <path>`) on Linux so it opens visibly rather than silently exiting.
+**TUI editor wrapping**: If `$VISUAL` or `$EDITOR` resolves to a terminal-based editor (`vi`, `vim`, `nvim`, `nano`, `hx`, `helix`, `micro`, `emacs`, `joe`, `ne`), `edit_file` automatically launches it inside a terminal emulator so it opens visibly rather than silently exiting: `<terminal> -e <editor> <path>` on Linux, `wt -- <editor> <path>` (falling back to `cmd /C start "" <editor> <path>`) on Windows, and `osascript` targeting `Terminal` with POSIX/AppleScript-escaped arguments on macOS.
 
 ---
 
@@ -107,10 +109,14 @@ Spawned `Command` tools are detached with `stdin`/`stdout`/`stderr` redirected t
 
 `Sought::title(window)`, `Sought::view(window)`, and `Message::WindowClosed(id)` dispatch by `window::Id`. Closing `main_window` exits the daemon (`iced::exit()`); closing any secondary window cleans up only its own state.
 
+### Background Tasks & UI Responsiveness
+
+`crates/sought-ui/src/app/` splits state and handlers across focused modules (`mod.rs`, `tasks.rs`, `dialogs.rs`, `panel.rs`, `keyboard.rs`, `pointer.rs`, `dnd.rs`, `message.rs`, `view.rs`). All blocking work — directory reads, two-phase MIME sniffing and OS icon resolution, file creation/deletion/renaming, config/session persistence, and external process launching — is dispatched off the UI thread via `spawn_blocking` (bounded worker pool) / `spawn_blocking_stream` (dedicated thread) in `app/tasks.rs` with generation and cancellation guards. Panel file lists are also virtualized in `ui/panel.rs` so only visible rows are built per frame. See [Async Operations & UI Threading](async-operations.md) for the full design and MVU / UI-threading guidelines.
+
 ### Event Subscriptions & Idle Overhead
 
 `Sought::subscription()` avoids unnecessary background timers when idle:
-- `time::every(50ms)` (`PollActiveOp`) is subscribed **only** while `active_op.is_some()`.
+- `time::every(50ms)` (`PollActiveOp`) is subscribed **only** while `active_op` is running and `conflict.is_none()` (paused while waiting on user conflict input).
 - Left-drag release/cursor-leave listeners are subscribed while an in-app drag candidate or active drag exists.
 - `time::every(50ms)` (`DragTabHoverTick`) is subscribed while an active drag is hovering a tab.
 - `time::every(33ms)` (`RightHoldTick`) and right-button release/unfocus listeners are subscribed while `right_drag.is_some()`; the hold tick itself is subscribed only until movement is detected.
@@ -125,4 +131,4 @@ Spawned `Command` tools are detached with `stdin`/`stdout`/`stderr` redirected t
 > - Broad `Ctrl+<key>` checks can intercept `Ctrl+Alt+<letter>` quick-filter triggers or `Ctrl+Shift+<key>` variants.
 > - Unchecked `match key` arms (such as `Tab`, `F4`, `Home`, `End`, `Enter`) will fire on OS/WM chords like `Alt+Tab`, `Alt+F4`, or text-selection chords like `Shift+Home`.
 >
-> Prefer exact modifier equality (e.g. `modifiers == Modifiers::CTRL`, `modifiers == (Modifiers::CTRL | Modifiers::SHIFT)`, `modifiers.is_empty()`) or an explicit helper for every new keybinding, and explicitly allow `Shift` only where intended (such as case-sensitive quick filter triggers).
+> Prefer exact modifier equality (e.g. `modifiers == primary_modifier()`, `modifiers == (primary_modifier() | Modifiers::SHIFT)`, `modifiers.is_empty()`) or an explicit helper for every new keybinding (`primary_modifier()` returns `Modifiers::COMMAND` on macOS and `Modifiers::CTRL` elsewhere), and explicitly allow `Shift` only where intended (such as case-sensitive quick filter triggers).

@@ -8,15 +8,47 @@ use sought_fs::{detect_mime_from_bytes, sort_entries_by, EntryKind, FileEntry};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+
+type BlockingJob = Box<dyn FnOnce() + Send + 'static>;
+
+fn worker_pool() -> &'static mpsc::Sender<BlockingJob> {
+    static POOL: OnceLock<mpsc::Sender<BlockingJob>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<BlockingJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8);
+        for idx in 0..workers {
+            let rx = Arc::clone(&rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("sought-worker-{idx}"))
+                .spawn(move || {
+                    loop {
+                        let job = match rx.lock().ok().and_then(|g| g.recv().ok()) {
+                            Some(job) => job,
+                            None => break,
+                        };
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    }
+                });
+        }
+        tx
+    })
+}
 
 pub(super) fn spawn_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Task<T> {
     Task::future(async move {
         let (tx, rx) = iced::futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
+        let job: BlockingJob = Box::new(move || {
             let _ = tx.send(f());
         });
-        rx.await.expect("background task thread panicked")
+        if worker_pool().send(job).is_err() {
+            panic!("background worker pool disconnected");
+        }
+        rx.await.expect("background task panicked")
     })
 }
 
@@ -318,9 +350,7 @@ impl Sought {
 
     pub(super) fn open_path_in_new_tab(&mut self, side: Side, path: PathBuf) -> Task<Message> {
         self.active = side;
-        self.console_focused = false;
-        self.open_menu = None;
-        self.context_menu = None;
+        self.dismiss_transient_ui();
         let scroll_id = Self::scroll_id_for(side);
         let tab_id = self.panel_tabs_mut(side).open_path(path.clone(), scroll_id);
         let scroll_task = self.panel_tabs_mut(side).active_tab_mut().scroll_to_top();
@@ -407,6 +437,10 @@ impl Sought {
                 };
                 tab.apply_loaded(target, entries, mode, case_mode);
                 let scroll_task = if is_active_tab {
+                    if scroll_kind != 0 {
+                        self.suppress_hover_cursor();
+                    }
+                    let tab = self.panel_tabs_mut(side).find_tab_mut(tab_id).unwrap();
                     match scroll_kind {
                         1 => tab.scroll_to_top(),
                         2 => tab.scroll_cursor_into_view(fallback_h),

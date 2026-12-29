@@ -5,10 +5,19 @@ use super::Sought;
 use iced::keyboard::key::{Code, Named, Physical};
 use iced::keyboard::{Key, Location, Modifiers};
 use iced::widget::{operation, Id};
-use iced::{window, Task};
+use iced::Task;
 use sought_config::{QuickFilterCase, QuickFilterShortcut};
 use sought_fs::EntryKind;
 use std::sync::Arc;
+
+/// Platform primary shortcut modifier (`Command` on macOS, `Ctrl` elsewhere).
+pub fn primary_modifier() -> Modifiers {
+    if cfg!(target_os = "macos") {
+        Modifiers::COMMAND
+    } else {
+        Modifiers::CTRL
+    }
+}
 
 impl Sought {
     pub(super) fn handle_key(
@@ -26,25 +35,29 @@ impl Sought {
             if self.dialog.is_some() {
                 return self.close_dialog();
             }
-            if let Some(active) = &self.active_op
-                && active.progress.conflict.is_some()
+            if self
+                .active_op
+                .as_ref()
+                .is_some_and(|a| a.progress.conflict.is_some())
             {
-                active.op.cancel();
-                return Task::none();
+                return self.cancel_active_op();
             }
-            if let Some(id) = self.about_window.take() {
-                return window::close(id);
+            if self.focused_window.is_some() && self.focused_window == self.about_window {
+                return self.close_about();
             }
-            if let Some((id, _)) = self.properties_window.take() {
-                return window::close(id);
+            if self.focused_window.is_some()
+                && self.focused_window == self.properties_window.as_ref().map(|(id, _)| *id)
+            {
+                return self.close_properties();
             }
-            if let Some(id) = self.options_window.take() {
-                return window::close(id);
+            if self.focused_window.is_some() && self.focused_window == self.options_window {
+                return self.close_options();
             }
             if self.context_menu.take().is_some() {
                 return Task::none();
             }
             if self.active_panel().filter_active {
+                self.filter_focused = false;
                 let fallback_h = self.fallback_viewport_height();
                 let panel = self.active_panel_mut();
                 panel.clear_filter();
@@ -59,20 +72,33 @@ impl Sought {
             if self.dialog.is_some() {
                 return self.confirm_dialog();
             }
-            if let Some(id) = self.about_window.take() {
-                return window::close(id);
+            if self.focused_window.is_some() && self.focused_window == self.about_window {
+                return self.close_about();
             }
-            if let Some((id, _)) = self.properties_window.take() {
-                return window::close(id);
+            if self.focused_window.is_some()
+                && self.focused_window == self.properties_window.as_ref().map(|(id, _)| *id)
+            {
+                return self.close_properties();
             }
         }
 
-        // Ignore main-window shortcuts while a modal dialog or progress window is active.
-        if self.dialog.is_some() || self.active_op.is_some() {
+        // Ignore main-window shortcuts while a modal dialog, progress window, or non-modal
+        // secondary window (About / Properties / Options) has focus.
+        let non_modal_focused = self.focused_window.is_some_and(|w| {
+            Some(w) == self.about_window
+                || self.properties_window.as_ref().is_some_and(|(id, _)| *id == w)
+                || Some(w) == self.options_window
+        });
+        if self.dialog.is_some() || self.active_op.is_some() || non_modal_focused {
             return Task::none();
         }
 
-        if modifiers == Modifiers::CTRL
+        if self.console_focused {
+            return Task::none();
+        }
+
+        let primary = primary_modifier();
+        if modifiers == primary
             && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("r"))
         {
             let side = self.active;
@@ -88,10 +114,6 @@ impl Sought {
             );
         }
 
-        if self.console_focused {
-            return Task::none();
-        }
-
         // Tab shortcuts: Ctrl+Tab / Ctrl+Shift+Tab cycle tabs, Ctrl+T opens new tab, Ctrl+W closes tab.
         if matches!(key, Key::Named(Named::Tab))
             && (modifiers == Modifiers::CTRL || modifiers == (Modifiers::CTRL | Modifiers::SHIFT))
@@ -103,6 +125,7 @@ impl Sought {
                 self.panel_tabs_mut(side).cycle_next()
             };
             if changed {
+                self.filter_focused = false;
                 let mime_task = self.on_tab_activated(side);
                 let save_task = self.persist_session();
                 let scroll_task = self.restore_tab_scroll(side);
@@ -110,9 +133,10 @@ impl Sought {
             }
             return Task::none();
         }
-        if modifiers == Modifiers::CTRL
+        if modifiers == primary
             && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("t"))
         {
+            self.filter_focused = false;
             let side = self.active;
             let scroll_id = Self::scroll_id_for(side);
             let tab_id = self.panel_tabs_mut(side).open_duplicate(scroll_id);
@@ -131,12 +155,13 @@ impl Sought {
             let save_task = self.persist_session();
             return Task::batch([scroll_task, load_task, save_task]);
         }
-        if modifiers == Modifiers::CTRL
+        if modifiers == primary
             && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("w"))
         {
             let side = self.active;
             let idx = self.panel_tabs(side).active;
             if self.panel_tabs_mut(side).close(idx) {
+                self.filter_focused = false;
                 let mime_task = self.on_tab_activated(side);
                 let save_task = self.persist_session();
                 let scroll_task = self.restore_tab_scroll(side);
@@ -167,6 +192,7 @@ impl Sought {
                     } else {
                         c.to_ascii_lowercase()
                     };
+                    self.filter_focused = true;
                     let panel = self.active_panel_mut();
                     if !panel.filter_active {
                         panel.filter_active = true;
@@ -179,9 +205,9 @@ impl Sought {
                     return operation::focus(Id::new(FILTER_INPUT_ID));
                 }
 
-        // While the quick filter overlay is open, keep text input working naturally
+        // While the quick filter input is focused, keep text input working naturally
         // while still allowing list navigation and Enter to open the highlighted item.
-        if self.active_panel().filter_active {
+        if self.active_panel().filter_active && self.filter_focused {
             let fallback_h = self.fallback_viewport_height();
             if modifiers == Modifiers::CTRL {
                 match key {
@@ -271,22 +297,22 @@ impl Sought {
             }
         }
 
-        // Ctrl+Shift+A: Select None; Ctrl+A: Select All.
+        // Primary+Shift+A: Select None; Primary+A: Select All.
         if matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("a")) {
-            if modifiers == Modifiers::CTRL {
+            if modifiers == primary {
                 self.active_panel_mut().select_all();
                 return Task::none();
             }
-            if modifiers == (Modifiers::CTRL | Modifiers::SHIFT) {
+            if modifiers == (primary | Modifiers::SHIFT) {
                 self.active_panel_mut().select_none();
                 return Task::none();
             }
         }
 
-        // Ctrl+Numpad Plus only: Select all with same extension.
+        // Primary+Numpad Plus only: Select all with same extension.
         let is_numpad_plus = matches!(physical_key, Physical::Code(Code::NumpadAdd))
             || (location == Location::Numpad && matches!(&key, Key::Character(c) if c == "+"));
-        if modifiers == Modifiers::CTRL && is_numpad_plus {
+        if modifiers == primary && is_numpad_plus {
             self.active_panel_mut().select_same_extension();
             return Task::none();
         }

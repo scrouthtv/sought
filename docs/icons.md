@@ -62,7 +62,7 @@ To avoid disk I/O or OS shell calls during rendering, `IconSet` separates loadin
 
 ### Theme Selection
 
-The preferred icon theme name comes from `sought-theme` reading `[Icons] Theme=` in `kdeglobals`. `IconSet::load` builds an ordered fallback list without duplicates:
+The preferred icon theme name comes from `sought-theme` reading `[Icons] Theme=` in `kdeglobals`, falling back to `gtk-icon-theme-name` in `$XDG_CONFIG_HOME/gtk-3.0/settings.ini` or `gtk-4.0/settings.ini` on non-KDE desktops. `IconSet::load` builds an ordered fallback list without duplicates:
 - **Dark mode**: `[preferred, "breeze-dark", "breeze", "Adwaita", "hicolor"]`
 - **Light mode**: `[preferred, "breeze", "breeze-dark", "Adwaita", "hicolor"]`
 
@@ -127,15 +127,16 @@ On Windows (including Windows 11), `extract_shell_icon(path)` queries the Shell 
 
 ### Extraction Pipeline
 
-1. Encode `path` as null-terminated UTF-16 (`encode_wide().chain(once(0))`).
-2. Call `SHGetFileInfoW(wide, 0, &mut shfi, size, SHGFI_ICON | SHGFI_SMALLICON)` to obtain an `HICON`.
-3. Call `GetIconInfo(h_icon, &mut info)` to get `hbmMask` and `hbmColor` (`HBITMAP`). Both are wrapped in `GdiObjectGuard` so `DeleteObject` always runs on return.
-4. Select `hbmColor` (or `hbmMask` for monochrome icons, halving `bmHeight` because mask icons stack AND/XOR bitmaps vertically).
-5. Query bitmap dimensions with `GetObjectW` into `BITMAP`.
-6. Call `GetDIBits` with a **negative `biHeight`** (`-height`) to request a **32-bit top-down** `BI_RGB` DIB buffer in BGRA byte order.
-7. Release `hdc` (`DeleteDC`) and `h_icon` (`DestroyIcon`).
-8. Swap R and B channels (`chunk.swap(0, 2)`) to convert BGRA → RGBA.
-9. Return `image::Handle::from_rgba(width, height, bgra)`.
+1. Initialize COM on the calling worker thread via an RAII `ComGuard` (`CoInitializeEx` with `COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE`, calling `CoUninitialize` on drop when `S_OK`/`S_FALSE`).
+2. Encode `path` as null-terminated UTF-16 (`encode_wide().chain(once(0))`).
+3. Call `SHGetFileInfoW(wide, 0, &mut shfi, size, SHGFI_ICON | SHGFI_LARGEICON)` to obtain a 32×32 `HICON` (crisp on HiDPI displays, matching macOS).
+4. Call `GetIconInfo(h_icon, &mut info)` to get `hbmMask` and `hbmColor` (`HBITMAP`). Both are wrapped in `GdiObjectGuard` so `DeleteObject` always runs on return.
+5. Select `hbmColor` (or `hbmMask` for monochrome icons, halving `bmHeight` because mask icons stack AND/XOR bitmaps vertically).
+6. Query bitmap dimensions with `GetObjectW` into `BITMAP`.
+7. Call `GetDIBits` with a **negative `biHeight`** (`-height`) to request a **32-bit top-down** `BI_RGB` DIB buffer in BGRA byte order.
+8. Release `hdc` (`DeleteDC`) and `h_icon` (`DestroyIcon`).
+9. Swap R and B channels (`chunk.swap(0, 2)`) to convert BGRA → RGBA.
+10. Return `image::Handle::from_rgba(width, height, bgra)`.
 
 ### Caching Strategy
 
@@ -206,7 +207,7 @@ In `crates/sought-ui/src/ui/panel.rs`, `EntryKind::SymlinkDir` and `EntryKind::S
 | File | Responsibility |
 | --- | --- |
 | [`crates/sought-fs/src/mime.rs`](../crates/sought-fs/src/mime.rs) | `detect_mime_from_bytes` (Linux `xdg-mime` + optional in-memory sniffing + `+x` bit, `mime_guess` fallback) and `icon_candidates_for_mime` |
-| [`crates/sought-fs/src/local.rs`](../crates/sought-fs/src/local.rs) | Populates `FileEntry::mime_type` and computes Unix executable bit |
+| [`crates/sought-fs/src/local.rs`](../crates/sought-fs/src/local.rs) | Lists local entries with `mime_type: None` (populated asynchronously via `FileSystem::detect_mime`) and guards regular files so FIFOs/devices never block |
 | [`crates/sought-ui/src/icons.rs`](../crates/sought-ui/src/icons.rs) | `IconHandle`, `IconSet`, caching (`warm_cache` / `icon_for`), Linux theme lookup, special XDG folders, inline SVG fallbacks |
 | [`crates/sought-ui/src/icons_win.rs`](../crates/sought-ui/src/icons_win.rs) | Windows `SHGetFileInfoW` → RGBA extraction |
 | [`crates/sought-ui/src/icons_mac.rs`](../crates/sought-ui/src/icons_mac.rs) | macOS `NSWorkspace::iconForFile` → RGBA extraction |

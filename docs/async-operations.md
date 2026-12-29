@@ -1,0 +1,131 @@
+# Async Operations & UI Threading
+
+`sought` keeps the `iced` UI thread strictly non-blocking so navigation, scrolling, filtering, and window interactions stay responsive even on large directories, slow mounts, or heavy file operations.
+
+See also:
+- [Architecture & Developer Guide](architecture.md) — workspace layout, `FileSystem` trait, and `sought-fs::ops`
+- [OS Icon Retrieval](icons.md) — `IconResolver`, `ResolvedIcons`, and platform icon caching
+- [Tabs & Session Persistence](tabs.md) — per-tab `id`/`generation`, lazy `stale` reloads, and `session.toml`
+- [Testing & Screenshots](testing-and-screenshots.md) — deterministic `Task<Message>` draining in `TestHarness`
+
+---
+
+## 1. Core Rule
+
+> [!IMPORTANT]
+> **Never perform blocking I/O or OS calls on the UI thread** (`Sought::update`, `Sought::handle_key`, or `Sought::view`).
+>
+> All directory reads, MIME detection, OS icon lookups, file mutations (`create`, `delete`, `rename`, `copy`, `move`), config/session persistence, and external app/terminal launches must run off the UI thread.
+
+---
+
+## 2. Two Background Execution Models
+
+`sought` uses two complementary patterns depending on whether the operation needs interactive progress/conflict UI:
+
+### A. `iced::Task` Helpers (`crates/sought-ui/src/app/tasks.rs`)
+
+Short-to-medium background work uses two helpers in `crates/sought-ui/src/app/tasks.rs` built on `iced::futures::channel`:
+
+- **`spawn_blocking(f) -> Task<Message>`**: dispatches `f` onto a bounded shared worker pool (`2..=8` named `sought-worker-*` threads with `catch_unwind`) and delivers a single completion `Message` via a `oneshot` channel.
+- **`spawn_blocking_stream(f) -> Task<Message>`**: runs `f` on a dedicated background thread with an `mpsc::UnboundedSender<Message>`, allowing multi-phase updates (such as fast filename MIME/icons first, followed by content-sniffed MIME/icons) without starving short tasks on the worker pool.
+
+Traits injected via `AppDeps` (`FileSystem`, `ConfigStore`, `SessionStore`, `Launcher`, `DndPlatform`) are all `Send + Sync` and wrapped in `Arc` so they can be cloned cheaply into background closures.
+
+### B. Long-Running `FileOperation` Handles (`crates/sought-fs/src/ops.rs`)
+
+Recursive copies and moves (`start_copy_interactive`, `start_move_interactive`) run on a dedicated background thread and return a cloneable `FileOperation` handle. `Sought::subscription()` polls `Message::PollActiveOp` every `50 ms` **only** while `active_op` is running and **not** paused on a conflict prompt (`conflict.is_none()`), keeping conflict dialogs idle-free. Cancelling a conflict via `Escape` or `Cancel` clears `conflict` so polling resumes immediately to close the window.
+
+---
+
+## 3. Inventory of Async Operations
+
+| Operation | Trigger | Helper / Mechanism | Completion `Message` | Guard / Ordering |
+| --- | --- | --- | --- | --- |
+| Directory load & reload | Startup, `Enter`, `Backspace`, breadcrumbs, `Ctrl+R`, new tab, post-op reload | `start_load_tab` (`spawn_blocking` calling `fs.read_directory_unsorted` + `sort_entries_by`) | `DirectoryLoaded` | `(side, tab_id, generation)` discards stale loads; `LoadMode::Reload { preserve_error }` keeps op errors visible |
+| Two-phase MIME & OS icons | After `DirectoryLoaded`, tab activation | `start_mime_and_icons_task` (`spawn_blocking_stream` + `IconResolver`) | `MimeAndIconsReady` | Per-tab `mime_cancel: Arc<AtomicBool>` + `generation` + `sniffed_paths` |
+| Properties MIME sniff | Context menu → `Properties` on unsniffed file | `spawn_blocking` calling `fs.detect_mime` | `PropertiesMimeReady` | Path check against currently open `properties_window` |
+| Conflict dialog icons | File conflict prompt in `app/dialogs.rs` | `spawn_blocking` + `IconResolver` | `ConflictIconsReady` | Merged into `IconSet` via `apply_resolved` |
+| Create folder / file | `F7`, `Shift+F4`, context menu → `New` | `spawn_blocking` calling `fs.create_dir` / `fs.create_file` | `CreateDirFinished` / `CreateFileFinished` | Reloads target tab and selects created entry |
+| Delete files / folders | `Delete` / context menu → `Delete` | `spawn_blocking` calling `fs.remove_dir_all` / `fs.remove_file` | `DeleteFinished` | Preserves error across subsequent `reload_all_tabs` |
+| Rename | `Shift+F6` / `Dialog::Rename` | `spawn_blocking` calling `fs.try_rename` | `RenameFinished` | Reloads panel and selects renamed entry |
+| Copy / Move | `F5`, `F6`, `Shift+F5`, drag-and-drop | `sought-fs::ops` background thread + `PollActiveOp` | `PollActiveOp` | `Arc<AtomicBool>` cancel + interactive conflict channel |
+| Config persistence | Options changes, column resize end | `persist_config` (`spawn_blocking`) | `ConfigSaved` | `config_save_lock` (`Mutex`) + `config_save_seq` (`AtomicU64`) coalescing |
+| Session persistence | Navigation, tab open/close/switch | `persist_session` (`spawn_blocking`) | `SessionSaved` | `session_save_lock` (`Mutex`) + `session_save_seq` (`AtomicU64`) coalescing |
+| External launcher | `Enter` (file), `F4`, `F9`, `Open with...` | `spawn_blocking` calling `Launcher::*` | `LaunchFinished` | Guarded by `fs.local_path(&path)` |
+
+---
+
+## 4. Staleness, Cancellation & Ordering Guarantees
+
+### Directory Loads & Lazy Inactive-Tab Reloads
+- Every `PanelState` owns a stable `id: u64` and a monotonic `generation: u64` incremented by `begin_load()`.
+- If the user navigates again (or closes a tab) before a `DirectoryLoaded` message returns, `handle_directory_loaded` compares `tab.generation != generation` and drops the stale result.
+- While `tab.loading` is `true`, the panel footer displays `"Loading..."`.
+- After file mutations (`Delete`, `Copy`, `Move`), `reload_all_tabs` reloads only the **active** tab of each panel immediately and marks hidden tabs `tab.stale = true`. Hidden tabs reload lazily when activated via `on_tab_activated`.
+
+### Two-Phase MIME Detection & Icon Resolution
+`LocalFs::read_directory` leaves `FileEntry::mime_type` as `None` so listing never blocks on MIME DB initialization, globbing, or file opens. Once a directory loads, `start_mime_and_icons_task` streams two phases off the UI thread:
+
+1. **Phase 1 (fast)**: resolves filename/extension/executable MIME types via cached `detect_mime_from_bytes` and resolves platform/theme icons via an `IconResolver` snapshot. Sends `MimeAndIconsReady` immediately so icons appear without waiting for content sniffing.
+2. **Phase 2 (content sniffing)**: for remaining extensionless files, calls `fs.detect_mime(...)` (up to 512-byte magic sniffing on regular files; `LocalFs` checks `metadata.is_file()` before opening so FIFOs like `/tmp/mpd.fifo`, sockets, and device nodes never block). Sends a second `MimeAndIconsReady` with any refined MIME types and icons.
+
+Both phases check `tab.mime_cancel` (`Arc<AtomicBool>`) on every item. `begin_load()` and `TabGroup::close()` flip `mime_cancel` to `true`, stopping in-flight sniffing immediately. Already-inspected paths are recorded in `tab.sniffed_paths` so switching tabs does not re-sniff them.
+
+Resolved icon handles (`ResolvedIcons`) are **always** merged into `self.icons` via `IconSet::apply_resolved` even if the tab moved on, because the icon cache is global and reusable.
+
+### Serialized & Coalesced Persistence
+Rapid config or session updates (for example, clicking several options or navigating quickly) could race if spawned freely. Both `persist_config` and `persist_session` pair a `Mutex<()>` with a monotonic `AtomicU64` sequence number:
+1. Each save increments the sequence counter on the UI thread (`my_seq`).
+2. Inside the background thread, the worker acquires the mutex and checks `seq_counter.load(Acquire) > my_seq`.
+3. If a newer save has already been queued, the stale write is skipped cleanly; otherwise the latest snapshot is written in order.
+
+### Virtualized Rendering
+`view_panel` (`crates/sought-ui/src/ui/panel.rs`) uses the fixed `ROW_HEIGHT` together with `panel.scroll_y` and `panel.viewport_height` to build only the visible slice of rows plus a 12-row overscan buffer, padded by top and bottom `Space` widgets. Frame build time stays proportional to viewport height even in directories with thousands of entries.
+
+---
+
+## 5. Testing Async Code
+
+In hermetic E2E tests (`crates/sought-ui/tests/common/mod.rs`), `TestHarness::run_task` converts each returned `Task<Message>` into a stream via `iced_runtime::task::into_stream`, drains every `iced_runtime::Action::Output(msg)` synchronously on `iced::futures::executor::block_on`, and feeds resulting messages back into `Sought::update`. This exercises the real async message paths deterministically without sleeps or flaky timing assumptions.
+
+---
+
+## 6. Model–Update–View (MVU) Guidelines & Common Pitfalls
+
+Follow these rules whenever adding features, widgets, subscriptions, or dialogs in `crates/sought-ui`:
+
+### A. Keep the MVU Loop Strict and Pure
+- **Model (`Sought`)**: Single source of truth for UI state. Avoid duplicating mutable state in module-level `static` variables.
+- **Update (`Sought::update`)**: All state transitions happen here synchronously and in memory. Any I/O, OS call, or external process launch must be returned as a `Task<Message>` (never executed inline).
+- **View (`Sought::view` & `ui/*.rs`)**: Pure projection of `&Sought` into `Element<'_, Message>`. No disk access, icon lookups, mutation, or spawning.
+- **Transient UI resets**: Call `self.dismiss_transient_ui()` when switching focus, activating a panel, opening a tab, sorting, navigating via breadcrumbs, or starting pointer interactions — do not duplicate manual clears of `console_focused`, `filter_focused`, `open_menu`, and `context_menu` across handlers.
+
+### B. Do Not Write to Disk on Continuous Input Events
+- Continuous widget events (`slider` drags, `ColumnResizeMove`, window resize ticks) fire many times per second.
+- Update only the **in-memory** state on each tick (`Message::SetColumnWidth`, `Message::ColumnResizeMove`).
+- Persist once when the gesture ends (`slider(...).on_release(Message::PersistConfig)`, `Message::ColumnResizeEnd`). Never call `persist_config()` or `persist_session()` on every drag tick.
+
+### C. Key Any `subscription()` Side State by `window::Id`
+- `iced::event::listen_with` requires a non-capturing `fn` pointer. Never store cursor position or other listener state in a single process-global `static` — mouse movement in secondary windows (Options, About, Dialogs) will overwrite the main window's coordinates, and parallel E2E tests will race on it.
+- Key any listener cache by `window::Id` (see `cursor_positions()` in `app/mod.rs`), read only `self.main_window` in `sync_cursor_pos()`, and remove entries in `handle_window_closed(id)`.
+- Return `None` from passive listeners (such as cursor tracking) so ordinary mouse movement does not trigger `update()` + `view()` on every pixel.
+
+### D. Keep `Sought::subscription()` Idle-Free and Conflict-Aware
+- Only subscribe timers (`time::every(...)`) and drag/resize listeners while the corresponding state is actually active.
+- For `active_op`, poll `Message::PollActiveOp` every `50 ms` **only** while `conflict.is_none()`. When a file conflict pauses the worker thread on a `Condvar`, the timer must stop so idle CPU usage stays at zero.
+- Any action that cancels a paused conflict (`Escape` or clicking `Cancel`) must clear `active.progress.conflict = None` alongside calling `active.op.cancel()` so the poll timer immediately resumes and closes the window.
+
+### E. Watch Out for `Task::stream` Deadlocks in `TestHarness`
+- `TestHarness::run_task` drains every `Task<Message>` returned from `update()` synchronously to completion before the test can send another message.
+- **Never** return a `Task::stream` from `update()` that waits for future user input (such as resolving a file-copy conflict). Use a `Subscription` for ongoing interactive operations like `FileOperation`, or ensure every `Task::stream` finishes on its own (or via cooperative cancellation).
+
+### F. Worker Pool vs. Dedicated Streaming Threads
+- **Never call `std::thread::spawn` directly for one-shot background jobs.** Use `spawn_blocking` for short, one-shot work (directory reads, file create/delete/rename, config/session saves, launchers). It uses a bounded shared pool (`2..=8` named `sought-worker-*` threads) and wraps jobs in `std::panic::catch_unwind` so a panic does not kill a worker thread.
+- Use a dedicated thread only when the work can stream multiple phases, block indefinitely on a `Condvar` or external IPC pipe, or own a platform event loop: `spawn_blocking_stream` (multi-phase MIME sniffing), `sought-fs::ops` (progress-tracked copy/move with conflict prompts), and `sought-ui/src/dnd/{wayland,x11}.rs` (DnD event loops and pipe reads).
+
+### G. Common UI-Threading & Multi-Window Pitfalls
+- **Focus after `window::open`**: Always chain `window::gain_focus` and `operation::focus` / `select_all` / `select_range` inside `open_task.then(...)`, never in parallel inside `Task::batch`. See [Windows & Dialogs](windows-and-dialogs.md).
+- **Exact modifier matching**: Always match the full `Modifiers` value in `Sought::handle_key` (never only `modifiers.control()`).
+- **No `std::fs` outside `LocalFs`**: Route all filesystem access, MIME sniffing, separators, and breadcrumbs through `FileSystem` so UI code stays non-blocking on future remote backends and E2E tests stay hermetic.
+- **No `window::resize` on fixed-size windows**: On Wayland/KWin, open a new window at the target size, store the new `window::Id` first, then close the old window.

@@ -9,9 +9,21 @@ use sought_fs::{EntryKind, FileEntry};
 use std::time::{Duration, Instant};
 
 const TOUCHPAD_SCROLL_MULTIPLIER: f32 = 3.0;
-const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
 const RIGHT_HOLD_DURATION: Duration = Duration::from_secs(1);
 pub(super) const RIGHT_HOLD_TICK: Duration = Duration::from_millis(33);
+
+fn double_click_window() -> Duration {
+    #[cfg(windows)]
+    {
+        let ms = unsafe {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime()
+        };
+        if ms > 0 {
+            return Duration::from_millis((ms as u64).clamp(100, 2000));
+        }
+    }
+    Duration::from_millis(400)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct RightDragState {
@@ -42,8 +54,7 @@ pub(super) struct ColResizeState {
 impl Sought {
     pub(super) fn handle_row_click(&mut self, side: Side, idx: usize) -> Task<Message> {
         self.active = side;
-        self.console_focused = false;
-        self.open_menu = None;
+        self.dismiss_transient_ui();
 
         let is_dir_like = {
             let panel = self.active_panel_mut();
@@ -65,7 +76,9 @@ impl Sought {
         let now = Instant::now();
         let is_double_click = self
             .last_click
-            .map(|(s, i, t)| s == side && i == idx && now.duration_since(t) <= DOUBLE_CLICK_WINDOW)
+            .map(|(s, i, t)| {
+                s == side && i == idx && now.duration_since(t) <= double_click_window()
+            })
             .unwrap_or(false);
 
         if is_double_click {
@@ -95,9 +108,7 @@ impl Sought {
     pub(super) fn handle_row_right_clicked(&mut self, side: Side, idx: usize) -> Task<Message> {
         self.sync_cursor_pos();
         self.active = side;
-        self.console_focused = false;
-        self.open_menu = None;
-        self.context_menu = None;
+        self.dismiss_transient_ui();
 
         let panel = self.active_panel_mut();
         if idx < panel.entries.len() {
@@ -147,6 +158,15 @@ impl Sought {
             && self.dialog.is_none()
             && self.active_op.is_none()
         {
+            self.sync_cursor_pos();
+            if let Some(suppressed_pos) = self.hover_suppressed_at {
+                if (self.last_cursor_pos.x - suppressed_pos.x).abs() < 1.0
+                    && (self.last_cursor_pos.y - suppressed_pos.y).abs() < 1.0
+                {
+                    return Task::none();
+                }
+                self.hover_suppressed_at = None;
+            }
             let panel = self.active_panel_mut();
             if idx < panel.entries.len() {
                 panel.cursor = idx;
