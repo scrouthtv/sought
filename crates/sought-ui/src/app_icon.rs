@@ -20,7 +20,7 @@ pub fn window_icon() -> Option<window::Icon> {
 ///
 /// Called once at production startup (`Sought::new()`, never in tests) so unbundled runs
 /// (`cargo run`) display the icon immediately without overwriting user or system installs.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "desktop-integration"))]
 pub fn ensure_linux_desktop_integration() {
     use crate::icons::APP_ICON_SVG;
     const DESKTOP_TEMPLATE: &str = include_str!("../assets/sought.desktop");

@@ -215,7 +215,7 @@ impl Sought {
         let left_start = dirs::home_dir().unwrap_or_else(|| fallback_cwd.clone());
         let right_start = root_dir().unwrap_or(fallback_cwd);
 
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "desktop-integration"))]
         crate::app_icon::ensure_linux_desktop_integration();
 
         let (main_window, open_main) = window::open(window::Settings {

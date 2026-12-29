@@ -8,7 +8,14 @@ name = "sought"
 path = "src/main.rs"
 
 [features]
-default = ["preview-code", "preview-image", "preview-markdown", "preview-pdf"]
+default = [
+    "desktop-integration",
+    "preview-code",
+    "preview-image",
+    "preview-markdown",
+    "preview-pdf",
+]
+desktop-integration = []
 papirus-icons = []
 preview-code = ["sought-preview/code"]
 preview-image = ["sought-preview/image"]
