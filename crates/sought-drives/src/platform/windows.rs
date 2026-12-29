@@ -133,7 +133,7 @@ unsafe extern "system" fn wnd_proc(
     {
         cb(DriveChangeEvent::Changed);
     }
-    DefWindowProcW(hwnd, msg, wparam, lparam)
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 impl DriveManager for SystemDriveManager {
