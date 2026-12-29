@@ -6,11 +6,11 @@ use crate::ui::panel::row_height_for_font_size;
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::{window, Point, Task};
 use sought_config::ResizableColumn;
+use sought_config::RightClickMode;
 use sought_fs::{EntryKind, FileEntry};
 use std::time::{Duration, Instant};
 
 const TOUCHPAD_SCROLL_MULTIPLIER: f32 = 3.0;
-const RIGHT_HOLD_DURATION: Duration = Duration::from_secs(1);
 pub(super) const RIGHT_HOLD_TICK: Duration = Duration::from_millis(33);
 
 fn double_click_window() -> Duration {
@@ -159,18 +159,30 @@ impl Sought {
         self.active = side;
         self.dismiss_transient_ui();
 
+        let instant_menu =
+            self.config.file_browsing.right_click_mode == RightClickMode::InstantMenu;
         let panel = self.active_panel_mut();
         if idx < panel.entries.len() {
             panel.cursor = idx;
-            let mark = panel.toggle_mark(idx).unwrap_or(true);
-            self.pointer.right_drag = Some(RightDragState {
-                side,
-                mark,
-                last_idx: idx,
-                started_at: Instant::now(),
-                hold_progress: 0.0,
-                moved: false,
-            });
+            if instant_menu {
+                let target_entry = panel.entries.get(idx).cloned();
+                self.menus.context = Some(ContextMenuState {
+                    side,
+                    position: self.pointer.last_cursor_pos,
+                    target_entry,
+                    new_submenu_open: false,
+                });
+            } else {
+                let mark = panel.toggle_mark(idx).unwrap_or(true);
+                self.pointer.right_drag = Some(RightDragState {
+                    side,
+                    mark,
+                    last_idx: idx,
+                    started_at: Instant::now(),
+                    hold_progress: 0.0,
+                    moved: false,
+                });
+            }
         }
         Task::none()
     }
@@ -280,8 +292,10 @@ impl Sought {
         if drag.moved {
             return Task::none();
         }
+        let hold_duration =
+            Duration::from_millis(self.config.file_browsing.clamped_right_click_hold_ms() as u64);
         let progress = (drag.started_at.elapsed().as_secs_f32()
-            / RIGHT_HOLD_DURATION.as_secs_f32())
+            / hold_duration.as_secs_f32())
         .clamp(0.0, 1.0);
         if progress >= 1.0 {
             let panel = self.panel_tabs_mut(drag.side).active_tab_mut();

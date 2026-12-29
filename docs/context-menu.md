@@ -11,20 +11,20 @@ The context menu spans three files in `crates/sought-ui`:
 | File | Responsibility |
 | --- | --- |
 | `src/ui/panel.rs` | Captures right-click press/release and hover events on each file row (`RowRightClicked`, `RightDragEnded`, `RowHovered`). |
-| `src/app/pointer.rs` | Manages the 1-second right-click hold timer (`RightDragState`), stores `ContextMenuState`, handles `Message::Context*` actions (routed via `src/app/mod.rs`), and dismisses the menu on `Escape` (`src/app/keyboard.rs`) or outside click. |
+| `src/app/pointer.rs` | Manages the configurable right-click hold timer (`RightDragState`, defaulting to 400 ms) or instant right-click mode, stores `ContextMenuState`, handles `Message::Context*` actions (routed via `src/app/mod.rs`), and dismisses the menu on `Escape` (`src/app/keyboard.rs`) or outside click. |
 | `src/ui/context_menu.rs` | Renders the hold progress indicator (`view_hold_indicator`), the floating menu & submenus (`view_context_menu`), and the Properties window (`view_properties_window`). |
 
 ### How the Menu Is Triggered
 
-Because `sought` uses right-click + drag for rapid file marking (commander-style), the context menu opens on a **stationary 1-second right-click hold**:
+Right-click behavior is configurable via `[file_browsing].right_click_mode` (`"hold_for_menu"` | `"instant_menu"`) and `[file_browsing].right_click_hold_ms` (default `400`, clamped to `150..=2000`):
 
-1. Pressing right-click on a row emits `Message::RowRightClicked(side, idx)`, which immediately toggles marking on that row and initializes `Sought::right_drag: Option<RightDragState>` with `moved: false`.
-2. While `right_drag.is_some()` and `!drag.moved`, `Sought::subscription()` ticks every `33ms` (`Message::RightHoldTick`), updating `hold_progress` (`0.0..=1.0`) and rendering `view_hold_indicator` beside the cursor.
-3. If the cursor enters a different row before 1 second elapses (`Message::RowHovered`), `drag.moved` becomes `true`, the hold timer stops, and right-drag range marking takes over.
-4. Once `hold_progress >= 1.0`, `RightHoldTick`:
-   - Reverts the initial mark toggle on the target row.
-   - Clears `right_drag`.
-   - Sets `self.context_menu = Some(ContextMenuState { side, position, target_entry, new_submenu_open: false })`.
+- **Hold for menu (`right_click_mode = "hold_for_menu"`, default — commander-style)**:
+  1. Pressing right-click on a row emits `Message::RowRightClicked(side, idx)`, which immediately toggles marking on that row and initializes `Sought::pointer.right_drag: Option<RightDragState>` with `moved: false`.
+  2. While `right_drag.is_some()` and `!drag.moved`, `Sought::subscription()` ticks every `33ms` (`Message::RightHoldTick`), updating `hold_progress` (`0.0..=1.0`) against `right_click_hold_ms` and rendering `view_hold_indicator` beside the cursor.
+  3. If the cursor enters a different row before the hold delay elapses (`Message::RowHovered`), `drag.moved` becomes `true`, the hold timer stops, and right-drag range marking takes over.
+  4. Once `hold_progress >= 1.0`, `RightHoldTick` reverts the initial mark toggle on the target row, clears `right_drag`, and opens `ContextMenuState`.
+- **Instant context menu (`right_click_mode = "instant_menu"`)**:
+  - Pressing right-click focuses the row and opens `ContextMenuState` immediately without toggling selection or starting a right-drag.
 
 ### State Model
 

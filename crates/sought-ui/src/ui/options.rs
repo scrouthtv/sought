@@ -11,8 +11,9 @@ use iced::{Element, Length, Padding};
 use sought_config::{
     BreadcrumbSeparator, CommandExecutionMode, Config, CustomColorSlot, DirectTypingAction,
     DriveClickBehavior, FontArea, QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior,
-    ResizableColumn, ThemeMode, MAX_CHUNK_SIZE_KB, MAX_COLUMN_WIDTH, MAX_FONT_SIZE,
-    MAX_MAX_AUTO_LOAD_MB, MIN_CHUNK_SIZE_KB, MIN_FONT_SIZE, MIN_MAX_AUTO_LOAD_MB,
+    ResizableColumn, RightClickMode, ThemeMode, MAX_CHUNK_SIZE_KB, MAX_COLUMN_WIDTH, MAX_FONT_SIZE,
+    MAX_MAX_AUTO_LOAD_MB, MIN_CHUNK_SIZE_KB, MIN_COLUMN_WIDTH, MIN_FONT_SIZE, MIN_MAX_AUTO_LOAD_MB,
+    MIN_RIGHT_CLICK_HOLD_MS,
 };
 use sought_theme::{AppPalette, Rgb};
 use std::collections::{HashMap, HashSet};
@@ -452,6 +453,44 @@ pub fn view_options_window<'a>(state: OptionsViewState<'a>) -> Element<'a, Messa
             ]
             .spacing(8)
             .align_y(Vertical::Center),
+            row![
+                text("Right-click behavior:").size(13).width(220),
+                pick_list(
+                    RightClickMode::ALL,
+                    Some(config.file_browsing.right_click_mode),
+                    Message::SetRightClickMode,
+                )
+                .text_size(13)
+                .padding(Padding::from([4, 8])),
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center),
+            {
+                let hold_ms = config.file_browsing.clamped_right_click_hold_ms();
+                let mut r = row![
+                    text("Right-click hold delay:").size(13).width(220),
+                    slider(
+                        MIN_RIGHT_CLICK_HOLD_MS..=1500,
+                        hold_ms.min(1500),
+                        Message::SetRightClickHoldMs,
+                    )
+                    .step(50u32)
+                    .width(180),
+                    text(format!("{hold_ms} ms"))
+                        .size(13)
+                        .color(to_color(palette.muted_fg)),
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center);
+                if config.file_browsing.right_click_mode == RightClickMode::InstantMenu {
+                    r = r.push(
+                        text("(hold mode only)")
+                            .size(11)
+                            .color(to_color(palette.muted_fg)),
+                    );
+                }
+                r
+            },
         ]
         .spacing(10)
         .into(),
