@@ -8,8 +8,9 @@ use iced::widget::scrollable;
 use iced::{window, Point};
 use sought_clipboard::ClipboardContent;
 use sought_config::{
-    BreadcrumbSeparator, CommandExecutionMode, DirectTypingAction, DriveClickBehavior,
-    QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior, ResizableColumn,
+    BreadcrumbSeparator, CommandExecutionMode, CustomColorSlot, DirectTypingAction,
+    DriveClickBehavior, QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior,
+    ResizableColumn, ThemeMode,
 };
 use sought_console::CommandOutput;
 use sought_drives::{DriveId, DriveInfo};
@@ -214,6 +215,10 @@ pub enum Message {
     OpenOptions,
     CloseOptions,
     SelectOptionsCategory(CategoryId),
+    SetThemeMode(ThemeMode),
+    SetCustomColorInput(CustomColorSlot, String),
+    ResetCustomColor(CustomColorSlot),
+    ResetAllCustomColors,
     SetOpenFolderOnSingleClick(bool),
     SetAdvanceCursorOnSelect(bool),
     SetAutoRefresh(bool),

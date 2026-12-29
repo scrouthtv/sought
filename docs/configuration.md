@@ -32,6 +32,16 @@ Each configuration category is a top-level TOML table:
 
 ```toml
 [color]
+theme_mode = "system"
+# Optional hex overrides (#RRGGBB); omit to inherit from theme_mode:
+# window_bg = "#2A2E32"
+# window_fg = "#FCFCFC"
+# view_bg = "#1B1E20"
+# view_alt_bg = "#232629"
+# view_fg = "#FCFCFC"
+# accent = "#3DAEE9"
+# selection_bg = "#3DAEE9"
+# selection_fg = "#FFFFFF"
 
 [command_line]
 execution_mode = "inline"
@@ -79,7 +89,20 @@ attr = 94
 See [Drives & Drive Bar](drives.md) for backend and interaction details.
 
 #### `[color]`
-Currently reserved (no options yet).
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `theme_mode` | `"system"` \| `"light"` \| `"dark"` | `"system"` | Base color theme. `"system"` follows the OS palette detected at startup (`kdeglobals`/`.colors` on KDE, native accents on Windows, light/dark fallback elsewhere); `"light"` and `"dark"` switch immediately to the built-in light or dark palette without restarting. |
+| `window_bg` | `Option<String>` (`#RRGGBB`) | unset | Optional hex override for window, menu bar, toolbar, and status bar backgrounds (also updates `is_dark` and derived border color). |
+| `window_fg` | `Option<String>` (`#RRGGBB`) | unset | Optional hex override for window and button text. |
+| `view_bg` | `Option<String>` (`#RRGGBB`) | unset | Optional hex override for file panel background (also updates derived muted text color). |
+| `view_alt_bg` | `Option<String>` (`#RRGGBB`) | unset | Optional hex override for alternating file row background. |
+| `view_fg` | `Option<String>` (`#RRGGBB`) | unset | Optional hex override for file panel text. |
+| `accent` | `Option<String>` (`#RRGGBB`) | unset | Optional hex override for accent and active focus indicators. |
+| `selection_bg` | `Option<String>` (`#RRGGBB`) | unset | Optional hex override for cursor/selection highlight background. |
+| `selection_fg` | `Option<String>` (`#RRGGBB`) | unset | Optional hex override for cursor/selection highlight text. |
+
+All `[color]` settings can be changed live under **Configuration → Options → Color** (including per-slot **Reset** and **Reset all** controls).
 
 #### `[command_line]`
 | Key | Type | Default | Description |

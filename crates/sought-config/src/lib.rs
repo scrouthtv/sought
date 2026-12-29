@@ -113,10 +113,138 @@ pub struct CommandLineConfig {
     pub execution_mode: CommandExecutionMode,
 }
 
-/// `[color]` configuration section (currently reserved).
+/// Base color theme selection under `[color]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    /// Follow the operating system's detected theme and palette (default).
+    #[default]
+    System,
+    /// Use the built-in light palette.
+    Light,
+    /// Use the built-in dark palette.
+    Dark,
+}
+
+impl ThemeMode {
+    /// All selectable theme modes in display order.
+    pub const ALL: &'static [Self] = &[Self::System, Self::Light, Self::Dark];
+}
+
+impl fmt::Display for ThemeMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::System => f.write_str("System"),
+            Self::Light => f.write_str("Light"),
+            Self::Dark => f.write_str("Dark"),
+        }
+    }
+}
+
+/// Customizable color roles under `[color]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CustomColorSlot {
+    WindowBg,
+    WindowFg,
+    ViewBg,
+    ViewAltBg,
+    ViewFg,
+    Accent,
+    SelectionBg,
+    SelectionFg,
+}
+
+impl CustomColorSlot {
+    /// All customizable color slots in display order.
+    pub const ALL: &'static [Self] = &[
+        Self::WindowBg,
+        Self::WindowFg,
+        Self::ViewBg,
+        Self::ViewAltBg,
+        Self::ViewFg,
+        Self::Accent,
+        Self::SelectionBg,
+        Self::SelectionFg,
+    ];
+
+    /// Human-readable label shown in Options → Color.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WindowBg => "Window background",
+            Self::WindowFg => "Window text",
+            Self::ViewBg => "Panel background",
+            Self::ViewAltBg => "Alternate row background",
+            Self::ViewFg => "Panel text",
+            Self::Accent => "Accent color",
+            Self::SelectionBg => "Selection background",
+            Self::SelectionFg => "Selection text",
+        }
+    }
+}
+
+/// `[color]` configuration section.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct ColorConfig {}
+pub struct ColorConfig {
+    /// Base theme mode (`system`, `light`, or `dark`).
+    pub theme_mode: ThemeMode,
+    /// Optional hex color override (`#RRGGBB`) for window/chrome background.
+    pub window_bg: Option<String>,
+    /// Optional hex color override (`#RRGGBB`) for window/chrome text.
+    pub window_fg: Option<String>,
+    /// Optional hex color override (`#RRGGBB`) for file panel background.
+    pub view_bg: Option<String>,
+    /// Optional hex color override (`#RRGGBB`) for alternating row background.
+    pub view_alt_bg: Option<String>,
+    /// Optional hex color override (`#RRGGBB`) for file panel text.
+    pub view_fg: Option<String>,
+    /// Optional hex color override (`#RRGGBB`) for accent / focus color.
+    pub accent: Option<String>,
+    /// Optional hex color override (`#RRGGBB`) for selection highlight background.
+    pub selection_bg: Option<String>,
+    /// Optional hex color override (`#RRGGBB`) for selection highlight text.
+    pub selection_fg: Option<String>,
+}
+
+impl ColorConfig {
+    pub fn get_custom(&self, slot: CustomColorSlot) -> Option<&str> {
+        match slot {
+            CustomColorSlot::WindowBg => self.window_bg.as_deref(),
+            CustomColorSlot::WindowFg => self.window_fg.as_deref(),
+            CustomColorSlot::ViewBg => self.view_bg.as_deref(),
+            CustomColorSlot::ViewAltBg => self.view_alt_bg.as_deref(),
+            CustomColorSlot::ViewFg => self.view_fg.as_deref(),
+            CustomColorSlot::Accent => self.accent.as_deref(),
+            CustomColorSlot::SelectionBg => self.selection_bg.as_deref(),
+            CustomColorSlot::SelectionFg => self.selection_fg.as_deref(),
+        }
+    }
+
+    pub fn set_custom(&mut self, slot: CustomColorSlot, value: Option<String>) {
+        match slot {
+            CustomColorSlot::WindowBg => self.window_bg = value,
+            CustomColorSlot::WindowFg => self.window_fg = value,
+            CustomColorSlot::ViewBg => self.view_bg = value,
+            CustomColorSlot::ViewAltBg => self.view_alt_bg = value,
+            CustomColorSlot::ViewFg => self.view_fg = value,
+            CustomColorSlot::Accent => self.accent = value,
+            CustomColorSlot::SelectionBg => self.selection_bg = value,
+            CustomColorSlot::SelectionFg => self.selection_fg = value,
+        }
+    }
+
+    pub fn has_custom_colors(&self) -> bool {
+        CustomColorSlot::ALL
+            .iter()
+            .any(|&slot| self.get_custom(slot).is_some())
+    }
+
+    pub fn clear_custom_colors(&mut self) {
+        for &slot in CustomColorSlot::ALL {
+            self.set_custom(slot, None);
+        }
+    }
+}
 
 /// Action performed when pressing `Tab` while inline Quick View is active.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -673,7 +801,24 @@ fn collect_unknown_keys(root: &toml::Table) -> Vec<String> {
 
     for (key, value) in root {
         match key.as_str() {
-            "color" => check_section_keys("color", value, &[], &mut warnings),
+            "color" => {
+                check_section_keys(
+                    "color",
+                    value,
+                    &[
+                        "theme_mode",
+                        "window_bg",
+                        "window_fg",
+                        "view_bg",
+                        "view_alt_bg",
+                        "view_fg",
+                        "accent",
+                        "selection_bg",
+                        "selection_fg",
+                    ],
+                    &mut warnings,
+                );
+            }
             "command_line" => {
                 check_section_keys("command_line", value, &["execution_mode"], &mut warnings);
             }
@@ -1111,5 +1256,48 @@ hidden_mounts = ["/boot/efi", "/mnt/backup"]
             parsed.warnings
         );
         assert!(!parsed.config.file_browsing.auto_refresh);
+    }
+
+    #[test]
+    fn color_config_defaults_round_trip_and_unknown_key_validation() {
+        let def = Config::default().color;
+        assert_eq!(def.theme_mode, ThemeMode::System);
+        assert!(!def.has_custom_colors());
+
+        let toml = r##"
+[color]
+theme_mode = "dark"
+window_bg = "#1E1E2E"
+window_fg = "#CDD6F4"
+view_bg = "#181825"
+view_alt_bg = "#1F1F2F"
+view_fg = "#CDD6F4"
+accent = "#89B4FA"
+selection_bg = "#45475A"
+selection_fg = "#FFFFFF"
+"##;
+        let parsed = parse_config_toml(toml).expect("valid color toml");
+        assert!(
+            parsed.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            parsed.warnings
+        );
+        assert_eq!(parsed.config.color.theme_mode, ThemeMode::Dark);
+        assert!(parsed.config.color.has_custom_colors());
+        assert_eq!(
+            parsed.config.color.get_custom(CustomColorSlot::Accent),
+            Some("#89B4FA")
+        );
+
+        let serialized = toml::to_string_pretty(&parsed.config).expect("serialize");
+        let reparsed = parse_config_toml(&serialized).expect("reparse");
+        assert!(reparsed.warnings.is_empty());
+        assert_eq!(reparsed.config.color, parsed.config.color);
+
+        let unknown = parse_config_toml("[color]\nbogus = \"#ffffff\"\n").expect("valid toml");
+        assert!(unknown
+            .warnings
+            .iter()
+            .any(|w| w.contains("color.bogus")));
     }
 }

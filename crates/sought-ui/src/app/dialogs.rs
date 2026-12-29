@@ -366,6 +366,7 @@ impl Sought {
 
     pub(super) fn open_options(&mut self) -> Task<Message> {
         self.menus.open = None;
+        self.windows.options.sync_color_inputs(&self.config.color);
         let refresh = self.refresh_config_warnings();
         if let Some(id) = self.windows.options.window {
             self.windows.focused = Some(id);
