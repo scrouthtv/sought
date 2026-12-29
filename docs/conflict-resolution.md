@@ -108,7 +108,7 @@ Only a space followed by digits in parentheses (`" (N)"`) at the end of the stem
 - **Unit tests** (`crates/sought-fs/src/ops.rs`):
   - `auto_rename_increments_and_skips_existing`
   - `interactive_copy_overwrite_skip_autorename_and_cancel`
-- **E2E test** (`crates/sought-ui/tests/e2e.rs`):
+- **E2E test** (`crates/sought-ui/tests/e2e/file_ops.rs`):
   - `file_operations_create_copy_move_delete_and_collision_guard` triggers a copy collision, asserts the conflict dialog opens and renders headlessly, clicks **Auto-Rename**, and verifies both `notes.txt` and `notes (1).txt` exist.
 - **Automated screenshots** (`crates/sought-ui/examples/screenshots.rs`):
   - `capture_conflict_dialog` generates `docs/screenshots/conflict-dark.png` and `docs/screenshots/conflict-light.png` via:

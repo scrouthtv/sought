@@ -1,0 +1,249 @@
+use crate::common::{TestHarness, TEST_WINDOW_SIZE};
+use iced::keyboard::key::Named;
+use iced::keyboard::Modifiers;
+use iced::Size;
+use sought_config::QuickFilterShortcut;
+use sought_ui::app::{Message, Side, TopMenu};
+use sought_ui::launcher::LaunchEvent;
+use sought_ui::ui::options::CategoryId;
+use std::path::PathBuf;
+
+#[test]
+fn main_screen_renders_headlessly_in_memory() {
+    let h = TestHarness::new_with_fixture();
+    h.assert_window_renders(h.main_window(), TEST_WINDOW_SIZE);
+}
+
+#[test]
+fn context_menu_properties_options_and_about_windows() {
+    let mut h = TestHarness::new_with_local_mock_fixture();
+
+    // Right-click hold opens context menu on `README.md` and undoes initial mark toggle.
+    let readme_idx = h.cursor_index_of(Side::Left, "README.md");
+    h.open_context_menu_on(Side::Left, readme_idx);
+    assert!(h.app.menus.context_menu().is_some());
+    assert!(h.app.active_panel().marked.is_empty());
+
+    // Context menu -> Properties opens Properties window and renders without disk I/O.
+    h.click_main("Properties");
+    let (prop_id, entry) = h
+        .app
+        .windows
+        .properties_window()
+        .expect("Properties window should open");
+    assert_eq!(entry.display_file_name(), "README.md");
+    h.assert_window_renders(prop_id, Size::new(460.0, 260.0));
+    h.click_window(prop_id, Size::new(460.0, 260.0), "Close");
+    assert!(h.app.windows.properties_window().is_none());
+
+    // Context menu -> Open with... records MockLauncher::OpenWith.
+    h.open_context_menu_on(Side::Left, readme_idx);
+    h.click_main("Open with...");
+    let (dlg_id, _) = h.app.dialog().expect("OpenWith dialog should open");
+    h.update(Message::DialogInputChanged("code --wait".to_string()));
+    h.click_window(dlg_id, Size::new(460.0, 150.0), "Open");
+    assert_eq!(
+        h.launch_events(),
+        vec![LaunchEvent::OpenWith {
+            app: "code --wait".to_string(),
+            path: PathBuf::from("/home/alex/projects/sought/README.md"),
+        }]
+    );
+
+    // Configuration -> Options opens Options window, switches categories, and toggles setting.
+    h.click_main("Configuration");
+    h.click_main("Options");
+    let opt_id = h.app.windows.options_window().expect("Options window should open");
+    h.assert_window_renders(opt_id, Size::new(680.0, 460.0));
+    h.click_window(
+        opt_id,
+        Size::new(680.0, 460.0),
+        "Open folders with single-click",
+    );
+    assert!(h.app.config().file_browsing.open_folder_on_single_click);
+    h.interact_window(opt_id, Size::new(680.0, 460.0), |ui| {
+        assert!(ui.find("Column widths (px)").is_err());
+    });
+    h.click_window(opt_id, Size::new(680.0, 460.0), "Columns");
+    h.assert_window_renders(opt_id, Size::new(680.0, 460.0));
+    h.interact_window(opt_id, Size::new(680.0, 460.0), |ui| {
+        assert!(ui.find("Column widths (px)").is_ok());
+    });
+    h.update(Message::SelectOptionsCategory(CategoryId::Color));
+    h.assert_window_renders(opt_id, Size::new(680.0, 460.0));
+    h.click_window(opt_id, Size::new(680.0, 460.0), "Close");
+    assert!(h.app.windows.options_window().is_none());
+
+    // Help -> About opens About window and closes via Escape.
+    h.click_main("Help");
+    h.click_main("About");
+    let about_id = h.app.windows.about_window().expect("About window should open");
+    h.assert_window_renders(about_id, Size::new(400.0, 190.0));
+    h.press_named(Named::Escape);
+    assert!(h.app.windows.about_window().is_none());
+}
+
+#[test]
+fn extra_modifiers_do_not_trigger_shortcuts() {
+    let mut h = TestHarness::new_with_fixture();
+
+    let readme_idx = h.cursor_index_of(Side::Left, "README.md");
+    h.update(Message::RowClicked(Side::Left, readme_idx));
+
+    // Alt+Tab must not switch panels; Alt+F4 must not launch editor.
+    h.press_named_with_mods(Named::Tab, Modifiers::ALT);
+    assert_eq!(h.app.active_side(), Side::Left);
+    h.press_named_with_mods(Named::F4, Modifiers::ALT);
+    assert!(h.launch_events().is_empty());
+
+    // Shift+ArrowDown and Ctrl+Space must not move cursor or mark.
+    let before_cursor = h.app.active_panel().cursor;
+    h.press_named_with_mods(Named::ArrowDown, Modifiers::SHIFT);
+    assert_eq!(h.app.active_panel().cursor, before_cursor);
+    h.press_named_with_mods(Named::Space, Modifiers::CTRL);
+    assert!(h.app.active_panel().marked.is_empty());
+
+    // Ctrl+Alt+A (with quick filter set to None) must not select all.
+    h.update(Message::SetQuickFilterShortcut(QuickFilterShortcut::None));
+    h.press_char_with_mods("a", Modifiers::CTRL | Modifiers::ALT);
+    assert!(h.app.active_panel().marked.is_empty());
+
+    // Ctrl+Shift+T must not open a new tab; Ctrl+Shift+R must not reload external changes.
+    h.press_char_with_mods("t", Modifiers::CTRL | Modifiers::SHIFT);
+    assert_eq!(h.app.left_tabs().tabs.len(), 1);
+    h.fs.add_file("/home/alex/projects/sought/unseen.txt", b"x".as_slice());
+    h.press_char_with_mods("r", Modifiers::CTRL | Modifiers::SHIFT);
+    assert!(!h.active_entry_names().contains(&"unseen.txt".to_string()));
+
+    // Alt+Escape must not close an open menu.
+    h.click_main("Mark");
+    assert_eq!(h.app.menus.open_menu(), Some(TopMenu::Mark));
+    h.press_named_with_mods(Named::Escape, Modifiers::ALT);
+    assert_eq!(h.app.menus.open_menu(), Some(TopMenu::Mark));
+    h.press_named(Named::Escape);
+    assert_eq!(h.app.menus.open_menu(), None);
+
+    // Quick filter active: Shift+Home must not move the list cursor.
+    h.update(Message::SetQuickFilterShortcut(QuickFilterShortcut::CtrlAlt));
+    h.press_char_with_mods("r", Modifiers::CTRL | Modifiers::ALT);
+    assert!(h.app.active_panel().filter_active);
+    h.press_named(Named::ArrowDown);
+    let filtered_cursor = h.app.active_panel().cursor;
+    assert_eq!(filtered_cursor, 1);
+    h.press_named_with_mods(Named::Home, Modifiers::SHIFT);
+    assert_eq!(h.app.active_panel().cursor, filtered_cursor);
+}
+
+#[test]
+fn focused_window_routes_enter_and_escape_without_hijacking() {
+    let mut h = TestHarness::new_with_fixture();
+    let main_id = h.main_window();
+
+    // Open non-modal About window: it receives focus, so navigation keys are suppressed
+    // and Enter closes About.
+    h.click_main("Help");
+    h.click_main("About");
+    let about_id = h.app.windows.about_window().expect("About window should open");
+    assert_eq!(h.app.windows.focused_window(), Some(about_id));
+    let before_cursor = h.app.active_panel().cursor;
+    h.press_named(Named::ArrowDown);
+    assert_eq!(h.app.active_panel().cursor, before_cursor);
+    h.press_named(Named::Enter);
+    assert!(h.app.windows.about_window().is_none());
+    assert_eq!(h.app.windows.focused_window(), Some(main_id));
+
+    // Re-open About, then focus the main window: Enter must enter the selected folder
+    // instead of closing About, and Escape must dismiss main-window menus first.
+    h.click_main("Help");
+    h.click_main("About");
+    assert!(h.app.windows.about_window().is_some());
+    h.update(Message::WindowFocused(main_id));
+    assert_eq!(h.app.windows.focused_window(), Some(main_id));
+
+    h.click_main("Mark");
+    assert_eq!(h.app.menus.open_menu(), Some(TopMenu::Mark));
+    h.press_named(Named::Escape);
+    assert_eq!(h.app.menus.open_menu(), None);
+    assert!(h.app.windows.about_window().is_some());
+
+    let crates_idx = h.cursor_index_of(Side::Left, "crates");
+    h.update(Message::RowClicked(Side::Left, crates_idx));
+    h.press_named(Named::Enter);
+    assert!(h.app.windows.about_window().is_some());
+    assert_eq!(
+        h.app.active_panel().cwd,
+        PathBuf::from("/home/alex/projects/sought/crates")
+    );
+
+    // Focusing About again lets Escape close it.
+    let about_id = h.app.windows.about_window().unwrap();
+    h.update(Message::WindowFocused(about_id));
+    h.press_named(Named::Escape);
+    assert!(h.app.windows.about_window().is_none());
+}
+
+#[test]
+fn external_launchers_record_without_spawning_processes() {
+    let mut h = TestHarness::new_with_local_mock_fixture();
+
+    // F3 and F4 on a directory are no-ops.
+    let crates_idx = h.cursor_index_of(Side::Left, "crates");
+    h.update(Message::RowClicked(Side::Left, crates_idx));
+    h.press_named(Named::F3);
+    h.press_named(Named::F4);
+    assert!(h.launch_events().is_empty());
+
+    // F3 on a file opens a standalone preview window (no OS launcher); close it before testing
+    // Enter (OS default open), F4 (edit), and F9 (terminal).
+    let readme_idx = h.cursor_index_of(Side::Left, "README.md");
+    h.update(Message::RowClicked(Side::Left, readme_idx));
+    h.press_named(Named::F3);
+    assert_eq!(h.app.preview.windows.len(), 1);
+    assert!(h.launch_events().is_empty());
+    h.press_named(Named::Escape);
+    assert!(h.app.preview.windows.is_empty());
+
+    h.press_named(Named::Enter);
+    h.press_named(Named::F4);
+    // F9 opens terminal in active cwd.
+    h.press_named(Named::F9);
+
+    assert_eq!(
+        h.launch_events(),
+        vec![
+            LaunchEvent::View(PathBuf::from("/home/alex/projects/sought/README.md")),
+            LaunchEvent::Edit(PathBuf::from("/home/alex/projects/sought/README.md")),
+            LaunchEvent::Terminal(PathBuf::from("/home/alex/projects/sought")),
+        ]
+    );
+}
+
+#[test]
+fn non_local_fs_blocks_os_launchers_and_supports_breadcrumbs() {
+    // Enter on a file must not invoke OS launcher on non-local MockFs and should surface an error.
+    let mut h = TestHarness::new_with_fixture();
+    let readme_idx = h.cursor_index_of(Side::Left, "README.md");
+    h.update(Message::RowClicked(Side::Left, readme_idx));
+    h.press_named(Named::Enter);
+    assert!(h.launch_events().is_empty());
+    assert!(h.app.active_panel().error.is_some());
+
+    // F4 must not invoke OS launcher on non-local MockFs.
+    let mut h = TestHarness::new_with_fixture();
+    let readme_idx = h.cursor_index_of(Side::Left, "README.md");
+    h.update(Message::RowClicked(Side::Left, readme_idx));
+    h.press_named(Named::F4);
+    assert!(h.launch_events().is_empty());
+    assert!(h.app.active_panel().error.is_some());
+
+    // F9 must not invoke OS terminal on non-local MockFs.
+    let mut h = TestHarness::new_with_fixture();
+    h.press_named(Named::F9);
+    assert!(h.launch_events().is_empty());
+    assert!(h.app.active_panel().error.is_some());
+
+    // Breadcrumbs come from the backend trait.
+    let crumbs = h.app.active_panel().fs.breadcrumbs(&h.app.active_panel().cwd);
+    assert!(!crumbs.is_empty());
+    assert_eq!(crumbs.last().unwrap().0, "sought");
+}

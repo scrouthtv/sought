@@ -69,7 +69,7 @@ cargo run -p sought-ui --example screenshots --features papirus-icons
 
 The E2E suite lives in:
 - `crates/sought-ui/tests/common/mod.rs` — reusable `TestHarness` and `build_fixture_fs()`.
-- `crates/sought-ui/tests/e2e.rs` — 18 integration tests covering the full application.
+- `crates/sought-ui/tests/e2e/` — 45 integration tests split by concern into a single `e2e` test binary (`main.rs` + 10 submodules: `async_fs.rs`, `clipboard.rs`, `console.rs`, `dnd.rs`, `file_ops.rs`, `navigation.rs`, `preview.rs`, `sorting_and_filtering.rs`, `tabs.rs`, `windows_and_keyboard.rs`). Filter by module with e.g. `cargo test -p sought-ui --test e2e clipboard::`.
 
 ### How `TestHarness` Works
 
@@ -90,7 +90,7 @@ The E2E suite lives in:
 
 ### Writing a New E2E Test
 
-Add a `#[test]` function to `crates/sought-ui/tests/e2e.rs`:
+Add a `#[test]` function to the matching submodule under `crates/sought-ui/tests/e2e/` (e.g. `navigation.rs`, `file_ops.rs`, `clipboard.rs`):
 
 ```rust
 #[test]
@@ -111,19 +111,18 @@ fn my_new_workflow() {
 }
 ```
 
-### Currently Covered Areas in `tests/e2e.rs`
+### Currently Covered Areas in `tests/e2e/`
 
-- Startup, dual-panel navigation (`Tab`, arrows, `PageUp`/`PageDown`, `Ctrl+Up`/`Ctrl+Down` category jumps, `Home`/`End`, `Enter`, `Backspace`), breadcrumbs, single-click folder opening, and reload (`Ctrl+R`)
-- Tabs (`Ctrl+T`, `Ctrl+Tab`, `Ctrl+W`) and `SessionState` persistence/restore round-trip
-- Sorting (`Name`, `Ext`, `Size`, `Date`, `Attr`) and column resize config persistence
-- Marking (`Space`, `Mark → Select All`, `Ctrl+Shift+A`, `Ctrl+NumpadAdd`) and right-click drag range selection
-- Quick filter (`Ctrl+Alt+<letter>`, `Insensitive`/`Smart` case modes, `Alt`/`None` shortcuts, `Escape`)
-- File operations (`F7` create dir, `Shift+F4` create file, `F5` copy + collision guard, `Shift+F5` copy to new name, `F6` move, `Shift+F6` rename, context menu delete)
-- Context menu, `Properties`, `Options`, and `About` windows (including headless rendering)
-- External launcher recording (`Enter`, `F4`, `F9`, `Open with...`) and non-local FS blocking of OS launchers
-- Exact modifier matching regression checks (`extra_modifiers_do_not_trigger_shortcuts`)
-- Stale async directory-load / MIME-update cancellation and async local MIME sniffing
-- In-app drag-and-drop (copy default, `Shift` move, marked vs. unmarked items, parent row safety, tab hover switch) and external inbound DnD hover/badge rendering
+- **`navigation.rs`** (5 tests): startup, dual-panel navigation (`Tab`, arrows, `PageUp`/`PageDown`, `Ctrl+Up`/`Ctrl+Down` category jumps, `Home`/`End`, `Enter`, `Backspace` cursor preservation), breadcrumbs & separator options, single-click folder opening, reload (`Ctrl+R`), and drive bar navigation / mount / unmount / hotplug
+- **`tabs.rs`** (5 tests): tabs (`Ctrl+T`, `Ctrl+Tab`, `Ctrl+W`, double-click close, locking & locked-tab navigation guard), directory history dropdown & persistence, per-tab sort order, and `SessionState` persistence/restore round-trip
+- **`sorting_and_filtering.rs`** (4 tests): sorting (`Name`, `Ext`, `Size`, `Date`, `Attr`, ignore leading dot), column resize config persistence, marking (`Space`, `Mark → Select All`, `Ctrl+Shift+A`, `Ctrl+NumpadAdd`, right-click drag range selection), and quick filter (`Ctrl+Alt+<letter>`, `Insensitive`/`Smart` case modes, `Alt`/`None` shortcuts, `Escape`)
+- **`file_ops.rs`** (3 tests): file operations (`F7` create dir, `Shift+F4` create file, `F5` copy + collision guard, `Shift+F5` copy to new name, `F6` move, `Shift+F6` rename, context menu delete) and filesystem watch debouncing/reload
+- **`dnd.rs`** (5 tests): in-app drag-and-drop (copy default, `Shift` move, marked vs. unmarked items, parent row safety, tab hover switch) and external inbound DnD hover/badge rendering
+- **`windows_and_keyboard.rs`** (6 tests): headless main-screen rendering, context menu, `Properties`, `Options`, and `About` windows, focused-window `Enter`/`Escape` routing, exact modifier matching (`extra_modifiers_do_not_trigger_shortcuts`), external launcher recording (`Enter`, `F4`, `F9`, `Open with...`), and non-local FS blocking of OS launchers
+- **`console.rs`** (5 tests): command line focus gating & release, built-ins & history navigation, `cd -<n>` history offset, external execution mode / local guard, and output clearing on directory change or file ops
+- **`preview.rs`** (5 tests): standalone `F3` preview window & inline Quick View shortcuts, Rust code viewer default, image-to-text viewer switching, hover-driven Quick View in single-click mode, and native pinch-to-zoom routing
+- **`clipboard.rs`** (5 tests): copy/paste (same-dir duplicate & conflict), cut dimming & clear-on-paste, non-local FS virtual path safety & copy paths, create file from PNG/text clipboard data, and edit/context menu rendering with text-input isolation
+- **`async_fs.rs`** (2 tests): stale async directory-load / MIME-update cancellation and async local MIME sniffing
 
 ### Common Pitfalls
 
