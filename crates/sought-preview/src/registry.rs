@@ -49,6 +49,8 @@ pub enum PreviewEvent {
     ForceLoad,
     /// Viewer scrolled (for virtualized Text/Hex rendering).
     Scrolled(scrollable::Viewport),
+    /// Pointer moved within the preview viewport (used for cursor-anchored zooming).
+    CursorMoved(iced::Point),
     /// Hex viewer offset jump input text changed.
     JumpInputChanged(String),
     /// Hex viewer offset jump submitted.

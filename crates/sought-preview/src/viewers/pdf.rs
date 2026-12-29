@@ -1,12 +1,13 @@
-use crate::pan_zoom::{PanZoomArea, PanZoomState};
+use crate::pan_zoom::{PanZoomState, ZoomMode};
 use crate::registry::{PreviewContext, PreviewEvent, PreviewInstance, PreviewModule};
 use crate::stream::load_document_task;
 use crate::styles::{control_button_style, divider_style, to_color};
 use iced::alignment::Vertical;
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
-use iced::widget::{button, column, container, image as iced_image, row, text, Space};
-use iced::{ContentFit, Element, Length, Padding, Task};
+use iced::widget::operation::{self, AbsoluteOffset};
+use iced::widget::{button, column, container, image as iced_image, mouse_area, row, scrollable, text, Id, Space};
+use iced::{Alignment, Background, Border, ContentFit, Element, Length, Padding, Task};
 use sought_fs::format_size;
 use sought_theme::AppPalette;
 use std::collections::{HashMap, VecDeque};
@@ -16,6 +17,8 @@ use std::sync::{mpsc, Arc};
 const LOW_RES_SCALE: f32 = 0.5;
 const MAX_FULL_RES_PAGES: usize = 10;
 const LOW_RES_PREFETCH_CAP: usize = 64;
+const PAGE_GAP: f32 = 12.0;
+const PAGE_PADDING: f32 = 16.0;
 
 /// Built-in pure-Rust PDF viewer powered by `hayro 0.10` with a persistent `RenderCache`.
 ///
@@ -141,6 +144,7 @@ struct RenderedPage {
 /// Handle to the per-PDF background render thread that owns a warm `hayro::RenderCache`.
 struct PdfRenderSession {
     page_count: usize,
+    page_sizes: Vec<(f32, f32)>,
     tx: mpsc::Sender<RenderCommand>,
     active_seq: Arc<AtomicU64>,
 }
@@ -170,6 +174,7 @@ impl PdfRenderSession {
 enum PdfPayload {
     SessionStarted {
         page_count: usize,
+        page_sizes: Vec<(f32, f32)>,
         tx: mpsc::Sender<RenderCommand>,
         active_seq: Arc<AtomicU64>,
     },
@@ -198,6 +203,12 @@ enum PdfState {
     Ready {
         session: Arc<PdfRenderSession>,
         page_index: usize,
+        scroll_id: String,
+        scroll_x: f32,
+        scroll_y: f32,
+        viewport_width: f32,
+        viewport_height: f32,
+        last_cursor: Option<(f32, f32)>,
         upgrading_full: bool,
         target_scale_key: u32,
         lru_clock: u64,
@@ -259,6 +270,121 @@ fn pick_display_handle<'a>(
     low_res_cache.get(&page_index)
 }
 
+fn page_display_size(raw: (f32, f32), viewport_width: f32, zoom_mode: ZoomMode) -> (f32, f32) {
+    let raw_w = raw.0.max(1.0);
+    let raw_h = raw.1.max(1.0);
+    let aspect = raw_h / raw_w;
+    let width = match zoom_mode {
+        ZoomMode::Fit => (viewport_width - PAGE_PADDING * 2.0).max(120.0),
+        ZoomMode::Manual(z) => (raw_w * z.max(0.1)).max(40.0),
+    };
+    (width, (width * aspect).max(40.0))
+}
+
+/// Compute `(top_y, width, height)` for each page in the vertical scroll stack and total content height.
+fn compute_page_layout(
+    page_sizes: &[(f32, f32)],
+    viewport_width: f32,
+    zoom_mode: ZoomMode,
+) -> (Vec<(f32, f32, f32)>, f32) {
+    let mut layout = Vec::with_capacity(page_sizes.len());
+    let mut y = PAGE_PADDING;
+    for (idx, &raw) in page_sizes.iter().enumerate() {
+        let (w, h) = page_display_size(raw, viewport_width, zoom_mode);
+        layout.push((y, w, h));
+        y += h;
+        if idx + 1 < page_sizes.len() {
+            y += PAGE_GAP;
+        }
+    }
+    y += PAGE_PADDING;
+    (layout, y)
+}
+
+/// Return `(first, last_exclusive)` page indices visible in `[scroll_y, scroll_y + viewport_height]`
+/// with 1 page of overscan above and below.
+fn visible_page_range(
+    layout: &[(f32, f32, f32)],
+    scroll_y: f32,
+    viewport_height: f32,
+) -> (usize, usize) {
+    if layout.is_empty() {
+        return (0, 0);
+    }
+    let vp_bottom = scroll_y + viewport_height.max(1.0);
+    let mut first = 0;
+    for (i, &(top, _, h)) in layout.iter().enumerate() {
+        if top + h >= scroll_y {
+            first = i;
+            break;
+        }
+        first = i;
+    }
+    let mut last = first;
+    for (i, &(top, _, _)) in layout.iter().enumerate().skip(first) {
+        if top > vp_bottom {
+            break;
+        }
+        last = i + 1;
+    }
+    (first.saturating_sub(1), (last + 1).min(layout.len()))
+}
+
+/// Return the page index covering the vertical midpoint of the viewport.
+fn active_page_at(
+    layout: &[(f32, f32, f32)],
+    scroll_y: f32,
+    viewport_height: f32,
+) -> usize {
+    if layout.is_empty() {
+        return 0;
+    }
+    let mid = scroll_y + viewport_height.max(1.0) * 0.5;
+    for (i, &(top, _, h)) in layout.iter().enumerate() {
+        if mid <= top + h + PAGE_GAP * 0.5 {
+            return i;
+        }
+    }
+    layout.len() - 1
+}
+
+/// Compute total scrollable content width so the page stack stays horizontally centered
+/// when narrower than the viewport.
+fn content_width_for(layout: &[(f32, f32, f32)], viewport_width: f32) -> f32 {
+    let max_page_w = layout.iter().map(|&(_, w, _)| w).fold(0.0f32, f32::max);
+    (max_page_w + PAGE_PADDING * 2.0).max(viewport_width)
+}
+
+/// Compute the new `(scroll_x, scroll_y)` when zooming so the document point under `anchor`
+/// (in viewport-local coordinates) stays pinned under the cursor.
+#[allow(clippy::too_many_arguments)]
+fn compute_zoom_scroll(
+    page_sizes: &[(f32, f32)],
+    old_zoom: ZoomMode,
+    new_zoom: ZoomMode,
+    scroll_x: f32,
+    scroll_y: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+    anchor: (f32, f32),
+) -> (f32, f32) {
+    let (old_layout, old_h) = compute_page_layout(page_sizes, viewport_width, old_zoom);
+    let (new_layout, new_h) = compute_page_layout(page_sizes, viewport_width, new_zoom);
+    let old_cw = content_width_for(&old_layout, viewport_width);
+    let new_cw = content_width_for(&new_layout, viewport_width);
+    let old_max_w = old_layout.iter().map(|&(_, w, _)| w).fold(1.0f32, f32::max);
+    let new_max_w = new_layout.iter().map(|&(_, w, _)| w).fold(1.0f32, f32::max);
+
+    let (ax, ay) = anchor;
+    let doc_ratio_y = ((scroll_y + ay) / old_h.max(1.0)).clamp(0.0, 1.0);
+    let new_y = (doc_ratio_y * new_h - ay).clamp(0.0, (new_h - viewport_height).max(0.0));
+
+    let dx_from_center = (scroll_x + ax) - old_cw * 0.5;
+    let scaled_dx = dx_from_center * (new_max_w / old_max_w);
+    let new_x = (new_cw * 0.5 + scaled_dx - ax).clamp(0.0, (new_cw - viewport_width).max(0.0));
+    (new_x, new_y)
+}
+
 fn start_pdf_render_stream(
     bytes: Vec<u8>,
     generation: u64,
@@ -296,11 +422,14 @@ fn start_pdf_render_stream(
                 return;
             }
 
+            let page_sizes: Vec<(f32, f32)> =
+                pages.iter().map(|p| p.render_dimensions()).collect();
             let cache = hayro::RenderCache::new();
             let _ = out_tx.unbounded_send(PreviewEvent::Opaque {
                 generation,
                 payload: Arc::new(PdfPayload::SessionStarted {
                     page_count,
+                    page_sizes,
                     tx: cmd_tx,
                     active_seq: active_seq_worker,
                 }),
@@ -479,7 +608,7 @@ impl PdfInstance {
         (self.pan_zoom.zoom_factor() * 1.5).clamp(0.75, 4.0)
     }
 
-    fn navigate_to(&mut self, next_page: usize) {
+    fn request_active_and_prefetch(&mut self, next_page: usize) {
         let target_scale = self.current_render_scale();
         let target_key = scale_key(target_scale);
         if let PdfState::Ready {
@@ -492,7 +621,6 @@ impl PdfInstance {
             ..
         } = &mut self.state
             && next_page < session.page_count
-            && next_page != *page_index
         {
             *page_index = next_page;
             *target_scale_key = target_key;
@@ -526,6 +654,34 @@ impl PdfInstance {
                 }
             }
         }
+    }
+
+    fn navigate_to(&mut self, next_page: usize) -> Task<PreviewEvent> {
+        let zoom_mode = self.pan_zoom.zoom_mode;
+        let scroll_target = if let PdfState::Ready {
+            session,
+            scroll_id,
+            viewport_width,
+            ..
+        } = &self.state
+            && next_page < session.page_count
+        {
+            let (layout, _) =
+                compute_page_layout(&session.page_sizes, *viewport_width, zoom_mode);
+            layout
+                .get(next_page)
+                .map(|&(top, _, _)| (scroll_id.clone(), (top - PAGE_PADDING).max(0.0)))
+        } else {
+            None
+        };
+        self.request_active_and_prefetch(next_page);
+        if let Some((scroll_id, y)) = scroll_target {
+            if let PdfState::Ready { scroll_y, .. } = &mut self.state {
+                *scroll_y = y;
+            }
+            return operation::scroll_to(Id::from(scroll_id), AbsoluteOffset { x: 0.0, y });
+        }
+        Task::none()
     }
 }
 
@@ -581,6 +737,7 @@ impl PreviewInstance for PdfInstance {
                 match pdf_payload {
                     PdfPayload::SessionStarted {
                         page_count,
+                        page_sizes,
                         tx,
                         active_seq,
                     } => {
@@ -588,10 +745,17 @@ impl PreviewInstance for PdfInstance {
                         self.state = PdfState::Ready {
                             session: Arc::new(PdfRenderSession {
                                 page_count: *page_count,
+                                page_sizes: page_sizes.clone(),
                                 tx: tx.clone(),
                                 active_seq: Arc::clone(active_seq),
                             }),
                             page_index: 0,
+                            scroll_id: ctx.scroll_id.clone(),
+                            scroll_x: 0.0,
+                            scroll_y: 0.0,
+                            viewport_width: 800.0,
+                            viewport_height: 600.0,
+                            last_cursor: None,
                             upgrading_full: true,
                             target_scale_key: initial_key,
                             lru_clock: 0,
@@ -610,6 +774,7 @@ impl PreviewInstance for PdfInstance {
                             lru_clock,
                             full_res_cache,
                             low_res_cache,
+                            ..
                         } = &mut self.state
                         {
                             let handle = iced_image::Handle::from_rgba(
@@ -686,7 +851,7 @@ impl PreviewInstance for PdfInstance {
                     && *page_index > 0
                 {
                     let target = *page_index - 1;
-                    self.navigate_to(target);
+                    return self.navigate_to(target);
                 }
                 Task::none()
             }
@@ -699,7 +864,49 @@ impl PreviewInstance for PdfInstance {
                     && *page_index + 1 < session.page_count
                 {
                     let target = *page_index + 1;
-                    self.navigate_to(target);
+                    return self.navigate_to(target);
+                }
+                Task::none()
+            }
+            PreviewEvent::CursorMoved(point) => {
+                if let PdfState::Ready {
+                    last_cursor,
+                    viewport_width,
+                    viewport_height,
+                    ..
+                } = &mut self.state
+                {
+                    let x = point.x.clamp(0.0, *viewport_width);
+                    let y = point.y.clamp(0.0, *viewport_height);
+                    *last_cursor = Some((x, y));
+                }
+                Task::none()
+            }
+            PreviewEvent::Scrolled(vp) => {
+                let zoom_mode = self.pan_zoom.zoom_mode;
+                let next_active = if let PdfState::Ready {
+                    session,
+                    page_index,
+                    scroll_x,
+                    scroll_y,
+                    viewport_width,
+                    viewport_height,
+                    ..
+                } = &mut self.state
+                {
+                    *scroll_x = vp.absolute_offset().x;
+                    *scroll_y = vp.absolute_offset().y;
+                    *viewport_width = vp.bounds().width.max(120.0);
+                    *viewport_height = vp.bounds().height.max(120.0);
+                    let (layout, _) =
+                        compute_page_layout(&session.page_sizes, *viewport_width, zoom_mode);
+                    let center = active_page_at(&layout, *scroll_y, *viewport_height);
+                    (center != *page_index).then_some(center)
+                } else {
+                    None
+                };
+                if let Some(center) = next_active {
+                    self.request_active_and_prefetch(center);
                 }
                 Task::none()
             }
@@ -709,20 +916,50 @@ impl PreviewInstance for PdfInstance {
                     crate::pan_zoom::PanZoomEvent::PanBy { .. }
                         | crate::pan_zoom::PanZoomEvent::ResetPan
                 );
+                let old_zoom = self.pan_zoom.zoom_mode;
                 self.pan_zoom.apply(ev);
                 if !is_zoom {
                     return Task::none();
                 }
+                let new_zoom = self.pan_zoom.zoom_mode;
                 let next_scale = self.current_render_scale();
                 let next_key = scale_key(next_scale);
+                let mut scroll_task = Task::none();
                 if let PdfState::Ready {
+                    session,
                     page_index,
+                    scroll_id,
+                    scroll_x,
+                    scroll_y,
+                    viewport_width,
+                    viewport_height,
+                    last_cursor,
                     upgrading_full,
                     target_scale_key,
                     full_res_cache,
                     ..
                 } = &mut self.state
                 {
+                    if new_zoom != old_zoom {
+                        let anchor = last_cursor
+                            .unwrap_or((*viewport_width * 0.5, *viewport_height * 0.5));
+                        let (nx, ny) = compute_zoom_scroll(
+                            &session.page_sizes,
+                            old_zoom,
+                            new_zoom,
+                            *scroll_x,
+                            *scroll_y,
+                            *viewport_width,
+                            *viewport_height,
+                            anchor,
+                        );
+                        *scroll_x = nx;
+                        *scroll_y = ny;
+                        scroll_task = operation::scroll_to(
+                            Id::from(scroll_id.clone()),
+                            AbsoluteOffset { x: nx, y: ny },
+                        );
+                    }
                     let current_key = full_res_cache
                         .get(page_index)
                         .map(|e| e.scale_key)
@@ -732,20 +969,20 @@ impl PreviewInstance for PdfInstance {
                         self.zoom_debounce_seq = self.zoom_debounce_seq.wrapping_add(1);
                         *target_scale_key = current_key;
                         *upgrading_full = false;
-                        return Task::none();
+                        return scroll_task;
                     }
                     // Debounce rapid zoom updates so the existing bitmap stays smoothly
                     // GPU-scaled without swapping/flickering mid-gesture.
                     // Keep at most one timer job in flight on the shared worker pool.
                     self.zoom_debounce_seq = self.zoom_debounce_seq.wrapping_add(1);
                     if self.zoom_timer_active {
-                        return Task::none();
+                        return scroll_task;
                     }
                     self.zoom_timer_active = true;
                     let seq = self.zoom_debounce_seq;
                     let generation = ctx.generation;
                     let cancel = Arc::clone(&ctx.cancel);
-                    return crate::stream::run_on_worker(move || {
+                    let timer_task = crate::stream::run_on_worker(move || {
                         std::thread::sleep(std::time::Duration::from_millis(150));
                         if cancel.load(Ordering::Acquire) {
                             PreviewEvent::LoadError {
@@ -756,8 +993,9 @@ impl PreviewInstance for PdfInstance {
                             PreviewEvent::PdfZoomSettled { generation, seq }
                         }
                     });
+                    return Task::batch([scroll_task, timer_task]);
                 }
-                Task::none()
+                scroll_task
             }
             PreviewEvent::PdfZoomSettled { generation, seq }
                 if generation == ctx.generation =>
@@ -844,13 +1082,15 @@ impl PreviewInstance for PdfInstance {
                     return (true, self.update(ctx, PreviewEvent::PdfNextPage));
                 }
                 Key::Named(Named::Home) => {
-                    self.navigate_to(0);
-                    return (true, Task::none());
+                    return (true, self.navigate_to(0));
                 }
                 Key::Named(Named::End) => {
-                    if let PdfState::Ready { session, .. } = &self.state {
-                        let last = session.page_count.saturating_sub(1);
-                        self.navigate_to(last);
+                    let last = match &self.state {
+                        PdfState::Ready { session, .. } => Some(session.page_count.saturating_sub(1)),
+                        _ => None,
+                    };
+                    if let Some(last) = last {
+                        return (true, self.navigate_to(last));
                     }
                     return (true, Task::none());
                 }
@@ -942,6 +1182,10 @@ impl PreviewInstance for PdfInstance {
             PdfState::Ready {
                 session,
                 page_index,
+                scroll_id,
+                scroll_y,
+                viewport_width,
+                viewport_height,
                 upgrading_full,
                 target_scale_key,
                 full_res_cache,
@@ -981,25 +1225,101 @@ impl PreviewInstance for PdfInstance {
                 .padding(Padding::from([4, 10]))
                 .width(Length::Fill);
 
-                let content: Element<'_, PreviewEvent> = if let Some(handle) =
-                    pick_display_handle(
-                        full_res_cache,
-                        low_res_cache,
-                        *page_index,
-                        *target_scale_key,
-                    ) {
-                    PanZoomArea::new(
-                        iced_image(handle.clone())
-                            .content_fit(ContentFit::Contain)
-                            .width(Length::Fill)
-                            .height(Length::Fill),
-                        &self.pan_zoom,
-                        PreviewEvent::PanZoom,
-                    )
-                    .into()
+                let (layout, total_height) = compute_page_layout(
+                    &session.page_sizes,
+                    *viewport_width,
+                    self.pan_zoom.zoom_mode,
+                );
+                let content_width = content_width_for(&layout, *viewport_width);
+                let (first, last) = visible_page_range(&layout, *scroll_y, *viewport_height);
+
+                let top_space = layout
+                    .get(first)
+                    .map(|&(top, _, _)| top)
+                    .unwrap_or(PAGE_PADDING);
+                let bottom_space = if last < layout.len() {
+                    (total_height - layout[last].0).max(0.0)
                 } else {
-                    centered("Rendering page...", palette)
+                    PAGE_PADDING
                 };
+
+                let mut pages_col = column![]
+                    .align_x(Alignment::Center)
+                    .width(Length::Fixed(content_width));
+                if top_space > 0.0 {
+                    pages_col = pages_col.push(Space::new().height(top_space));
+                }
+
+                for (idx, &(_, w, h)) in layout.iter().enumerate().take(last).skip(first) {
+                    let page_card: Element<'_, PreviewEvent> = if let Some(handle) =
+                        pick_display_handle(
+                            full_res_cache,
+                            low_res_cache,
+                            idx,
+                            *target_scale_key,
+                        )
+                    {
+                        container(
+                            iced_image(handle.clone())
+                                .content_fit(ContentFit::Contain)
+                                .width(Length::Fixed(w))
+                                .height(Length::Fixed(h)),
+                        )
+                        .width(Length::Fixed(w))
+                        .height(Length::Fixed(h))
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(iced::Color::WHITE)),
+                            border: Border {
+                                color: to_color(palette.border),
+                                width: 1.0,
+                                radius: 2.0.into(),
+                            },
+                            ..Default::default()
+                        })
+                        .into()
+                    } else {
+                        container(
+                            text(format!("Page {}", idx + 1))
+                                .size(13)
+                                .color(to_color(palette.muted_fg)),
+                        )
+                        .width(Length::Fixed(w))
+                        .height(Length::Fixed(h))
+                        .center_x(Length::Fixed(w))
+                        .center_y(Length::Fixed(h))
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(iced::Color::WHITE)),
+                            border: Border {
+                                color: to_color(palette.border),
+                                width: 1.0,
+                                radius: 2.0.into(),
+                            },
+                            ..Default::default()
+                        })
+                        .into()
+                    };
+                    pages_col = pages_col.push(page_card);
+                    if idx + 1 < last {
+                        pages_col = pages_col.push(Space::new().height(PAGE_GAP));
+                    }
+                }
+
+                if bottom_space > 0.0 {
+                    pages_col = pages_col.push(Space::new().height(bottom_space));
+                }
+
+                let content = mouse_area(
+                    scrollable(pages_col)
+                        .id(Id::from(scroll_id.clone()))
+                        .direction(scrollable::Direction::Both {
+                            vertical: scrollable::Scrollbar::default(),
+                            horizontal: scrollable::Scrollbar::default(),
+                        })
+                        .on_scroll(PreviewEvent::Scrolled)
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                )
+                .on_move(PreviewEvent::CursorMoved);
 
                 column![
                     toolbar,
@@ -1117,5 +1437,45 @@ mod tests {
         let mut clock = 0;
         insert_full_res_lru(&mut full, 1, 150, full_handle, &mut clock, MAX_FULL_RES_PAGES);
         assert!(pick_display_handle(&full, &low, 1, 150).is_some());
+    }
+
+    #[test]
+    fn continuous_scroll_layout_visibility_and_active_page() {
+        let sizes = vec![(200.0, 400.0), (200.0, 400.0), (200.0, 400.0), (200.0, 400.0)];
+        let (layout, total) = compute_page_layout(&sizes, 232.0, ZoomMode::Fit);
+        assert_eq!(layout.len(), 4);
+        assert!((layout[0].1 - 200.0).abs() < 0.01);
+        assert!((layout[0].2 - 400.0).abs() < 0.01);
+        assert!(total > 1600.0);
+
+        assert_eq!(active_page_at(&layout, 0.0, 400.0), 0);
+        assert_eq!(active_page_at(&layout, 420.0, 400.0), 1);
+        assert_eq!(active_page_at(&layout, 1400.0, 400.0), 3);
+
+        let (first, last) = visible_page_range(&layout, 0.0, 400.0);
+        assert_eq!(first, 0);
+        assert!((2..=4).contains(&last));
+    }
+
+    #[test]
+    fn zoom_scroll_keeps_cursor_anchor_and_centers_narrow_pages() {
+        let sizes = vec![(400.0, 600.0), (400.0, 600.0)];
+        let (narrow_layout, _) = compute_page_layout(&sizes, 1000.0, ZoomMode::Manual(1.0));
+        assert_eq!(content_width_for(&narrow_layout, 1000.0), 1000.0);
+
+        let (nx, ny) = compute_zoom_scroll(
+            &sizes,
+            ZoomMode::Manual(1.0),
+            ZoomMode::Manual(2.0),
+            0.0,
+            100.0,
+            800.0,
+            600.0,
+            (400.0, 300.0),
+        );
+        // Zooming in 2x around viewport center (400, 300) scrolls down significantly
+        // instead of pinning at top-left (0, 0).
+        assert!(ny > 300.0);
+        assert!((nx - 16.0).abs() < 20.0);
     }
 }
