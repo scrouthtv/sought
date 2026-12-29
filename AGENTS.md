@@ -45,7 +45,7 @@ cargo run -r -p sought-ui
 - In non-local/mock code paths, call `fs.detect_mime(...)` (via `FileSystem::detect_mime`) or `sought_fs::detect_mime_from_bytes` — never perform direct `std::fs` MIME sniffing outside `LocalFs`.
 
 ### 2. Docs and Screenshots
-- For all new or changed behavior add or update unit tests and hermetic E2E in `crates/sought-ui/tests/e2e.rs`.
+- For all new or changed behavior add or update unit tests and hermetic E2E in `crates/sought-ui/tests/e2e/`.
 - Always run `cargo test --workspace` and `cargo clippy --workspace --all-targets` before finishing.
 - Always update the relevant `docs/*.md` file when architecture, config, or behavior changes
 - Regenerate screenshots as required.

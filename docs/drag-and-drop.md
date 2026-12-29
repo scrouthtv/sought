@@ -47,7 +47,7 @@ flowchart TD
 | `crates/sought-ui/src/ui/panel.rs` | Exposes `DragViewState`, wraps rows in `mouse_area(container(...))`, wraps the scrollable list area for panel-body drops, and wires tab hover enter/exit messages. |
 | `crates/sought-ui/src/ui/context_menu.rs` | Renders `view_drag_badge` (floating `Copy` / `Move` pill offset by `(28, 36)` px so it clears the pointer and OS drag emblem). |
 | `crates/sought-ui/src/theme.rs` | Defines `row_container_style` drop-target highlighting and extends `panel_frame_style` and `tab_item_style` for drag/drop highlights. |
-| `crates/sought-ui/tests/e2e.rs` | Hermetic E2E tests covering in-app copy/move, marked vs. unmarked payloads, `..` drops, click compatibility, tab hover-to-focus, outbound boundary handoff, and inbound external hover/badge rendering. |
+| `crates/sought-ui/tests/e2e/dnd.rs` | Hermetic E2E tests covering in-app copy/move, marked vs. unmarked payloads, `..` drops, click compatibility, tab hover-to-focus, outbound boundary handoff, and inbound external hover/badge rendering. |
 
 ---
 
@@ -113,7 +113,7 @@ The `DndPlatform` trait is injected via `AppDeps` (`NoopDndPlatform` in tests an
 - **Unit tests (`crates/sought-ui/src/dnd/mod.rs`)**:
   - `uri_list_round_trip_special_chars_and_unicode`
   - `decode_uri_list_ignores_comments_blanks_and_non_file_schemes`
-- **E2E tests (`crates/sought-ui/tests/e2e.rs`)**:
+- **E2E tests (`crates/sought-ui/tests/e2e/dnd.rs`)**:
   - `drag_and_drop_copy_default_and_shift_move_in_app`
   - `drag_marked_vs_unmarked_items_and_parent_row`
   - `drag_safety_parent_not_draggable_and_click_compatibility`
