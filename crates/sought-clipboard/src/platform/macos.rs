@@ -1,12 +1,13 @@
 use crate::image_conv;
 use crate::{ClipboardContent, ClipboardData, ClipboardDataKind, ClipboardFiles, FileTransferKind};
 use image::ImageFormat;
-use objc2::AnyThread;
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{
     NSPasteboard, NSPasteboardItem, NSPasteboardTypeHTML, NSPasteboardTypePNG,
-    NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardWriting,
 };
-use objc2_foundation::{NSArray, NSData, NSString, NSURL};
+use objc2_foundation::{NSArray, NSString, NSURL};
 use std::path::PathBuf;
 
 const CUT_MARKER_TYPE: &str = "dev.sought.cut-files";
@@ -15,7 +16,8 @@ pub fn set_files(paths: &[PathBuf], kind: FileTransferKind) -> Result<(), String
     let pb = NSPasteboard::generalPasteboard();
     pb.clearContents();
 
-    let mut items = Vec::with_capacity(paths.len());
+    let mut items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
+        Vec::with_capacity(paths.len());
     for path in paths {
         let s = NSString::from_str(&path.to_string_lossy());
         let url = NSURL::fileURLWithPath(&s);
@@ -26,10 +28,10 @@ pub fn set_files(paths: &[PathBuf], kind: FileTransferKind) -> Result<(), String
         if kind == FileTransferKind::Cut {
             item.setString_forType(&NSString::from_str("1"), &NSString::from_str(CUT_MARKER_TYPE));
         }
-        items.push(item);
+        items.push(ProtocolObject::from_retained(item));
     }
     let arr = NSArray::from_retained_slice(&items);
-    if !pb.writeObjects(objc2::runtime::ProtocolObject::from_ref(&*arr)) {
+    if !pb.writeObjects(&arr) {
         return Err("Failed to write files to NSPasteboard".to_string());
     }
     Ok(())
