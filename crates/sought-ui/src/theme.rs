@@ -281,14 +281,22 @@ pub fn row_button_style(
 }
 
 pub fn flat_button_style(palette: AppPalette) -> impl Fn(&Theme, button::Status) -> button::Style {
+    menu_bar_button_style(palette, false)
+}
+
+pub fn menu_bar_button_style(
+    palette: AppPalette,
+    active: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let bg = match status {
-            button::Status::Hovered => {
-                Some(Background::Color(to_color_alpha(palette.accent, 0.20)))
-            }
             button::Status::Pressed => {
                 Some(Background::Color(to_color_alpha(palette.accent, 0.35)))
             }
+            button::Status::Hovered => {
+                Some(Background::Color(to_color_alpha(palette.accent, 0.20)))
+            }
+            _ if active => Some(Background::Color(to_color_alpha(palette.accent, 0.25))),
             _ => None,
         };
         button::Style {

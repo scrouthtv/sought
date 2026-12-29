@@ -2,7 +2,7 @@ use crate::app::{Dialog, Message, TopMenu, CONSOLE_INPUT_ID, DIALOG_INPUT_ID};
 use crate::icons::IconSet;
 use crate::theme::{
     console_input_style, dialog_button_style, dialog_primary_button_style, divider_style,
-    flat_button_style, menu_dropdown_style, to_color, toolbar_style,
+    flat_button_style, menu_bar_button_style, menu_dropdown_style, to_color, toolbar_style,
 };
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
@@ -57,29 +57,41 @@ const SHORTCUT_COPY_PATHS: &str = "⌘⇧C";
 #[cfg(not(target_os = "macos"))]
 const SHORTCUT_COPY_PATHS: &str = "Ctrl+Shift+C";
 
-pub fn view_menu_bar<'a>(palette: AppPalette) -> Element<'a, Message> {
-    let edit_btn = button(text("Edit").size(13))
+fn menu_bar_button<'a>(
+    label: &'a str,
+    menu: TopMenu,
+    open_menu: Option<TopMenu>,
+    palette: AppPalette,
+) -> Element<'a, Message> {
+    let btn = button(text(label).size(13))
         .padding(Padding::from([4, 10]))
-        .style(flat_button_style(palette))
-        .on_press(Message::ToggleMenu(TopMenu::Edit));
+        .style(menu_bar_button_style(palette, open_menu == Some(menu)))
+        .on_press(Message::ToggleMenu(menu));
 
-    let mark_btn = button(text("Mark").size(13))
-        .padding(Padding::from([4, 10]))
-        .style(flat_button_style(palette))
-        .on_press(Message::ToggleMenu(TopMenu::Mark));
+    mouse_area(btn)
+        .on_enter(Message::HoverMenu(menu))
+        .into()
+}
 
-    let config_btn = button(text("Configuration").size(13))
-        .padding(Padding::from([4, 10]))
-        .style(flat_button_style(palette))
-        .on_press(Message::ToggleMenu(TopMenu::Configuration));
+pub fn view_menu_bar<'a>(
+    palette: AppPalette,
+    open_menu: Option<TopMenu>,
+) -> Element<'a, Message> {
+    let edit_btn = menu_bar_button("Edit", TopMenu::Edit, open_menu, palette);
+    let mark_btn = menu_bar_button("Mark", TopMenu::Mark, open_menu, palette);
+    let config_btn = menu_bar_button("Configuration", TopMenu::Configuration, open_menu, palette);
+    let help_btn = menu_bar_button("Help", TopMenu::Help, open_menu, palette);
 
-    let help_btn = button(text("Help").size(13))
-        .padding(Padding::from([4, 10]))
-        .style(flat_button_style(palette))
-        .on_press(Message::ToggleMenu(TopMenu::Help));
+    let trailing_spacer: Element<'a, Message> = if open_menu.is_some() {
+        mouse_area(Space::new().width(Length::Fill).height(24.0))
+            .on_press(Message::CloseMenus)
+            .into()
+    } else {
+        Space::new().width(Length::Fill).into()
+    };
 
     let bar = container(
-        row![edit_btn, mark_btn, config_btn, help_btn, Space::new().width(Length::Fill)]
+        row![edit_btn, mark_btn, config_btn, help_btn, trailing_spacer]
             .spacing(2)
             .align_y(Vertical::Center),
     )
@@ -399,7 +411,7 @@ pub fn view_edit_dropdown<'a>(palette: AppPalette) -> Element<'a, Message> {
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(Padding {
-            top: 28.0,
+            top: 0.0,
             left: 6.0,
             right: 0.0,
             bottom: 0.0,
@@ -439,7 +451,7 @@ pub fn view_mark_dropdown<'a>(palette: AppPalette) -> Element<'a, Message> {
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(Padding {
-            top: 28.0,
+            top: 0.0,
             left: 52.0,
             right: 0.0,
             bottom: 0.0,
@@ -459,7 +471,7 @@ pub fn view_configuration_dropdown<'a>(palette: AppPalette) -> Element<'a, Messa
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(Padding {
-            top: 28.0,
+            top: 0.0,
             left: 104.0,
             right: 0.0,
             bottom: 0.0,
@@ -479,7 +491,7 @@ pub fn view_help_dropdown<'a>(palette: AppPalette) -> Element<'a, Message> {
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(Padding {
-            top: 28.0,
+            top: 0.0,
             left: 208.0,
             right: 0.0,
             bottom: 0.0,
