@@ -657,8 +657,7 @@ impl PreviewInstance for CodeInstance {
             list = list.push(Space::new().height(top_space));
         }
 
-        for idx in first..last {
-            let line_spans = &self.lines[idx];
+        for (idx, line_spans) in self.lines.iter().enumerate().take(last).skip(first) {
             let gutter = container(
                 text(format!("{}", idx + 1))
                     .font(Font::MONOSPACE)

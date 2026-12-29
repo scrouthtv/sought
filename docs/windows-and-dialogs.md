@@ -119,6 +119,6 @@ All keyboard shortcuts are handled in `Sought::handle_key` (`crates/sought-ui/sr
 ## 7. Testing Checklist
 
 When adding or modifying any window or dialog:
-- Add headless render coverage in `crates/sought-ui/tests/e2e.rs` using `h.assert_window_renders(win_id, size)`.
+- Add headless render coverage in `crates/sought-ui/tests/e2e/windows_and_keyboard.rs` using `h.assert_window_renders(win_id, size)`.
 - Verify button interactions with `h.click_window(win_id, size, "<label>")`.
 - Never call `std::fs` or spawn OS processes when opening or rendering a dialog — route through `FileSystem` / `AppDeps`.

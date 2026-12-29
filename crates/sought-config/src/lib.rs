@@ -111,8 +111,6 @@ impl fmt::Display for CommandExecutionMode {
 #[serde(default)]
 pub struct CommandLineConfig {
     pub execution_mode: CommandExecutionMode,
-    /// When `true`, typing any ASCII letter outside quick-filtering focuses the command line.
-    pub focus_on_type: bool,
 }
 
 /// `[color]` configuration section (currently reserved).
@@ -361,6 +359,35 @@ impl fmt::Display for BreadcrumbSeparator {
     }
 }
 
+/// Action taken when typing an ASCII letter directly in the active panel
+/// (with no modifiers or `Shift`) while no text input is focused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectTypingAction {
+    /// Typing does nothing; explicit shortcuts are used instead (default).
+    #[default]
+    None,
+    /// Immediately focus the command line and insert the typed character.
+    CommandPrompt,
+    /// Immediately open the configured default search/filter mode and insert the typed character.
+    QuickSearchFilter,
+}
+
+impl DirectTypingAction {
+    /// All selectable actions in display order.
+    pub const ALL: &'static [Self] = &[Self::None, Self::CommandPrompt, Self::QuickSearchFilter];
+}
+
+impl fmt::Display for DirectTypingAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::CommandPrompt => f.write_str("Command prompt"),
+            Self::QuickSearchFilter => f.write_str("Quick search / filter"),
+        }
+    }
+}
+
 /// `[file_browsing]` configuration section.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -368,6 +395,7 @@ pub struct FileBrowsingConfig {
     pub open_folder_on_single_click: bool,
     pub advance_cursor_on_select: bool,
     pub auto_refresh: bool,
+    pub direct_typing_action: DirectTypingAction,
     pub quick_filter_case_sensitivity: QuickFilterCase,
     pub quick_filter_shortcut: QuickFilterShortcut,
     pub sort_ignore_leading_dot: bool,
@@ -382,6 +410,7 @@ impl Default for FileBrowsingConfig {
             open_folder_on_single_click: false,
             advance_cursor_on_select: false,
             auto_refresh: true,
+            direct_typing_action: DirectTypingAction::default(),
             quick_filter_case_sensitivity: QuickFilterCase::default(),
             quick_filter_shortcut: QuickFilterShortcut::default(),
             sort_ignore_leading_dot: false,
@@ -646,12 +675,7 @@ fn collect_unknown_keys(root: &toml::Table) -> Vec<String> {
         match key.as_str() {
             "color" => check_section_keys("color", value, &[], &mut warnings),
             "command_line" => {
-                check_section_keys(
-                    "command_line",
-                    value,
-                    &["execution_mode", "focus_on_type"],
-                    &mut warnings,
-                );
+                check_section_keys("command_line", value, &["execution_mode"], &mut warnings);
             }
             "drives" => {
                 check_section_keys(
@@ -676,6 +700,7 @@ fn collect_unknown_keys(root: &toml::Table) -> Vec<String> {
                         "open_folder_on_single_click",
                         "advance_cursor_on_select",
                         "auto_refresh",
+                        "direct_typing_action",
                         "quick_filter_case_sensitivity",
                         "quick_filter_shortcut",
                         "sort_ignore_leading_dot",
@@ -794,9 +819,9 @@ mod tests {
     fn round_trip_toml_contains_top_level_category_tables() {
         let mut config = Config::default();
         config.command_line.execution_mode = CommandExecutionMode::ExternalTerminal;
-        config.command_line.focus_on_type = true;
         config.file_browsing.open_folder_on_single_click = true;
         config.file_browsing.advance_cursor_on_select = true;
+        config.file_browsing.direct_typing_action = DirectTypingAction::QuickSearchFilter;
         config.file_browsing.quick_filter_case_sensitivity = QuickFilterCase::Smart;
         config.file_browsing.quick_filter_shortcut = QuickFilterShortcut::Alt;
         config.file_browsing.sort_ignore_leading_dot = true;
@@ -809,12 +834,13 @@ mod tests {
         assert!(toml_text.contains("[color]"));
         assert!(toml_text.contains("[command_line]"));
         assert!(toml_text.contains("execution_mode = \"external_terminal\""));
-        assert!(toml_text.contains("focus_on_type = true"));
+        assert!(!toml_text.contains("focus_on_type"));
         assert!(toml_text.contains("[file_browsing]"));
         assert!(toml_text.contains("[file_browsing.column_widths]"));
         assert!(toml_text.contains("[file_operations]"));
         assert!(toml_text.contains("open_folder_on_single_click = true"));
         assert!(toml_text.contains("advance_cursor_on_select = true"));
+        assert!(toml_text.contains("direct_typing_action = \"quick_search_filter\""));
         assert!(toml_text.contains("quick_filter_case_sensitivity = \"smart\""));
         assert!(toml_text.contains("quick_filter_shortcut = \"alt\""));
         assert!(toml_text.contains("sort_ignore_leading_dot = true"));
@@ -842,6 +868,10 @@ mod tests {
         let loaded = parse_config_toml("[file_browsing]\n").expect("parse partial");
         assert!(!loaded.config.file_browsing.open_folder_on_single_click);
         assert!(!loaded.config.file_browsing.advance_cursor_on_select);
+        assert_eq!(
+            loaded.config.file_browsing.direct_typing_action,
+            DirectTypingAction::None
+        );
         assert_eq!(
             loaded.config.file_browsing.quick_filter_case_sensitivity,
             QuickFilterCase::Insensitive

@@ -6,7 +6,9 @@ use iced::keyboard::key::{Code, Named, Physical};
 use iced::keyboard::{Key, Location, Modifiers};
 use iced::widget::{operation, Id};
 use iced::Task;
-use sought_config::{QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior};
+use sought_config::{
+    DirectTypingAction, QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior,
+};
 use sought_fs::EntryKind;
 use sought_preview::PreviewAction;
 use std::sync::Arc;
@@ -329,27 +331,11 @@ impl Sought {
         };
         if trigger_matches
             && let Key::Character(c) = &key
-                && c.len() == 1 && c.chars().next().is_some_and(|ch| ch.is_ascii_alphabetic()) {
-                    let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
-                    let letter = if case_mode == QuickFilterCase::Insensitive {
-                        c.to_ascii_lowercase()
-                    } else if modifiers.shift() {
-                        c.to_ascii_uppercase()
-                    } else {
-                        c.to_ascii_lowercase()
-                    };
-                    self.filter_focused = true;
-                    let panel = self.active_panel_mut();
-                    if !panel.filter_active {
-                        panel.filter_active = true;
-                        panel.set_filter(letter, case_mode);
-                        return Task::batch([
-                            panel.scroll_to_top(),
-                            operation::focus(Id::new(FILTER_INPUT_ID)),
-                        ]);
-                    }
-                    return operation::focus(Id::new(FILTER_INPUT_ID));
-                }
+            && c.len() == 1
+            && c.chars().next().is_some_and(|ch| ch.is_ascii_alphabetic())
+        {
+            return self.start_quick_filter_with_char(c, modifiers.shift());
+        }
 
         // While the quick filter input is focused, keep text input working naturally
         // while still allowing list navigation and Enter to open the highlighted item.
@@ -439,21 +425,28 @@ impl Sought {
             return self.focus_console();
         }
 
-        // Optional: typing any ASCII letter focuses the command line and inserts that letter.
-        // Quick filtering takes priority whenever active.
-        if self.config.command_line.focus_on_type
-            && !self.active_panel().filter_active
+        // Optional: typing any ASCII letter directly in the active panel triggers the
+        // configured direct-typing action. Quick filtering takes priority whenever active.
+        if !self.active_panel().filter_active
             && (modifiers.is_empty() || modifiers == Modifiers::SHIFT)
             && let Key::Character(c) = &key
             && c.len() == 1
             && c.chars().next().is_some_and(|ch| ch.is_ascii_alphabetic())
         {
-            let ch = if modifiers.shift() {
-                c.to_ascii_uppercase()
-            } else {
-                c.to_ascii_lowercase()
-            };
-            return self.focus_console_with_char(ch);
+            match self.config.file_browsing.direct_typing_action {
+                DirectTypingAction::None => {}
+                DirectTypingAction::CommandPrompt => {
+                    let ch = if modifiers.shift() {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c.to_ascii_lowercase()
+                    };
+                    return self.focus_console_with_char(ch);
+                }
+                DirectTypingAction::QuickSearchFilter => {
+                    return self.start_quick_filter_with_char(c, modifiers.shift());
+                }
+            }
         }
 
         if modifiers == Modifiers::CTRL {
@@ -713,6 +706,28 @@ impl Sought {
             }
             _ => Task::none(),
         }
+    }
+
+    fn start_quick_filter_with_char(&mut self, c: &str, shift: bool) -> Task<Message> {
+        let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
+        let letter = if case_mode == QuickFilterCase::Insensitive {
+            c.to_ascii_lowercase()
+        } else if shift {
+            c.to_ascii_uppercase()
+        } else {
+            c.to_ascii_lowercase()
+        };
+        self.filter_focused = true;
+        let panel = self.active_panel_mut();
+        if !panel.filter_active {
+            panel.filter_active = true;
+            panel.set_filter(letter, case_mode);
+            return Task::batch([
+                panel.scroll_to_top(),
+                operation::focus(Id::new(FILTER_INPUT_ID)),
+            ]);
+        }
+        operation::focus(Id::new(FILTER_INPUT_ID))
     }
 
     fn handle_quick_view_tab(&mut self) -> Task<Message> {
