@@ -1,4 +1,4 @@
-use crate::pan_zoom::{PanZoomArea, PanZoomState, ZoomMode};
+use crate::pan_zoom::{PanZoomArea, PanZoomState};
 use crate::registry::{PreviewContext, PreviewEvent, PreviewInstance, PreviewModule};
 use crate::stream::load_document_task;
 use crate::styles::{control_button_style, divider_style, to_color};
@@ -172,17 +172,10 @@ impl PreviewInstance for ImageInstance {
                 .height(Length::Fill)
                 .into(),
             ImageState::Raster(handle) => {
-                let img = match self.pan_zoom.zoom_mode {
-                    ZoomMode::Fit => iced_image(handle.clone())
-                        .content_fit(ContentFit::Contain)
-                        .width(Length::Fill)
-                        .height(Length::Fill),
-                    ZoomMode::Manual(z) => iced_image(handle.clone())
-                        .content_fit(ContentFit::ScaleDown)
-                        .scale(z)
-                        .width(Length::Fill)
-                        .height(Length::Fill),
-                };
+                let img = iced_image(handle.clone())
+                    .content_fit(ContentFit::Contain)
+                    .width(Length::Fill)
+                    .height(Length::Fill);
                 wrap_pan_zoom(img, &self.pan_zoom, palette)
             }
             ImageState::Svg(handle) => {
@@ -223,7 +216,7 @@ fn wrap_pan_zoom<'a>(
     .padding(Padding::from([4, 10]))
     .width(Length::Fill);
 
-    let area = PanZoomArea::new(content, PreviewEvent::PanZoom);
+    let area = PanZoomArea::new(content, pan_zoom, PreviewEvent::PanZoom);
 
     column![
         toolbar,

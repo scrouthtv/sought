@@ -133,11 +133,14 @@ impl PanZoomState {
 }
 
 /// Interactive viewport wrapper supporting:
+/// - Scaled layout when [`ZoomMode::Manual`] is active (clips to viewport bounds)
 /// - Two-finger trackpad scroll (`ScrollDelta::Pixels { x, y }`) → 2D pan
 /// - Pinch-to-zoom (`Ctrl + WheelScrolled`) → smooth zoom
 /// - Left-click drag → 2D pan
 pub struct PanZoomArea<'a, Message, Theme, Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
+    zoom_mode: ZoomMode,
+    offset: Vector<f32>,
     on_event: Box<dyn Fn(PanZoomEvent) -> Message + 'a>,
 }
 
@@ -147,10 +150,13 @@ where
 {
     pub fn new(
         content: impl Into<Element<'a, Message, Theme, Renderer>>,
+        state: &PanZoomState,
         on_event: impl Fn(PanZoomEvent) -> Message + 'a,
     ) -> Self {
         Self {
             content: content.into(),
+            zoom_mode: state.zoom_mode,
+            offset: state.offset,
             on_event: Box::new(on_event),
         }
     }
@@ -195,17 +201,27 @@ where
         limits: &layout::Limits,
     ) -> layout::Node {
         let max = limits.max();
-        let child_limits = layout::Limits::new(Size::ZERO, max);
+        let (target_size, pan_offset) = match self.zoom_mode {
+            ZoomMode::Fit => (max, Vector::ZERO),
+            ZoomMode::Manual(z) => {
+                let scale = z.clamp(MIN_ZOOM, MAX_ZOOM);
+                (
+                    Size::new(max.width * scale, max.height * scale),
+                    self.offset,
+                )
+            }
+        };
+        let child_limits = layout::Limits::new(target_size, target_size);
         let child = self
             .content
             .as_widget_mut()
             .layout(&mut tree.children[0], renderer, &child_limits);
         let node_size = child.size();
-        let offset = Vector::new(
-            ((max.width - node_size.width) * 0.5).max(0.0),
-            ((max.height - node_size.height) * 0.5).max(0.0),
+        let origin = Point::new(
+            (max.width - node_size.width) * 0.5 + pan_offset.x,
+            (max.height - node_size.height) * 0.5 + pan_offset.y,
         );
-        layout::Node::with_children(max, vec![child.move_to(Point::new(offset.x, offset.y))])
+        layout::Node::with_children(max, vec![child.move_to(origin)])
     }
 
     fn update(

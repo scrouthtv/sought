@@ -14,4 +14,4 @@ sought-config = { path = "../sought-config" }
 sought-fs = { path = "../sought-fs" }
 sought-theme = { path = "../sought-theme" }
 iced = { version = "0.14", features = ["advanced", "smol"] }
-hayro = { version = "0.5", optional = true }
+hayro = { version = "0.10", optional = true }

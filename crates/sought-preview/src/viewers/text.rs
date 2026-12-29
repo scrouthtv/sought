@@ -9,6 +9,7 @@ use sought_theme::AppPalette;
 
 const LINE_HEIGHT: f32 = 18.0;
 const OVERSCAN_LINES: usize = 20;
+const MAX_DISPLAY_LINE_CHARS: usize = 2048;
 
 /// Built-in plain-text viewer accepting all MIME types (`*/*`) with virtualized rendering
 /// and on-demand chunked streaming.
@@ -41,22 +42,63 @@ struct TextInstance {
     error: Option<String>,
     lines: Vec<String>,
     partial_line: String,
+    partial_line_chars: usize,
+    pending_cr: bool,
     scroll_y: f32,
     viewport_height: f32,
     scroll_id: String,
 }
 
+fn is_unsafe_display_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
 impl TextInstance {
+    fn flush_partial(&mut self) {
+        self.lines.push(std::mem::take(&mut self.partial_line));
+        self.partial_line_chars = 0;
+    }
+
+    fn push_display_char(&mut self, c: char) {
+        self.partial_line.push(c);
+        self.partial_line_chars += 1;
+        if self.partial_line_chars >= MAX_DISPLAY_LINE_CHARS {
+            self.flush_partial();
+        }
+    }
+
     fn append_bytes(&mut self, chunk: &[u8]) {
         let text = String::from_utf8_lossy(chunk);
-        self.partial_line.push_str(&text);
-        while let Some(pos) = self.partial_line.find('\n') {
-            let mut line = self.partial_line[..pos].to_string();
-            if line.ends_with('\r') {
-                line.pop();
+        for c in text.chars() {
+            if self.pending_cr {
+                self.pending_cr = false;
+                if c == '\n' {
+                    self.flush_partial();
+                    continue;
+                }
+                // Bare CR (not followed by LF): sanitize so cosmic-text never sees a
+                // multi-paragraph bidi split inside a single line.
+                self.push_display_char('·');
             }
-            self.lines.push(line);
-            self.partial_line.drain(..=pos);
+
+            match c {
+                '\n' => self.flush_partial(),
+                '\r' => self.pending_cr = true,
+                '\t' => {
+                    for _ in 0..4 {
+                        self.push_display_char(' ');
+                    }
+                }
+                c if is_unsafe_display_char(c) => self.push_display_char('·'),
+                c => self.push_display_char(c),
+            }
         }
     }
 
@@ -74,6 +116,8 @@ impl PreviewInstance for TextInstance {
         self.eof = false;
         self.lines.clear();
         self.partial_line.clear();
+        self.partial_line_chars = 0;
+        self.pending_cr = false;
         let chunk_bytes = (ctx.config.clamped_chunk_size_kb() as usize) * 1024;
         read_chunk_task(ctx, 0, chunk_bytes)
     }
@@ -92,6 +136,8 @@ impl PreviewInstance for TextInstance {
                 if offset == 0 {
                     self.lines.clear();
                     self.partial_line.clear();
+                    self.partial_line_chars = 0;
+                    self.pending_cr = false;
                     self.bytes_loaded = 0;
                 }
                 self.bytes_loaded = offset + bytes.len() as u64;
@@ -244,5 +290,36 @@ impl PreviewInstance for TextInstance {
             Some(total) => format!("{} ({} lines)", format_size(total), self.displayed_line_count()),
             None => format!("{loaded} ({} lines)", self.displayed_line_count()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_bytes_sanitizes_control_and_bidi_paragraph_separators() {
+        let mut inst = TextInstance::default();
+        // Mix RTL Hebrew text with bare CR, ASCII RS (0x1E), NEL (U+0085), and U+2029
+        // — bytes that otherwise crash cosmic-text's single-paragraph bidi assertion.
+        let payload = "שלום\x1Ehello\rworld\u{0085}test\u{2029}end\r\nsecond\tline\n";
+        inst.append_bytes(payload.as_bytes());
+
+        assert_eq!(inst.lines.len(), 2);
+        assert_eq!(inst.lines[0], "שלום·hello·world·test·end");
+        assert_eq!(inst.lines[1], "second    line");
+        assert!(inst
+            .lines
+            .iter()
+            .all(|l| !l.chars().any(is_unsafe_display_char)));
+    }
+
+    #[test]
+    fn append_bytes_wraps_very_long_binary_lines() {
+        let mut inst = TextInstance::default();
+        let blob = vec![b'A'; MAX_DISPLAY_LINE_CHARS * 2 + 5];
+        inst.append_bytes(&blob);
+        assert_eq!(inst.lines.len(), 2);
+        assert_eq!(inst.partial_line.len(), 5);
     }
 }

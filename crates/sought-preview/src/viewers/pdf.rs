@@ -1,6 +1,6 @@
 use crate::pan_zoom::{PanZoomArea, PanZoomState};
 use crate::registry::{PreviewContext, PreviewEvent, PreviewInstance, PreviewModule};
-use crate::stream::{load_document_task, run_on_worker};
+use crate::stream::load_document_task;
 use crate::styles::{control_button_style, divider_style, to_color};
 use iced::alignment::Vertical;
 use iced::keyboard::key::Named;
@@ -9,12 +9,20 @@ use iced::widget::{button, column, container, image as iced_image, row, text, Sp
 use iced::{ContentFit, Element, Length, Padding, Task};
 use sought_fs::format_size;
 use sought_theme::AppPalette;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 
-/// Built-in pure-Rust PDF viewer powered by `hayro`.
+const LOW_RES_SCALE: f32 = 0.5;
+const MAX_FULL_RES_PAGES: usize = 10;
+const LOW_RES_PREFETCH_CAP: usize = 64;
+
+/// Built-in pure-Rust PDF viewer powered by `hayro 0.10` with a persistent `RenderCache`.
 ///
 /// Loads PDF bytes off the UI thread in cancellable chunks (since PDFs store their `xref` table
-/// at EOF), parses once into `Arc<Pdf>`, and lazily rasterizes only the active page on demand.
+/// at EOF), parses once, and uses a two-tier rendering pipeline:
+/// 1. Low-resolution (`0.5×`) thumbnails pre-rendered asynchronously for instant page flipping.
+/// 2. Full-resolution LRU cache (up to 10 pages) with adjacent-page (`±1`) prefetching.
 pub struct PdfModule;
 
 impl PreviewModule for PdfModule {
@@ -35,22 +43,143 @@ impl PreviewModule for PdfModule {
     }
 }
 
-struct ParsedPdf {
-    pdf: hayro::hayro_syntax::Pdf,
-    page_count: usize,
-}
-
-struct RenderedPage {
-    page_index: usize,
-    scale_key: u32,
+/// Raw unpremultiplied RGBA bitmap returned by a [`PdfBackend`].
+struct RenderedBitmap {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
 }
 
+/// Abstraction over PDF rendering engines so alternative backends (e.g. an optional
+/// `pdfium-render` backend) can be plugged in without changing UI or caching logic.
+#[cfg_attr(not(test), allow(dead_code))]
+trait PdfBackend: Send + Sync {
+    fn page_count(&self) -> usize;
+    fn render_page(&self, page_index: usize, scale: f32) -> Result<RenderedBitmap, String>;
+}
+
+/// Render helper used by `HayroBackend` and the persistent per-PDF render thread.
+fn render_hayro_page<'a>(
+    pages: &'a [hayro::hayro_syntax::page::Page<'a>],
+    cache: &hayro::RenderCache<'a>,
+    page_index: usize,
+    scale: f32,
+) -> Result<RenderedBitmap, String> {
+    let Some(page) = pages.get(page_index) else {
+        return Err(format!("PDF page {} out of range", page_index + 1));
+    };
+    let interpreter_settings = hayro::hayro_interpret::InterpreterSettings::default();
+    let render_settings = hayro::RenderSettings::default();
+    let pixmap_settings = hayro::PixmapSettings {
+        x_scale: scale,
+        y_scale: scale,
+        bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+    };
+    let pixmap = hayro::render(
+        page,
+        cache,
+        &interpreter_settings,
+        &render_settings,
+        &pixmap_settings,
+    );
+    let width = pixmap.width() as u32;
+    let height = pixmap.height() as u32;
+    let rgba = pixmap.take_rgba8(hayro::vello_cpu::peniko::ImageAlphaType::Alpha);
+    Ok(RenderedBitmap {
+        width,
+        height,
+        rgba,
+    })
+}
+
+/// Stateless `PdfBackend` wrapper around `hayro 0.10`.
+/// For interactive viewing, [`PdfRenderSession`] keeps a single `RenderCache` alive on a
+/// dedicated thread across all renders of a document for warm glyph/font/outline reuse.
+#[cfg_attr(not(test), allow(dead_code))]
+struct HayroBackend {
+    pdf: hayro::hayro_syntax::Pdf,
+    page_count: usize,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl HayroBackend {
+    fn parse(bytes: Vec<u8>) -> Result<Self, String> {
+        let pdf = hayro::hayro_syntax::Pdf::new(Arc::new(bytes))
+            .map_err(|err| format!("Failed to parse PDF: {err:?}"))?;
+        let page_count = pdf.pages().len();
+        Ok(Self { pdf, page_count })
+    }
+}
+
+impl PdfBackend for HayroBackend {
+    fn page_count(&self) -> usize {
+        self.page_count
+    }
+
+    fn render_page(&self, page_index: usize, scale: f32) -> Result<RenderedBitmap, String> {
+        let pages = self.pdf.pages();
+        let cache = hayro::RenderCache::new();
+        render_hayro_page(pages, &cache, page_index, scale)
+    }
+}
+
+enum RenderCommand {
+    RequestFull { page_index: usize, scale: f32, seq: u64 },
+    PrefetchFull { page_index: usize, scale: f32 },
+    EnsureLowResAround { center: usize },
+}
+
+struct RenderedPage {
+    page_index: usize,
+    scale_key: u32,
+    is_low_res: bool,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+/// Handle to the per-PDF background render thread that owns a warm `hayro::RenderCache`.
+struct PdfRenderSession {
+    page_count: usize,
+    tx: mpsc::Sender<RenderCommand>,
+    active_seq: Arc<AtomicU64>,
+}
+
+impl PdfRenderSession {
+    fn request_full(&self, page_index: usize, scale: f32) -> u64 {
+        let seq = self.active_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.tx.send(RenderCommand::RequestFull {
+            page_index,
+            scale,
+            seq,
+        });
+        seq
+    }
+
+    fn prefetch_full(&self, page_index: usize, scale: f32) {
+        if page_index < self.page_count {
+            let _ = self.tx.send(RenderCommand::PrefetchFull { page_index, scale });
+        }
+    }
+
+    fn ensure_low_res_around(&self, center: usize) {
+        let _ = self.tx.send(RenderCommand::EnsureLowResAround { center });
+    }
+}
+
 enum PdfPayload {
-    Parsed(Result<Arc<ParsedPdf>, String>),
+    SessionStarted {
+        page_count: usize,
+        tx: mpsc::Sender<RenderCommand>,
+        active_seq: Arc<AtomicU64>,
+    },
     PageRendered(RenderedPage),
+}
+
+struct CachedFullPage {
+    scale_key: u32,
+    handle: iced_image::Handle,
+    last_used: u64,
 }
 
 #[derive(Default)]
@@ -67,11 +196,13 @@ enum PdfState {
     },
     Parsing,
     Ready {
-        doc: Arc<ParsedPdf>,
+        session: Arc<PdfRenderSession>,
         page_index: usize,
-        rendering: bool,
-        current_handle: Option<iced_image::Handle>,
-        rendered_scale_key: u32,
+        upgrading_full: bool,
+        target_scale_key: u32,
+        lru_clock: u64,
+        full_res_cache: HashMap<usize, CachedFullPage>,
+        low_res_cache: HashMap<usize, iced_image::Handle>,
     },
     Error(String),
 }
@@ -83,57 +214,316 @@ struct PdfInstance {
     pan_zoom: PanZoomState,
 }
 
+fn scale_key(scale: f32) -> u32 {
+    (scale * 100.0).round() as u32
+}
+
+/// Insert a full-res page into the LRU cache, evicting the least-recently-used entry if over cap.
+fn insert_full_res_lru(
+    cache: &mut HashMap<usize, CachedFullPage>,
+    page_index: usize,
+    scale_key: u32,
+    handle: iced_image::Handle,
+    lru_clock: &mut u64,
+    max_pages: usize,
+) {
+    *lru_clock += 1;
+    cache.insert(
+        page_index,
+        CachedFullPage {
+            scale_key,
+            handle,
+            last_used: *lru_clock,
+        },
+    );
+    while cache.len() > max_pages {
+        let Some((&evict_key, _)) = cache.iter().min_by_key(|(_, v)| v.last_used) else {
+            break;
+        };
+        cache.remove(&evict_key);
+    }
+}
+
+/// Select the best available bitmap handle for immediate display without blanking the viewport.
+fn pick_display_handle<'a>(
+    full_res_cache: &'a HashMap<usize, CachedFullPage>,
+    low_res_cache: &'a HashMap<usize, iced_image::Handle>,
+    page_index: usize,
+    _target_scale_key: u32,
+) -> Option<&'a iced_image::Handle> {
+    if let Some(full) = full_res_cache.get(&page_index) {
+        return Some(&full.handle);
+    }
+    low_res_cache.get(&page_index)
+}
+
+fn start_pdf_render_stream(
+    bytes: Vec<u8>,
+    generation: u64,
+    initial_scale: f32,
+    cancel: Arc<AtomicBool>,
+) -> Task<PreviewEvent> {
+    let (out_tx, out_rx) = iced::futures::channel::mpsc::unbounded();
+    let (cmd_tx, cmd_rx) = mpsc::channel::<RenderCommand>();
+    let active_seq = Arc::new(AtomicU64::new(0));
+    let active_seq_worker = Arc::clone(&active_seq);
+
+    std::thread::Builder::new()
+        .name("sought-pdf-render".to_string())
+        .spawn(move || {
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let pdf = match hayro::hayro_syntax::Pdf::new(Arc::new(bytes)) {
+                Ok(pdf) => pdf,
+                Err(err) => {
+                    let _ = out_tx.unbounded_send(PreviewEvent::LoadError {
+                        generation,
+                        message: format!("Failed to parse PDF: {err:?}"),
+                    });
+                    return;
+                }
+            };
+            let pages = pdf.pages();
+            let page_count = pages.len();
+            if page_count == 0 {
+                let _ = out_tx.unbounded_send(PreviewEvent::LoadError {
+                    generation,
+                    message: "PDF has no pages.".to_string(),
+                });
+                return;
+            }
+
+            let cache = hayro::RenderCache::new();
+            let _ = out_tx.unbounded_send(PreviewEvent::Opaque {
+                generation,
+                payload: Arc::new(PdfPayload::SessionStarted {
+                    page_count,
+                    tx: cmd_tx,
+                    active_seq: active_seq_worker,
+                }),
+            });
+
+            let mut full_pending: Option<(usize, f32, u64)> = Some((0, initial_scale, 0));
+            let mut prefetch_queue: VecDeque<(usize, f32)> = VecDeque::new();
+            let mut low_res_queue: VecDeque<usize> = VecDeque::new();
+            let mut low_res_scheduled = vec![false; page_count];
+
+            let enqueue_low_res_window =
+                |center: usize, queue: &mut VecDeque<usize>, scheduled: &mut [bool]| {
+                    let cap = LOW_RES_PREFETCH_CAP.min(page_count);
+                    let half = cap / 2;
+                    let start = center.saturating_sub(half);
+                    let end = (start + cap).min(page_count);
+                    let start = end.saturating_sub(cap);
+                    // Schedule outward from center so nearby pages arrive first.
+                    for dist in 0..=cap {
+                        for candidate in [center.checked_add(dist), center.checked_sub(dist)]
+                            .into_iter()
+                            .flatten()
+                        {
+                            if candidate >= start && candidate < end && !scheduled[candidate] {
+                                scheduled[candidate] = true;
+                                queue.push_back(candidate);
+                            }
+                        }
+                    }
+                };
+
+            enqueue_low_res_window(0, &mut low_res_queue, &mut low_res_scheduled);
+
+            loop {
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+
+                // Drain any pending commands without blocking while we have work queued.
+                let has_work = full_pending.is_some()
+                    || !prefetch_queue.is_empty()
+                    || !low_res_queue.is_empty();
+                if has_work {
+                    while let Ok(cmd) = cmd_rx.try_recv() {
+                        match cmd {
+                            RenderCommand::RequestFull {
+                                page_index,
+                                scale,
+                                seq,
+                            } => {
+                                full_pending = Some((page_index, scale, seq));
+                            }
+                            RenderCommand::PrefetchFull { page_index, scale } => {
+                                if !prefetch_queue.iter().any(|(p, _)| *p == page_index) {
+                                    prefetch_queue.push_back((page_index, scale));
+                                    while prefetch_queue.len() > 2 {
+                                        prefetch_queue.pop_front();
+                                    }
+                                }
+                            }
+                            RenderCommand::EnsureLowResAround { center } => {
+                                enqueue_low_res_window(
+                                    center,
+                                    &mut low_res_queue,
+                                    &mut low_res_scheduled,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    match cmd_rx.recv() {
+                        Ok(RenderCommand::RequestFull {
+                            page_index,
+                            scale,
+                            seq,
+                        }) => {
+                            full_pending = Some((page_index, scale, seq));
+                        }
+                        Ok(RenderCommand::PrefetchFull { page_index, scale }) => {
+                            if !prefetch_queue.iter().any(|(p, _)| *p == page_index) {
+                                prefetch_queue.push_back((page_index, scale));
+                            }
+                        }
+                        Ok(RenderCommand::EnsureLowResAround { center }) => {
+                            enqueue_low_res_window(
+                                center,
+                                &mut low_res_queue,
+                                &mut low_res_scheduled,
+                            );
+                        }
+                        Err(_) => break,
+                    }
+                    continue;
+                }
+
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+
+                // Priority 1: Active page full-res render.
+                if let Some((page_index, scale, seq)) = full_pending.take() {
+                    if seq != 0 && seq < active_seq.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if let Ok(bitmap) = render_hayro_page(pages, &cache, page_index, scale)
+                        && out_tx
+                            .unbounded_send(PreviewEvent::Opaque {
+                                generation,
+                                payload: Arc::new(PdfPayload::PageRendered(RenderedPage {
+                                    page_index,
+                                    scale_key: scale_key(scale),
+                                    is_low_res: false,
+                                    width: bitmap.width,
+                                    height: bitmap.height,
+                                    rgba: bitmap.rgba,
+                                })),
+                            })
+                            .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
+                // Priority 2: Adjacent (±1) full-res prefetch.
+                if let Some((page_index, scale)) = prefetch_queue.pop_front() {
+                    if let Ok(bitmap) = render_hayro_page(pages, &cache, page_index, scale)
+                        && out_tx
+                            .unbounded_send(PreviewEvent::Opaque {
+                                generation,
+                                payload: Arc::new(PdfPayload::PageRendered(RenderedPage {
+                                    page_index,
+                                    scale_key: scale_key(scale),
+                                    is_low_res: false,
+                                    width: bitmap.width,
+                                    height: bitmap.height,
+                                    rgba: bitmap.rgba,
+                                })),
+                            })
+                            .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
+                // Priority 3: Low-res background thumbnail pre-render.
+                if let Some(page_index) = low_res_queue.pop_front()
+                    && let Ok(bitmap) =
+                        render_hayro_page(pages, &cache, page_index, LOW_RES_SCALE)
+                    && out_tx
+                        .unbounded_send(PreviewEvent::Opaque {
+                            generation,
+                            payload: Arc::new(PdfPayload::PageRendered(RenderedPage {
+                                page_index,
+                                scale_key: scale_key(LOW_RES_SCALE),
+                                is_low_res: true,
+                                width: bitmap.width,
+                                height: bitmap.height,
+                                rgba: bitmap.rgba,
+                            })),
+                        })
+                        .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .ok();
+
+    Task::stream(out_rx)
+}
+
 impl PdfInstance {
     fn current_render_scale(&self) -> f32 {
         (self.pan_zoom.zoom_factor() * 1.5).clamp(0.75, 4.0)
     }
 
-    fn scale_key(scale: f32) -> u32 {
-        (scale * 100.0).round() as u32
-    }
+    fn navigate_to(&mut self, next_page: usize) {
+        let target_scale = self.current_render_scale();
+        let target_key = scale_key(target_scale);
+        if let PdfState::Ready {
+            session,
+            page_index,
+            upgrading_full,
+            target_scale_key,
+            lru_clock,
+            full_res_cache,
+            ..
+        } = &mut self.state
+            && next_page < session.page_count
+            && next_page != *page_index
+        {
+            *page_index = next_page;
+            *target_scale_key = target_key;
+            session.ensure_low_res_around(next_page);
 
-    fn spawn_render_page(
-        ctx: &PreviewContext,
-        doc: Arc<ParsedPdf>,
-        page_index: usize,
-        scale: f32,
-    ) -> Task<PreviewEvent> {
-        let generation = ctx.generation;
-        let scale_key = Self::scale_key(scale);
-        run_on_worker(move || {
-            let pages = doc.pdf.pages();
-            let Some(page) = pages.get(page_index) else {
-                return PreviewEvent::LoadError {
-                    generation,
-                    message: format!("PDF page {} out of range", page_index + 1),
-                };
-            };
-            let interpreter_settings = hayro::hayro_interpret::InterpreterSettings::default();
-            let render_settings = hayro::RenderSettings {
-                x_scale: scale,
-                y_scale: scale,
-                bg_color: hayro::vello_cpu::color::palette::css::WHITE,
-                ..Default::default()
-            };
-            let pixmap = hayro::render(page, &interpreter_settings, &render_settings);
-            let width = pixmap.width() as u32;
-            let height = pixmap.height() as u32;
-            let rgba: Vec<u8> = pixmap
-                .take_unpremultiplied()
-                .into_iter()
-                .flat_map(|p| [p.r, p.g, p.b, p.a])
-                .collect();
-            PreviewEvent::Opaque {
-                generation,
-                payload: Arc::new(PdfPayload::PageRendered(RenderedPage {
-                    page_index,
-                    scale_key,
-                    width,
-                    height,
-                    rgba,
-                })),
+            let has_matching_full = full_res_cache
+                .get_mut(&next_page)
+                .is_some_and(|entry| {
+                    *lru_clock += 1;
+                    entry.last_used = *lru_clock;
+                    entry.scale_key.abs_diff(target_key) < 40
+                });
+
+            if has_matching_full {
+                *upgrading_full = false;
+            } else {
+                *upgrading_full = true;
+                session.request_full(next_page, target_scale);
             }
-        })
+
+            // Prefetch adjacent pages at full resolution.
+            for adj in [next_page.checked_add(1), next_page.checked_sub(1)]
+                .into_iter()
+                .flatten()
+            {
+                let already_fresh = full_res_cache
+                    .get(&adj)
+                    .is_some_and(|entry| entry.scale_key.abs_diff(target_key) < 40);
+                if adj < session.page_count && !already_fresh {
+                    session.prefetch_full(adj, target_scale);
+                }
+            }
+        }
     }
 }
 
@@ -171,18 +561,13 @@ impl PreviewInstance for PdfInstance {
             PreviewEvent::DocumentLoaded { generation, bytes } if generation == ctx.generation => {
                 self.bytes_len = bytes.len() as u64;
                 self.state = PdfState::Parsing;
-                run_on_worker(move || {
-                    let result = hayro::hayro_syntax::Pdf::new(Arc::new(bytes))
-                        .map(|pdf| {
-                            let page_count = pdf.pages().len();
-                            Arc::new(ParsedPdf { pdf, page_count })
-                        })
-                        .map_err(|err| format!("Failed to parse PDF: {err:?}"));
-                    PreviewEvent::Opaque {
-                        generation,
-                        payload: Arc::new(PdfPayload::Parsed(result)),
-                    }
-                })
+                let initial_scale = self.current_render_scale();
+                start_pdf_render_stream(
+                    bytes,
+                    generation,
+                    initial_scale,
+                    Arc::clone(&ctx.cancel),
+                )
             }
             PreviewEvent::Opaque {
                 generation,
@@ -192,43 +577,74 @@ impl PreviewInstance for PdfInstance {
                     return Task::none();
                 };
                 match pdf_payload {
-                    PdfPayload::Parsed(Ok(doc)) => {
-                        if doc.page_count == 0 {
-                            self.state = PdfState::Error("PDF has no pages.".to_string());
-                            return Task::none();
-                        }
-                        let doc = Arc::clone(doc);
-                        let scale = self.current_render_scale();
+                    PdfPayload::SessionStarted {
+                        page_count,
+                        tx,
+                        active_seq,
+                    } => {
+                        let initial_key = scale_key(self.current_render_scale());
                         self.state = PdfState::Ready {
-                            doc: Arc::clone(&doc),
+                            session: Arc::new(PdfRenderSession {
+                                page_count: *page_count,
+                                tx: tx.clone(),
+                                active_seq: Arc::clone(active_seq),
+                            }),
                             page_index: 0,
-                            rendering: true,
-                            current_handle: None,
-                            rendered_scale_key: 0,
+                            upgrading_full: true,
+                            target_scale_key: initial_key,
+                            lru_clock: 0,
+                            full_res_cache: HashMap::new(),
+                            low_res_cache: HashMap::new(),
                         };
-                        Self::spawn_render_page(ctx, doc, 0, scale)
-                    }
-                    PdfPayload::Parsed(Err(err)) => {
-                        self.state = PdfState::Error(err.clone());
                         Task::none()
                     }
                     PdfPayload::PageRendered(rendered) => {
+                        let initial_scale = self.current_render_scale();
                         if let PdfState::Ready {
+                            session,
                             page_index,
-                            rendering,
-                            current_handle,
-                            rendered_scale_key,
-                            ..
+                            upgrading_full,
+                            target_scale_key,
+                            lru_clock,
+                            full_res_cache,
+                            low_res_cache,
                         } = &mut self.state
-                            && *page_index == rendered.page_index
                         {
-                            *rendering = false;
-                            *rendered_scale_key = rendered.scale_key;
-                            *current_handle = Some(iced_image::Handle::from_rgba(
+                            let handle = iced_image::Handle::from_rgba(
                                 rendered.width,
                                 rendered.height,
                                 rendered.rgba.clone(),
-                            ));
+                            );
+                            if rendered.is_low_res {
+                                low_res_cache.entry(rendered.page_index).or_insert(handle);
+                            } else {
+                                insert_full_res_lru(
+                                    full_res_cache,
+                                    rendered.page_index,
+                                    rendered.scale_key,
+                                    handle,
+                                    lru_clock,
+                                    MAX_FULL_RES_PAGES,
+                                );
+                                if rendered.page_index == *page_index
+                                    && rendered.scale_key.abs_diff(*target_scale_key) < 40
+                                {
+                                    *upgrading_full = false;
+                                    // Trigger ±1 full-res prefetch after active page completes.
+                                    for adj in
+                                        [page_index.checked_add(1), page_index.checked_sub(1)]
+                                            .into_iter()
+                                            .flatten()
+                                    {
+                                        let fresh = full_res_cache.get(&adj).is_some_and(|e| {
+                                            e.scale_key.abs_diff(*target_scale_key) < 40
+                                        });
+                                        if adj < session.page_count && !fresh {
+                                            session.prefetch_full(adj, initial_scale);
+                                        }
+                                    }
+                                }
+                            }
                         }
                         Task::none()
                     }
@@ -248,59 +664,51 @@ impl PreviewInstance for PdfInstance {
                 load_document_task(ctx, true)
             }
             PreviewEvent::PdfPrevPage => {
-                let scale = self.current_render_scale();
-                if let PdfState::Ready {
-                    doc,
-                    page_index,
-                    rendering,
-                    ..
-                } = &mut self.state
+                if let PdfState::Ready { page_index, .. } = &self.state
                     && *page_index > 0
                 {
-                    *page_index -= 1;
-                    *rendering = true;
-                    let idx = *page_index;
-                    let doc = Arc::clone(doc);
-                    return Self::spawn_render_page(ctx, doc, idx, scale);
+                    let target = *page_index - 1;
+                    self.navigate_to(target);
                 }
                 Task::none()
             }
             PreviewEvent::PdfNextPage => {
-                let scale = self.current_render_scale();
                 if let PdfState::Ready {
-                    doc,
+                    session,
                     page_index,
-                    rendering,
                     ..
-                } = &mut self.state
-                    && *page_index + 1 < doc.page_count
+                } = &self.state
+                    && *page_index + 1 < session.page_count
                 {
-                    *page_index += 1;
-                    *rendering = true;
-                    let idx = *page_index;
-                    let doc = Arc::clone(doc);
-                    return Self::spawn_render_page(ctx, doc, idx, scale);
+                    let target = *page_index + 1;
+                    self.navigate_to(target);
                 }
                 Task::none()
             }
             PreviewEvent::PanZoom(ev) => {
                 self.pan_zoom.apply(ev);
                 let next_scale = self.current_render_scale();
-                let next_key = Self::scale_key(next_scale);
+                let next_key = scale_key(next_scale);
                 if let PdfState::Ready {
-                    doc,
+                    session,
                     page_index,
-                    rendering,
-                    rendered_scale_key,
+                    upgrading_full,
+                    target_scale_key,
+                    full_res_cache,
                     ..
                 } = &mut self.state
-                    && !*rendering
-                    && next_key.abs_diff(*rendered_scale_key) >= 40
                 {
-                    *rendering = true;
-                    let doc = Arc::clone(doc);
-                    let idx = *page_index;
-                    return Self::spawn_render_page(ctx, doc, idx, next_scale);
+                    let current_key = full_res_cache
+                        .get(page_index)
+                        .map(|e| e.scale_key)
+                        .unwrap_or(0);
+                    if next_key.abs_diff(current_key) >= 40
+                        && (!*upgrading_full || next_key.abs_diff(*target_scale_key) >= 40)
+                    {
+                        *target_scale_key = next_key;
+                        *upgrading_full = true;
+                        session.request_full(*page_index, next_scale);
+                    }
                 }
                 Task::none()
             }
@@ -322,16 +730,33 @@ impl PreviewInstance for PdfInstance {
                 Key::Named(Named::ArrowRight) | Key::Named(Named::PageDown) => {
                     return (true, self.update(ctx, PreviewEvent::PdfNextPage));
                 }
+                Key::Named(Named::Home) => {
+                    self.navigate_to(0);
+                    return (true, Task::none());
+                }
+                Key::Named(Named::End) => {
+                    if let PdfState::Ready { session, .. } = &self.state {
+                        let last = session.page_count.saturating_sub(1);
+                        self.navigate_to(last);
+                    }
+                    return (true, Task::none());
+                }
                 Key::Character(c) if c == "-" => {
                     return (
                         true,
-                        self.update(ctx, PreviewEvent::PanZoom(crate::pan_zoom::PanZoomEvent::ZoomOut)),
+                        self.update(
+                            ctx,
+                            PreviewEvent::PanZoom(crate::pan_zoom::PanZoomEvent::ZoomOut),
+                        ),
                     );
                 }
                 Key::Character(c) if c == "0" => {
                     return (
                         true,
-                        self.update(ctx, PreviewEvent::PanZoom(crate::pan_zoom::PanZoomEvent::Fit)),
+                        self.update(
+                            ctx,
+                            PreviewEvent::PanZoom(crate::pan_zoom::PanZoomEvent::Fit),
+                        ),
                     );
                 }
                 _ => {}
@@ -342,7 +767,10 @@ impl PreviewInstance for PdfInstance {
         {
             return (
                 true,
-                self.update(ctx, PreviewEvent::PanZoom(crate::pan_zoom::PanZoomEvent::ZoomIn)),
+                self.update(
+                    ctx,
+                    PreviewEvent::PanZoom(crate::pan_zoom::PanZoomEvent::ZoomIn),
+                ),
             );
         }
         (false, Task::none())
@@ -354,7 +782,11 @@ impl PreviewInstance for PdfInstance {
             PdfState::Parsing => centered("Parsing PDF...", palette),
             PdfState::Progress { loaded, total } => {
                 let msg = match total {
-                    Some(t) => format!("Loading PDF... {} / {}", format_size(*loaded), format_size(*t)),
+                    Some(t) => format!(
+                        "Loading PDF... {} / {}",
+                        format_size(*loaded),
+                        format_size(*t)
+                    ),
                     None => format!("Loading PDF... {}", format_size(*loaded)),
                 };
                 centered(msg, palette)
@@ -395,10 +827,12 @@ impl PreviewInstance for PdfInstance {
                 .height(Length::Fill)
                 .into(),
             PdfState::Ready {
-                doc,
+                session,
                 page_index,
-                rendering,
-                current_handle,
+                upgrading_full,
+                target_scale_key,
+                full_res_cache,
+                low_res_cache,
                 ..
             } => {
                 let prev_btn = button(text("Prev").size(12))
@@ -409,13 +843,13 @@ impl PreviewInstance for PdfInstance {
                     .padding(Padding::from([2, 8]))
                     .style(control_button_style(palette))
                     .on_press_maybe(
-                        (*page_index + 1 < doc.page_count).then_some(PreviewEvent::PdfNextPage),
+                        (*page_index + 1 < session.page_count).then_some(PreviewEvent::PdfNextPage),
                     );
                 let page_label = text(format!(
                     "Page {} / {}{}",
                     page_index + 1,
-                    doc.page_count,
-                    if *rendering { " (rendering…)" } else { "" }
+                    session.page_count,
+                    if *upgrading_full { " (HQ…)" } else { "" }
                 ))
                 .size(12)
                 .color(to_color(palette.muted_fg));
@@ -434,12 +868,19 @@ impl PreviewInstance for PdfInstance {
                 .padding(Padding::from([4, 10]))
                 .width(Length::Fill);
 
-                let content: Element<'_, PreviewEvent> = if let Some(handle) = current_handle {
+                let content: Element<'_, PreviewEvent> = if let Some(handle) =
+                    pick_display_handle(
+                        full_res_cache,
+                        low_res_cache,
+                        *page_index,
+                        *target_scale_key,
+                    ) {
                     PanZoomArea::new(
                         iced_image(handle.clone())
                             .content_fit(ContentFit::Contain)
                             .width(Length::Fill)
                             .height(Length::Fill),
+                        &self.pan_zoom,
                         PreviewEvent::PanZoom,
                     )
                     .into()
@@ -463,12 +904,14 @@ impl PreviewInstance for PdfInstance {
     fn status_text(&self) -> String {
         match &self.state {
             PdfState::Ready {
-                doc, page_index, ..
+                session,
+                page_index,
+                ..
             } => format!(
                 "{} • Page {}/{}",
                 format_size(self.bytes_len),
                 page_index + 1,
-                doc.page_count
+                session.page_count
             ),
             _ if self.bytes_len > 0 => format_size(self.bytes_len),
             _ => String::new(),
@@ -481,4 +924,85 @@ fn centered<'a>(msg: impl Into<String>, palette: AppPalette) -> Element<'a, Prev
         .center_x(Length::Fill)
         .center_y(Length::Fill)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a minimal valid 3-page PDF in memory with proper byte offsets in `xref`.
+    fn minimal_three_page_pdf() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = vec![0usize];
+        let mut add_obj = |id: usize, body: &[u8]| {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        };
+        add_obj(1, b"<< /Type /Catalog /Pages 2 0 R >>");
+        add_obj(2, b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>");
+        add_obj(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] >>");
+        add_obj(4, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] >>");
+        add_obj(5, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] >>");
+
+        let xref_pos = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n", offsets.len()).as_bytes());
+        out.extend_from_slice(b"0000000000 65535 f \n");
+        for off in &offsets[1..] {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                offsets.len()
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn hayro_backend_renders_low_and_full_res_pages() {
+        let backend = HayroBackend::parse(minimal_three_page_pdf()).expect("parse 3-page PDF");
+        assert_eq!(backend.page_count(), 3);
+
+        let low = backend.render_page(0, LOW_RES_SCALE).expect("render low res");
+        let full = backend.render_page(0, 1.5).expect("render full res");
+        assert!(low.width > 0 && low.height > 0);
+        assert!(full.width > low.width && full.height > low.height);
+        assert_eq!(low.rgba.len(), (low.width * low.height * 4) as usize);
+        assert_eq!(full.rgba.len(), (full.width * full.height * 4) as usize);
+    }
+
+    #[test]
+    fn full_res_lru_evicts_oldest_page() {
+        let mut cache = HashMap::new();
+        let mut clock = 0u64;
+        for page in 0..12 {
+            let handle = iced_image::Handle::from_rgba(1, 1, vec![255, 255, 255, 255]);
+            insert_full_res_lru(&mut cache, page, 150, handle, &mut clock, MAX_FULL_RES_PAGES);
+        }
+        assert_eq!(cache.len(), MAX_FULL_RES_PAGES);
+        assert!(!cache.contains_key(&0));
+        assert!(!cache.contains_key(&1));
+        assert!(cache.contains_key(&11));
+    }
+
+    #[test]
+    fn display_handle_prefers_full_res_and_falls_back_to_low_res() {
+        let mut full = HashMap::new();
+        let mut low = HashMap::new();
+        let low_handle = iced_image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+        let full_handle = iced_image::Handle::from_rgba(2, 2, vec![255; 16]);
+        low.insert(1, low_handle);
+
+        assert!(pick_display_handle(&full, &low, 1, 150).is_some());
+        assert!(pick_display_handle(&full, &low, 2, 150).is_none());
+
+        let mut clock = 0;
+        insert_full_res_lru(&mut full, 1, 150, full_handle, &mut clock, MAX_FULL_RES_PAGES);
+        assert!(pick_display_handle(&full, &low, 1, 150).is_some());
+    }
 }
