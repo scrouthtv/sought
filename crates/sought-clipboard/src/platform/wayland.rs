@@ -16,9 +16,13 @@ use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
 use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
 use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
 use wayland_client::protocol::wl_data_source::{self, WlDataSource};
+use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
+use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_seat::{self, WlSeat};
-use wayland_client::{event_created_child, Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_client::protocol::wl_seat::{self, Capability, WlSeat};
+use wayland_client::{
+    event_created_child, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
+};
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_device_v1::{
     self, ExtDataControlDeviceV1,
 };
@@ -49,6 +53,45 @@ enum OwnedPayload {
     Text(String),
 }
 
+impl OwnedPayload {
+    fn to_clipboard_content(&self) -> ClipboardContent {
+        match self {
+            Self::Files { paths, kind } => ClipboardContent::Files(ClipboardFiles {
+                kind: *kind,
+                paths: paths.clone(),
+            }),
+            Self::Text(text) => ClipboardContent::Data(ClipboardData::new(
+                ClipboardDataKind::Text,
+                text.as_bytes().to_vec(),
+            )),
+        }
+    }
+}
+
+enum ActiveSource {
+    Ext(ExtDataControlSourceV1),
+    Wlr(ZwlrDataControlSourceV1),
+    Wl(WlDataSource),
+}
+
+impl ActiveSource {
+    fn protocol_id(&self) -> u32 {
+        match self {
+            Self::Ext(s) => s.id().protocol_id(),
+            Self::Wlr(s) => s.id().protocol_id(),
+            Self::Wl(s) => s.id().protocol_id(),
+        }
+    }
+
+    fn destroy(self) {
+        match self {
+            Self::Ext(s) => s.destroy(),
+            Self::Wlr(s) => s.destroy(),
+            Self::Wl(s) => s.destroy(),
+        }
+    }
+}
+
 enum Command {
     SetPayload(OwnedPayload, mpsc::Sender<Result<(), String>>),
     Clear(mpsc::Sender<Result<(), String>>),
@@ -61,9 +104,10 @@ struct WorkerHandle {
 }
 
 /// Wayland clipboard backend supporting:
-/// - `ext-data-control-v1` (modern wlroots, KDE Plasma, Cosmic)
+/// - `ext-data-control-v1` (modern wlroots, Cosmic, etc.)
 /// - `zwlr-data-control-v1` (older wlroots compositors)
-/// - `wl_data_device` on the attached `wl_display` (GNOME/Mutter and all Wayland compositors)
+/// - `wl_data_device` on the attached `wl_display` with seat input serial tracking
+///   (KDE Plasma/KWin, GNOME/Mutter, and all Wayland compositors)
 pub struct WaylandClipboard {
     worker: Mutex<Option<WorkerHandle>>,
 }
@@ -202,6 +246,10 @@ fn spawn_worker(display_addr: Option<usize>) -> Result<WorkerHandle, String> {
 #[derive(Default)]
 struct State {
     seat: Option<WlSeat>,
+    keyboard: Option<WlKeyboard>,
+    pointer: Option<WlPointer>,
+    last_serial: u32,
+
     ext_mgr: Option<ExtDataControlManagerV1>,
     wlr_mgr: Option<ZwlrDataControlManagerV1>,
     wl_mgr: Option<WlDataDeviceManager>,
@@ -217,6 +265,7 @@ struct State {
     current_wlr_offer: Option<ZwlrDataControlOfferV1>,
     current_wl_offer: Option<WlDataOffer>,
 
+    active_source: Option<ActiveSource>,
     active_payload: Option<OwnedPayload>,
 }
 
@@ -253,6 +302,11 @@ impl State {
             ],
             OwnedPayload::Text(_) => vec!["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"],
         };
+
+        // Destroy any previous source cleanly before installing the new one.
+        if let Some(old) = self.active_source.take() {
+            old.destroy();
+        }
         self.active_payload = Some(payload);
 
         if let (Some(mgr), Some(dev)) = (&self.ext_mgr, &self.ext_dev) {
@@ -261,6 +315,7 @@ impl State {
                 src.offer((*mime).to_string());
             }
             dev.set_selection(Some(&src));
+            self.active_source = Some(ActiveSource::Ext(src));
             return Ok(());
         }
         if let (Some(mgr), Some(dev)) = (&self.wlr_mgr, &self.wlr_dev) {
@@ -269,6 +324,7 @@ impl State {
                 src.offer((*mime).to_string());
             }
             dev.set_selection(Some(&src));
+            self.active_source = Some(ActiveSource::Wlr(src));
             return Ok(());
         }
         if let (Some(mgr), Some(dev)) = (&self.wl_mgr, &self.wl_dev) {
@@ -276,24 +332,49 @@ impl State {
             for mime in &offered_mimes {
                 src.offer((*mime).to_string());
             }
-            dev.set_selection(Some(&src), 0);
+            dev.set_selection(Some(&src), self.last_serial);
+            self.active_source = Some(ActiveSource::Wl(src));
             return Ok(());
         }
+        self.active_payload = None;
         Err("No Wayland clipboard manager available".to_string())
     }
 
     fn clear_selection(&mut self) {
         self.active_payload = None;
+        if let Some(old) = self.active_source.take() {
+            old.destroy();
+        }
         if let Some(dev) = &self.ext_dev {
             dev.set_selection(None);
         } else if let Some(dev) = &self.wlr_dev {
             dev.set_selection(None);
         } else if let Some(dev) = &self.wl_dev {
-            dev.set_selection(None, 0);
+            dev.set_selection(None, self.last_serial);
         }
     }
 
-    fn serve_send(&self, mime: &str, fd: OwnedFd) {
+    fn on_source_cancelled(&mut self, cancelled_id: u32) {
+        if self
+            .active_source
+            .as_ref()
+            .is_some_and(|s| s.protocol_id() == cancelled_id)
+        {
+            if let Some(old) = self.active_source.take() {
+                old.destroy();
+            }
+            self.active_payload = None;
+        }
+    }
+
+    fn serve_send(&self, source_id: u32, mime: &str, fd: OwnedFd) {
+        if !self
+            .active_source
+            .as_ref()
+            .is_some_and(|s| s.protocol_id() == source_id)
+        {
+            return;
+        }
         let Some(payload) = self.active_payload.clone() else {
             return;
         };
@@ -302,8 +383,7 @@ impl State {
             return;
         }
         thread::spawn(move || {
-            let mut file = unsafe { std::fs::File::from_raw_fd(fd.as_raw_fd()) };
-            std::mem::forget(fd);
+            let mut file = std::fs::File::from(fd);
             let _ = file.write_all(&bytes);
         });
     }
@@ -344,14 +424,19 @@ where
     receive_fn(write_fd);
     let _ = conn.flush();
 
-    let mut file = unsafe { std::fs::File::from_raw_fd(read_fd.as_raw_fd()) };
-    std::mem::forget(read_fd);
+    let mut file = std::fs::File::from(read_fd);
     let mut buf = Vec::new();
     let _ = file.read_to_end(&mut buf);
     if buf.is_empty() { None } else { Some(buf) }
 }
 
 fn read_from_state(conn: &Connection, state: &State) -> ClipboardContent {
+    // If we currently own the Wayland selection, return our payload directly instead of
+    // blocking the Wayland dispatch thread trying to read a pipe from ourselves.
+    if let Some(payload) = &state.active_payload {
+        return payload.to_clipboard_content();
+    }
+
     // Prefer data-control offer (works even when window isn't focused), then wl_data_device.
     if let Some(offer) = &state.current_ext_offer {
         let mimes = state
@@ -478,11 +563,15 @@ fn run_loop(
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 Command::SetPayload(payload, tx) => {
+                    // Drain any pending wl_keyboard / wl_pointer events so `state.last_serial`
+                    // reflects the triggering Ctrl+C / Ctrl+X / click serial.
+                    let _ = eq.roundtrip(state);
                     let res = state.set_payload(payload, qh);
                     let _ = conn.flush();
                     let _ = tx.send(res);
                 }
                 Command::Clear(tx) => {
+                    let _ = eq.roundtrip(state);
                     state.clear_selection();
                     let _ = conn.flush();
                     let _ = tx.send(Ok(()));
@@ -594,7 +683,64 @@ impl Dispatch<WlRegistry, ()> for State {
 }
 
 impl Dispatch<WlSeat, ()> for State {
-    fn event(_: &mut Self, _: &WlSeat, _: wl_seat::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    fn event(
+        state: &mut Self,
+        seat: &WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
+            if caps.contains(Capability::Keyboard) && state.keyboard.is_none() {
+                state.keyboard = Some(seat.get_keyboard(qh, ()));
+            }
+            if caps.contains(Capability::Pointer) && state.pointer.is_none() {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<WlKeyboard, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Enter { serial, .. }
+            | wl_keyboard::Event::Key { serial, .. }
+            | wl_keyboard::Event::Modifiers { serial, .. } => {
+                state.last_serial = serial;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlPointer, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter { serial, .. } | wl_pointer::Event::Button { serial, .. } => {
+                state.last_serial = serial;
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Dispatch<WlDataDeviceManager, ()> for State {
@@ -654,15 +800,16 @@ impl Dispatch<WlDataOffer, ()> for State {
 impl Dispatch<WlDataSource, ()> for State {
     fn event(
         state: &mut Self,
-        _: &WlDataSource,
+        source: &WlDataSource,
         event: wl_data_source::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let id = source.id().protocol_id();
         match event {
-            wl_data_source::Event::Send { mime_type, fd } => state.serve_send(&mime_type, fd),
-            wl_data_source::Event::Cancelled => state.active_payload = None,
+            wl_data_source::Event::Send { mime_type, fd } => state.serve_send(id, &mime_type, fd),
+            wl_data_source::Event::Cancelled => state.on_source_cancelled(id),
             _ => {}
         }
     }
@@ -725,17 +872,18 @@ impl Dispatch<ExtDataControlOfferV1, ()> for State {
 impl Dispatch<ExtDataControlSourceV1, ()> for State {
     fn event(
         state: &mut Self,
-        _: &ExtDataControlSourceV1,
+        source: &ExtDataControlSourceV1,
         event: ext_data_control_source_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let id = source.id().protocol_id();
         match event {
             ext_data_control_source_v1::Event::Send { mime_type, fd } => {
-                state.serve_send(&mime_type, fd)
+                state.serve_send(id, &mime_type, fd)
             }
-            ext_data_control_source_v1::Event::Cancelled => state.active_payload = None,
+            ext_data_control_source_v1::Event::Cancelled => state.on_source_cancelled(id),
             _ => {}
         }
     }
@@ -798,17 +946,18 @@ impl Dispatch<ZwlrDataControlOfferV1, ()> for State {
 impl Dispatch<ZwlrDataControlSourceV1, ()> for State {
     fn event(
         state: &mut Self,
-        _: &ZwlrDataControlSourceV1,
+        source: &ZwlrDataControlSourceV1,
         event: zwlr_data_control_source_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let id = source.id().protocol_id();
         match event {
             zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
-                state.serve_send(&mime_type, fd)
+                state.serve_send(id, &mime_type, fd)
             }
-            zwlr_data_control_source_v1::Event::Cancelled => state.active_payload = None,
+            zwlr_data_control_source_v1::Event::Cancelled => state.on_source_cancelled(id),
             _ => {}
         }
     }
