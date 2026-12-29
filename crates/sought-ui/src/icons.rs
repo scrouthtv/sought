@@ -130,28 +130,48 @@ impl IconResolver {
         }
 
         #[cfg(target_os = "macos")]
-        for entry in entries {
-            if entry.kind == EntryKind::Parent {
-                continue;
+        {
+            enum MacIconSlot {
+                Path(PathBuf),
+                Ext(String),
             }
-            let Some(local_path) = fs.local_path(&entry.path) else {
-                continue;
-            };
-            let per_path = entry.kind.is_dir_like() || entry.ext.eq_ignore_ascii_case("app");
-            if per_path {
-                if self.known_paths.insert(entry.path.clone())
-                    && let Some(handle) = crate::icons_mac::extract_nsworkspace_icon(&local_path)
-                {
-                    out.path_icons
-                        .push((entry.path.clone(), IconHandle::Rgba(handle)));
+            let mut slots = Vec::new();
+            let mut local_paths = Vec::new();
+            for entry in entries {
+                if entry.kind == EntryKind::Parent {
+                    continue;
                 }
-                continue;
+                let Some(local_path) = fs.local_path(&entry.path) else {
+                    continue;
+                };
+                let per_path = entry.kind.is_dir_like() || entry.ext.eq_ignore_ascii_case("app");
+                if per_path {
+                    if self.known_paths.insert(entry.path.clone()) {
+                        slots.push(MacIconSlot::Path(entry.path.clone()));
+                        local_paths.push(local_path);
+                    }
+                    continue;
+                }
+                let ext_key = format!("mac-ext:{}", entry.ext.to_lowercase());
+                if self.known_mimes.insert(ext_key.clone()) {
+                    slots.push(MacIconSlot::Ext(ext_key));
+                    local_paths.push(local_path);
+                }
             }
-            let ext_key = format!("mac-ext:{}", entry.ext.to_lowercase());
-            if self.known_mimes.insert(ext_key.clone())
-                && let Some(handle) = crate::icons_mac::extract_nsworkspace_icon(&local_path)
+            for (slot, handle_opt) in slots
+                .into_iter()
+                .zip(crate::icons_mac::extract_nsworkspace_icons_batch(local_paths))
             {
-                out.mime_icons.push((ext_key, IconHandle::Rgba(handle)));
+                if let Some(handle) = handle_opt {
+                    match slot {
+                        MacIconSlot::Path(path) => {
+                            out.path_icons.push((path, IconHandle::Rgba(handle)));
+                        }
+                        MacIconSlot::Ext(ext_key) => {
+                            out.mime_icons.push((ext_key, IconHandle::Rgba(handle)));
+                        }
+                    }
+                }
             }
         }
 
@@ -345,98 +365,6 @@ impl IconSet {
         }
     }
 
-    /// Pre-populate cached OS icons for a panel's directory listing so `view()` stays O(1).
-    #[allow(dead_code)]
-    pub fn warm_cache(&mut self, entries: &[FileEntry]) {
-        for entry in entries {
-            if entry.kind == EntryKind::Parent {
-                continue;
-            }
-
-            if self.offline {
-                if entry.kind.is_dir_like() {
-                    continue;
-                }
-                let Some(mime) = &entry.mime_type else {
-                    continue;
-                };
-                if self.mime_cache.contains_key(mime) {
-                    continue;
-                }
-                let candidates = icon_candidates_for_mime(mime);
-                let handle = resolve_embedded_candidates(&candidates)
-                    .unwrap_or_else(|| self.file.clone());
-                self.mime_cache.insert(mime.clone(), handle);
-                continue;
-            }
-
-            #[cfg(windows)]
-            {
-                let per_path = entry.kind.is_dir_like()
-                    || matches!(
-                        entry.ext.to_lowercase().as_str(),
-                        "exe" | "ico" | "lnk" | "cur"
-                    );
-                if per_path {
-                    if let std::collections::hash_map::Entry::Vacant(slot) =
-                        self.path_cache.entry(entry.path.clone())
-                        && let Some(handle) = crate::icons_win::extract_shell_icon(&entry.path)
-                    {
-                        slot.insert(IconHandle::Rgba(handle));
-                    }
-                    continue;
-                }
-                let ext_key = format!("win-ext:{}", entry.ext.to_lowercase());
-                if let std::collections::hash_map::Entry::Vacant(slot) =
-                    self.mime_cache.entry(ext_key)
-                    && let Some(handle) = crate::icons_win::extract_shell_icon(&entry.path)
-                {
-                    slot.insert(IconHandle::Rgba(handle));
-                    continue;
-                }
-            }
-
-            #[cfg(target_os = "macos")]
-            {
-                let per_path = entry.kind.is_dir_like() || entry.ext.eq_ignore_ascii_case("app");
-                if per_path {
-                    if let std::collections::hash_map::Entry::Vacant(slot) =
-                        self.path_cache.entry(entry.path.clone())
-                        && let Some(handle) =
-                            crate::icons_mac::extract_nsworkspace_icon(&entry.path)
-                    {
-                        slot.insert(IconHandle::Rgba(handle));
-                    }
-                    continue;
-                }
-                let ext_key = format!("mac-ext:{}", entry.ext.to_lowercase());
-                if let std::collections::hash_map::Entry::Vacant(slot) =
-                    self.mime_cache.entry(ext_key)
-                    && let Some(handle) = crate::icons_mac::extract_nsworkspace_icon(&entry.path)
-                {
-                    slot.insert(IconHandle::Rgba(handle));
-                    continue;
-                }
-            }
-
-            if entry.kind.is_dir_like() {
-                continue;
-            }
-
-            let Some(mime) = &entry.mime_type else {
-                continue;
-            };
-            if self.mime_cache.contains_key(mime) {
-                continue;
-            }
-
-            let candidates = icon_candidates_for_mime(mime);
-            let handle = resolve_candidates(&candidates, &self.themes, &mut self.icon_name_cache)
-                .unwrap_or_else(|| self.file.clone());
-            self.mime_cache.insert(mime.clone(), handle);
-        }
-    }
-
     /// O(1) cached icon lookup used during `view()`.
     ///
     /// Pass `is_local = true` only when the entry belongs to the host OS filesystem so
@@ -609,27 +537,6 @@ fn resolve_embedded_candidates(candidates: &[String]) -> Option<IconHandle> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn warm_cache_populates_mime_icons() {
-        let mut icons = IconSet::embedded(true);
-        let entry = FileEntry {
-            name: "report".into(),
-            ext: "pdf".into(),
-            path: PathBuf::from("/mock/report.pdf"),
-            kind: EntryKind::File,
-            size_bytes: Some(1024),
-            size_text: "1K".into(),
-            date_text: String::new(),
-            attr_text: String::new(),
-            modified: None,
-            mime_type: Some("application/pdf".into()),
-        };
-
-        icons.warm_cache(std::slice::from_ref(&entry));
-        assert!(icons.mime_cache.contains_key("application/pdf"));
-        let _ = icons.icon_for(&entry, false);
-    }
 
     #[test]
     fn resolver_populates_mime_icons_offline() {
