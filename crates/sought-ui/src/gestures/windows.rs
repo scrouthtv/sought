@@ -57,7 +57,7 @@ impl WindowsGestureBridge {
             st.windows.insert(hwnd, (window_id, None));
         }
         unsafe {
-            let mut cfg = GESTURECONFIG {
+            let cfg = GESTURECONFIG {
                 dwID: GID_ZOOM,
                 dwWant: GC_ZOOM,
                 dwBlock: 0,
@@ -66,7 +66,7 @@ impl WindowsGestureBridge {
                 hwnd as HWND,
                 0,
                 1,
-                &mut cfg,
+                &cfg,
                 std::mem::size_of::<GESTURECONFIG>() as u32,
             );
             let _ = SetWindowSubclass(hwnd as HWND, Some(gesture_subclass_proc), SUBCLASS_ID, 0);

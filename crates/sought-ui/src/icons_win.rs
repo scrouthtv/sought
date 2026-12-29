@@ -122,7 +122,7 @@ pub fn extract_shell_icon(path: &Path) -> Option<image::Handle> {
                 biHeight: -height, // top-down
                 biPlanes: 1,
                 biBitCount: 32,
-                biCompression: BI_RGB as u32,
+                biCompression: BI_RGB,
                 biSizeImage: 0,
                 biXPelsPerMeter: 0,
                 biYPelsPerMeter: 0,
