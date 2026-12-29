@@ -52,7 +52,7 @@ pub fn read_chunk_task(
     })
 }
 
-fn read_chunk_sync(
+pub(crate) fn read_chunk_sync(
     fs: &dyn FileSystem,
     path: &std::path::Path,
     offset: u64,

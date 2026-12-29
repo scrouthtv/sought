@@ -19,6 +19,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 const SCREENSHOT_SIZE: Size = Size::new(1280.0, 768.0);
 const CONFLICT_DIALOG_SIZE: Size = Size::new(620.0, 290.0);
+const PREVIEW_WINDOW_SIZE: Size = Size::new(900.0, 680.0);
 
 fn main() {
     let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -55,6 +56,35 @@ fn main() {
         },
         &out_dir.join("console-inline.png"),
     );
+    capture_quick_view_code(
+        AppPalette::default_dark(),
+        &out_dir.join("quick-view-code-dark.png"),
+    );
+    capture_quick_view_code(
+        AppPalette::default_light(),
+        &out_dir.join("quick-view-code-light.png"),
+    );
+
+    let sample_image_path = out_dir.join("assets/beach-fishing.jpg");
+    if sample_image_path.is_file() {
+        let image_bytes =
+            fs::read(&sample_image_path).expect("read sample preview image from docs/screenshots/assets");
+        capture_preview_image_window(
+            AppPalette::default_dark(),
+            image_bytes.clone(),
+            &out_dir.join("preview-image-dark.png"),
+        );
+        capture_preview_image_window(
+            AppPalette::default_light(),
+            image_bytes,
+            &out_dir.join("preview-image-light.png"),
+        );
+    } else {
+        eprintln!(
+            "  skipping preview-image screenshots (missing gitignored asset {})",
+            sample_image_path.display()
+        );
+    }
 
     println!(
         "Generated screenshots in {}",
@@ -180,6 +210,141 @@ fn capture_console_screenshot(
     let snapshot = ui
         .snapshot(&theme)
         .expect("render console screenshot snapshot");
+    save_snapshot(snapshot, output_path);
+}
+
+fn capture_quick_view_code(palette: AppPalette, output_path: &Path) {
+    let fs = Arc::new(build_showcase_fs());
+    let fs_dyn: Arc<dyn FileSystem> = fs as Arc<dyn FileSystem>;
+
+    let session = SessionState {
+        left: PanelSession {
+            active: 0,
+            tabs: vec![
+                PathBuf::from("/home/alex/projects/sought"),
+                PathBuf::from("/home/alex/projects/sought/crates"),
+            ],
+            locked: Vec::new(),
+            history: Vec::new(),
+            sort: Vec::new(),
+        },
+        right: PanelSession {
+            active: 0,
+            tabs: vec![
+                PathBuf::from("/home/alex/Documents"),
+                PathBuf::from("/home/alex/Downloads"),
+            ],
+            locked: Vec::new(),
+            history: Vec::new(),
+            sort: Vec::new(),
+        },
+        command_history: Vec::new(),
+    };
+
+    let (mut app, init_task) = Sought::with_deps(AppDeps {
+        left_fs: Arc::clone(&fs_dyn),
+        right_fs: fs_dyn,
+        left_start: PathBuf::from("/home/alex/projects/sought"),
+        right_start: PathBuf::from("/home/alex/Documents"),
+        config_store: Arc::new(MemoryConfigStore::new()),
+        session_store: Arc::new(MemorySessionStore::with_session(session)),
+        launcher: Arc::new(MockLauncher::new()),
+        dnd: Arc::new(NoopDndPlatform),
+        gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
+        clipboard: Arc::new(MockClipboard::new()),
+        palette,
+        icons: IconSet::embedded(palette.is_dark),
+        window_size: SCREENSHOT_SIZE,
+    });
+    drain_task(&mut app, init_task);
+
+    // Select `build.rs` in the left panel and toggle inline Quick View with Ctrl+Q.
+    let left_entries = app.left_tabs().active_tab().entries.clone();
+    let code_idx = left_entries
+        .iter()
+        .position(|e| e.display_file_name() == "build.rs")
+        .expect("build.rs should exist in showcase fixture");
+    let _ = app.update(Message::RowClicked(Side::Left, code_idx));
+    let qv_task = app.update(Message::KeyPressed(
+        Key::Character("q".into()),
+        Physical::Unidentified(iced::keyboard::key::NativeCode::Unidentified),
+        Location::Standard,
+        Modifiers::CTRL,
+    ));
+    drain_task(&mut app, qv_task);
+
+    let win = app.windows.main_window_id();
+    let theme = app.theme(win);
+    let mut ui = Simulator::with_size(Settings::default(), SCREENSHOT_SIZE, app.view(win));
+    let snapshot = ui
+        .snapshot(&theme)
+        .expect("render quick view code snapshot");
+    save_snapshot(snapshot, output_path);
+}
+
+fn capture_preview_image_window(palette: AppPalette, image_bytes: Vec<u8>, output_path: &Path) {
+    let fs = build_showcase_fs();
+    let base = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    fs.add_file_with_meta(
+        "/home/alex/projects/sought/beach-fishing.jpg",
+        image_bytes,
+        MockMeta {
+            date_text: "10m ago".to_string(),
+            attr_text: "-rw-r--r--".to_string(),
+            modified: Some(base + Duration::from_secs(920)),
+            is_symlink: false,
+            is_executable: false,
+        },
+    );
+    let fs_dyn: Arc<dyn FileSystem> = Arc::new(fs);
+
+    let (mut app, init_task) = Sought::with_deps(AppDeps {
+        left_fs: Arc::clone(&fs_dyn),
+        right_fs: fs_dyn,
+        left_start: PathBuf::from("/home/alex/projects/sought"),
+        right_start: PathBuf::from("/home/alex/Documents"),
+        config_store: Arc::new(MemoryConfigStore::new()),
+        session_store: Arc::new(MemorySessionStore::new()),
+        launcher: Arc::new(MockLauncher::new()),
+        dnd: Arc::new(NoopDndPlatform),
+        gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
+        clipboard: Arc::new(MockClipboard::new()),
+        palette,
+        icons: IconSet::embedded(palette.is_dark),
+        window_size: SCREENSHOT_SIZE,
+    });
+    drain_task(&mut app, init_task);
+
+    // Select `beach-fishing.jpg` and open it in a standalone F3 preview window.
+    let left_entries = app.left_tabs().active_tab().entries.clone();
+    let img_idx = left_entries
+        .iter()
+        .position(|e| e.display_file_name() == "beach-fishing.jpg")
+        .expect("beach-fishing.jpg should exist in showcase fixture");
+    let _ = app.update(Message::RowClicked(Side::Left, img_idx));
+    let f3_task = app.update(Message::KeyPressed(
+        Key::Named(Named::F3),
+        Physical::Unidentified(iced::keyboard::key::NativeCode::Unidentified),
+        Location::Standard,
+        Modifiers::empty(),
+    ));
+    drain_task(&mut app, f3_task);
+
+    let preview_id = *app
+        .preview
+        .windows
+        .keys()
+        .next()
+        .expect("standalone preview window should open");
+    let theme = app.theme(preview_id);
+    let mut ui = Simulator::with_size(
+        Settings::default(),
+        PREVIEW_WINDOW_SIZE,
+        app.view(preview_id),
+    );
+    let snapshot = ui
+        .snapshot(&theme)
+        .expect("render standalone image preview snapshot");
     save_snapshot(snapshot, output_path);
 }
 
@@ -355,8 +520,8 @@ fn build_showcase_fs() -> MockFs {
         meta("1h ago", "drwxr-xr-x", 800, false),
     );
     fs.add_file_with_meta(
-        "/home/alex/projects/sought/crates/sought-ui.rs",
-        vec![0u8; 4_200],
+        "/home/alex/projects/sought/build.rs",
+        SAMPLE_RUST_CODE.as_bytes().to_vec(),
         meta("12m ago", "-rw-r--r--", 900, false),
     );
     fs.add_file_with_meta(
@@ -456,3 +621,37 @@ fn build_showcase_fs() -> MockFs {
 
     fs
 }
+
+const SAMPLE_RUST_CODE: &str = r#"//! Example module previewed in Quick View.
+use std::collections::HashMap;
+
+/// Configuration for a preview session.
+#[derive(Debug, Clone)]
+pub struct PreviewOptions {
+    pub chunk_size_kb: u32,
+    pub show_line_numbers: bool,
+    pub language: Option<String>,
+}
+
+impl Default for PreviewOptions {
+    fn default() -> Self {
+        Self {
+            chunk_size_kb: 256,
+            show_line_numbers: true,
+            language: Some("Rust".to_string()),
+        }
+    }
+}
+
+/// Format a summary label for the active viewer.
+pub fn format_summary(name: &str, lines: usize, opts: &PreviewOptions) -> String {
+    let mut stats = HashMap::new();
+    stats.insert("lines", lines);
+    // Keep status text compact for narrow panes.
+    if opts.show_line_numbers && lines > 0 {
+        format!("{name} — {lines} lines ({} KiB)", opts.chunk_size_kb)
+    } else {
+        format!("{name} (plain)")
+    }
+}
+"#;

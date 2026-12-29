@@ -8,8 +8,9 @@ name = "sought"
 path = "src/main.rs"
 
 [features]
-default = ["preview-image", "preview-markdown", "preview-pdf"]
+default = ["preview-code", "preview-image", "preview-markdown", "preview-pdf"]
 papirus-icons = []
+preview-code = ["sought-preview/code"]
 preview-image = ["sought-preview/image"]
 preview-markdown = ["sought-preview/markdown"]
 preview-pdf = ["sought-preview/pdf"]

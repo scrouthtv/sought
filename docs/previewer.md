@@ -2,6 +2,10 @@
 
 `sought-preview` provides a modular, Total Commander Lister–inspired file previewer that runs either in standalone native windows (`F3`) or embedded inline in the opposite panel (`Ctrl+Q` / **Quick View** toolbar button).
 
+| Standalone `F3` Image Preview (dark) | Standalone `F3` Image Preview (light) |
+| --- | --- |
+| ![Standalone image preview (dark)](screenshots/preview-image-dark.png) | ![Standalone image preview (light)](screenshots/preview-image-light.png) |
+
 ---
 
 ## 1. Architecture & Extensibility
@@ -23,6 +27,7 @@ The crate exposes a self-contained `struct Previewer` backed by an open `Preview
 | --- | --- | --- | --- | --- |
 | **Text** | `*/*` | `10` | *(always enabled)* | Virtualized monospace lines, on-demand chunked streaming, control/bidi sanitization |
 | **Hex** | `*/*` | `10` (`prefers_binary`) | *(always enabled)* | Virtualized 16-byte offset/hex/ASCII view, seekable offset jump |
+| **Code** | `*/*` (recognized source/config files) | `50` | `code` (default on) | Pure-Rust `two-face` / `syntect` (`fancy-regex`) syntax highlighting, line numbers, theme-adaptive `SyntaxPalette` |
 | **Markdown** | `text/markdown`, `text/x-markdown`, `.md`/`.markdown`/`.mdown`/`.mkd` | `70` | `markdown` (default on) | Rendered via `iced::widget::markdown` |
 | **Image** | `image/*` | `80` | `image` (default on) | Raster (`iced::widget::image`) + SVG (`iced::widget::svg`) with pan/zoom |
 | **PDF** | `application/pdf` | `90` | `pdf` (default on) | Pure-Rust `hayro 0.10` + `RenderCache`, two-tier low-res pre-render + full-res LRU cache & ±1 prefetch |
@@ -40,6 +45,7 @@ cargo build -p sought-ui --no-default-features
 - All preview I/O goes strictly through `Arc<dyn FileSystem>` (zero direct `std::fs` calls).
 - One-shot Text/Hex chunk reads reuse the **single process-wide `sought-worker-*` pool** (`sought_fs::spawn_worker`).
 - **Text & Hex** stream on demand in `[preview].chunk_size_kb` chunks (default `256 KiB`), loading the next chunk as you scroll near the bottom or click **Load more**. Text sanitizes control/bidi-paragraph-separator characters (bare `\r`, `0x00`–`0x1F`, `U+0085`, `U+2028`/`U+2029`, bidi controls) to `'·'` and wraps lines at 2048 characters so binary files never panic `cosmic-text`. When the backend supports `FileSystem::open_read_seek` (`LocalFs`, `MockFs`), Hex exposes a **Go to offset** input (`0x...` or decimal).
+- **Code** streams on demand using the same chunked worker-pool pipeline, lexing incrementally on `sought-worker-*` threads with `two-face` (`syntect-default-fancy`, zero C/Oniguruma dependency) so multi-line comments and strings stay highlighted across chunk boundaries. Highlighted spans store semantic `SyntaxRole` values colored at render time via `sought_theme::SyntaxPalette::from_palette(palette)`, so OS dark/light theme changes re-color instantaneously without re-lexing. Control/bidi sanitization and 2048-character wrapping are shared with Text, and lines longer than 2048 characters skip regex lexing for fast rendering. Each line includes a right-aligned line-number gutter.
 - **Image, Markdown & PDF** read off the UI thread in cancellable `64 KiB` chunks with progress updates and a `[preview].max_auto_load_mb` safety cap (default `50 MiB`), offering a **Load anyway** override or one-click switch to Text/Hex. Image (raster + SVG) and PDF share `PanZoomArea`, which lays out manually zoomed content at `viewport × zoom` with 2D panning offset clipped to viewport bounds.
 - **PDF** documents must be read through EOF (the `xref`/trailer table lives at the end of the file), so `PdfViewer` loads bytes asynchronously with cancellation and parses once on a dedicated per-PDF `sought-pdf-render` thread that keeps a warm `hayro::RenderCache` (which is `!Send`) alive across every page render. Rendering uses a **two-tier progressive pipeline** behind a `PdfBackend` trait (`HayroBackend` by default, keeping future optional backends like `pdfium-render` easy to add):
   1. **Priority 1 — Active page full-res**: renders the active page at the current zoom scale; stale queued requests are skipped via `active_seq`.
@@ -77,3 +83,28 @@ chunk_size_kb = 256
 quick_view_tab_behavior = "swap_side" # or "focus_preview"
 quick_view_follow_hover = true
 ```
+
+---
+
+## 5. Syntax Highlighting (`Code` Viewer)
+
+The `Code` viewer (`crates/sought-preview/src/viewers/code.rs`, priority `50`) provides syntax highlighting for source code, configuration files, Markdown source, and diffs in both standalone `F3` windows and inline `Ctrl+Q` Quick View.
+
+| Dark | Light |
+| --- | --- |
+| ![Quick View syntax highlighting (dark)](screenshots/quick-view-code-dark.png) | ![Quick View syntax highlighting (light)](screenshots/quick-view-code-light.png) |
+
+### Key Design Points
+
+- **Pure-Rust engine:** Uses `two-face` with `default-features = false` and `features = ["syntect-default-fancy"]` (`syntect` + `fancy-regex`), avoiding any C/Oniguruma build dependency while bundling 170+ grammars (Rust, TOML, TypeScript, Go, Python, Shell, Markdown, etc.).
+- **Feature-gated:** Enabled by default via the `code` feature in `sought-preview` (`preview-code` in `sought-ui`). Slim builds (`--no-default-features`) exclude `two-face` and `syntect` completely.
+- **Incremental background lexing:** Reads and tokenizes chunks on the shared `sought-worker-*` pool via `stream::read_chunk_sync`, preserving `ParseState` and `ScopeStack` across chunk boundaries so multi-line comments and strings stay highlighted seamlessly.
+- **Theme-adaptive semantic roles:** Spans store `SyntaxRole` (`Plain`, `Comment`, `Keyword`, `String`, `Number`, `Constant`, `Type`, `Function`, `Operator`, `Attribute`, `Error`) plus `bold`/`italic` flags rather than baked RGB values. At render time, colors come from `sought_theme::SyntaxPalette::from_palette(palette)`, so OS dark/light theme changes re-color instantaneously without re-lexing.
+- **OS semantic color integration (`sought-theme`):**
+  - **Linux (KDE):** Reads `ForegroundLink`, `ForegroundVisited`, and `ForegroundActive` from `kdeglobals`/`.colors` (`[Colors:View]` with `[Colors:Window]` fallback) alongside positive/neutral/negative status colors.
+  - **Windows (High Contrast):** Reads `COLOR_HOTLIGHT` for `link_fg`/`visited_fg` and maps `COLOR_HIGHLIGHT` to `active_fg`.
+  - **macOS:** Stubbed hook documented in `sought-theme` for future `NSColor` system color mapping.
+  - Colors that lack sufficient contrast against `view_bg` are automatically lifted toward `view_fg`.
+- **Markdown & diff scopes:** In addition to standard programming-language scopes, `classify_scope` maps `markup.heading`/`entity.name.section`, `markup.bold`, `markup.italic`, `markup.raw.inline`/`markup.inline.raw`, `markup.underline.link`/`meta.link`/`string.other.link`, `markup.quote`, `markup.list`/`punctuation.definition.*`, `markup.inserted`, and `markup.deleted` so `.md` source files highlight prose structure as well as fenced code blocks.
+- **Safety & layout:** Shares control/bidi character sanitization (`text::is_unsafe_display_char`) and `2048`-character line wrapping with `Text`, skips regex lexing for oversized minified lines, and renders a right-aligned line-number gutter using `palette.muted_fg`.
+- **Default priority:** Recognized code files open in `Code` (priority `50`), while `.md` files default to rendered `Markdown` (`70`), images to `Image` (`80`), and PDFs to `PDF` (`90`). Press `1`–`9` to switch between `Code`, `Text`, and `Hex` at any time.

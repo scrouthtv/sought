@@ -52,7 +52,7 @@ struct TextInstance {
     scroll_id: String,
 }
 
-fn is_unsafe_display_char(c: char) -> bool {
+pub(crate) fn is_unsafe_display_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,

@@ -49,6 +49,9 @@ pub struct AppPalette {
     pub danger_fg: Rgb,
     pub warning_fg: Rgb,
     pub success_fg: Rgb,
+    pub link_fg: Rgb,
+    pub visited_fg: Rgb,
+    pub active_fg: Rgb,
 }
 
 impl AppPalette {
@@ -75,6 +78,9 @@ impl AppPalette {
             danger_fg: Rgb::new(218, 68, 83),
             warning_fg: Rgb::new(246, 116, 0),
             success_fg: Rgb::new(39, 174, 96),
+            link_fg: Rgb::new(41, 128, 185),
+            visited_fg: Rgb::new(155, 89, 182),
+            active_fg: selection_bg,
         }
     }
 
@@ -101,6 +107,71 @@ impl AppPalette {
             danger_fg: Rgb::new(218, 68, 83),
             warning_fg: Rgb::new(246, 116, 0),
             success_fg: Rgb::new(39, 174, 96),
+            link_fg: Rgb::new(41, 128, 185),
+            visited_fg: Rgb::new(142, 68, 173),
+            active_fg: Rgb::new(233, 84, 32),
+        }
+    }
+}
+
+/// Semantic syntax-highlighting color palette derived from [`AppPalette`].
+///
+/// Reuses OS-provided semantic roles (`view_fg`, `muted_fg`, `accent`, `link_fg`,
+/// `visited_fg`, `active_fg`, `danger_fg`, `warning_fg`, `success_fg`) and supplies
+/// curated dark/light hues where the host OS does not expose distinct chromatic colors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyntaxPalette {
+    pub plain: Rgb,
+    pub comment: Rgb,
+    pub keyword: Rgb,
+    pub string: Rgb,
+    pub number: Rgb,
+    pub constant: Rgb,
+    pub type_name: Rgb,
+    pub function: Rgb,
+    pub operator: Rgb,
+    pub attribute: Rgb,
+    pub error: Rgb,
+}
+
+impl SyntaxPalette {
+    /// Build a [`SyntaxPalette`] harmonized with `palette`.
+    pub fn from_palette(palette: AppPalette) -> Self {
+        let ensure_contrast = |c: Rgb| -> Rgb {
+            let diff = (c.luminance() - palette.view_bg.luminance()).abs();
+            if diff < 0.28 {
+                c.blend(palette.view_fg, 0.45)
+            } else {
+                c
+            }
+        };
+
+        let (type_fallback, operator_fallback, constant_fallback) = if palette.is_dark {
+            (
+                Rgb::new(229, 192, 123), // warm yellow-gold
+                Rgb::new(86, 182, 194),  // soft cyan
+                Rgb::new(209, 154, 102), // soft amber
+            )
+        } else {
+            (
+                Rgb::new(152, 104, 1),   // deep ochre
+                Rgb::new(1, 132, 188),   // deep cyan-blue
+                Rgb::new(176, 82, 16),   // deep amber
+            )
+        };
+
+        Self {
+            plain: palette.view_fg,
+            comment: palette.muted_fg,
+            keyword: ensure_contrast(palette.visited_fg),
+            string: ensure_contrast(palette.success_fg),
+            number: ensure_contrast(palette.warning_fg),
+            constant: ensure_contrast(constant_fallback),
+            type_name: ensure_contrast(type_fallback),
+            function: ensure_contrast(palette.link_fg),
+            operator: ensure_contrast(operator_fallback),
+            attribute: ensure_contrast(palette.accent),
+            error: ensure_contrast(palette.danger_fg),
         }
     }
 }
@@ -191,8 +262,8 @@ fn detect_gtk_icon_theme() -> Option<String> {
 #[cfg(windows)]
 fn apply_windows_theme(palette: &mut AppPalette) {
     use windows_sys::Win32::Graphics::Gdi::{
-        COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,
-        COLOR_WINDOWTEXT, GetSysColor,
+        COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT,
+        COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor,
     };
     use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
@@ -221,6 +292,7 @@ fn apply_windows_theme(palette: &mut AppPalette) {
             let highlight_fg = abgr_dword_to_rgb(GetSysColor(COLOR_HIGHLIGHTTEXT));
             let btn_bg = abgr_dword_to_rgb(GetSysColor(COLOR_BTNFACE));
             let btn_fg = abgr_dword_to_rgb(GetSysColor(COLOR_BTNTEXT));
+            let hotlight = abgr_dword_to_rgb(GetSysColor(COLOR_HOTLIGHT));
 
             palette.is_dark = window_bg.luminance() < 0.5;
             palette.window_bg = window_bg;
@@ -235,6 +307,9 @@ fn apply_windows_theme(palette: &mut AppPalette) {
             palette.accent = highlight;
             palette.border = window_fg;
             palette.muted_fg = window_fg.blend(window_bg, 0.35);
+            palette.link_fg = hotlight;
+            palette.visited_fg = hotlight;
+            palette.active_fg = highlight;
         }
         return;
     }
@@ -291,7 +366,10 @@ fn read_windows_dwm_accent() -> Option<Rgb> {
 
 #[cfg(target_os = "macos")]
 fn apply_macos_theme(_palette: &mut AppPalette) {
-    // Hook for macOS native semantic colors (e.g. `NSColor::controlAccentColor`).
+    // Hook for macOS native semantic colors via AppKit `NSColor`:
+    //   - `controlAccentColor` / `linkColor` -> `accent`, `link_fg`, `active_fg`
+    //   - `systemRedColor` / `systemOrangeColor` / `systemGreenColor` -> `danger_fg` / `warning_fg` / `success_fg`
+    //   - `systemPurpleColor` -> `visited_fg`
     // Intentionally left as a no-op here to avoid adding unverified `objc2-app-kit`
     // unsafe bindings without a macOS toolchain to compile-check them.
 }
@@ -413,6 +491,21 @@ fn apply_ini_palette(ini: &Ini, palette: &mut AppPalette) {
     {
         palette.success_fg = c;
     }
+    if let Some(c) = get_rgb(ini, "Colors:View", "ForegroundLink")
+        .or_else(|| get_rgb(ini, "Colors:Window", "ForegroundLink"))
+    {
+        palette.link_fg = c;
+    }
+    if let Some(c) = get_rgb(ini, "Colors:View", "ForegroundVisited")
+        .or_else(|| get_rgb(ini, "Colors:Window", "ForegroundVisited"))
+    {
+        palette.visited_fg = c;
+    }
+    if let Some(c) = get_rgb(ini, "Colors:View", "ForegroundActive")
+        .or_else(|| get_rgb(ini, "Colors:Window", "ForegroundActive"))
+    {
+        palette.active_fg = c;
+    }
 
     palette.accent = get_rgb(ini, "Colors:View", "DecorationFocus")
         .or_else(|| get_rgb(ini, "Colors:Selection", "BackgroundNormal"))
@@ -488,6 +581,45 @@ ForegroundNegative=230,70,80
         assert_eq!(info.palette.danger_fg, Rgb::new(230, 70, 80));
         assert_eq!(info.palette.warning_fg, Rgb::new(220, 140, 20));
         assert_eq!(info.palette.success_fg, Rgb::new(40, 180, 90));
+    }
+
+    #[test]
+    fn parse_kde_ini_extracts_link_visited_active_colors() {
+        let sample = r#"
+[Colors:Window]
+BackgroundNormal=42,46,50
+ForegroundNormal=252,252,252
+ForegroundLink=100,160,240
+ForegroundVisited=160,110,220
+ForegroundActive=250,150,60
+
+[Colors:View]
+BackgroundNormal=27,30,32
+ForegroundLink=80,180,250
+"#;
+
+        let info = parse_kde_ini(sample).expect("should parse sample kdeglobals");
+        assert_eq!(info.palette.link_fg, Rgb::new(80, 180, 250));
+        assert_eq!(info.palette.visited_fg, Rgb::new(160, 110, 220));
+        assert_eq!(info.palette.active_fg, Rgb::new(250, 150, 60));
+    }
+
+    #[test]
+    fn syntax_palette_adapts_to_dark_and_light_and_lifts_low_contrast() {
+        let dark = SyntaxPalette::from_palette(AppPalette::default_dark());
+        assert_eq!(dark.plain, AppPalette::default_dark().view_fg);
+        assert_eq!(dark.comment, AppPalette::default_dark().muted_fg);
+
+        let light = SyntaxPalette::from_palette(AppPalette::default_light());
+        assert_eq!(light.plain, AppPalette::default_light().view_fg);
+        assert_eq!(light.comment, AppPalette::default_light().muted_fg);
+        assert_ne!(dark.type_name, light.type_name);
+
+        // A color identical to view_bg should be lifted toward view_fg for readability.
+        let mut low_contrast = AppPalette::default_dark();
+        low_contrast.visited_fg = low_contrast.view_bg;
+        let lifted = SyntaxPalette::from_palette(low_contrast);
+        assert_ne!(lifted.keyword, low_contrast.view_bg);
     }
 
     #[test]

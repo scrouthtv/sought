@@ -190,15 +190,33 @@ fn sorting_and_column_resizing_persist_config() {
 fn marking_selection_menus_and_right_drag() {
     let mut h = TestHarness::new_with_fixture();
 
-    // Space on `..` (index 0) does not mark `..`, but advances cursor to 1.
+    // By default (`advance_cursor_on_select = false`), Space does not advance the cursor.
+    assert!(!h.app.config().file_browsing.advance_cursor_on_select);
     h.press_named(Named::Space);
     assert!(h.app.active_panel().marked.is_empty());
-    assert_eq!(h.app.active_panel().cursor, 1);
+    assert_eq!(h.app.active_panel().cursor, 0);
 
-    // Space on index 1 marks it and advances cursor.
+    h.press_named(Named::ArrowDown);
+    assert_eq!(h.app.active_panel().cursor, 1);
     h.press_named(Named::Space);
     assert_eq!(h.app.active_panel().marked.len(), 1);
+    assert_eq!(h.app.active_panel().cursor, 1);
+
+    // Enabling `advance_cursor_on_select` persists config and makes Space advance the cursor.
+    h.update(Message::SetAdvanceCursorOnSelect(true));
+    assert!(h.app.config().file_browsing.advance_cursor_on_select);
+    assert!(
+        h.saved_config()
+            .expect("config should be saved")
+            .file_browsing
+            .advance_cursor_on_select
+    );
+    h.press_named(Named::Space); // unmarks index 1 and advances to 2
+    assert!(h.app.active_panel().marked.is_empty());
     assert_eq!(h.app.active_panel().cursor, 2);
+    h.press_named(Named::Space); // marks index 2 and advances to 3
+    assert_eq!(h.app.active_panel().marked.len(), 1);
+    assert_eq!(h.app.active_panel().cursor, 3);
 
     // Use top menu `Mark` -> `Select All` via Simulator clicks!
     h.click_main("Mark");
@@ -1875,6 +1893,41 @@ fn standalone_preview_window_and_quick_view_shortcuts() {
     h.update(Message::SelectOptionsCategory(CategoryId::Preview));
     let opts_id = h.app.windows.options_window().expect("options window open");
     h.assert_window_renders(opts_id, Size::new(680.0, 460.0));
+}
+
+#[cfg(feature = "preview-code")]
+#[test]
+fn code_preview_viewer_defaults_for_rust_file_and_renders() {
+    let mut h = TestHarness::new_with_fixture();
+    h.fs.add_file(
+        "/home/alex/projects/sought/sample.rs",
+        b"/// Greeting helper\npub fn greet(name: &str) -> String {\n    format!(\"hello {name}\")\n}\n".to_vec(),
+    );
+    h.press_char_with_mods("r", Modifiers::CTRL);
+
+    let rs_idx = h.cursor_index_of(Side::Left, "sample.rs");
+    h.update(Message::RowClicked(Side::Left, rs_idx));
+    h.press_named(Named::F3);
+
+    assert_eq!(h.app.preview.windows.len(), 1);
+    let win_id = *h.app.preview.windows.keys().next().unwrap();
+    let previewer = h.app.preview.windows.get(&win_id).unwrap();
+    assert_eq!(previewer.active_module_label(), Some("Code"));
+    h.assert_window_renders(win_id, Size::new(900.0, 680.0));
+
+    // Switch to plain Text via `2`, then back to Code via `1`, and close.
+    h.press_char("2");
+    assert_eq!(
+        h.app.preview.windows.get(&win_id).unwrap().active_module_label(),
+        Some("Text")
+    );
+    h.press_char("1");
+    assert_eq!(
+        h.app.preview.windows.get(&win_id).unwrap().active_module_label(),
+        Some("Code")
+    );
+    h.press_char("q");
+    assert!(h.app.preview.windows.is_empty());
 }
 
 #[test]

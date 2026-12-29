@@ -1,3 +1,5 @@
+#[cfg(feature = "code")]
+pub mod code;
 pub mod hex;
 #[cfg(feature = "image")]
 pub mod image;

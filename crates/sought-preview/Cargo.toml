@@ -4,7 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-default = ["image", "markdown", "pdf"]
+default = ["code", "image", "markdown", "pdf"]
+code = ["dep:two-face"]
 image = ["iced/image", "iced/svg"]
 markdown = ["iced/markdown"]
 pdf = ["dep:hayro", "iced/image"]
@@ -15,3 +16,4 @@ sought-fs = { path = "../sought-fs" }
 sought-theme = { path = "../sought-theme" }
 iced = { version = "0.14", features = ["advanced", "smol"] }
 hayro = { version = "0.10", optional = true }
+two-face = { version = "0.5", default-features = false, features = ["syntect-default-fancy"], optional = true }

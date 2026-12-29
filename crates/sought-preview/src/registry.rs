@@ -255,6 +255,8 @@ pub fn default_registry() -> PreviewRegistry {
     reg.register(Arc::new(crate::viewers::image::ImageModule));
     #[cfg(feature = "markdown")]
     reg.register(Arc::new(crate::viewers::markdown::MarkdownModule));
+    #[cfg(feature = "code")]
+    reg.register(Arc::new(crate::viewers::code::CodeModule));
     reg.register(Arc::new(crate::viewers::text::TextModule));
     reg.register(Arc::new(crate::viewers::hex::HexModule));
     reg
@@ -312,6 +314,13 @@ mod tests {
         let txt_matches = reg.matching_for(txt.mime_type.as_deref(), &txt);
         assert_eq!(txt_matches[reg.default_index(&txt_matches, false)].label(), "Text");
         assert_eq!(txt_matches[reg.default_index(&txt_matches, true)].label(), "Hex");
+
+        #[cfg(feature = "code")]
+        {
+            let rs = make_entry("main", "rs", Some("text/plain"));
+            let rs_matches = reg.matching_for(rs.mime_type.as_deref(), &rs);
+            assert_eq!(rs_matches[0].label(), "Code");
+        }
 
         #[cfg(feature = "markdown")]
         {
