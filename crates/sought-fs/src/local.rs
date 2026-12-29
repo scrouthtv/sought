@@ -1,5 +1,5 @@
 use crate::format::{format_attr, format_relative_date, format_size, split_name_ext};
-use crate::{detect_mime_from_bytes, EntryKind, FileEntry, FileSystem, sort_entries};
+use crate::{detect_mime_from_bytes, EntryKind, FileEntry, FileSystem, ReadSeek, sort_entries};
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -135,6 +135,17 @@ impl FileSystem for LocalFs {
         let file = File::open(path)
             .map_err(|err| format!("Cannot open '{}' for reading: {err}", path.display()))?;
         Ok(Box::new(file))
+    }
+
+    fn open_read_seek(&self, path: &Path) -> Result<Option<Box<dyn ReadSeek>>, String> {
+        let meta = fs::metadata(path)
+            .map_err(|err| format!("Cannot stat '{}': {err}", path.display()))?;
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        let file = File::open(path)
+            .map_err(|err| format!("Cannot open '{}' for reading: {err}", path.display()))?;
+        Ok(Some(Box::new(file)))
     }
 
     fn create_write(&self, path: &Path) -> Result<Box<dyn Write + Send>, String> {

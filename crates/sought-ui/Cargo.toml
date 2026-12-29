@@ -8,14 +8,18 @@ name = "sought"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["preview-image", "preview-markdown", "preview-pdf"]
 papirus-icons = []
+preview-image = ["sought-preview/image"]
+preview-markdown = ["sought-preview/markdown"]
+preview-pdf = ["sought-preview/pdf"]
 
 [dependencies]
 sought-clipboard = { path = "../sought-clipboard" }
 sought-config = { path = "../sought-config" }
 sought-console = { path = "../sought-console" }
 sought-fs = { path = "../sought-fs" }
+sought-preview = { path = "../sought-preview", default-features = false }
 sought-theme = { path = "../sought-theme" }
 iced = { version = "0.14", features = ["svg", "image", "smol"] }
 raw-window-handle = "0.6"

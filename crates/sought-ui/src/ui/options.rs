@@ -9,7 +9,8 @@ use iced::widget::{
 use iced::{Element, Length, Padding};
 use sought_config::{
     BreadcrumbSeparator, CommandExecutionMode, Config, QuickFilterCase, QuickFilterShortcut,
-    ResizableColumn, MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH,
+    QuickViewTabBehavior, ResizableColumn, MAX_CHUNK_SIZE_KB, MAX_COLUMN_WIDTH,
+    MAX_MAX_AUTO_LOAD_MB, MIN_CHUNK_SIZE_KB, MIN_COLUMN_WIDTH, MIN_MAX_AUTO_LOAD_MB,
 };
 use sought_theme::AppPalette;
 use std::collections::HashSet;
@@ -22,6 +23,7 @@ pub enum CategoryId {
     CommandLine,
     FileBrowsing,
     FileOperations,
+    Preview,
 }
 
 impl CategoryId {
@@ -33,6 +35,7 @@ impl CategoryId {
             Self::CommandLine => "Command Line",
             Self::FileBrowsing => "File Browsing",
             Self::FileOperations => "File Operations",
+            Self::Preview => "Preview",
         }
     }
 }
@@ -69,6 +72,11 @@ pub const CATEGORY_TREE: &[CategoryNode] = &[
     CategoryNode {
         id: CategoryId::FileOperations,
         label: "File Operations",
+        children: &[],
+    },
+    CategoryNode {
+        id: CategoryId::Preview,
+        label: "Preview",
         children: &[],
     },
 ];
@@ -223,6 +231,57 @@ pub fn view_options_window<'a>(
             .size(13)
             .color(to_color(palette.muted_fg))
             .into(),
+        CategoryId::Preview => {
+            let max_mb = config.preview.clamped_max_auto_load_mb();
+            let chunk_kb = config.preview.clamped_chunk_size_kb();
+            column![
+                row![
+                    text("Quick View Tab key:")
+                        .size(13)
+                        .color(to_color(palette.window_fg)),
+                    pick_list(
+                        QuickViewTabBehavior::ALL,
+                        Some(config.preview.quick_view_tab_behavior),
+                        Message::SetQuickViewTabBehavior,
+                    )
+                    .text_size(13),
+                ]
+                .spacing(10)
+                .align_y(Vertical::Center),
+                row![
+                    text(format!("Max auto-load size: {max_mb} MiB"))
+                        .size(13)
+                        .color(to_color(palette.window_fg))
+                        .width(Length::Fixed(210.0)),
+                    slider(
+                        MIN_MAX_AUTO_LOAD_MB..=MAX_MAX_AUTO_LOAD_MB,
+                        max_mb,
+                        Message::SetPreviewMaxAutoLoadMb,
+                    )
+                    .on_release(Message::PersistConfig)
+                    .width(Length::Fixed(200.0)),
+                ]
+                .spacing(10)
+                .align_y(Vertical::Center),
+                row![
+                    text(format!("Streaming chunk size: {chunk_kb} KiB"))
+                        .size(13)
+                        .color(to_color(palette.window_fg))
+                        .width(Length::Fixed(210.0)),
+                    slider(
+                        MIN_CHUNK_SIZE_KB..=MAX_CHUNK_SIZE_KB,
+                        chunk_kb,
+                        Message::SetPreviewChunkSizeKb,
+                    )
+                    .on_release(Message::PersistConfig)
+                    .width(Length::Fixed(200.0)),
+                ]
+                .spacing(10)
+                .align_y(Vertical::Center),
+            ]
+            .spacing(12)
+            .into()
+        }
     };
 
     let right_pane = container(

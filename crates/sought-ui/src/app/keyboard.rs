@@ -6,8 +6,9 @@ use iced::keyboard::key::{Code, Named, Physical};
 use iced::keyboard::{Key, Location, Modifiers};
 use iced::widget::{operation, Id};
 use iced::Task;
-use sought_config::{QuickFilterCase, QuickFilterShortcut};
+use sought_config::{QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior};
 use sought_fs::EntryKind;
+use sought_preview::PreviewAction;
 use std::sync::Arc;
 
 /// Platform primary shortcut modifier (`Command` on macOS, `Ctrl` elsewhere).
@@ -28,6 +29,67 @@ impl Sought {
         modifiers: Modifiers,
     ) -> Task<Message> {
         self.modifiers = modifiers;
+
+        // Route keys to a focused standalone F3 preview window first.
+        if let Some(focused_id) = self.windows.focused
+            && let Some(previewer) = self.preview.windows.get_mut(&focused_id)
+        {
+            return match previewer.handle_key(key, modifiers) {
+                PreviewAction::None => Task::none(),
+                PreviewAction::Task(t) => t.map(move |m| Message::PreviewWindow(focused_id, m)),
+                PreviewAction::Close => self.close_preview_window(focused_id),
+                PreviewAction::OpenUrl(url) => {
+                    let launcher = Arc::clone(&self.launcher);
+                    spawn_blocking(move || {
+                        Message::LaunchFinished(launcher.view_file(std::path::Path::new(&url)))
+                    })
+                }
+            };
+        }
+
+        // Ignore main-window shortcuts while a modal dialog, progress window, or non-modal
+        // secondary window has focus — handle Escape/Enter for them first below.
+        let secondary_focused = self.windows.focused.is_some_and(|w| {
+            Some(w) == self.windows.about
+                || Some(w) == self.windows.command_help
+                || self.windows.properties.as_ref().is_some_and(|(id, _)| *id == w)
+                || Some(w) == self.windows.options.window
+        });
+        if !secondary_focused
+            && self.dialog.is_none()
+            && self.active_op.is_none()
+            && self.preview.is_quick_view_focused()
+        {
+            // Allow Tab to exit or swap inline Quick View according to config.
+            if matches!(key, Key::Named(Named::Tab)) && modifiers.is_empty() {
+                return self.handle_quick_view_tab();
+            }
+            // Allow Ctrl+Q to toggle Quick View off even while focused.
+            if modifiers == primary_modifier()
+                && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("q"))
+            {
+                return self.toggle_quick_view();
+            }
+            if let Some(qv) = &mut self.preview.quick_view {
+                return match qv.previewer.handle_key(key, modifiers) {
+                    PreviewAction::None => Task::none(),
+                    PreviewAction::Task(t) => t.map(Message::QuickView),
+                    PreviewAction::Close => {
+                        if let Some(qv) = self.preview.quick_view.take() {
+                            qv.previewer.cancel();
+                        }
+                        Task::none()
+                    }
+                    PreviewAction::OpenUrl(url) => {
+                        let launcher = Arc::clone(&self.launcher);
+                        spawn_blocking(move || {
+                            Message::LaunchFinished(launcher.view_file(std::path::Path::new(&url)))
+                        })
+                    }
+                };
+            }
+        }
+
         if matches!(key, Key::Named(Named::Escape)) && modifiers.is_empty() {
             if self.dnd.is_dragging() {
                 self.dnd.cancel();
@@ -120,6 +182,11 @@ impl Sought {
         }
 
         let primary = primary_modifier();
+        if modifiers == primary
+            && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("q"))
+        {
+            return self.toggle_quick_view();
+        }
         if modifiers == primary
             && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("r"))
         {
@@ -449,7 +516,9 @@ impl Sought {
                 let panel = self.active_panel_mut();
                 if panel.cursor > 0 {
                     panel.cursor -= 1;
-                    return panel.scroll_cursor_into_view(fallback_h);
+                    let scroll = panel.scroll_cursor_into_view(fallback_h);
+                    let qv = self.sync_quick_view();
+                    return Task::batch([scroll, qv]);
                 }
                 Task::none()
             }
@@ -458,7 +527,9 @@ impl Sought {
                 let panel = self.active_panel_mut();
                 if panel.cursor + 1 < panel.entries.len() {
                     panel.cursor += 1;
-                    return panel.scroll_cursor_into_view(fallback_h);
+                    let scroll = panel.scroll_cursor_into_view(fallback_h);
+                    let qv = self.sync_quick_view();
+                    return Task::batch([scroll, qv]);
                 }
                 Task::none()
             }
@@ -466,7 +537,9 @@ impl Sought {
                 let fallback_h = self.fallback_viewport_height();
                 let panel = self.active_panel_mut();
                 if panel.move_cursor_page_up(fallback_h) {
-                    return panel.scroll_cursor_into_view(fallback_h);
+                    let scroll = panel.scroll_cursor_into_view(fallback_h);
+                    let qv = self.sync_quick_view();
+                    return Task::batch([scroll, qv]);
                 }
                 Task::none()
             }
@@ -474,7 +547,9 @@ impl Sought {
                 let fallback_h = self.fallback_viewport_height();
                 let panel = self.active_panel_mut();
                 if panel.move_cursor_page_down(fallback_h) {
-                    return panel.scroll_cursor_into_view(fallback_h);
+                    let scroll = panel.scroll_cursor_into_view(fallback_h);
+                    let qv = self.sync_quick_view();
+                    return Task::batch([scroll, qv]);
                 }
                 Task::none()
             }
@@ -485,15 +560,20 @@ impl Sought {
                 panel.toggle_mark(idx);
                 if panel.cursor + 1 < panel.entries.len() {
                     panel.cursor += 1;
-                    return panel.scroll_cursor_into_view(fallback_h);
+                    let scroll = panel.scroll_cursor_into_view(fallback_h);
+                    let qv = self.sync_quick_view();
+                    return Task::batch([scroll, qv]);
                 }
                 Task::none()
             }
+            Key::Named(Named::F3) => self.open_preview_selected(),
             Key::Named(Named::Home) => {
                 let panel = self.active_panel_mut();
                 if !panel.entries.is_empty() {
                     panel.cursor = 0;
-                    return panel.scroll_to_top();
+                    let scroll = panel.scroll_to_top();
+                    let qv = self.sync_quick_view();
+                    return Task::batch([scroll, qv]);
                 }
                 Task::none()
             }
@@ -502,7 +582,9 @@ impl Sought {
                 let panel = self.active_panel_mut();
                 if !panel.entries.is_empty() {
                     panel.cursor = panel.entries.len() - 1;
-                    return panel.scroll_cursor_into_view(fallback_h);
+                    let scroll = panel.scroll_cursor_into_view(fallback_h);
+                    let qv = self.sync_quick_view();
+                    return Task::batch([scroll, qv]);
                 }
                 Task::none()
             }
@@ -569,6 +651,22 @@ impl Sought {
                 Task::none()
             }
             _ => Task::none(),
+        }
+    }
+
+    fn handle_quick_view_tab(&mut self) -> Task<Message> {
+        match self.config.preview.quick_view_tab_behavior {
+            QuickViewTabBehavior::FocusPreview => {
+                if let Some(qv) = &mut self.preview.quick_view {
+                    qv.focused = !qv.focused;
+                }
+                Task::none()
+            }
+            QuickViewTabBehavior::SwapSide => {
+                self.preview.unfocus_quick_view();
+                self.active = self.active.toggle();
+                self.sync_quick_view()
+            }
         }
     }
 }

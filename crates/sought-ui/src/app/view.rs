@@ -3,9 +3,8 @@ use super::message::{Message, Side, TopMenu};
 use super::Sought;
 use crate::ui::chrome::{
     view_about_window, view_command_help_window, view_configuration_dropdown, view_conflict_window,
-    view_console_bar, view_dialog_window, view_help_dropdown, view_icon_bar, view_mark_dropdown,
-    view_menu_bar, view_progress_window,
     view_console_bar, view_dialog_window, view_edit_dropdown, view_help_dropdown, view_icon_bar,
+    view_mark_dropdown, view_menu_bar, view_progress_window,
 };
 use crate::ui::context_menu::{
     view_context_menu, view_drag_badge, view_history_dropdown, view_hold_indicator,
@@ -13,8 +12,9 @@ use crate::ui::context_menu::{
 };
 use crate::ui::options::view_options_window;
 use crate::ui::panel::{view_panel, DragViewState};
-use iced::widget::{column, row, stack};
+use iced::widget::{column, mouse_area, row, stack};
 use iced::{window, Element, Length, Padding, Point, Size};
+use sought_preview::PreviewHostMode;
 
 impl Sought {
     pub fn view(&self, window: window::Id) -> Element<'_, Message> {
@@ -53,9 +53,18 @@ impl Sought {
             }
             return view_progress_window(&active.progress, self.appearance.palette);
         }
+        if let Some(previewer) = self.preview.windows.get(&window) {
+            return previewer
+                .view(self.appearance.palette, PreviewHostMode::Standalone)
+                .map(move |m| Message::PreviewWindow(window, m));
+        }
 
         let menu_bar = view_menu_bar(self.appearance.palette);
-        let icon_bar = view_icon_bar(self.appearance.palette, &self.appearance.icons);
+        let icon_bar = view_icon_bar(
+            self.appearance.palette,
+            &self.appearance.icons,
+            self.preview.is_quick_view_active(),
+        );
 
         let browsing = &self.config.file_browsing;
         let drag_view_for = |side: Side| {
@@ -90,30 +99,55 @@ impl Sought {
                     || self.config.file_browsing.open_folder_on_single_click,
             }
         };
-        let left_panel = view_panel(
-            Side::Left,
-            &self.left,
-            self.active == Side::Left,
-            self.appearance.palette,
-            &self.appearance.icons,
-            browsing,
-            drag_view_for(Side::Left),
-            self.history_dropdown.map(|(s, _)| s) == Some(Side::Left),
-        );
-        let right_panel = view_panel(
-            Side::Right,
-            &self.right,
-            self.active == Side::Right,
-            self.appearance.palette,
-            &self.appearance.icons,
-            browsing,
-            drag_view_for(Side::Right),
-            self.history_dropdown.map(|(s, _)| s) == Some(Side::Right),
-        );
+        let qv_focused = self.preview.is_quick_view_focused();
+        let left_slot: Element<'_, Message> = if let Some(qv) = &self.preview.quick_view
+            && self.active == Side::Right
+        {
+            mouse_area(
+                qv.previewer
+                    .view(self.appearance.palette, PreviewHostMode::Inline { focused: qv.focused })
+                    .map(Message::QuickView),
+            )
+            .on_press(Message::QuickViewFocused)
+            .into()
+        } else {
+            view_panel(
+                Side::Left,
+                &self.left,
+                self.active == Side::Left && !qv_focused,
+                self.appearance.palette,
+                &self.appearance.icons,
+                browsing,
+                drag_view_for(Side::Left),
+                self.history_dropdown.map(|(s, _)| s) == Some(Side::Left),
                 self.clipboard.cut_paths_for(&self.left.active_tab().fs),
+            )
+        };
+        let right_slot: Element<'_, Message> = if let Some(qv) = &self.preview.quick_view
+            && self.active == Side::Left
+        {
+            mouse_area(
+                qv.previewer
+                    .view(self.appearance.palette, PreviewHostMode::Inline { focused: qv.focused })
+                    .map(Message::QuickView),
+            )
+            .on_press(Message::QuickViewFocused)
+            .into()
+        } else {
+            view_panel(
+                Side::Right,
+                &self.right,
+                self.active == Side::Right && !qv_focused,
+                self.appearance.palette,
+                &self.appearance.icons,
+                browsing,
+                drag_view_for(Side::Right),
+                self.history_dropdown.map(|(s, _)| s) == Some(Side::Right),
                 self.clipboard.cut_paths_for(&self.right.active_tab().fs),
+            )
+        };
 
-        let panels = row![left_panel, right_panel]
+        let panels = row![left_slot, right_slot]
             .spacing(6)
             .padding(6)
             .width(Length::Fill)

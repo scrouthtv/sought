@@ -91,6 +91,8 @@ impl Sought {
         } else if Some(id) == self.windows.options.window {
             self.windows.options.window = None;
             Task::none()
+        } else if let Some(previewer) = self.preview.windows.remove(&id) {
+            previewer.cancel();
             Task::none()
         } else if self.dialog.as_ref().map(|(w, _)| *w) == Some(id) {
             self.dialog = None;

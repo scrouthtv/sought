@@ -97,6 +97,7 @@ pub fn view_menu_bar<'a>(palette: AppPalette) -> Element<'a, Message> {
 pub fn view_icon_bar<'a>(
     palette: AppPalette,
     icons: &'a IconSet,
+    quick_view_active: bool,
 ) -> Element<'a, Message> {
     let reload_btn = button(icons.reload.view(18.0))
         .padding(Padding::from([5, 7]))
@@ -111,15 +112,21 @@ pub fn view_icon_bar<'a>(
         tooltip::Position::Bottom,
     );
 
+    let qv_btn = button(text("Quick View").size(12).color(to_color(if quick_view_active {
         palette.accent
     } else {
         palette.window_fg
     })))
     .padding(Padding::from([5, 8]))
     .style(flat_button_style(palette))
+    .on_press(Message::ToggleQuickView);
 
+    let qv_with_tip = tooltip(
+        qv_btn,
         container(text(if cfg!(target_os = "macos") {
+            "Quick View (⌘Q)"
         } else {
+            "Quick View (Ctrl+Q)"
         }).size(12))
         .padding(Padding::from([4, 8]))
         .style(menu_dropdown_style(palette)),
@@ -127,6 +134,7 @@ pub fn view_icon_bar<'a>(
     );
 
     let bar = container(
+        row![reload_with_tip, qv_with_tip, Space::new().width(Length::Fill)]
             .spacing(4)
             .align_y(Vertical::Center),
     )

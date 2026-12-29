@@ -357,7 +357,9 @@ pub fn view_context_menu<'a>(
         ));
     } else if has_target {
         menu_items = menu_items.push(context_item(
+            "Preview (F3)",
             palette,
+            Message::ContextPreview,
         ));
     }
     menu_items = menu_items

@@ -1,6 +1,6 @@
 use crate::{
     detect_mime_from_bytes, format_size, sort_entries, split_name_ext, EntryKind, FileEntry,
-    FileSystem,
+    FileSystem, ReadSeek,
 };
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
@@ -254,6 +254,18 @@ impl FileSystem for MockFs {
             .cloned()
             .ok_or_else(|| format!("missing file: {}", path.display()))?;
         Ok(Box::new(Cursor::new(data)))
+    }
+
+    fn open_read_seek(&self, path: &Path) -> Result<Option<Box<dyn ReadSeek>>, String> {
+        let data = self
+            .state
+            .lock()
+            .unwrap()
+            .files
+            .get(path)
+            .cloned()
+            .ok_or_else(|| format!("missing file: {}", path.display()))?;
+        Ok(Some(Box::new(Cursor::new(data))))
     }
 
     fn create_write(&self, path: &Path) -> Result<Box<dyn Write + Send>, String> {

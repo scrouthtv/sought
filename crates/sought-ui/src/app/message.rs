@@ -8,10 +8,11 @@ use iced::{window, Point};
 use sought_clipboard::ClipboardContent;
 use sought_config::{
     BreadcrumbSeparator, CommandExecutionMode, QuickFilterCase, QuickFilterShortcut,
-    ResizableColumn,
+    QuickViewTabBehavior, ResizableColumn,
 };
 use sought_console::CommandOutput;
 use sought_fs::{ConflictResolution, FileEntry, SortKey};
+use sought_preview::PreviewMessage;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -96,6 +97,7 @@ pub enum Message {
     ContextShowNewSubmenu,
     ContextOpenInNewTab,
     ContextOpenWith,
+    ContextPreview,
     ContextDelete,
     ContextProperties,
     ContextCopy,
@@ -181,6 +183,13 @@ pub enum Message {
     SetColumnWidth(ResizableColumn, u32),
     SetCommandExecutionMode(CommandExecutionMode),
     SetCommandFocusOnType(bool),
+    SetPreviewMaxAutoLoadMb(u32),
+    SetPreviewChunkSizeKb(u32),
+    SetQuickViewTabBehavior(QuickViewTabBehavior),
+    ToggleQuickView,
+    QuickViewFocused,
+    QuickView(PreviewMessage),
+    PreviewWindow(window::Id, PreviewMessage),
     PersistConfig,
     ColumnResizeStart(ResizableColumn, f32),
     ColumnResizeMove(f32),

@@ -20,6 +20,7 @@ pub struct Config {
     pub command_line: CommandLineConfig,
     pub file_browsing: FileBrowsingConfig,
     pub file_operations: FileOperationsConfig,
+    pub preview: PreviewConfig,
 }
 
 /// Execution mode for third-party commands entered on the command line.
@@ -60,6 +61,77 @@ pub struct CommandLineConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ColorConfig {}
+
+/// Action performed when pressing `Tab` while inline Quick View is active.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickViewTabBehavior {
+    /// Swap which side is the active file panel and which side shows the previewer.
+    #[default]
+    SwapSide,
+    /// Keep panels in place and toggle keyboard focus between the active panel and Quick View.
+    FocusPreview,
+}
+
+impl QuickViewTabBehavior {
+    /// All selectable modes in display order.
+    pub const ALL: &'static [Self] = &[Self::SwapSide, Self::FocusPreview];
+}
+
+impl fmt::Display for QuickViewTabBehavior {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SwapSide => f.write_str("Swap preview side"),
+            Self::FocusPreview => f.write_str("Focus previewer"),
+        }
+    }
+}
+
+/// Minimum allowed auto-load size limit (in MiB) for full-document previewers.
+pub const MIN_MAX_AUTO_LOAD_MB: u32 = 1;
+/// Maximum allowed auto-load size limit (in MiB) for full-document previewers.
+pub const MAX_MAX_AUTO_LOAD_MB: u32 = 512;
+/// Minimum allowed streaming chunk size (in KiB) for Text and Hex previewers.
+pub const MIN_CHUNK_SIZE_KB: u32 = 16;
+/// Maximum allowed streaming chunk size (in KiB) for Text and Hex previewers.
+pub const MAX_CHUNK_SIZE_KB: u32 = 4096;
+
+/// `[preview]` configuration section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PreviewConfig {
+    /// Maximum file size (in MiB) auto-loaded by full-document viewers (Image, PDF, Markdown).
+    /// Larger files display a prompt with a "Load anyway" override or fallback to Text/Hex.
+    pub max_auto_load_mb: u32,
+    /// Chunk size (in KiB) read per streaming step by Text and Hex viewers.
+    pub chunk_size_kb: u32,
+    /// Action performed when pressing `Tab` while inline Quick View is active.
+    pub quick_view_tab_behavior: QuickViewTabBehavior,
+}
+
+impl Default for PreviewConfig {
+    fn default() -> Self {
+        Self {
+            max_auto_load_mb: 50,
+            chunk_size_kb: 256,
+            quick_view_tab_behavior: QuickViewTabBehavior::SwapSide,
+        }
+    }
+}
+
+impl PreviewConfig {
+    /// Returns `max_auto_load_mb` clamped to `[MIN_MAX_AUTO_LOAD_MB, MAX_MAX_AUTO_LOAD_MB]`.
+    pub fn clamped_max_auto_load_mb(&self) -> u32 {
+        self.max_auto_load_mb
+            .clamp(MIN_MAX_AUTO_LOAD_MB, MAX_MAX_AUTO_LOAD_MB)
+    }
+
+    /// Returns `chunk_size_kb` clamped to `[MIN_CHUNK_SIZE_KB, MAX_CHUNK_SIZE_KB]`.
+    pub fn clamped_chunk_size_kb(&self) -> u32 {
+        self.chunk_size_kb
+            .clamp(MIN_CHUNK_SIZE_KB, MAX_CHUNK_SIZE_KB)
+    }
+}
 
 /// Case-sensitivity mode for live quick filtering.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -527,6 +599,18 @@ fn collect_unknown_keys(root: &toml::Table) -> Vec<String> {
                 }
             }
             "file_operations" => check_section_keys("file_operations", value, &[], &mut warnings),
+            "preview" => {
+                check_section_keys(
+                    "preview",
+                    value,
+                    &[
+                        "max_auto_load_mb",
+                        "chunk_size_kb",
+                        "quick_view_tab_behavior",
+                    ],
+                    &mut warnings,
+                );
+            }
             other => warnings.push(format!("Unknown configuration key '{other}'")),
         }
     }

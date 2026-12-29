@@ -137,7 +137,7 @@ impl Sought {
             self.pointer.last_click = Some((side, idx, now));
         }
 
-        Task::none()
+        self.sync_quick_view()
     }
 
     pub(super) fn handle_row_middle_clicked(&mut self, side: Side, idx: usize) -> Task<Message> {
@@ -311,7 +311,8 @@ impl Sought {
             let mime_task = self.on_tab_activated(side);
             let save_task = self.persist_session();
             let scroll_task = self.restore_tab_scroll(side);
-            return Task::batch([scroll_task, mime_task, save_task]);
+            let qv_task = self.sync_quick_view();
+            return Task::batch([scroll_task, mime_task, save_task, qv_task]);
         }
         Task::none()
     }

@@ -4,6 +4,7 @@ pub mod local;
 pub mod mime;
 pub mod mock;
 pub mod ops;
+pub mod worker;
 
 pub use filter::{CompiledFilter, matches_filter, matches_filter_with_case};
 
@@ -16,8 +17,13 @@ pub use ops::{
     start_move, start_move_interactive, start_move_to, start_move_to_interactive,
     start_paste_copy_interactive, ConflictResolution, FileConflict, FileOpKind, FileOpProgress,
 };
+pub use worker::spawn_worker;
 
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
+
+/// Marker supertrait for random-access readable streams returned by [`FileSystem::open_read_seek`].
+pub trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -109,6 +115,11 @@ pub trait FileSystem: Send + Sync {
     fn create_file(&self, path: &Path) -> Result<(), String>;
     /// Open an existing file for streaming reads.
     fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, String>;
+    /// Optional seekable read handle for random-access file previewing (e.g. Hex offset jumps).
+    /// Returns `Ok(None)` if this backend only supports sequential streaming via [`Self::open_read`].
+    fn open_read_seek(&self, _path: &Path) -> Result<Option<Box<dyn ReadSeek>>, String> {
+        Ok(None)
+    }
     /// Create a new file for streaming writes, failing if it already exists.
     fn create_write(&self, path: &Path) -> Result<Box<dyn Write + Send>, String>;
     /// Delete a single file or symlink at `path`.

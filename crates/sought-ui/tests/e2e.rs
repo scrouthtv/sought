@@ -1713,6 +1713,67 @@ fn cd_history_offset_moves_back_without_truncating_forward() {
 }
 
 #[test]
+fn standalone_preview_window_and_quick_view_shortcuts() {
+    let mut h = TestHarness::new_with_fixture();
+    h.fs.add_file("/home/alex/projects/sought/binary.bin", vec![0u8, 1, 2, 3, 255]);
+    h.press_char_with_mods("r", Modifiers::CTRL);
+
+    // Move cursor to README.md and open standalone preview window via F3.
+    let readme_idx = h.cursor_index_of(Side::Left, "README.md");
+    h.update(Message::RowClicked(Side::Left, readme_idx));
+    h.press_named(Named::F3);
+
+    assert_eq!(h.app.preview.windows.len(), 1);
+    let win_id = *h.app.preview.windows.keys().next().unwrap();
+    assert!(h.app.title(win_id).contains("README.md"));
+    h.assert_window_renders(win_id, Size::new(900.0, 680.0));
+
+    // Switch viewer with `2` and close with `q`.
+    h.press_char("2");
+    assert_eq!(h.app.preview.windows.len(), 1);
+    h.press_char("q");
+    assert!(h.app.preview.windows.is_empty());
+
+    // Open inline Quick View via Ctrl+Q, verify render, cursor tracking, and Tab swap.
+    h.press_char_with_mods("q", Modifiers::CTRL);
+    assert!(h.app.preview.is_quick_view_active());
+    h.assert_window_renders(h.main_window(), TEST_WINDOW_SIZE);
+
+    let bin_idx = h.cursor_index_of(Side::Left, "binary.bin");
+    h.update(Message::RowClicked(Side::Left, bin_idx));
+    assert_eq!(
+        h.app
+            .preview
+            .quick_view
+            .as_ref()
+            .unwrap()
+            .previewer
+            .entry()
+            .display_file_name(),
+        "binary.bin"
+    );
+
+    // Default Tab behavior is SwapSide.
+    assert_eq!(h.app.active_side(), Side::Left);
+    h.press_named(Named::Tab);
+    assert_eq!(h.app.active_side(), Side::Right);
+
+    // Switch Tab behavior to FocusPreview and verify Escape closes focused Quick View.
+    h.update(Message::SetQuickViewTabBehavior(
+        sought_config::QuickViewTabBehavior::FocusPreview,
+    ));
+    h.press_named(Named::Tab);
+    assert!(h.app.preview.is_quick_view_focused());
+    h.press_named(Named::Escape);
+    assert!(!h.app.preview.is_quick_view_active());
+
+    // Open Options -> Preview category and assert headless render.
+    h.update(Message::OpenOptions);
+    h.update(Message::SelectOptionsCategory(CategoryId::Preview));
+    let opts_id = h.app.windows.options_window().expect("options window open");
+    h.assert_window_renders(opts_id, Size::new(680.0, 460.0));
+}
+#[test]
 fn prevent_locked_tab_navigation_option_blocks_dir_changes() {
     let mut h = TestHarness::new_with_fixture();
     let start_dir = h.app.active_panel().cwd.clone();

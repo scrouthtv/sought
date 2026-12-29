@@ -6,6 +6,7 @@ mod keyboard;
 mod message;
 mod panel;
 mod pointer;
+mod preview;
 mod state;
 mod tasks;
 mod view;
@@ -16,6 +17,7 @@ pub use dnd::{ActiveDrag, DndState, DragCandidate, DropTarget, ExternalHoverStat
 pub use message::{LoadMode, Message, Side, TopMenu, CONSOLE_INPUT_ID, DIALOG_INPUT_ID, FILTER_INPUT_ID};
 pub use panel::{DirHistory, PanelState, TabGroup, MAX_TAB_HISTORY};
 pub use pointer::{ContextMenuState, TabContextMenuState};
+pub use preview::{PreviewState, QuickViewState};
 pub use state::{Appearance, MenuState, OptionsState, WindowState};
     WATCH_EVENT_MAX_WAIT, WATCH_EVENT_TICK,
 
@@ -66,6 +68,7 @@ pub(super) fn remove_cursor_pos(id: window::Id) {
 
 pub struct Sought {
     pub windows: WindowState,
+    pub preview: PreviewState,
     pub dnd: DndState,
     pub clipboard: ClipboardState,
     pub menus: MenuState,
@@ -148,6 +151,7 @@ impl Sought {
 
         let mut app = Self {
             windows: WindowState::new(main_window, deps.window_size),
+            preview: PreviewState::default(),
             dnd: DndState::new(deps.dnd),
             clipboard: ClipboardState::new(deps.clipboard),
             menus: MenuState::new(),
@@ -295,6 +299,9 @@ impl Sought {
     pub fn title(&self, window: window::Id) -> String {
         if let Some(title) = self.windows.title_for(window) {
             return title;
+        }
+        if let Some(previewer) = self.preview.windows.get(&window) {
+            return previewer.window_title();
         }
         if let Some((id, dialog)) = &self.dialog
             && window == *id {
@@ -478,6 +485,7 @@ impl Sought {
     pub(super) fn dismiss_transient_ui(&mut self) {
         self.console.focused = false;
         self.filter_focused = false;
+        self.preview.unfocus_quick_view();
         self.menus.close_all();
         self.history_dropdown = None;
     }
@@ -593,7 +601,9 @@ impl Sought {
             }
             Message::ContextOpenInNewTab => self.handle_context_open_in_new_tab(),
             Message::ContextOpenWith => self.handle_context_open_with(),
+            Message::ContextPreview => {
                 self.menus.context = None;
+                self.open_preview_selected()
             }
             Message::ContextDelete => self.handle_context_delete(),
             Message::ContextProperties => self.handle_context_properties(),
@@ -915,6 +925,30 @@ impl Sought {
                 self.config.command_line.focus_on_type = enabled;
                 self.persist_config()
             }
+            Message::SetPreviewMaxAutoLoadMb(mb) => {
+                self.config.preview.max_auto_load_mb = mb;
+                Task::none()
+            }
+            Message::SetPreviewChunkSizeKb(kb) => {
+                self.config.preview.chunk_size_kb = kb;
+                Task::none()
+            }
+            Message::SetQuickViewTabBehavior(behavior) => {
+                self.config.preview.quick_view_tab_behavior = behavior;
+                self.persist_config()
+            }
+            Message::ToggleQuickView => self.toggle_quick_view(),
+            Message::QuickViewFocused => {
+                if let Some(qv) = &mut self.preview.quick_view {
+                    qv.focused = true;
+                }
+                self.console.focused = false;
+                self.filter_focused = false;
+                self.menus.close_all();
+                Task::none()
+            }
+            Message::QuickView(msg) => self.handle_quick_view_message(msg),
+            Message::PreviewWindow(id, msg) => self.handle_preview_window_message(id, msg),
             Message::PersistConfig => self.persist_config(),
             Message::ColumnResizeStart(col, dir) => self.handle_column_resize_start(col, dir),
             Message::ColumnResizeMove(x) => self.handle_column_resize_move(x),
@@ -952,7 +986,15 @@ impl Sought {
                 target,
                 mode,
                 result,
-            } => self.handle_directory_loaded(side, tab_id, generation, target, mode, result),
+            } => {
+                let load_task = self.handle_directory_loaded(side, tab_id, generation, target, mode, result);
+                if side == self.active && self.preview.is_quick_view_active() {
+                    let qv_task = self.sync_quick_view();
+                    Task::batch([load_task, qv_task])
+                } else {
+                    load_task
+                }
+            }
             Message::MimeAndIconsReady {
                 side,
                 tab_id,
@@ -960,7 +1002,15 @@ impl Sought {
                 mimes,
                 sniffed,
                 icons,
-            } => self.handle_mime_and_icons_ready(side, tab_id, generation, mimes, sniffed, icons),
+            } => {
+                let task = self.handle_mime_and_icons_ready(side, tab_id, generation, mimes, sniffed, icons);
+                if side == self.active && self.preview.is_quick_view_active() {
+                    let qv_task = self.sync_quick_view();
+                    Task::batch([task, qv_task])
+                } else {
+                    task
+                }
+            }
             Message::PropertiesMimeReady { path, mime } => {
                 if let Some((_, prop_entry)) = &mut self.windows.properties
                     && prop_entry.path == path && prop_entry.mime_type.is_none() {

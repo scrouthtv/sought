@@ -8,7 +8,7 @@ use sought_fs::{detect_mime_from_bytes, sort_entries_by, EntryKind, FileEntry};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 pub(super) struct CoalescedWriter<S: ?Sized> {
     store: Arc<S>,
@@ -44,44 +44,12 @@ impl<S: ?Sized + Send + Sync + 'static> CoalescedWriter<S> {
     }
 }
 
-type BlockingJob = Box<dyn FnOnce() + Send + 'static>;
-
-fn worker_pool() -> &'static mpsc::Sender<BlockingJob> {
-    static POOL: OnceLock<mpsc::Sender<BlockingJob>> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<BlockingJob>();
-        let rx = Arc::new(Mutex::new(rx));
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(2, 8);
-        for idx in 0..workers {
-            let rx = Arc::clone(&rx);
-            let _ = std::thread::Builder::new()
-                .name(format!("sought-worker-{idx}"))
-                .spawn(move || {
-                    loop {
-                        let job = match rx.lock().ok().and_then(|g| g.recv().ok()) {
-                            Some(job) => job,
-                            None => break,
-                        };
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
-                    }
-                });
-        }
-        tx
-    })
-}
-
 pub(super) fn spawn_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Task<T> {
     Task::future(async move {
         let (tx, rx) = iced::futures::channel::oneshot::channel();
-        let job: BlockingJob = Box::new(move || {
+        sought_fs::spawn_worker(move || {
             let _ = tx.send(f());
         });
-        if worker_pool().send(job).is_err() {
-            panic!("background worker pool disconnected");
-        }
         rx.await.expect("background task panicked")
     })
 }
