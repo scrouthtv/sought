@@ -82,9 +82,17 @@ fn resolve_mime_for_extension(ext: &str) -> Option<String> {
     }
 
     if let Some(guess) = mime_guess::from_ext(ext).first_raw()
-        && guess != "application/octet-stream" {
-            return Some(guess.to_string());
-        }
+        && guess != "application/octet-stream"
+    {
+        return Some(guess.to_string());
+    }
+
+    if let Some((_, tail)) = ext.rsplit_once('.')
+        && let Some(guess) = mime_guess::from_ext(tail).first_raw()
+        && guess != "application/octet-stream"
+    {
+        return Some(guess.to_string());
+    }
 
     None
 }
