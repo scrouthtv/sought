@@ -35,7 +35,8 @@ jobs:
             pkg-config \
             libwayland-dev \
             libxkbcommon-dev \
-            libfontconfig1-dev
+            libfontconfig1-dev \
+            python3-pil
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -51,8 +52,66 @@ jobs:
         run: cargo test --workspace
 
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --no-deps -- -D warnings
 
-      - name: Check optional papirus-icons feature
+      - name: Verify screenshots are up to date
         if: runner.os == 'Linux'
-        run: cargo check -p sought-ui --examples --features papirus-icons
+        run: |
+          cargo run -p sought-ui --example screenshots --features papirus-icons
+          python3 docs/screenshots/combine.py
+          if ! git diff --quiet -- docs/screenshots/ || [ -n "$(git ls-files --others --exclude-standard -- docs/screenshots/)" ]; then
+            echo "::error::Screenshots in docs/screenshots/ are out of date. Regenerate them with:"
+            echo "  cargo run -p sought-ui --example screenshots --features papirus-icons && python3 docs/screenshots/combine.py"
+            git status --short -- docs/screenshots/
+            exit 1
+          fi
+
+  docs-metric:
+    name: Docs Metric (>= 2% changed lines)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check documentation change ratio
+        run: |
+          python3 - <<'EOF'
+          import os, subprocess, sys
+
+          base = os.environ["GITHUB_BASE_REF"]
+          diff = subprocess.check_output(
+              ["git", "diff", "--numstat", f"origin/{base}...HEAD"],
+              text=True,
+          )
+
+          total_lines = 0
+          doc_lines = 0
+          for line in diff.splitlines():
+              parts = line.split("\t", 2)
+              if len(parts) != 3:
+                  continue
+              added, deleted, path = parts
+              if added == "-" or deleted == "-" or path == "Cargo.lock":
+                  continue
+              changed = int(added) + int(deleted)
+              total_lines += changed
+              if path.startswith("docs/") or path.endswith(".md"):
+                  doc_lines += changed
+
+          if total_lines == 0:
+              print("No non-binary/non-lockfile line changes detected; skipping docs metric.")
+              sys.exit(0)
+
+          pct = (doc_lines / total_lines) * 100.0
+          print(f"Documentation lines changed: {doc_lines}/{total_lines} ({pct:.2f}%)")
+          if doc_lines * 100 < total_lines * 2:
+              print(
+                  f"::error::Documentation changes are {pct:.2f}% (< 2.00% threshold). "
+                  "Please update relevant docs/*.md, README.md, or AGENTS.md files."
+              )
+              sys.exit(1)
+          EOF
