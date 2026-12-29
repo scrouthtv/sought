@@ -152,6 +152,8 @@ Command history (capped at 200 deduplicated entries) is persisted under `command
 | `sort_ignore_leading_dot` | `bool` | `false` | When `true`, ignore a single leading `.` when sorting entries by filename (e.g. `.dotfiles` sorts between `Documents` and `Downloads`). |
 | `prevent_locked_tab_navigation` | `bool` | `false` | When `true`, locked tabs cannot change directory (navigation, `..`, breadcrumbs, history, and `cd` show a notice popup instead). Reloading the current directory and opening folders in new tabs remain allowed. |
 | `breadcrumb_separator` | `"chevron"` \| `"os_specific"` | `"chevron"` | Separator displayed between breadcrumb path segments: `"chevron"` renders `>`, and `"os_specific"` renders the active backend/OS path separator (`/` on Linux/macOS, `\` on Windows). |
+| `right_click_mode` | `"hold_for_menu"` \| `"instant_menu"` | `"hold_for_menu"` | `"hold_for_menu"` uses commander-style right-click tap/drag selection with a stationary hold for the context menu; `"instant_menu"` opens the context menu immediately without toggling selection. |
+| `right_click_hold_ms` | `u32` | `400` | Stationary right-click hold duration in milliseconds (clamped to `150..=2000`) before opening the context menu in `"hold_for_menu"` mode. |
 
 #### `[file_browsing.column_widths]`
 Fixed-width columns in logical pixels; values changed through the Options sliders or by dragging separators are clamped to `24..=400`. `Name` always fills the remaining space. Width values loaded directly from TOML are not automatically re-clamped; keep them within the supported range.

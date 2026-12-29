@@ -661,6 +661,38 @@ impl fmt::Display for DirectTypingAction {
     }
 }
 
+/// Behavior when right-clicking a file or folder row in a panel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RightClickMode {
+    /// Commander-style: tap/drag right-click to mark items; hold briefly to open the context menu (default).
+    #[default]
+    HoldForMenu,
+    /// Standard OS-style: right-click opens the context menu immediately without toggling selection.
+    InstantMenu,
+}
+
+impl RightClickMode {
+    /// All selectable right-click modes in display order.
+    pub const ALL: &'static [Self] = &[Self::HoldForMenu, Self::InstantMenu];
+}
+
+impl fmt::Display for RightClickMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HoldForMenu => f.write_str("Hold for menu (right-drag selects)"),
+            Self::InstantMenu => f.write_str("Instant context menu"),
+        }
+    }
+}
+
+/// Default right-click hold duration (in milliseconds) to open the context menu in `HoldForMenu` mode.
+pub const DEFAULT_RIGHT_CLICK_HOLD_MS: u32 = 400;
+/// Minimum supported right-click hold duration (in milliseconds).
+pub const MIN_RIGHT_CLICK_HOLD_MS: u32 = 150;
+/// Maximum supported right-click hold duration (in milliseconds).
+pub const MAX_RIGHT_CLICK_HOLD_MS: u32 = 2000;
+
 /// `[file_browsing]` configuration section.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -674,7 +706,17 @@ pub struct FileBrowsingConfig {
     pub sort_ignore_leading_dot: bool,
     pub prevent_locked_tab_navigation: bool,
     pub breadcrumb_separator: BreadcrumbSeparator,
+    pub right_click_mode: RightClickMode,
+    pub right_click_hold_ms: u32,
     pub column_widths: ColumnWidthsConfig,
+}
+
+impl FileBrowsingConfig {
+    /// Return `right_click_hold_ms` clamped to [`MIN_RIGHT_CLICK_HOLD_MS`]..=[`MAX_RIGHT_CLICK_HOLD_MS`].
+    pub fn clamped_right_click_hold_ms(&self) -> u32 {
+        self.right_click_hold_ms
+            .clamp(MIN_RIGHT_CLICK_HOLD_MS, MAX_RIGHT_CLICK_HOLD_MS)
+    }
 }
 
 impl Default for FileBrowsingConfig {
@@ -689,6 +731,8 @@ impl Default for FileBrowsingConfig {
             sort_ignore_leading_dot: false,
             prevent_locked_tab_navigation: false,
             breadcrumb_separator: BreadcrumbSeparator::default(),
+            right_click_mode: RightClickMode::default(),
+            right_click_hold_ms: DEFAULT_RIGHT_CLICK_HOLD_MS,
             column_widths: ColumnWidthsConfig::default(),
         }
     }
@@ -996,6 +1040,8 @@ fn collect_unknown_keys(root: &toml::Table) -> Vec<String> {
                         "sort_ignore_leading_dot",
                         "prevent_locked_tab_navigation",
                         "breadcrumb_separator",
+                        "right_click_mode",
+                        "right_click_hold_ms",
                         "column_widths",
                     ],
                     &mut warnings,

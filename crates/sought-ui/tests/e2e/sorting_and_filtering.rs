@@ -245,3 +245,52 @@ fn quick_filter_and_case_sensitivity_modes() {
     h.press_char_with_mods("c", Modifiers::ALT);
     assert!(!h.app.active_panel().filter_active);
 }
+
+#[test]
+fn right_click_instant_mode_and_configurable_hold_duration() {
+    use iced::Size;
+    use sought_config::{RightClickMode, DEFAULT_RIGHT_CLICK_HOLD_MS};
+    use sought_ui::ui::options::CategoryId;
+
+    let mut h = TestHarness::new_with_fixture();
+    assert_eq!(
+        h.app.config().file_browsing.right_click_mode,
+        RightClickMode::HoldForMenu
+    );
+    assert_eq!(
+        h.app.config().file_browsing.right_click_hold_ms,
+        DEFAULT_RIGHT_CLICK_HOLD_MS
+    );
+
+    // Hold mode: right-click toggles selection and does not open the context menu immediately.
+    h.update(Message::RowRightClicked(Side::Left, 1));
+    assert_eq!(h.app.active_panel().marked.len(), 1);
+    assert!(h.app.menus.context_menu().is_none());
+    h.update(Message::RightDragEnded);
+    h.update(Message::SelectNone);
+
+    // Switch to InstantMenu and verify persistence.
+    h.update(Message::SetRightClickMode(RightClickMode::InstantMenu));
+    h.update(Message::SetRightClickHoldMs(300));
+    let saved = h.saved_config().expect("config should be saved");
+    assert_eq!(saved.file_browsing.right_click_mode, RightClickMode::InstantMenu);
+    assert_eq!(saved.file_browsing.right_click_hold_ms, 300);
+
+    // Instant mode: right-click immediately opens the context menu without marking the row.
+    h.update(Message::RowRightClicked(Side::Left, 1));
+    assert!(h.app.active_panel().marked.is_empty());
+    let menu = h
+        .app
+        .menus
+        .context_menu()
+        .expect("context menu should open immediately in InstantMenu mode");
+    assert_eq!(menu.side, Side::Left);
+    assert!(menu.target_entry.is_some());
+    h.update(Message::CloseContextMenu);
+
+    // Options -> File Browsing renders cleanly with the new controls.
+    h.update(Message::OpenOptions);
+    h.update(Message::SelectOptionsCategory(CategoryId::FileBrowsing));
+    let opts_id = h.app.windows.options_window().expect("options window open");
+    h.assert_window_renders(opts_id, Size::new(680.0, 460.0));
+}

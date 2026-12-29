@@ -1212,6 +1212,15 @@ impl Sought {
                 self.config.file_browsing.breadcrumb_separator = separator;
                 self.persist_config()
             }
+            Message::SetRightClickMode(mode) => {
+                self.config.file_browsing.right_click_mode = mode;
+                self.persist_config()
+            }
+            Message::SetRightClickHoldMs(ms) => {
+                self.config.file_browsing.right_click_hold_ms =
+                    ms.clamp(sought_config::MIN_RIGHT_CLICK_HOLD_MS, sought_config::MAX_RIGHT_CLICK_HOLD_MS);
+                self.persist_config()
+            }
             Message::SetColumnWidth(col, width) => {
                 self.config.file_browsing.column_widths.set(col, width);
                 Task::none()

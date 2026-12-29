@@ -10,7 +10,7 @@ use sought_clipboard::ClipboardContent;
 use sought_config::{
     BreadcrumbSeparator, CommandExecutionMode, CustomColorSlot, DirectTypingAction,
     DriveClickBehavior, FontArea, QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior,
-    ResizableColumn, ThemeMode,
+    ResizableColumn, RightClickMode, ThemeMode,
 };
 use sought_console::CommandOutput;
 use sought_drives::{DriveId, DriveInfo};
@@ -231,6 +231,8 @@ pub enum Message {
     SetSortIgnoreLeadingDot(bool),
     SetPreventLockedTabNavigation(bool),
     SetBreadcrumbSeparator(BreadcrumbSeparator),
+    SetRightClickMode(RightClickMode),
+    SetRightClickHoldMs(u32),
     SetColumnWidth(ResizableColumn, u32),
     SetCommandExecutionMode(CommandExecutionMode),
     SetDirectTypingAction(DirectTypingAction),
