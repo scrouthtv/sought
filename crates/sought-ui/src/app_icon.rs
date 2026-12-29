@@ -37,17 +37,29 @@ pub fn ensure_linux_desktop_integration() {
         return;
     }
 
-    let icon_path = data_home.join("icons/hicolor/scalable/apps/sought.svg");
-    if !icon_path.is_file() {
-        let _ = icon_path.parent().map(std::fs::create_dir_all);
-        let _ = std::fs::write(&icon_path, APP_ICON_SVG);
-    }
+    let write_if_missing = |path: &std::path::Path, bytes: &[u8]| {
+        if path.is_file() {
+            return;
+        }
+        if let Some(parent) = path.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            eprintln!("sought: failed to create {}: {err}", parent.display());
+            return;
+        }
+        if let Err(err) = std::fs::write(path, bytes) {
+            eprintln!("sought: failed to write {}: {err}", path.display());
+        }
+    };
 
-    let desktop_path = data_home.join("applications/sought.desktop");
-    if !desktop_path.is_file() {
-        let _ = desktop_path.parent().map(std::fs::create_dir_all);
-        let _ = std::fs::write(&desktop_path, DESKTOP_ENTRY);
-    }
+    write_if_missing(
+        &data_home.join("icons/hicolor/scalable/apps/sought.svg"),
+        APP_ICON_SVG,
+    );
+    write_if_missing(
+        &data_home.join("applications/sought.desktop"),
+        DESKTOP_ENTRY,
+    );
 }
 
 /// On Windows, `iced_winit` only sets `ICON_SMALL` (titlebar). Explicitly set both `ICON_BIG`

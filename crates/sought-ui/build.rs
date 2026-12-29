@@ -15,7 +15,6 @@ fn main() {
 
     std::fs::write(out_dir.join("sought.png"), &png_bytes).expect("failed to write sought.png");
 
-    #[cfg(target_os = "windows")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         embed_windows_icon(&out_dir, &png_bytes);
     }
@@ -34,7 +33,6 @@ fn rasterize_svg_to_png(svg_bytes: &[u8], size: u32) -> Vec<u8> {
     pixmap.encode_png().expect("failed to encode sought.png")
 }
 
-#[cfg(target_os = "windows")]
 fn embed_windows_icon(out_dir: &std::path::Path, png_bytes: &[u8]) {
     use std::path::Path;
     use std::process::Command;
@@ -53,17 +51,24 @@ fn embed_windows_icon(out_dir: &std::path::Path, png_bytes: &[u8]) {
 
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
         let obj_path = out_dir.join("sought_res.o");
-        let ok = Command::new("windres")
-            .current_dir(out_dir)
-            .args([
-                rc_path.to_str().unwrap(),
-                "-O",
-                "coff",
-                "-o",
-                obj_path.to_str().unwrap(),
-            ])
-            .status()
-            .is_ok_and(|s| s.success());
+        let windres_candidates: &[&str] = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+            Ok("aarch64") => &["aarch64-w64-mingw32-windres", "windres"],
+            Ok("x86") => &["i686-w64-mingw32-windres", "windres"],
+            _ => &["x86_64-w64-mingw32-windres", "windres"],
+        };
+        let ok = windres_candidates.iter().any(|tool| {
+            Command::new(tool)
+                .current_dir(out_dir)
+                .args([
+                    rc_path.to_str().unwrap(),
+                    "-O",
+                    "coff",
+                    "-o",
+                    obj_path.to_str().unwrap(),
+                ])
+                .status()
+                .is_ok_and(|s| s.success())
+        });
         if ok {
             println!("cargo:rustc-link-arg-bin=sought={}", obj_path.display());
         } else {
