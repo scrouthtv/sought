@@ -58,6 +58,11 @@ pub enum PreviewEvent {
     /// PDF page navigation event.
     PdfPrevPage,
     PdfNextPage,
+    /// Fired after a brief idle delay following rapid zooming so PDF re-renders once at the final scale.
+    PdfZoomSettled {
+        generation: u64,
+        seq: u64,
+    },
     /// Background PDF parse / rasterize completed (payload is viewer-internal via `Arc<dyn Any>`).
     Opaque {
         generation: u64,

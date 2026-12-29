@@ -94,6 +94,7 @@ impl Sought {
             Task::none()
         } else if let Some(previewer) = self.preview.windows.remove(&id) {
             previewer.cancel();
+            self.preview.gestures.detach_window(id);
             Task::none()
         } else if self.dialog.as_ref().map(|(w, _)| *w) == Some(id) {
             self.dialog = None;

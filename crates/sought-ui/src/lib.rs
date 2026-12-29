@@ -1,5 +1,6 @@
 pub mod app;
 pub mod dnd;
+pub mod gestures;
 pub mod icons;
 #[cfg(target_os = "macos")]
 mod icons_mac;

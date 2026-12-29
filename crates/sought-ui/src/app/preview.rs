@@ -2,6 +2,7 @@ use super::dialogs::base_window_settings;
 use super::message::Message;
 use super::tasks::spawn_blocking;
 use super::Sought;
+use crate::gestures::GesturePlatform;
 use iced::{window, Size, Task};
 use sought_preview::{
     default_registry, PreviewAction, PreviewMessage, PreviewRegistry, Previewer,
@@ -20,21 +21,21 @@ pub struct QuickViewState {
 /// Grouped state for standalone `F3` preview windows and inline `Ctrl+Q` Quick View.
 pub struct PreviewState {
     pub registry: Arc<PreviewRegistry>,
+    pub gestures: Arc<dyn GesturePlatform>,
     pub windows: HashMap<window::Id, Previewer>,
     pub quick_view: Option<QuickViewState>,
 }
 
-impl Default for PreviewState {
-    fn default() -> Self {
+impl PreviewState {
+    pub fn new(gestures: Arc<dyn GesturePlatform>) -> Self {
         Self {
             registry: Arc::new(default_registry()),
+            gestures,
             windows: HashMap::new(),
             quick_view: None,
         }
     }
-}
 
-impl PreviewState {
     pub fn is_quick_view_active(&self) -> bool {
         self.quick_view.is_some()
     }
@@ -82,15 +83,40 @@ impl Sought {
         let (id, open_task) = window::open(settings);
         self.windows.focused = Some(id);
         self.preview.windows.insert(id, previewer);
-        let focus_task = open_task.then(window::gain_focus);
+        let gestures_attach = Arc::clone(&self.preview.gestures);
+        let focus_and_attach = open_task.then(move |opened_id| {
+            let gain = window::gain_focus(opened_id);
+            let gestures_attach = Arc::clone(&gestures_attach);
+            let attach = window::run(opened_id, move |w| {
+                let Ok(display) = w.display_handle() else {
+                    return None;
+                };
+                let Ok(handle) = w.window_handle() else {
+                    return None;
+                };
+                gestures_attach.attach_window(opened_id, display.as_raw(), handle.as_raw())
+            })
+            .then(|maybe_rx| {
+                if let Some(rx) = maybe_rx {
+                    Task::stream(rx).map(|ev| Message::PinchZoom {
+                        window_id: ev.window_id,
+                        factor: ev.factor,
+                    })
+                } else {
+                    Task::none()
+                }
+            });
+            Task::batch([gain, attach])
+        });
         let mapped_load = load_task.map(move |m| Message::PreviewWindow(id, m));
-        Task::batch([focus_task, mapped_load])
+        Task::batch([focus_and_attach, mapped_load])
     }
 
     /// Close a standalone `F3` preview window and cancel its in-flight reads.
     pub(super) fn close_preview_window(&mut self, id: window::Id) -> Task<Message> {
         if let Some(previewer) = self.preview.windows.remove(&id) {
             previewer.cancel();
+            self.preview.gestures.detach_window(id);
             if self.windows.focused == Some(id) {
                 self.windows.focused = Some(self.windows.main);
             }

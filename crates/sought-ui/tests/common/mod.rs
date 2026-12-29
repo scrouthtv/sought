@@ -73,6 +73,7 @@ impl TestHarness {
             session_store: Arc::new(session_store.clone()),
             launcher: Arc::new(launcher.clone()),
             dnd: Arc::new(NoopDndPlatform),
+            gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
             clipboard: Arc::new(clipboard.clone()),
             palette: AppPalette::default_dark(),
             icons: IconSet::embedded(true),

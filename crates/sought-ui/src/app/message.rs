@@ -193,6 +193,10 @@ pub enum Message {
     QuickViewFocused,
     QuickView(PreviewMessage),
     PreviewWindow(window::Id, PreviewMessage),
+    PinchZoom {
+        window_id: window::Id,
+        factor: f32,
+    },
     PersistConfig,
     ColumnResizeStart(ResizableColumn, f32),
     ColumnResizeMove(f32),

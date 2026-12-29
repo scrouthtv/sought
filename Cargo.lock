@@ -4584,6 +4584,7 @@ dependencies = [
  "sought-theme",
  "wayland-backend",
  "wayland-client",
+ "wayland-protocols",
  "windows-sys 0.59.0",
  "x11rb",
 ]

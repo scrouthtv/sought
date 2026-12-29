@@ -671,6 +671,7 @@ fn async_mime_sniffing_populates_extensionless_script() {
         session_store: Arc::new(MemorySessionStore::new()),
         launcher: Arc::new(MockLauncher::new()),
         dnd: Arc::new(NoopDndPlatform),
+        gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(clipboard.clone()),
         palette: AppPalette::default_dark(),
         icons: IconSet::embedded(true),
@@ -1932,6 +1933,48 @@ fn quick_view_follows_mouse_hover_when_single_click_mode_enabled() {
             .display_file_name(),
         "README.md"
     );
+}
+
+#[test]
+fn native_pinch_zoom_routes_to_standalone_window_and_quick_view() {
+    let mut h = TestHarness::new_with_fixture();
+    let png_bytes: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE,
+        0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54,
+        0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00,
+        0x18, 0xDD, 0x8D, 0xB0,
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+        0xAE, 0x42, 0x60, 0x82,
+    ];
+    h.fs.add_file("/home/alex/projects/sought/zoom.png", png_bytes);
+    h.press_char_with_mods("r", Modifiers::CTRL);
+
+    let idx = h.cursor_index_of(Side::Left, "zoom.png");
+    h.update(Message::RowClicked(Side::Left, idx));
+    h.press_named(Named::F3);
+
+    let win_id = *h.app.preview.windows.keys().next().expect("preview window open");
+    h.update(Message::PinchZoom {
+        window_id: win_id,
+        factor: 1.5,
+    });
+    h.assert_window_renders(win_id, Size::new(900.0, 680.0));
+
+    // Close standalone window and test inline Quick View pinch routing.
+    h.press_char("q");
+    h.update(Message::ToggleQuickView);
+    h.update(Message::CursorMoved(iced::Point::new(
+        TEST_WINDOW_SIZE.width * 0.75,
+        240.0,
+    )));
+    h.update(Message::PinchZoom {
+        window_id: h.main_window(),
+        factor: 1.25,
+    });
+    h.assert_window_renders(h.main_window(), TEST_WINDOW_SIZE);
 }
 
 #[test]

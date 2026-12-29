@@ -176,6 +176,25 @@ impl Previewer {
         }
     }
 
+    /// Apply an incremental pinch-to-zoom factor (e.g. `1.04` to zoom in, `0.96` to zoom out).
+    pub fn pinch_zoom(&mut self, factor: f32) -> Task<PreviewMessage> {
+        let Some(clamped) = clamp_pinch_factor(factor) else {
+            return Task::none();
+        };
+        if let Some(instance) = &mut self.instance {
+            instance
+                .update(
+                    &self.ctx,
+                    PreviewEvent::PanZoom(crate::pan_zoom::PanZoomEvent::ZoomBy {
+                        factor: clamped,
+                    }),
+                )
+                .map(PreviewMessage::Event)
+        } else {
+            Task::none()
+        }
+    }
+
     /// Number of matching viewer modules for the current file.
     pub fn matching_count(&self) -> usize {
         self.matching_modules.len()
@@ -422,5 +441,28 @@ impl Previewer {
                 .style(panel_frame_style(palette, focused))
                 .into(),
         }
+    }
+}
+
+fn clamp_pinch_factor(factor: f32) -> Option<f32> {
+    if !factor.is_finite() || factor <= 0.0 {
+        return None;
+    }
+    Some(factor.clamp(0.5, 2.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_pinch_factor;
+
+    #[test]
+    fn clamp_pinch_factor_guards_invalid_and_extreme_values() {
+        assert_eq!(clamp_pinch_factor(f32::NAN), None);
+        assert_eq!(clamp_pinch_factor(f32::INFINITY), None);
+        assert_eq!(clamp_pinch_factor(0.0), None);
+        assert_eq!(clamp_pinch_factor(-1.5), None);
+        assert_eq!(clamp_pinch_factor(0.1), Some(0.5));
+        assert_eq!(clamp_pinch_factor(5.0), Some(2.0));
+        assert_eq!(clamp_pinch_factor(1.25), Some(1.25));
     }
 }

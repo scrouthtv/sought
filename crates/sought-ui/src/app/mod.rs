@@ -26,6 +26,7 @@ pub use watch::{
 };
 
 use crate::dnd::{DndPlatform, ExternalInboundEvent, SystemDndPlatform};
+use crate::gestures::{GesturePlatform, SystemGesturePlatform};
 use crate::icons::IconSet;
 use crate::launcher::{Launcher, SystemLauncher};
 use dialogs::base_window_settings;
@@ -107,6 +108,7 @@ pub struct AppDeps {
     pub session_store: Arc<dyn SessionStore>,
     pub launcher: Arc<dyn Launcher>,
     pub dnd: Arc<dyn DndPlatform>,
+    pub gestures: Arc<dyn GesturePlatform>,
     pub clipboard: Arc<dyn Clipboard>,
     pub palette: AppPalette,
     pub icons: IconSet,
@@ -156,7 +158,7 @@ impl Sought {
 
         let mut app = Self {
             windows: WindowState::new(main_window, deps.window_size),
-            preview: PreviewState::default(),
+            preview: PreviewState::new(deps.gestures),
             dnd: DndState::new(deps.dnd),
             clipboard: ClipboardState::new(deps.clipboard),
             menus: MenuState::new(),
@@ -213,6 +215,8 @@ impl Sought {
 
         let dnd: Arc<dyn DndPlatform> = Arc::new(SystemDndPlatform::new());
         let dnd_attach = Arc::clone(&dnd);
+        let gestures: Arc<dyn GesturePlatform> = Arc::new(SystemGesturePlatform::new());
+        let gestures_attach = Arc::clone(&gestures);
         let clipboard: Arc<dyn Clipboard> = Arc::new(SystemClipboard::new());
         let clipboard_attach = Arc::clone(&clipboard);
         let (app, initial_loads) = Self::from_deps(
@@ -225,6 +229,7 @@ impl Sought {
                 session_store,
                 launcher: Arc::new(SystemLauncher),
                 dnd,
+                gestures,
                 clipboard,
                 palette,
                 icons,
@@ -235,24 +240,33 @@ impl Sought {
 
         let attach_task = window::run(main_window, move |w| {
             let Ok(display) = w.display_handle() else {
-                return None;
+                return (None, None);
             };
             let Ok(handle) = w.window_handle() else {
-                return None;
+                return (None, None);
             };
             #[cfg(target_os = "linux")]
             if let raw_window_handle::RawDisplayHandle::Wayland(d) = display.as_raw() {
                 clipboard_attach.attach_wayland_display(d.display.as_ptr());
             }
             let _ = &clipboard_attach;
-            dnd_attach.attach_window(display.as_raw(), handle.as_raw())
+            let dnd_rx = dnd_attach.attach_window(display.as_raw(), handle.as_raw());
+            let gesture_rx =
+                gestures_attach.attach_window(main_window, display.as_raw(), handle.as_raw());
+            (dnd_rx, gesture_rx)
         })
-        .then(|maybe_rx| {
-            if let Some(rx) = maybe_rx {
-                Task::stream(rx).map(Message::ExternalInbound)
-            } else {
-                Task::none()
+        .then(|(dnd_rx, gesture_rx)| {
+            let mut tasks = Vec::new();
+            if let Some(rx) = dnd_rx {
+                tasks.push(Task::stream(rx).map(Message::ExternalInbound));
             }
+            if let Some(rx) = gesture_rx {
+                tasks.push(Task::stream(rx).map(|ev| Message::PinchZoom {
+                    window_id: ev.window_id,
+                    factor: ev.factor,
+                }));
+            }
+            Task::batch(tasks)
         });
 
         (
@@ -990,6 +1004,27 @@ impl Sought {
             }
             Message::QuickView(msg) => self.handle_quick_view_message(msg),
             Message::PreviewWindow(id, msg) => self.handle_preview_window_message(id, msg),
+            Message::PinchZoom { window_id, factor } => {
+                if let Some(previewer) = self.preview.windows.get_mut(&window_id) {
+                    return previewer
+                        .pinch_zoom(factor)
+                        .map(move |m| Message::PreviewWindow(window_id, m));
+                }
+                if window_id == self.windows.main && self.preview.is_quick_view_active() {
+                    self.sync_cursor_pos();
+                    let side = if self.pointer.last_cursor_pos.x < self.windows.width * 0.5 {
+                        Side::Left
+                    } else {
+                        Side::Right
+                    };
+                    if (side != self.active || self.preview.is_quick_view_focused())
+                        && let Some(qv) = &mut self.preview.quick_view
+                    {
+                        return qv.previewer.pinch_zoom(factor).map(Message::QuickView);
+                    }
+                }
+                Task::none()
+            }
             Message::PersistConfig => self.persist_config(),
             Message::ColumnResizeStart(col, dir) => self.handle_column_resize_start(col, dir),
             Message::ColumnResizeMove(x) => self.handle_column_resize_move(x),

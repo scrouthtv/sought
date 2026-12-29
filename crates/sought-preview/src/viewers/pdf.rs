@@ -212,6 +212,8 @@ struct PdfInstance {
     state: PdfState,
     bytes_len: u64,
     pan_zoom: PanZoomState,
+    zoom_debounce_seq: u64,
+    zoom_timer_active: bool,
 }
 
 fn scale_key(scale: f32) -> u32 {
@@ -618,17 +620,33 @@ impl PreviewInstance for PdfInstance {
                             if rendered.is_low_res {
                                 low_res_cache.entry(rendered.page_index).or_insert(handle);
                             } else {
-                                insert_full_res_lru(
-                                    full_res_cache,
-                                    rendered.page_index,
-                                    rendered.scale_key,
-                                    handle,
-                                    lru_clock,
-                                    MAX_FULL_RES_PAGES,
-                                );
-                                if rendered.page_index == *page_index
-                                    && rendered.scale_key.abs_diff(*target_scale_key) < 40
-                                {
+                                let is_active_page = rendered.page_index == *page_index;
+                                let matches_target =
+                                    rendered.scale_key.abs_diff(*target_scale_key) < 40;
+                                let has_any_full = full_res_cache.contains_key(page_index);
+
+                                // For the active page, keep the currently displayed bitmap
+                                // untouched during rapid zooming — only replace it once the
+                                // render matching the latest target scale finishes (or if we
+                                // have no full-res bitmap for this page yet).
+                                let should_store = if is_active_page {
+                                    matches_target || !has_any_full
+                                } else {
+                                    true
+                                };
+
+                                if should_store {
+                                    insert_full_res_lru(
+                                        full_res_cache,
+                                        rendered.page_index,
+                                        rendered.scale_key,
+                                        handle,
+                                        lru_clock,
+                                        MAX_FULL_RES_PAGES,
+                                    );
+                                }
+
+                                if is_active_page && matches_target {
                                     *upgrading_full = false;
                                     // Trigger ±1 full-res prefetch after active page completes.
                                     for adj in
@@ -686,7 +704,84 @@ impl PreviewInstance for PdfInstance {
                 Task::none()
             }
             PreviewEvent::PanZoom(ev) => {
+                let is_zoom = !matches!(
+                    ev,
+                    crate::pan_zoom::PanZoomEvent::PanBy { .. }
+                        | crate::pan_zoom::PanZoomEvent::ResetPan
+                );
                 self.pan_zoom.apply(ev);
+                if !is_zoom {
+                    return Task::none();
+                }
+                let next_scale = self.current_render_scale();
+                let next_key = scale_key(next_scale);
+                if let PdfState::Ready {
+                    page_index,
+                    upgrading_full,
+                    target_scale_key,
+                    full_res_cache,
+                    ..
+                } = &mut self.state
+                {
+                    let current_key = full_res_cache
+                        .get(page_index)
+                        .map(|e| e.scale_key)
+                        .unwrap_or(0);
+                    if next_key.abs_diff(current_key) < 40 {
+                        // Zoomed back to the already-cached crisp bitmap; no re-render needed.
+                        self.zoom_debounce_seq = self.zoom_debounce_seq.wrapping_add(1);
+                        *target_scale_key = current_key;
+                        *upgrading_full = false;
+                        return Task::none();
+                    }
+                    // Debounce rapid zoom updates so the existing bitmap stays smoothly
+                    // GPU-scaled without swapping/flickering mid-gesture.
+                    // Keep at most one timer job in flight on the shared worker pool.
+                    self.zoom_debounce_seq = self.zoom_debounce_seq.wrapping_add(1);
+                    if self.zoom_timer_active {
+                        return Task::none();
+                    }
+                    self.zoom_timer_active = true;
+                    let seq = self.zoom_debounce_seq;
+                    let generation = ctx.generation;
+                    let cancel = Arc::clone(&ctx.cancel);
+                    return crate::stream::run_on_worker(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        if cancel.load(Ordering::Acquire) {
+                            PreviewEvent::LoadError {
+                                generation,
+                                message: "Cancelled".to_string(),
+                            }
+                        } else {
+                            PreviewEvent::PdfZoomSettled { generation, seq }
+                        }
+                    });
+                }
+                Task::none()
+            }
+            PreviewEvent::PdfZoomSettled { generation, seq }
+                if generation == ctx.generation =>
+            {
+                if seq != self.zoom_debounce_seq {
+                    // User kept zooming while the timer was sleeping; wait one more interval.
+                    let next_seq = self.zoom_debounce_seq;
+                    let cancel = Arc::clone(&ctx.cancel);
+                    return crate::stream::run_on_worker(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        if cancel.load(Ordering::Acquire) {
+                            PreviewEvent::LoadError {
+                                generation,
+                                message: "Cancelled".to_string(),
+                            }
+                        } else {
+                            PreviewEvent::PdfZoomSettled {
+                                generation,
+                                seq: next_seq,
+                            }
+                        }
+                    });
+                }
+                self.zoom_timer_active = false;
                 let next_scale = self.current_render_scale();
                 let next_key = scale_key(next_scale);
                 if let PdfState::Ready {
@@ -702,9 +797,7 @@ impl PreviewInstance for PdfInstance {
                         .get(page_index)
                         .map(|e| e.scale_key)
                         .unwrap_or(0);
-                    if next_key.abs_diff(current_key) >= 40
-                        && (!*upgrading_full || next_key.abs_diff(*target_scale_key) >= 40)
-                    {
+                    if next_key.abs_diff(current_key) >= 40 {
                         *target_scale_key = next_key;
                         *upgrading_full = true;
                         session.request_full(*page_index, next_scale);

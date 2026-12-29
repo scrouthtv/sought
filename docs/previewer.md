@@ -57,7 +57,16 @@ Both standalone `F3` windows and a focused inline Quick View share the same shor
 - **`Escape` / `Q`**: close the standalone window or exit Quick View.
 - **`ArrowLeft` / `ArrowRight` / `PageUp` / `PageDown` / `Home` / `End`**: previous/next/first/last PDF page.
 - **`+` / `-` / `0`**: zoom in, zoom out, reset to Fit (Image & PDF).
-- **Mouse / trackpad gestures (Image & PDF)**: two-finger scroll pans 2D, `Ctrl + Wheel` (pinch) zooms, left-drag pans.
+- **Mouse / trackpad gestures (Image & PDF)**: two-finger scroll pans 2D, pinch-to-zoom works natively on all platforms via `GesturePlatform` (`crates/sought-ui/src/gestures/`), plus `Ctrl`/`Cmd` + wheel zoom and left-drag pan.
+
+### Native Pinch-to-Zoom (`GesturePlatform`)
+
+Because `iced_winit` 0.14 does not forward `winit::event::WindowEvent::PinchGesture` as an `iced::Event`, `sought-ui` injects a `GesturePlatform` trait via `AppDeps` (`NoopGesturePlatform` in hermetic tests/screenshots, `SystemGesturePlatform` in production):
+
+- **Linux Wayland**: binds `zwp_pointer_gestures_v1` / `zwp_pointer_gesture_pinch_v1` on a secondary `EventQueue` attached to `winit`'s `wl_display`.
+- **Linux X11**: subscribes to XInput 2.4 `XI_GesturePinchBegin`/`Update`/`End` via `x11rb`.
+- **macOS**: installs an AppKit `NSEvent` local monitor for `NSEventMaskMagnify`.
+- **Windows**: handles `WM_GESTURE` (`GID_ZOOM`) via `SetWindowSubclass` (alongside Precision Touchpad `Ctrl + WM_MOUSEWHEEL`).
 
 ### `[preview]` in `config.toml`
 

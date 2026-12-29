@@ -97,7 +97,26 @@ All keyboard shortcuts are handled in `Sought::handle_key` (`crates/sought-ui/sr
 
 ---
 
-## 6. Testing Checklist
+## 6. Native Pinch-to-Zoom (`GesturePlatform`)
+
+`iced_winit` 0.14 does not convert `winit::event::WindowEvent::PinchGesture` into an `iced::Event`. To support native trackpad pinch-to-zoom across both the main window (for inline Quick View) and standalone `F3` preview windows, `sought-ui` injects a `GesturePlatform` trait via `AppDeps` (`crates/sought-ui/src/gestures/`):
+
+| Platform | Mechanism |
+| --- | --- |
+| **Linux Wayland** | Binds `zwp_pointer_gestures_v1` / `zwp_pointer_gesture_pinch_v1` on a secondary `EventQueue` attached to `winit`'s `wl_display` |
+| **Linux X11** | Subscribes to XInput 2.4 `GESTURE_PINCH_BEGIN`/`UPDATE`/`END` via `x11rb` (`1u32 << xinput::GESTURE_PINCH_*_EVENT`) |
+| **macOS** | Installs an AppKit `NSEvent` local monitor for `NSEventMaskMagnify` |
+| **Windows** | Subclasses attached `HWND`s via `SetWindowSubclass` for `WM_GESTURE` (`GID_ZOOM`), alongside Precision Touchpad `Ctrl + WM_MOUSEWHEEL` |
+
+**Window lifecycle rules:**
+- Attach after `window::open` resolves using `open_task.then(|opened_id| window::run(opened_id, ...))` (never in parallel inside `Task::batch`), streaming emitted `PinchZoomEvent`s into `Message::PinchZoom { window_id, factor }`.
+- Always call `self.preview.gestures.detach_window(id)` in both `close_preview_window(id)` and `handle_window_closed(id)` so native surface/HWND registrations are released cleanly.
+- Use `NoopGesturePlatform` in hermetic E2E tests and headless screenshot generation.
+- See [File Previewer](previewer.md) for how `Previewer::pinch_zoom` and PDF zoom-settle debouncing consume these events.
+
+---
+
+## 7. Testing Checklist
 
 When adding or modifying any window or dialog:
 - Add headless render coverage in `crates/sought-ui/tests/e2e.rs` using `h.assert_window_renders(win_id, size)`.
