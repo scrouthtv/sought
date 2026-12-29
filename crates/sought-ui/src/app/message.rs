@@ -184,6 +184,7 @@ pub enum Message {
     CheckInputFocus(window::Id),
     FilterFocusChecked(bool),
     ToggleMenu(TopMenu),
+    HoverMenu(TopMenu),
     CloseMenus,
     SelectAll,
     SelectNone,

@@ -65,7 +65,7 @@ impl Sought {
                 .map(move |m| Message::PreviewWindow(window, m));
         }
 
-        let menu_bar = view_menu_bar(self.appearance.palette);
+        let menu_bar = view_menu_bar(self.appearance.palette, self.menus.open);
         let icon_bar = view_icon_bar(
             self.appearance.palette,
             &self.appearance.icons,
@@ -167,7 +167,7 @@ impl Sought {
         let active_cwd = self.active_panel().cwd.to_string_lossy().into_owned();
         let console_bar = view_console_bar(&active_cwd, &self.console, self.appearance.palette);
 
-        let base: Element<'_, Message> = column![menu_bar, icon_bar, panels, console_bar]
+        let content: Element<'_, Message> = column![icon_bar, panels, console_bar]
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(Padding::ZERO)
@@ -175,15 +175,27 @@ impl Sought {
 
         let win_size = Size::new(self.windows.width, self.windows.height);
 
-        let with_menu: Element<'_, Message> = match self.menus.open {
-            Some(TopMenu::Edit) => stack![base, view_edit_dropdown(self.appearance.palette)].into(),
-            Some(TopMenu::Mark) => stack![base, view_mark_dropdown(self.appearance.palette)].into(),
-            Some(TopMenu::Configuration) => {
-                stack![base, view_configuration_dropdown(self.appearance.palette)].into()
+        let content_with_menu: Element<'_, Message> = match self.menus.open {
+            Some(TopMenu::Edit) => {
+                stack![content, view_edit_dropdown(self.appearance.palette)].into()
             }
-            Some(TopMenu::Help) => stack![base, view_help_dropdown(self.appearance.palette)].into(),
-            None => base,
+            Some(TopMenu::Mark) => {
+                stack![content, view_mark_dropdown(self.appearance.palette)].into()
+            }
+            Some(TopMenu::Configuration) => {
+                stack![content, view_configuration_dropdown(self.appearance.palette)].into()
+            }
+            Some(TopMenu::Help) => {
+                stack![content, view_help_dropdown(self.appearance.palette)].into()
+            }
+            None => content,
         };
+
+        let with_menu: Element<'_, Message> = column![menu_bar, content_with_menu]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(Padding::ZERO)
+            .into();
 
         if let Some(menu) = &self.menus.context {
             stack![with_menu, view_context_menu(menu, win_size, self.appearance.palette)].into()

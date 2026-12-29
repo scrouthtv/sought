@@ -157,6 +157,40 @@ impl TestHarness {
         });
     }
 
+    /// Move the mouse cursor over a visible widget matching `label` in the main window.
+    pub fn hover_main(&mut self, label: &str) {
+        let win = self.main_window();
+        let size = self.window_size;
+        self.interact_window(win, size, |ui| {
+            let target = ui
+                .find(label)
+                .unwrap_or_else(|err| panic!("failed to find '{label}' in main window: {err:?}"));
+            let center = target
+                .visible_bounds()
+                .unwrap_or_else(|| panic!("'{label}' has no visible bounds"))
+                .center();
+            ui.point_at(center);
+            let _ = ui.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+                position: center,
+            })]);
+        });
+    }
+
+    /// Click an arbitrary point in the main window.
+    pub fn click_main_point(&mut self, position: iced::Point) {
+        let win = self.main_window();
+        let size = self.window_size;
+        self.interact_window(win, size, |ui| {
+            ui.point_at(position);
+            let _ = ui.simulate([
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                    iced::mouse::Button::Left,
+                )),
+            ]);
+        });
+    }
+
     /// Click a visible widget matching `label` in a secondary window (dialog, options, about, etc.).
     pub fn click_window(&mut self, win_id: window::Id, size: Size, label: &str) {
         self.interact_window(win_id, size, |ui| {

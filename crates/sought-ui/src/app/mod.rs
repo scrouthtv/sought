@@ -969,6 +969,12 @@ impl Sought {
                 };
                 Task::none()
             }
+            Message::HoverMenu(menu) => {
+                if self.menus.open.is_some() {
+                    self.menus.open = Some(menu);
+                }
+                Task::none()
+            }
             Message::CloseMenus => {
                 self.menus.open = None;
                 Task::none()

@@ -283,3 +283,44 @@ fn config_warnings_clear_on_save_and_refresh() {
     assert!(h.app.config_warnings().is_empty());
     assert!(h.app.config_error().is_none());
 }
+
+#[test]
+fn menu_bar_switches_on_single_click_and_hover() {
+    let mut h = TestHarness::new_with_fixture();
+    let main_id = h.main_window();
+
+    // Hovering over a menu bar entry when no menu is open does not open it.
+    h.hover_main("Mark");
+    assert_eq!(h.app.menus.open_menu(), None);
+
+    // Clicking Edit opens the Edit dropdown.
+    h.click_main("Edit");
+    assert_eq!(h.app.menus.open_menu(), Some(TopMenu::Edit));
+    h.assert_window_renders(main_id, TEST_WINDOW_SIZE);
+
+    // Hovering over Mark while Edit is open immediately switches to Mark.
+    h.hover_main("Mark");
+    assert_eq!(h.app.menus.open_menu(), Some(TopMenu::Mark));
+    h.assert_window_renders(main_id, TEST_WINDOW_SIZE);
+
+    // Clicking Configuration while Mark is open switches in a single click (no double-click needed).
+    h.click_main("Configuration");
+    assert_eq!(h.app.menus.open_menu(), Some(TopMenu::Configuration));
+    h.assert_window_renders(main_id, TEST_WINDOW_SIZE);
+
+    // Clicking the currently open menu closes it.
+    h.click_main("Configuration");
+    assert_eq!(h.app.menus.open_menu(), None);
+
+    // Opening Help and clicking outside the menu bar & dropdown closes it.
+    h.click_main("Help");
+    assert_eq!(h.app.menus.open_menu(), Some(TopMenu::Help));
+    h.click_main_point(iced::Point::new(500.0, 300.0));
+    assert_eq!(h.app.menus.open_menu(), None);
+
+    // Opening Edit and clicking empty space on the right of the menu bar also closes it.
+    h.click_main("Edit");
+    assert_eq!(h.app.menus.open_menu(), Some(TopMenu::Edit));
+    h.click_main_point(iced::Point::new(700.0, 12.0));
+    assert_eq!(h.app.menus.open_menu(), None);
+}
