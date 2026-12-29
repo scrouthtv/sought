@@ -1,17 +1,60 @@
 use iced::widget::image;
-use objc2::AnyThread;
+use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::{
     NSBitmapImageRep, NSCalibratedRGBColorSpace, NSCompositingOperation, NSGraphicsContext,
     NSWorkspace,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
-use std::path::Path;
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
-/// Extract the native macOS icon (including file associations, `.app` bundles,
-/// and special folders like Documents, Downloads, Desktop, iCloud Drive) as RGBA.
-pub fn extract_nsworkspace_icon(path: &Path) -> Option<image::Handle> {
+const ICON_SIZE: usize = 32;
+
+unsafe extern "C" {
+    static _dispatch_main_q: c_void;
+    fn dispatch_async_f(
+        queue: *const c_void,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
+}
+
+/// Run `f` synchronously on the macOS main thread.
+///
+/// If already on the main thread, executes inline; otherwise dispatches onto Grand Central
+/// Dispatch's main queue (`_dispatch_main_q`) and awaits the result on a one-shot channel.
+fn run_on_main_thread<T, F>(f: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce(MainThreadMarker) -> T + Send + 'static,
+{
+    if let Some(mtm) = MainThreadMarker::new() {
+        return Some(f(mtm));
+    }
+
+    let (tx, rx) = mpsc::sync_channel::<T>(1);
+    let task: Box<dyn FnOnce() + Send> = Box::new(move || {
+        // SAFETY: executing on `_dispatch_main_q`, which is always the AppKit main thread.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let _ = tx.send(f(mtm));
+    });
+    let raw = Box::into_raw(Box::new(task)) as *mut c_void;
+
+    extern "C" fn trampoline(ctx: *mut c_void) {
+        let boxed = unsafe { Box::from_raw(ctx as *mut Box<dyn FnOnce() + Send>) };
+        boxed();
+    }
+
+    unsafe {
+        dispatch_async_f(&_dispatch_main_q as *const c_void, raw, trampoline);
+    }
+    rx.recv().ok()
+}
+
+/// Extract premultiplied 32×32 RGBA icon bytes for `path` using AppKit on the main thread.
+fn extract_premultiplied_rgba_on_main(_mtm: MainThreadMarker, path: &Path) -> Option<Vec<u8>> {
     let path_str = path.to_str()?;
-    let size: usize = 32;
 
     unsafe {
         let workspace = NSWorkspace::sharedWorkspace();
@@ -21,14 +64,14 @@ pub fn extract_nsworkspace_icon(path: &Path) -> Option<image::Handle> {
         let bitmap_rep = NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
             NSBitmapImageRep::alloc(),
             std::ptr::null_mut(),
-            size as isize,
-            size as isize,
+            ICON_SIZE as isize,
+            ICON_SIZE as isize,
             8,
             4,
             true,
             false,
             NSCalibratedRGBColorSpace,
-            (size * 4) as isize,
+            (ICON_SIZE * 4) as isize,
             32,
         )?;
 
@@ -38,7 +81,7 @@ pub fn extract_nsworkspace_icon(path: &Path) -> Option<image::Handle> {
 
         let dst_rect = NSRect::new(
             NSPoint::new(0.0, 0.0),
-            NSSize::new(size as f64, size as f64),
+            NSSize::new(ICON_SIZE as f64, ICON_SIZE as f64),
         );
         ns_image.drawInRect_fromRect_operation_fraction(
             dst_rect,
@@ -53,18 +96,40 @@ pub fn extract_nsworkspace_icon(path: &Path) -> Option<image::Handle> {
         if data_ptr.is_null() {
             return None;
         }
-        let mut rgba = std::slice::from_raw_parts(data_ptr, size * size * 4).to_vec();
-
-        // Unpremultiply alpha from Cocoa's premultiplied RGBA buffer.
-        for px in rgba.as_chunks_mut::<4>().0 {
-            let a = px[3] as u16;
-            if a > 0 && a < 255 {
-                px[0] = ((px[0] as u16 * 255) / a).min(255) as u8;
-                px[1] = ((px[1] as u16 * 255) / a).min(255) as u8;
-                px[2] = ((px[2] as u16 * 255) / a).min(255) as u8;
-            }
-        }
-
-        Some(image::Handle::from_rgba(size as u32, size as u32, rgba))
+        Some(std::slice::from_raw_parts(data_ptr, ICON_SIZE * ICON_SIZE * 4).to_vec())
     }
+}
+
+fn unpremultiply_to_handle(mut rgba: Vec<u8>) -> image::Handle {
+    // Unpremultiply alpha from Cocoa's premultiplied RGBA buffer off the main thread.
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let a = px[3] as u16;
+        if a > 0 && a < 255 {
+            px[0] = ((px[0] as u16 * 255) / a).min(255) as u8;
+            px[1] = ((px[1] as u16 * 255) / a).min(255) as u8;
+            px[2] = ((px[2] as u16 * 255) / a).min(255) as u8;
+        }
+    }
+    image::Handle::from_rgba(ICON_SIZE as u32, ICON_SIZE as u32, rgba)
+}
+
+/// Extract native macOS icons (including file associations, `.app` bundles, and special folders)
+/// for a batch of paths, dispatching AppKit drawing onto the main thread in a single hop and
+/// performing RGBA unpremultiplication on the caller's background worker thread.
+pub fn extract_nsworkspace_icons_batch(paths: Vec<PathBuf>) -> Vec<Option<image::Handle>> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let Some(raw_buffers) = run_on_main_thread(move |mtm| {
+        paths
+            .iter()
+            .map(|p| extract_premultiplied_rgba_on_main(mtm, p))
+            .collect::<Vec<_>>()
+    }) else {
+        return Vec::new();
+    };
+    raw_buffers
+        .into_iter()
+        .map(|opt| opt.map(unpremultiply_to_handle))
+        .collect()
 }
