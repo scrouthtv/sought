@@ -40,17 +40,21 @@ impl Sought {
             return Task::none();
         }
 
+        // Return focus to the file browser after running any command (including parse errors).
+        self.console.focused = false;
+        let unfocus_task = operation::unfocus();
+
         let parsed = match parse_command(&raw) {
             Ok(cmd) => cmd,
             Err(err) => {
                 self.console.record_history(&raw);
                 self.console.set_output(ConsoleOutput::err(raw, err));
-                return self.persist_session();
+                return Task::batch([unfocus_task, self.persist_session()]);
             }
         };
 
         if matches!(parsed, ParsedCommand::Empty) {
-            return Task::none();
+            return unfocus_task;
         }
 
         // Record all non-empty commands (except bare `history`? Actually recording it
@@ -130,7 +134,7 @@ impl Sought {
             ParsedCommand::External(command) => self.handle_console_external(command),
         };
 
-        Task::batch([save_task, action_task])
+        Task::batch([unfocus_task, save_task, action_task])
     }
 
     fn handle_console_cd(&mut self, raw: String, arg: Option<String>) -> Task<Message> {

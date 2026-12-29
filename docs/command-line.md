@@ -24,7 +24,7 @@ The `iced` integration layer lives in `crates/sought-ui/src/app/command.rs`, `cr
 | --- | --- |
 | `>` | Focus the command line (normalized from `modified_key`/`text` so layouts like German QWERTZ `Shift+<` and US `Shift+.` work consistently). |
 | Any ASCII letter (`a-z` / `A-Z`) | When `[command_line].focus_on_type = true`, focuses the command line and inserts that letter. Quick filtering always takes priority when active. |
-| `Enter` | Submit the current command. |
+| `Enter` | Submit the current command and return focus to the active panel. |
 | `Escape` | Return focus to the active panel (or close the **Command Line Help** popup when focused). |
 | `Up` / `Down` | Navigate command history, preserving any unsaved draft text when stepping back to the bottom. |
 
@@ -60,10 +60,11 @@ All external command execution is:
 ### Inline Output Strip (`execution_mode = "inline"`, default)
 Captures stdout, stderr, and exit code and displays them in a scrollable monospace strip directly above the command bar. Matching panels (`Arc::ptr_eq(&tab.fs, &reload_fs) && tab.cwd == reload_cwd`) auto-reload when the command finishes.
 
-The inline output strip clears automatically when:
-- Clicking the dismiss (`×`) button or running `clear` / `cls`.
+The inline output strip (and any unsaved command line input) clears automatically when:
+- Clicking the dismiss (`×`) button or running `clear` / `cls` (clears output).
 - Changing directories (`cd`, `Enter`, `Backspace`, single/double click, breadcrumbs).
-- Starting a file operation (copy/move progress window).
+- Switching the active panel side (`Tab`, clicking the opposite panel).
+- Starting a file operation (copy/move progress window clears output).
 
 ### External Terminal (`execution_mode = "external_terminal"`)
 Opens a new terminal emulator in the active panel's `cwd` with session `env` variables applied and keeps the terminal open after the command exits so output remains readable. A brief status line confirms the launch in the command bar strip.

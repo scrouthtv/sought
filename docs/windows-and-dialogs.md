@@ -66,7 +66,9 @@ All keyboard shortcuts are handled in `Sought::handle_key` (`crates/sought-ui/sr
 
 - **`Escape`** (`modifiers.is_empty()`):
   - Closes active modal `Dialog`, `About`, `Properties`, or `Options`.
-  - Because `iced::widget::text_input` captures `Escape` to unfocus itself (so `iced::keyboard::listen()` never receives it on the first press), `Sought::subscription()` adds a conditional `event::listen_with` listener while `self.dialog.is_some()` that forwards **captured** unmodified `Escape` presses to `Message::KeyPressed`, closing the dialog on the first press.
+  - **Why double-Escape happens & how to prevent it**: `iced::widget::text_input` captures `Escape` (returning `event::Status::Captured`) to unfocus itself, so `iced::keyboard::listen()` never receives the first press. Therefore:
+    1. `Sought::subscription()` **must** include every state that can hold a focused `text_input` (`self.dialog.is_some()`, `self.active_panel().filter_active && self.filter_focused`, `self.console.focused`, and any future text-input overlay/window) in its `event::listen_with` listener forwarding **captured** unmodified `Escape` presses to `Message::KeyPressed`.
+    2. Clearing an app-side `*_focused = false` flag alone does **not** release focus inside `iced`; the `Escape` handler must also return `operation::unfocus()` (or close the window containing the input).
   - Cancels an active conflict prompt (while leaving a running non-conflicting progress window guarded against accidental dismissal).
 - **`Enter`** (`modifiers.is_empty()`):
   - Confirms active `Dialog` (both via `text_input::on_submit(Message::DialogConfirm)` and via `handle_key` so non-input dialogs like `Delete` also confirm on Enter).
@@ -75,7 +77,7 @@ All keyboard shortcuts are handled in `Sought::handle_key` (`crates/sought-ui/sr
 - **Modal gating & focused-window routing**: `Sought` tracks `focused_window: Option<window::Id>` via `window::Event::Focused` / `Unfocused` (and keeps it synced on open/close).
   - While a modal dialog (`self.dialog.is_some()`), progress window (`self.active_op.is_some()`), or a focused non-modal secondary window (`About`, `Properties`, `Options`) is active, main-window navigation and action shortcuts are ignored.
   - Non-modal `Enter` / `Escape` only close `About`, `Properties`, or `Options` when that window actually has focus — pressing `Enter` or `Escape` in the main window acts on the main window.
-  - While `self.console_focused` is active, main-window shortcuts (including `Ctrl+R`) are suppressed; left-clicks in the main window (captured or uncaptured) check `operation::is_focused` so clicking empty chrome never leaves `console_focused` stuck.
+  - While `self.console.focused` is active, main-window shortcuts (including `Ctrl+R`) are suppressed; left-clicks in the main window (captured or uncaptured) check `operation::is_focused` so clicking empty chrome never leaves `console.focused` stuck.
 
 ---
 
@@ -90,6 +92,7 @@ All keyboard shortcuts are handled in `Sought::handle_key` (`crates/sought-ui/sr
 | About | `view_about_window` (`ui/chrome.rs`) | `400×190` (fixed) | Close (`dialog_button_style`) | Closes | Closes |
 | Properties | `view_properties_window` (`ui/context_menu.rs`) | `460×260` (fixed) | Close (`dialog_button_style`) | Closes | Closes |
 | Options | `view_options_window` (`ui/options.rs`) | `680×460` (resizable) | Close (`dialog_button_style`) | No-op | Closes |
+| Preview (`F3`) | `Previewer::view` (`sought-preview`) | `900×680` (resizable) | Viewer tabs (`1`–`9`), viewer controls | Viewer-defined | Closes |
 
 ---
 

@@ -79,6 +79,7 @@ cargo run -r -p sought-ui
 ### 8. Windows & Dialogs
 - Use `dialog_button_style` for secondary/neutral dialog and window footer buttons and `dialog_primary_button_style` for the default Enter-activated confirm button — never `flat_button_style`.
 - Always chain `window::gain_focus` (and `operation::focus` + `operation::select_all` for text-input dialogs) **after** `window::open` completes via `open_task.then(...)`, never in parallel inside `Task::batch`.
+- **Single-`Escape` dismissal for `text_input` widgets**: `iced::widget::text_input` captures `Escape` (`event::Status::Captured`), so `iced::keyboard::listen()` never receives the first press. Every state that can hold a focused `text_input` (dialogs, quick filter, command line, and any future text-input overlay/window) **must** be included in the captured-`Escape` `event::listen_with` branch in `Sought::subscription()`, and clearing an app-side `*_focused` flag must also return `operation::unfocus()` (or close the window) so a single `Escape` exits cleanly.
 - See [`docs/windows-and-dialogs.md`](docs/windows-and-dialogs.md) for lifecycle, resizing, keyboard, and styling conventions.
 
 ### 9. Group Concerns in `struct Sought`
@@ -93,6 +94,7 @@ cargo run -r -p sought-ui
 | --- | --- |
 | Workspace, `FileSystem`, `ops`, launcher, multi-window daemon, keybindings | [`docs/architecture.md`](docs/architecture.md) |
 | Background `Task`s, async MIME/icons, cancellation, coalesced saves | [`docs/async-operations.md`](docs/async-operations.md) |
+| Command line, `sought-console`, built-ins, shortcuts, history | [`docs/command-line.md`](docs/command-line.md) |
 | `config.toml` schema, persistence, adding options/categories | [`docs/configuration.md`](docs/configuration.md) |
 | Right-click hold trigger, floating overlay, adding context menu items | [`docs/context-menu.md`](docs/context-menu.md) |
 | In-app & cross-app DnD (Wayland, X11, Windows, macOS) | [`docs/drag-and-drop.md`](docs/drag-and-drop.md) |

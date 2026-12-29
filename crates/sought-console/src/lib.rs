@@ -314,6 +314,14 @@ impl Console {
         self.output = None;
     }
 
+    /// Clear input text, history navigation state, and inline output (e.g. when changing
+    /// directories or switching the active panel side).
+    pub fn clear_context(&mut self) {
+        self.input.clear();
+        self.reset_history_nav();
+        self.output = None;
+    }
+
     /// Set the inline output directly (used for built-ins and screenshots).
     pub fn set_output(&mut self, output: ConsoleOutput) {
         self.output = Some(output);
@@ -807,6 +815,18 @@ mod tests {
             false,
         ));
         assert_eq!(c.output.as_ref().unwrap().stdout, "fresh");
+    }
+
+    #[test]
+    fn console_clear_context_resets_input_nav_and_output() {
+        let mut c = Console::new(vec!["pwd".into()]);
+        c.input = "draft".into();
+        c.history_up();
+        c.set_output(ConsoleOutput::info("pwd", "/tmp"));
+        c.clear_context();
+        assert!(c.input.is_empty());
+        assert!(c.output.is_none());
+        assert!(!c.history_down());
     }
 
     #[test]
