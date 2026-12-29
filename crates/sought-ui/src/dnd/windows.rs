@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::Foundation::{
     BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC,
-    E_NOINTERFACE, E_NOTIMPL, E_POINTER, HGLOBAL, S_FALSE, S_OK,
+    E_NOINTERFACE, E_NOTIMPL, E_POINTER, GlobalFree, HGLOBAL, S_FALSE, S_OK,
 };
 use windows_sys::Win32::System::Com::{
-    DATA_FORMATETC, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL,
+    DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL,
 };
 use windows_sys::Win32::System::Memory::{
-    GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
 };
 use windows_sys::Win32::System::Ole::{
     DoDragDrop, OleInitialize, CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_MOVE,
@@ -28,6 +28,10 @@ const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_C000_00000000004
 const IID_IDATAOBJECT: GUID = GUID::from_u128(0x0000010e_0000_0000_C000_000000000046);
 const IID_IDROPSOURCE: GUID = GUID::from_u128(0x00000121_0000_0000_C000_000000000046);
 const MK_LBUTTON: u32 = 0x0001;
+
+fn guid_eq(a: GUID, b: GUID) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
 
 #[repr(C)]
 struct DropSourceVtbl {
@@ -61,28 +65,32 @@ unsafe extern "system" fn ds_qi(
     if ppv.is_null() {
         return E_POINTER;
     }
-    let id = *riid;
-    if id == IID_IUNKNOWN || id == IID_IDROPSOURCE {
-        *ppv = this.cast();
-        ds_add_ref(this);
-        S_OK
-    } else {
-        *ppv = ptr::null_mut();
-        E_NOINTERFACE
+    unsafe {
+        let id = *riid;
+        if guid_eq(id, IID_IUNKNOWN) || guid_eq(id, IID_IDROPSOURCE) {
+            *ppv = this.cast();
+            ds_add_ref(this);
+            S_OK
+        } else {
+            *ppv = ptr::null_mut();
+            E_NOINTERFACE
+        }
     }
 }
 
 unsafe extern "system" fn ds_add_ref(this: *mut DropSourceObj) -> u32 {
-    (*this).refs.fetch_add(1, Ordering::Relaxed) + 1
+    unsafe { (*this).refs.fetch_add(1, Ordering::Relaxed) + 1 }
 }
 
 unsafe extern "system" fn ds_release(this: *mut DropSourceObj) -> u32 {
-    let prev = (*this).refs.fetch_sub(1, Ordering::Release);
-    if prev == 1 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        drop(Box::from_raw(this));
+    unsafe {
+        let prev = (*this).refs.fetch_sub(1, Ordering::Release);
+        if prev == 1 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            drop(Box::from_raw(this));
+        }
+        prev - 1
     }
-    prev - 1
 }
 
 unsafe extern "system" fn ds_query_continue(
@@ -150,28 +158,32 @@ unsafe extern "system" fn do_qi(
     if ppv.is_null() {
         return E_POINTER;
     }
-    let id = *riid;
-    if id == IID_IUNKNOWN || id == IID_IDATAOBJECT {
-        *ppv = this.cast();
-        do_add_ref(this);
-        S_OK
-    } else {
-        *ppv = ptr::null_mut();
-        E_NOINTERFACE
+    unsafe {
+        let id = *riid;
+        if guid_eq(id, IID_IUNKNOWN) || guid_eq(id, IID_IDATAOBJECT) {
+            *ppv = this.cast();
+            do_add_ref(this);
+            S_OK
+        } else {
+            *ppv = ptr::null_mut();
+            E_NOINTERFACE
+        }
     }
 }
 
 unsafe extern "system" fn do_add_ref(this: *mut DataObjectObj) -> u32 {
-    (*this).refs.fetch_add(1, Ordering::Relaxed) + 1
+    unsafe { (*this).refs.fetch_add(1, Ordering::Relaxed) + 1 }
 }
 
 unsafe extern "system" fn do_release(this: *mut DataObjectObj) -> u32 {
-    let prev = (*this).refs.fetch_sub(1, Ordering::Release);
-    if prev == 1 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        drop(Box::from_raw(this));
+    unsafe {
+        let prev = (*this).refs.fetch_sub(1, Ordering::Release);
+        if prev == 1 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            drop(Box::from_raw(this));
+        }
+        prev - 1
     }
-    prev - 1
 }
 
 unsafe extern "system" fn do_query_get_data(
@@ -181,7 +193,7 @@ unsafe extern "system" fn do_query_get_data(
     if fmt.is_null() {
         return E_POINTER;
     }
-    let f = &*fmt;
+    let f = unsafe { &*fmt };
     if f.cfFormat == CF_HDROP
         && (f.tymed & (TYMED_HGLOBAL as u32)) != 0
         && f.dwAspect == DVASPECT_CONTENT
@@ -200,16 +212,18 @@ unsafe extern "system" fn do_get_data(
     if fmt.is_null() || medium.is_null() {
         return E_POINTER;
     }
-    if do_query_get_data(this, fmt) != S_OK {
-        return DV_E_FORMATETC;
+    unsafe {
+        if do_query_get_data(this, fmt) != S_OK {
+            return DV_E_FORMATETC;
+        }
+        let hglobal = build_hdrop(&(*this).paths);
+        if hglobal.is_null() {
+            return DV_E_FORMATETC;
+        }
+        (*medium).tymed = TYMED_HGLOBAL as u32;
+        (*medium).u.hGlobal = hglobal;
+        (*medium).pUnkForRelease = ptr::null_mut();
     }
-    let hglobal = build_hdrop(&(*this).paths);
-    if hglobal.is_null() {
-        return DV_E_FORMATETC;
-    }
-    (*medium).tymed = TYMED_HGLOBAL as u32;
-    (*medium).u.hGlobal = hglobal;
-    (*medium).pUnkForRelease = ptr::null_mut();
     S_OK
 }
 
@@ -227,7 +241,9 @@ unsafe extern "system" fn do_get_canonical(
     fmt_out: *mut FORMATETC,
 ) -> HRESULT {
     if !fmt_out.is_null() {
-        (*fmt_out).ptd = ptr::null_mut();
+        unsafe {
+            (*fmt_out).ptd = ptr::null_mut();
+        }
     }
     S_FALSE
 }
@@ -246,7 +262,6 @@ unsafe extern "system" fn do_enum_format_etc(
     _dir: u32,
     _pp: *mut *mut core::ffi::c_void,
 ) -> HRESULT {
-    let _ = DATA_FORMATETC;
     E_NOTIMPL
 }
 
@@ -282,28 +297,30 @@ unsafe fn build_hdrop(paths: &[PathBuf]) -> HGLOBAL {
     let header_size = std::mem::size_of::<DROPFILES>();
     let total_bytes = header_size + wide_list.len() * std::mem::size_of::<u16>();
 
-    let hglobal = GlobalAlloc(GMEM_MOVEABLE, total_bytes);
-    if hglobal.is_null() {
-        return ptr::null_mut();
+    unsafe {
+        let hglobal = GlobalAlloc(GMEM_MOVEABLE, total_bytes);
+        if hglobal.is_null() {
+            return ptr::null_mut();
+        }
+        let ptr = GlobalLock(hglobal) as *mut u8;
+        if ptr.is_null() {
+            GlobalFree(hglobal);
+            return ptr::null_mut();
+        }
+
+        let dropfiles = ptr as *mut DROPFILES;
+        (*dropfiles).pFiles = header_size as u32;
+        (*dropfiles).pt.x = 0;
+        (*dropfiles).pt.y = 0;
+        (*dropfiles).fNC = 0;
+        (*dropfiles).fWide = 1;
+
+        let dest = ptr.add(header_size) as *mut u16;
+        ptr::copy_nonoverlapping(wide_list.as_ptr(), dest, wide_list.len());
+
+        GlobalUnlock(hglobal);
+        hglobal
     }
-    let ptr = GlobalLock(hglobal) as *mut u8;
-    if ptr.is_null() {
-        GlobalFree(hglobal);
-        return ptr::null_mut();
-    }
-
-    let dropfiles = ptr as *mut DROPFILES;
-    (*dropfiles).pFiles = header_size as u32;
-    (*dropfiles).pt.x = 0;
-    (*dropfiles).pt.y = 0;
-    (*dropfiles).fNC = 0;
-    (*dropfiles).fWide = 1;
-
-    let dest = ptr.add(header_size) as *mut u16;
-    ptr::copy_nonoverlapping(wide_list.as_ptr(), dest, wide_list.len());
-
-    GlobalUnlock(hglobal);
-    hglobal
 }
 
 pub fn start_outbound_drag(

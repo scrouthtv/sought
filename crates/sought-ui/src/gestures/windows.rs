@@ -5,12 +5,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::Input::Touch::{
-    CloseGestureInfoHandle, GetGestureInfo, SetGestureConfig, GC_ZOOM, GESTURECONFIG,
-    GESTUREINFO, GF_BEGIN, GF_END, GID_ZOOM, HGESTUREINFO,
+    CloseGestureInfoHandle, GetGestureInfo, SetGestureConfig, GESTURECONFIG, GESTUREINFO, GID_ZOOM,
+    HGESTUREINFO,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_GESTURE;
 
+const GC_ZOOM: u32 = 0x0000_0001;
+const GF_BEGIN: u32 = 0x0000_0001;
+const GF_END: u32 = 0x0000_0004;
 const SUBCLASS_ID: usize = 0x534F_5547; // "SOUG"
 
 struct SharedWindowsState {
