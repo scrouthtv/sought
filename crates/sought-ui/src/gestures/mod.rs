@@ -196,10 +196,10 @@ impl GesturePlatform for SystemGesturePlatform {
             if let RawWindowHandle::Win32(w) = window {
                 let mut slot = self.windows.lock().ok()?;
                 if let Some(bridge) = slot.as_ref() {
-                    bridge.register_hwnd(window_id, w.hwnd.get() as isize);
+                    bridge.register_hwnd(window_id, w.hwnd.get());
                     return None;
                 }
-                match windows::WindowsGestureBridge::attach(window_id, w.hwnd.get() as isize) {
+                match windows::WindowsGestureBridge::attach(window_id, w.hwnd.get()) {
                     Ok((bridge, rx)) => {
                         *slot = Some(bridge);
                         return Some(rx);

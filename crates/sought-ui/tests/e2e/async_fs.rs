@@ -1,8 +1,10 @@
-use crate::common::{TestHarness, TEST_WINDOW_SIZE};
-use sought_config::{
-    MemoryConfigStore, MemorySessionStore,
-};
+use crate::common::TestHarness;
+#[cfg(target_os = "linux")]
+use crate::common::TEST_WINDOW_SIZE;
+#[cfg(target_os = "linux")]
+use sought_config::{MemoryConfigStore, MemorySessionStore};
 use sought_ui::app::{Message, Side};
+#[cfg(target_os = "linux")]
 use sought_ui::dnd::NoopDndPlatform;
 use std::path::PathBuf;
 
