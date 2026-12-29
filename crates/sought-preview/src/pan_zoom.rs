@@ -13,6 +13,7 @@ use sought_theme::AppPalette;
 pub const MIN_ZOOM: f32 = 0.1;
 pub const MAX_ZOOM: f32 = 16.0;
 const ZOOM_STEP: f32 = 1.25;
+const TOUCHPAD_PAN_MULTIPLIER: f32 = 2.5;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ZoomMode {
@@ -141,6 +142,7 @@ pub struct PanZoomArea<'a, Message, Theme, Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
     zoom_mode: ZoomMode,
     offset: Vector<f32>,
+    host_modifiers: Modifiers,
     on_event: Box<dyn Fn(PanZoomEvent) -> Message + 'a>,
 }
 
@@ -157,6 +159,7 @@ where
             content: content.into(),
             zoom_mode: state.zoom_mode,
             offset: state.offset,
+            host_modifiers: state.modifiers,
             on_event: Box::new(on_event),
         }
     }
@@ -167,6 +170,8 @@ struct DragState {
     dragging: bool,
     last_pos: Option<Point>,
     modifiers: Modifiers,
+    touches: Vec<(iced::touch::Finger, Point)>,
+    last_pinch_dist: Option<f32>,
 }
 
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
@@ -273,13 +278,18 @@ where
                 }
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(bounds) => {
+                let effective_mods = state.modifiers | self.host_modifiers;
                 let (dx, dy, is_pixels) = match delta {
-                    mouse::ScrollDelta::Lines { x, y } => (*x * 24.0, *y * 24.0, false),
-                    mouse::ScrollDelta::Pixels { x, y } => (*x, *y, true),
+                    mouse::ScrollDelta::Lines { x, y } => (*x * 48.0, *y * 48.0, false),
+                    mouse::ScrollDelta::Pixels { x, y } => (
+                        *x * TOUCHPAD_PAN_MULTIPLIER,
+                        *y * TOUCHPAD_PAN_MULTIPLIER,
+                        true,
+                    ),
                 };
-                if state.modifiers.control() || state.modifiers.logo() {
+                if effective_mods.control() || effective_mods.logo() {
                     // Pinch-to-zoom (synthesized as Ctrl+Wheel by Linux/Windows toolkits)
-                    let zoom_delta = if is_pixels { dy * 0.01 } else { dy * 0.005 };
+                    let zoom_delta = if is_pixels { dy * 0.006 } else { dy * 0.004 };
                     let factor = (1.0 + zoom_delta).clamp(0.5, 2.0);
                     shell.publish((self.on_event)(PanZoomEvent::ZoomBy { factor }));
                 } else if is_pixels || dx.abs() > 0.01 {
@@ -287,11 +297,63 @@ where
                     shell.publish((self.on_event)(PanZoomEvent::PanBy { dx, dy }));
                 } else {
                     // Standard mouse wheel → zoom
-                    let factor = if dy > 0.0 { 1.1 } else { 1.0 / 1.1 };
+                    let factor = if dy > 0.0 { 1.15 } else { 1.0 / 1.15 };
                     shell.publish((self.on_event)(PanZoomEvent::ZoomBy { factor }));
                 }
                 shell.capture_event();
                 return;
+            }
+            Event::Touch(touch_ev) => {
+                match touch_ev {
+                    iced::touch::Event::FingerPressed { id, position }
+                        if cursor.is_over(bounds) || bounds.contains(*position) =>
+                    {
+                        state.touches.retain(|(fid, _)| fid != id);
+                        state.touches.push((*id, *position));
+                        if state.touches.len() == 2 {
+                            let a = state.touches[0].1;
+                            let b = state.touches[1].1;
+                            state.last_pinch_dist = Some(a.distance(b));
+                        }
+                    }
+                    iced::touch::Event::FingerMoved { id, position } => {
+                        if let Some(entry) = state.touches.iter_mut().find(|(fid, _)| fid == id) {
+                            let prev = entry.1;
+                            entry.1 = *position;
+                            if state.touches.len() == 2 {
+                                let a = state.touches[0].1;
+                                let b = state.touches[1].1;
+                                let dist = a.distance(b);
+                                if let Some(prev_dist) = state.last_pinch_dist
+                                    && prev_dist > 1.0
+                                    && dist > 1.0
+                                {
+                                    let factor = (dist / prev_dist).clamp(0.5, 2.0);
+                                    shell.publish((self.on_event)(PanZoomEvent::ZoomBy { factor }));
+                                }
+                                state.last_pinch_dist = Some(dist);
+                                shell.capture_event();
+                                return;
+                            } else if state.touches.len() == 1 {
+                                let dx = position.x - prev.x;
+                                let dy = position.y - prev.y;
+                                if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                                    shell.publish((self.on_event)(PanZoomEvent::PanBy { dx, dy }));
+                                }
+                                shell.capture_event();
+                                return;
+                            }
+                        }
+                    }
+                    iced::touch::Event::FingerLifted { id, .. }
+                    | iced::touch::Event::FingerLost { id, .. } => {
+                        state.touches.retain(|(fid, _)| fid != id);
+                        if state.touches.len() < 2 {
+                            state.last_pinch_dist = None;
+                        }
+                    }
+                    _ => {}
+                }
             }
             _ => {}
         }

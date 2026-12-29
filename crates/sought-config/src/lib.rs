@@ -107,6 +107,8 @@ pub struct PreviewConfig {
     pub chunk_size_kb: u32,
     /// Action performed when pressing `Tab` while inline Quick View is active.
     pub quick_view_tab_behavior: QuickViewTabBehavior,
+    /// Update inline Quick View when hovering over entries (with single-click cursor-follows-mouse).
+    pub quick_view_follow_hover: bool,
 }
 
 impl Default for PreviewConfig {
@@ -115,6 +117,7 @@ impl Default for PreviewConfig {
             max_auto_load_mb: 50,
             chunk_size_kb: 256,
             quick_view_tab_behavior: QuickViewTabBehavior::SwapSide,
+            quick_view_follow_hover: true,
         }
     }
 }
@@ -624,6 +627,7 @@ fn collect_unknown_keys(root: &toml::Table) -> Vec<String> {
                         "max_auto_load_mb",
                         "chunk_size_kb",
                         "quick_view_tab_behavior",
+                        "quick_view_follow_hover",
                     ],
                     &mut warnings,
                 );
@@ -931,6 +935,7 @@ confirm_delete = true
 max_auto_load_mb = 128
 chunk_size_kb = 512
 quick_view_tab_behavior = "focus_preview"
+quick_view_follow_hover = false
 "#;
         let parsed = parse_config_toml(toml).expect("valid preview toml");
         assert!(parsed.warnings.is_empty(), "unexpected warnings: {:?}", parsed.warnings);
@@ -940,6 +945,8 @@ quick_view_tab_behavior = "focus_preview"
             parsed.config.preview.quick_view_tab_behavior,
             QuickViewTabBehavior::FocusPreview
         );
+        assert!(!parsed.config.preview.quick_view_follow_hover);
+        assert!(Config::default().preview.quick_view_follow_hover);
 
         let unknown = parse_config_toml("[preview]\nbogus = 1\n").expect("valid toml");
         assert!(unknown

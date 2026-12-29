@@ -66,4 +66,5 @@ Both standalone `F3` windows and a focused inline Quick View share the same shor
 max_auto_load_mb = 50
 chunk_size_kb = 256
 quick_view_tab_behavior = "swap_side" # or "focus_preview"
+quick_view_follow_hover = true
 ```

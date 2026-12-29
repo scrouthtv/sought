@@ -216,16 +216,29 @@ impl Sought {
                 }
                 self.pointer.hover_suppressed_at = None;
             }
+            let prev_cursor = self.active_panel().cursor;
             let panel = self.active_panel_mut();
             if idx < panel.entries.len() {
                 panel.cursor = idx;
+                if idx != prev_cursor && self.config.preview.quick_view_follow_hover {
+                    return self.sync_quick_view();
+                }
             }
         }
         Task::none()
     }
 
     pub(super) fn handle_touchpad_scrolled(&mut self, id: window::Id, delta_y: f32) -> Task<Message> {
-        if id != self.windows.main || delta_y.abs() < f32::EPSILON {
+        if delta_y.abs() < f32::EPSILON {
+            return Task::none();
+        }
+        let extra = -(TOUCHPAD_SCROLL_MULTIPLIER - 1.0) * delta_y;
+        if let Some(previewer) = self.preview.windows.get_mut(&id) {
+            return previewer
+                .scroll_by(extra)
+                .map(move |m| Message::PreviewWindow(id, m));
+        }
+        if id != self.windows.main {
             return Task::none();
         }
         self.sync_cursor_pos();
@@ -234,6 +247,12 @@ impl Sought {
         } else {
             Side::Right
         };
+        if self.preview.is_quick_view_active() && side != self.active {
+            if let Some(qv) = &mut self.preview.quick_view {
+                return qv.previewer.scroll_by(extra).map(Message::QuickView);
+            }
+            return Task::none();
+        }
         let fallback_h = self.fallback_viewport_height();
         let panel = self.panel_tabs_mut(side).active_tab_mut();
         let view_h = if panel.viewport_height > 0.0 {
@@ -242,7 +261,6 @@ impl Sought {
             fallback_h
         };
         let max_scroll = (panel.entries.len() as f32 * ROW_HEIGHT - view_h).max(0.0);
-        let extra = -(TOUCHPAD_SCROLL_MULTIPLIER - 1.0) * delta_y;
         let new_y = (panel.scroll_y + extra).clamp(0.0, max_scroll);
         if (new_y - panel.scroll_y).abs() < 0.5 {
             return Task::none();

@@ -1,7 +1,10 @@
 use crate::registry::{PreviewContext, PreviewEvent, PreviewInstance, PreviewModule};
 use crate::stream::load_document_task;
 use crate::styles::{divider_style, to_color};
-use iced::widget::{column, container, markdown, scrollable, text, Space};
+use iced::keyboard::key::Named;
+use iced::keyboard::{Key, Modifiers};
+use iced::widget::operation::{self, AbsoluteOffset};
+use iced::widget::{column, container, markdown, scrollable, text, Id, Space};
 use iced::{Element, Length, Padding, Task};
 use sought_fs::{format_size, FileEntry};
 use sought_theme::AppPalette;
@@ -62,6 +65,9 @@ struct MarkdownInstance {
     state: MarkdownState,
     bytes_len: u64,
     scroll_id: String,
+    scroll_y: f32,
+    viewport_height: f32,
+    content_height: f32,
 }
 
 impl PreviewInstance for MarkdownInstance {
@@ -115,7 +121,70 @@ impl PreviewInstance for MarkdownInstance {
                 self.state = MarkdownState::Loading;
                 load_document_task(ctx, true)
             }
+            PreviewEvent::Scrolled(vp) => {
+                self.scroll_y = vp.absolute_offset().y;
+                self.viewport_height = vp.bounds().height;
+                self.content_height = vp.content_bounds().height;
+                Task::none()
+            }
             _ => Task::none(),
+        }
+    }
+
+    fn scroll_by(&mut self, _ctx: &PreviewContext, delta_y: f32) -> Task<PreviewEvent> {
+        let vp_h = if self.viewport_height > 0.0 {
+            self.viewport_height
+        } else {
+            600.0
+        };
+        let max_scroll = (self.content_height - vp_h).max(0.0);
+        let new_y = if max_scroll > 0.0 {
+            (self.scroll_y + delta_y).clamp(0.0, max_scroll)
+        } else {
+            (self.scroll_y + delta_y).max(0.0)
+        };
+        self.scroll_y = new_y;
+        operation::scroll_to(
+            Id::from(self.scroll_id.clone()),
+            AbsoluteOffset { x: 0.0, y: new_y },
+        )
+    }
+
+    fn handle_key(
+        &mut self,
+        ctx: &PreviewContext,
+        key: &Key,
+        modifiers: Modifiers,
+    ) -> (bool, Task<PreviewEvent>) {
+        if !modifiers.is_empty() {
+            return (false, Task::none());
+        }
+        let vp_h = if self.viewport_height > 0.0 {
+            self.viewport_height
+        } else {
+            600.0
+        };
+        let page = (vp_h - 40.0).max(80.0);
+        match key {
+            Key::Named(Named::ArrowUp) => (true, self.scroll_by(ctx, -60.0)),
+            Key::Named(Named::ArrowDown) => (true, self.scroll_by(ctx, 60.0)),
+            Key::Named(Named::PageUp) => (true, self.scroll_by(ctx, -page)),
+            Key::Named(Named::PageDown) => (true, self.scroll_by(ctx, page)),
+            Key::Named(Named::Home) => {
+                self.scroll_y = 0.0;
+                (
+                    true,
+                    operation::scroll_to(
+                        Id::from(self.scroll_id.clone()),
+                        AbsoluteOffset { x: 0.0, y: 0.0 },
+                    ),
+                )
+            }
+            Key::Named(Named::End) => {
+                let max_scroll = (self.content_height - vp_h).max(0.0);
+                (true, self.scroll_by(ctx, max_scroll - self.scroll_y))
+            }
+            _ => (false, Task::none()),
         }
     }
 
@@ -181,6 +250,7 @@ impl PreviewInstance for MarkdownInstance {
                 });
                 scrollable(container(content).padding(Padding::from([12, 16])).width(Length::Fill))
                     .id(self.scroll_id.clone())
+                    .on_scroll(PreviewEvent::Scrolled)
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into()

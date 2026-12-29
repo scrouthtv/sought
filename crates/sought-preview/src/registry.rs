@@ -100,6 +100,12 @@ pub trait PreviewInstance {
     ) -> (bool, Task<PreviewEvent>) {
         (false, Task::none())
     }
+    /// Scroll the viewer vertically by `delta_y` logical pixels (used for touchpad acceleration).
+    fn scroll_by(&mut self, _ctx: &PreviewContext, _delta_y: f32) -> Task<PreviewEvent> {
+        Task::none()
+    }
+    /// Sync current host keyboard modifiers (so Ctrl+Wheel zoom works reliably).
+    fn set_modifiers(&mut self, _modifiers: Modifiers) {}
     /// Render the viewer body.
     fn view(&self, palette: AppPalette) -> Element<'_, PreviewEvent>;
     /// Optional status summary shown in the previewer footer.

@@ -1879,6 +1879,62 @@ fn preview_image_switched_to_text_viewer_renders_without_cosmic_text_panic() {
 }
 
 #[test]
+fn quick_view_follows_mouse_hover_when_single_click_mode_enabled() {
+    let mut h = TestHarness::new_with_fixture();
+    h.update(Message::SetOpenFolderOnSingleClick(true));
+    h.update(Message::ToggleQuickView);
+    assert!(h.app.preview.is_quick_view_active());
+
+    let alpha_idx = h.cursor_index_of(Side::Left, "alpha.rs");
+    let readme_idx = h.cursor_index_of(Side::Left, "README.md");
+
+    h.update(Message::CursorMoved(iced::Point::new(120.0, 240.0)));
+    h.update(Message::RowHovered(Side::Left, alpha_idx));
+    assert_eq!(
+        h.app
+            .preview
+            .quick_view
+            .as_ref()
+            .unwrap()
+            .previewer
+            .entry()
+            .display_file_name(),
+        "alpha.rs"
+    );
+
+    h.update(Message::CursorMoved(iced::Point::new(120.0, 280.0)));
+    h.update(Message::RowHovered(Side::Left, readme_idx));
+    assert_eq!(
+        h.app
+            .preview
+            .quick_view
+            .as_ref()
+            .unwrap()
+            .previewer
+            .entry()
+            .display_file_name(),
+        "README.md"
+    );
+
+    // When disabled, hovering moves the cursor without updating Quick View.
+    h.update(Message::SetQuickViewFollowHover(false));
+    h.update(Message::CursorMoved(iced::Point::new(120.0, 320.0)));
+    h.update(Message::RowHovered(Side::Left, alpha_idx));
+    assert_eq!(h.app.active_panel().cursor, alpha_idx);
+    assert_eq!(
+        h.app
+            .preview
+            .quick_view
+            .as_ref()
+            .unwrap()
+            .previewer
+            .entry()
+            .display_file_name(),
+        "README.md"
+    );
+}
+
+#[test]
 fn fs_watch_debounces_listener_creation_and_reloads_active_panel() {
     use sought_ui::app::{WATCH_CREATE_DEBOUNCE, WATCH_EVENT_DEBOUNCE, WATCH_EVENT_MAX_WAIT};
     use std::time::{Duration, Instant};

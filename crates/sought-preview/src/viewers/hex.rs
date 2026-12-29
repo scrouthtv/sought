@@ -2,7 +2,10 @@ use crate::registry::{PreviewContext, PreviewEvent, PreviewInstance, PreviewModu
 use crate::stream::read_chunk_task;
 use crate::styles::{control_button_style, divider_style, input_style, to_color};
 use iced::alignment::Vertical;
-use iced::widget::{button, column, container, row, scrollable, text, text_input, Space};
+use iced::keyboard::key::Named;
+use iced::keyboard::{Key, Modifiers};
+use iced::widget::operation::{self, AbsoluteOffset};
+use iced::widget::{button, column, container, row, scrollable, text, text_input, Id, Space};
 use iced::{Element, Font, Length, Padding, Task};
 use sought_fs::format_size;
 use sought_theme::AppPalette;
@@ -202,6 +205,69 @@ impl PreviewInstance for HexInstance {
                 }
             }
             _ => Task::none(),
+        }
+    }
+
+    fn scroll_by(&mut self, ctx: &PreviewContext, delta_y: f32) -> Task<PreviewEvent> {
+        let total_rows = self.row_count();
+        let vp_h = if self.viewport_height > 0.0 {
+            self.viewport_height
+        } else {
+            600.0
+        };
+        let max_scroll = (total_rows as f32 * ROW_HEIGHT + 12.0 - vp_h).max(0.0);
+        let new_y = (self.scroll_y + delta_y).clamp(0.0, max_scroll);
+        self.scroll_y = new_y;
+        let scroll_task = operation::scroll_to(
+            Id::from(self.scroll_id.clone()),
+            AbsoluteOffset { x: 0.0, y: new_y },
+        );
+        let near_bottom = max_scroll > 0.0 && new_y >= max_scroll * 0.85;
+        if near_bottom && !self.loading && !self.eof {
+            self.loading = true;
+            let next_offset = self.base_offset + self.bytes.len() as u64;
+            let chunk_bytes = (ctx.config.clamped_chunk_size_kb() as usize) * 1024;
+            return Task::batch([scroll_task, read_chunk_task(ctx, next_offset, chunk_bytes)]);
+        }
+        scroll_task
+    }
+
+    fn handle_key(
+        &mut self,
+        ctx: &PreviewContext,
+        key: &Key,
+        modifiers: Modifiers,
+    ) -> (bool, Task<PreviewEvent>) {
+        if !modifiers.is_empty() {
+            return (false, Task::none());
+        }
+        let vp_h = if self.viewport_height > 0.0 {
+            self.viewport_height
+        } else {
+            600.0
+        };
+        let page = (vp_h - ROW_HEIGHT * 2.0).max(ROW_HEIGHT * 4.0);
+        match key {
+            Key::Named(Named::ArrowUp) => (true, self.scroll_by(ctx, -ROW_HEIGHT * 3.0)),
+            Key::Named(Named::ArrowDown) => (true, self.scroll_by(ctx, ROW_HEIGHT * 3.0)),
+            Key::Named(Named::PageUp) => (true, self.scroll_by(ctx, -page)),
+            Key::Named(Named::PageDown) => (true, self.scroll_by(ctx, page)),
+            Key::Named(Named::Home) => {
+                self.scroll_y = 0.0;
+                (
+                    true,
+                    operation::scroll_to(
+                        Id::from(self.scroll_id.clone()),
+                        AbsoluteOffset { x: 0.0, y: 0.0 },
+                    ),
+                )
+            }
+            Key::Named(Named::End) => {
+                let total_rows = self.row_count();
+                let max_scroll = (total_rows as f32 * ROW_HEIGHT + 12.0 - vp_h).max(0.0);
+                (true, self.scroll_by(ctx, max_scroll - self.scroll_y))
+            }
+            _ => (false, Task::none()),
         }
     }
 

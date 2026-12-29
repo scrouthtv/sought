@@ -253,6 +253,11 @@ pub fn view_options_window<'a>(
                 ]
                 .spacing(10)
                 .align_y(Vertical::Center),
+                checkbox(config.preview.quick_view_follow_hover)
+                    .label("Quick View follows mouse hover")
+                    .on_toggle(Message::SetQuickViewFollowHover)
+                    .size(16)
+                    .text_size(13),
                 row![
                     text(format!("Max auto-load size: {max_mb} MiB"))
                         .size(13)

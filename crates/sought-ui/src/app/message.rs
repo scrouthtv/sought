@@ -188,6 +188,7 @@ pub enum Message {
     SetPreviewMaxAutoLoadMb(u32),
     SetPreviewChunkSizeKb(u32),
     SetQuickViewTabBehavior(QuickViewTabBehavior),
+    SetQuickViewFollowHover(bool),
     ToggleQuickView,
     QuickViewFocused,
     QuickView(PreviewMessage),

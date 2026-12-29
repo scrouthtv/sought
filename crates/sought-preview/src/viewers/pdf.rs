@@ -716,6 +716,10 @@ impl PreviewInstance for PdfInstance {
         }
     }
 
+    fn set_modifiers(&mut self, modifiers: Modifiers) {
+        self.pan_zoom.modifiers = modifiers;
+    }
+
     fn handle_key(
         &mut self,
         ctx: &PreviewContext,
@@ -724,6 +728,22 @@ impl PreviewInstance for PdfInstance {
     ) -> (bool, Task<PreviewEvent>) {
         if modifiers.is_empty() {
             match key {
+                Key::Named(Named::ArrowUp) => {
+                    if matches!(self.pan_zoom.zoom_mode, crate::pan_zoom::ZoomMode::Manual(_)) {
+                        self.pan_zoom
+                            .apply(crate::pan_zoom::PanZoomEvent::PanBy { dx: 0.0, dy: 48.0 });
+                        return (true, Task::none());
+                    }
+                    return (true, self.update(ctx, PreviewEvent::PdfPrevPage));
+                }
+                Key::Named(Named::ArrowDown) => {
+                    if matches!(self.pan_zoom.zoom_mode, crate::pan_zoom::ZoomMode::Manual(_)) {
+                        self.pan_zoom
+                            .apply(crate::pan_zoom::PanZoomEvent::PanBy { dx: 0.0, dy: -48.0 });
+                        return (true, Task::none());
+                    }
+                    return (true, self.update(ctx, PreviewEvent::PdfNextPage));
+                }
                 Key::Named(Named::ArrowLeft) | Key::Named(Named::PageUp) => {
                     return (true, self.update(ctx, PreviewEvent::PdfPrevPage));
                 }

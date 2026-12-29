@@ -125,13 +125,48 @@ impl PreviewInstance for ImageInstance {
         }
     }
 
+    fn set_modifiers(&mut self, modifiers: Modifiers) {
+        self.pan_zoom.modifiers = modifiers;
+    }
+
     fn handle_key(
         &mut self,
         _ctx: &PreviewContext,
         key: &Key,
         modifiers: Modifiers,
     ) -> (bool, Task<PreviewEvent>) {
-        use crate::pan_zoom::PanZoomEvent;
+        use crate::pan_zoom::{PanZoomEvent, ZoomMode};
+        use iced::keyboard::key::Named;
+        if modifiers.is_empty() && matches!(self.pan_zoom.zoom_mode, ZoomMode::Manual(_)) {
+            const PAN_STEP: f32 = 48.0;
+            match key {
+                Key::Named(Named::ArrowUp) => {
+                    self.pan_zoom.apply(PanZoomEvent::PanBy { dx: 0.0, dy: PAN_STEP });
+                    return (true, Task::none());
+                }
+                Key::Named(Named::ArrowDown) => {
+                    self.pan_zoom.apply(PanZoomEvent::PanBy { dx: 0.0, dy: -PAN_STEP });
+                    return (true, Task::none());
+                }
+                Key::Named(Named::ArrowLeft) => {
+                    self.pan_zoom.apply(PanZoomEvent::PanBy { dx: PAN_STEP, dy: 0.0 });
+                    return (true, Task::none());
+                }
+                Key::Named(Named::ArrowRight) => {
+                    self.pan_zoom.apply(PanZoomEvent::PanBy { dx: -PAN_STEP, dy: 0.0 });
+                    return (true, Task::none());
+                }
+                Key::Named(Named::PageUp) => {
+                    self.pan_zoom.apply(PanZoomEvent::PanBy { dx: 0.0, dy: PAN_STEP * 5.0 });
+                    return (true, Task::none());
+                }
+                Key::Named(Named::PageDown) => {
+                    self.pan_zoom.apply(PanZoomEvent::PanBy { dx: 0.0, dy: -PAN_STEP * 5.0 });
+                    return (true, Task::none());
+                }
+                _ => {}
+            }
+        }
         if modifiers.is_empty() || modifiers == Modifiers::SHIFT {
             match key {
                 Key::Character(c) if c == "+" || c == "=" => {

@@ -160,6 +160,22 @@ impl Previewer {
         self.instance.as_ref().is_some_and(|i| i.input_focused())
     }
 
+    /// Keep active viewer modifiers synced with the host window.
+    pub fn set_modifiers(&mut self, modifiers: Modifiers) {
+        if let Some(instance) = &mut self.instance {
+            instance.set_modifiers(modifiers);
+        }
+    }
+
+    /// Apply extra vertical scroll delta (for touchpad scroll acceleration).
+    pub fn scroll_by(&mut self, delta_y: f32) -> Task<PreviewMessage> {
+        if let Some(instance) = &mut self.instance {
+            instance.scroll_by(&self.ctx, delta_y).map(PreviewMessage::Event)
+        } else {
+            Task::none()
+        }
+    }
+
     /// Number of matching viewer modules for the current file.
     pub fn matching_count(&self) -> usize {
         self.matching_modules.len()

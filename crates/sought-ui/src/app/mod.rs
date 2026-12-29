@@ -595,6 +595,12 @@ impl Sought {
             Message::ExternalInbound(evt) => self.handle_external_inbound(evt),
             Message::ModifiersChanged(mods) => {
                 self.modifiers = mods;
+                for previewer in self.preview.windows.values_mut() {
+                    previewer.set_modifiers(mods);
+                }
+                if let Some(qv) = &mut self.preview.quick_view {
+                    qv.previewer.set_modifiers(mods);
+                }
                 Task::none()
             }
             Message::RowMiddleClicked(side, idx) => self.handle_row_middle_clicked(side, idx),
@@ -966,6 +972,10 @@ impl Sought {
             }
             Message::SetQuickViewTabBehavior(behavior) => {
                 self.config.preview.quick_view_tab_behavior = behavior;
+                self.persist_config()
+            }
+            Message::SetQuickViewFollowHover(enabled) => {
+                self.config.preview.quick_view_follow_hover = enabled;
                 self.persist_config()
             }
             Message::ToggleQuickView => self.toggle_quick_view(),
