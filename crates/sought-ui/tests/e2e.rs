@@ -1725,6 +1725,61 @@ fn cd_history_offset_moves_back_without_truncating_forward() {
 }
 
 #[test]
+fn tab_sort_order_persists_in_session() {
+    use sought_config::{TabSortKey, TabSortOrder, TabSortSession};
+
+    let mut h = TestHarness::new_with_fixture();
+
+    // Open a second tab on the left panel.
+    h.press_char_with_mods("t", Modifiers::CTRL);
+    assert_eq!(h.app.left_tabs().tabs.len(), 2);
+
+    // Sort tab 0 by Size descending, tab 1 by Date ascending.
+    h.update(Message::TabSelected(Side::Left, 0));
+    h.update(Message::SortColumnClicked(Side::Left, SortKey::Size));
+    h.update(Message::SortColumnClicked(Side::Left, SortKey::Size));
+    assert_eq!(h.app.left_tabs().tabs[0].sort.key, SortKey::Size);
+    assert_eq!(h.app.left_tabs().tabs[0].sort.order, SortOrder::Desc);
+
+    h.update(Message::TabSelected(Side::Left, 1));
+    h.update(Message::SortColumnClicked(Side::Left, SortKey::Date));
+    assert_eq!(h.app.left_tabs().tabs[1].sort.key, SortKey::Date);
+    assert_eq!(h.app.left_tabs().tabs[1].sort.order, SortOrder::Asc);
+
+    // Verify MemorySessionStore persisted each tab's sort independently.
+    let saved = h
+        .session_store
+        .current()
+        .expect("session should be persisted after sorting");
+    assert_eq!(
+        saved.left.sort,
+        vec![
+            TabSortSession {
+                key: TabSortKey::Size,
+                order: TabSortOrder::Desc,
+            },
+            TabSortSession {
+                key: TabSortKey::Date,
+                order: TabSortOrder::Asc,
+            },
+        ]
+    );
+
+    // Restoring from session restores each tab's sort key and order.
+    let restored = TestHarness::with_fs_and_stores(
+        h.fs.clone(),
+        PathBuf::from("/"),
+        PathBuf::from("/"),
+        MemoryConfigStore::new(),
+        MemorySessionStore::with_session(saved),
+    );
+    assert_eq!(restored.app.left_tabs().tabs[0].sort.key, SortKey::Size);
+    assert_eq!(restored.app.left_tabs().tabs[0].sort.order, SortOrder::Desc);
+    assert_eq!(restored.app.left_tabs().tabs[1].sort.key, SortKey::Date);
+    assert_eq!(restored.app.left_tabs().tabs[1].sort.order, SortOrder::Asc);
+}
+
+#[test]
 fn standalone_preview_window_and_quick_view_shortcuts() {
     let mut h = TestHarness::new_with_fixture();
     h.fs.add_file("/home/alex/projects/sought/binary.bin", vec![0u8, 1, 2, 3, 255]);

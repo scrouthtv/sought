@@ -75,6 +75,7 @@ fn capture_main_screen(palette: AppPalette, output_path: &Path) {
             ],
             locked: Vec::new(),
             history: Vec::new(),
+            sort: Vec::new(),
         },
         right: PanelSession {
             active: 0,
@@ -84,6 +85,7 @@ fn capture_main_screen(palette: AppPalette, output_path: &Path) {
             ],
             locked: Vec::new(),
             history: Vec::new(),
+            sort: Vec::new(),
         },
         command_history: Vec::new(),
     };

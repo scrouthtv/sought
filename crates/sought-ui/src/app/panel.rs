@@ -3,7 +3,7 @@ use crate::ui::panel::ROW_HEIGHT;
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::widget::Id;
 use iced::Task;
-use sought_config::{PanelSession, QuickFilterCase, TabHistorySession};
+use sought_config::{PanelSession, QuickFilterCase, TabHistorySession, TabSortSession};
 use sought_fs::{
     sort_entries_by, CompiledFilter, EntryKind, FileEntry, FileSystem, SortKey, SortOrder,
     SortSpec,
@@ -814,14 +814,15 @@ impl TabGroup {
         default_path: PathBuf,
         scroll_id: &'static str,
     ) -> Self {
-        let (paths, active, locked, saved_history) = match session {
+        let (paths, active, locked, saved_history, saved_sort) = match session {
             Some(s) if !s.tabs.is_empty() => (
                 s.tabs.clone(),
                 s.active,
                 s.locked.as_slice(),
                 s.history.as_slice(),
+                s.sort.as_slice(),
             ),
-            _ => (vec![default_path], 0, &[][..], &[][..]),
+            _ => (vec![default_path], 0, &[][..], &[][..], &[][..]),
         };
         let mut tabs: Vec<PanelState> = paths
             .into_iter()
@@ -829,6 +830,10 @@ impl TabGroup {
             .map(|(i, p)| {
                 let mut tab = PanelState::new_empty(Arc::clone(&fs), p, scroll_id);
                 tab.history = DirHistory::from_session(saved_history.get(i), &tab.cwd);
+                if let Some(sort) = saved_sort.get(i) {
+                    tab.sort.key = sort.key.into();
+                    tab.sort.order = sort.order.into();
+                }
                 tab
             })
             .collect();
@@ -960,6 +965,11 @@ impl TabGroup {
             tabs: self.tabs.iter().map(|t| t.cwd.clone()).collect(),
             locked,
             history: self.tabs.iter().map(|t| t.history.to_session()).collect(),
+            sort: self
+                .tabs
+                .iter()
+                .map(|t| TabSortSession::from(t.sort))
+                .collect(),
         }
     }
 }
@@ -1217,6 +1227,7 @@ mod tests {
                 tabs: session.tabs.clone(),
                 locked: vec![0, 99],
                 history: Vec::new(),
+                sort: Vec::new(),
             }),
             PathBuf::from("/fallback"),
             "test-scroll",

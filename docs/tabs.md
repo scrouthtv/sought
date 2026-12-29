@@ -71,7 +71,7 @@ Key operations on `TabGroup`:
 - **`close(idx)`**: Refuses to close the last tab or a locked tab; cancels any in-flight background MIME sniffing for the closed tab and adjusts `active` to stay in bounds.
 - **`toggle_lock(idx)`**: Toggles a tab's `locked` flag (persisted to `session.toml`).
 - **`cycle_next()` / `cycle_prev()`**: Moves `active` modulo `tabs.len()`.
-- **`to_session()`**: Exports `{ active, tabs: cwds, locked }` as a `PanelSession`.
+- **`to_session()`**: Exports `{ active, tabs: cwds, locked, history, sort }` as a `PanelSession`.
 
 Switching or closing tabs calls `restore_tab_scroll` to sync the panel's `scrollable` widget to the newly active tab's saved `scroll_y`.
 
@@ -103,12 +103,20 @@ index = 0
 entries = ["/home/user", "/home/user/projects", "/home/user/docs"]
 index = 1
 
+[[left.sort]]
+key = "name"
+order = "asc"
+
+[[left.sort]]
+key = "size"
+order = "desc"
+
 [right]
 active = 1
 tabs = ["/", "/tmp"]
 ```
 
-`locked` holds zero-based indices of locked tabs and is omitted when empty. `history` is parallel to `tabs` (`history[i]` stores the visited directory list and current index for `tabs[i]`) and is omitted when empty. If a saved history entry at `index` does not match the restored tab path, that tab's history resets cleanly to `[cwd]`. Both `SessionState`, `PanelSession`, and `TabHistorySession` derive `#[serde(default)]`, so missing or partial tables fall back to empty defaults cleanly.
+`locked` holds zero-based indices of locked tabs and is omitted when empty. `history` and `sort` are parallel to `tabs` (`history[i]` stores the visited directory list and current index for `tabs[i]`; `sort[i]` stores `key` — `"name"` | `"ext"` | `"size"` | `"date"` | `"attr"` — and `order` — `"asc"` | `"desc"` for `tabs[i]`) and are omitted when empty. If a saved history entry at `index` does not match the restored tab path, that tab's history resets cleanly to `[cwd]`. Missing `sort` entries default to `name` ascending. `SessionState`, `PanelSession`, `TabHistorySession`, and `TabSortSession` all derive `#[serde(default)]`, so missing or partial tables fall back to empty defaults cleanly.
 
 ### Storage Trait & Implementations
 

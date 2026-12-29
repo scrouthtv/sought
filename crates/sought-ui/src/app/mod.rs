@@ -692,7 +692,9 @@ impl Sought {
                 let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
                 let panel = self.active_panel_mut();
                 panel.set_sort(key, case_mode);
-                panel.scroll_cursor_into_view(fallback_h)
+                let scroll_task = panel.scroll_cursor_into_view(fallback_h);
+                let save_task = self.persist_session();
+                Task::batch([scroll_task, save_task])
             }
             Message::BreadcrumbClicked(side, target) => {
                 self.active = side;

@@ -1,7 +1,7 @@
 pub mod session;
 pub use session::{
     MemorySessionStore, NullSessionStore, PanelSession, SessionState, SessionStore,
-    TabHistorySession, TomlSessionStore,
+    TabHistorySession, TabSortKey, TabSortOrder, TabSortSession, TomlSessionStore,
 };
 
 use serde::{Deserialize, Serialize};

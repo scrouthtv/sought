@@ -1,8 +1,88 @@
 use serde::{Deserialize, Serialize};
-use sought_fs::{FileSystem, LocalFs};
+use sought_fs::{FileSystem, LocalFs, SortKey, SortOrder, SortSpec};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+/// Persisted sort column for a single tab.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabSortKey {
+    #[default]
+    Name,
+    Ext,
+    Size,
+    Date,
+    Attr,
+}
+
+impl From<SortKey> for TabSortKey {
+    fn from(key: SortKey) -> Self {
+        match key {
+            SortKey::Name => Self::Name,
+            SortKey::Ext => Self::Ext,
+            SortKey::Size => Self::Size,
+            SortKey::Date => Self::Date,
+            SortKey::Attr => Self::Attr,
+        }
+    }
+}
+
+impl From<TabSortKey> for SortKey {
+    fn from(key: TabSortKey) -> Self {
+        match key {
+            TabSortKey::Name => Self::Name,
+            TabSortKey::Ext => Self::Ext,
+            TabSortKey::Size => Self::Size,
+            TabSortKey::Date => Self::Date,
+            TabSortKey::Attr => Self::Attr,
+        }
+    }
+}
+
+/// Persisted sort direction for a single tab.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabSortOrder {
+    #[default]
+    Asc,
+    Desc,
+}
+
+impl From<SortOrder> for TabSortOrder {
+    fn from(order: SortOrder) -> Self {
+        match order {
+            SortOrder::Asc => Self::Asc,
+            SortOrder::Desc => Self::Desc,
+        }
+    }
+}
+
+impl From<TabSortOrder> for SortOrder {
+    fn from(order: TabSortOrder) -> Self {
+        match order {
+            TabSortOrder::Asc => Self::Asc,
+            TabSortOrder::Desc => Self::Desc,
+        }
+    }
+}
+
+/// Persisted sort column and direction for a single tab.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TabSortSession {
+    pub key: TabSortKey,
+    pub order: TabSortOrder,
+}
+
+impl From<SortSpec> for TabSortSession {
+    fn from(spec: SortSpec) -> Self {
+        Self {
+            key: spec.key.into(),
+            order: spec.order.into(),
+        }
+    }
+}
 
 /// Persisted back/forward directory history for a single tab.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +102,8 @@ pub struct PanelSession {
     pub locked: Vec<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<TabHistorySession>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sort: Vec<TabSortSession>,
 }
 
 /// Persisted session state across both browsing panels.
@@ -179,12 +261,23 @@ mod tests {
                         index: 1,
                     },
                 ],
+                sort: vec![
+                    TabSortSession {
+                        key: TabSortKey::Name,
+                        order: TabSortOrder::Asc,
+                    },
+                    TabSortSession {
+                        key: TabSortKey::Size,
+                        order: TabSortOrder::Desc,
+                    },
+                ],
             },
             right: PanelSession {
                 active: 0,
                 tabs: vec![PathBuf::from("/"), PathBuf::from("/tmp")],
                 locked: Vec::new(),
                 history: Vec::new(),
+                sort: Vec::new(),
             },
             command_history: vec!["cd ..".into(), "touch test.txt".into()],
         };
@@ -194,6 +287,7 @@ mod tests {
         assert!(raw.contains("[right]"));
         assert!(raw.contains("locked = [0]"));
         assert!(raw.contains("[[left.history]]"));
+        assert!(raw.contains("[[left.sort]]"));
         assert!(raw.contains("command_history = ["));
         let parsed: SessionState = toml::from_str(&raw).expect("parse session");
         assert_eq!(parsed, session);
@@ -206,10 +300,12 @@ mod tests {
         assert_eq!(parsed.left.tabs, vec![PathBuf::from("/tmp")]);
         assert!(parsed.left.locked.is_empty());
         assert!(parsed.left.history.is_empty());
+        assert!(parsed.left.sort.is_empty());
         assert_eq!(parsed.right.active, 0);
         assert!(parsed.right.tabs.is_empty());
         assert!(parsed.right.locked.is_empty());
         assert!(parsed.right.history.is_empty());
+        assert!(parsed.right.sort.is_empty());
         assert!(parsed.command_history.is_empty());
     }
 
@@ -236,12 +332,20 @@ mod tests {
                         index: 0,
                     },
                 ],
+                sort: vec![
+                    TabSortSession {
+                        key: TabSortKey::Date,
+                        order: TabSortOrder::Desc,
+                    },
+                    TabSortSession::default(),
+                ],
             },
             right: PanelSession {
                 active: 1,
                 tabs: vec![PathBuf::from("/c"), PathBuf::from("/d")],
                 locked: Vec::new(),
                 history: Vec::new(),
+                sort: Vec::new(),
             },
             command_history: vec!["pwd".into(), "wc -l budget-2026.csv".into()],
         };
@@ -272,12 +376,14 @@ mod tests {
                 tabs: vec![PathBuf::from("/one")],
                 locked: Vec::new(),
                 history: Vec::new(),
+                sort: Vec::new(),
             },
             right: PanelSession {
                 active: 0,
                 tabs: vec![PathBuf::from("/two")],
                 locked: Vec::new(),
                 history: Vec::new(),
+                sort: Vec::new(),
             },
             command_history: Vec::new(),
         };
@@ -298,12 +404,23 @@ mod tests {
                         index: 1,
                     },
                 ],
+                sort: vec![
+                    TabSortSession {
+                        key: TabSortKey::Ext,
+                        order: TabSortOrder::Asc,
+                    },
+                    TabSortSession {
+                        key: TabSortKey::Attr,
+                        order: TabSortOrder::Desc,
+                    },
+                ],
             },
             right: PanelSession {
                 active: 0,
                 tabs: vec![PathBuf::from("/five")],
                 locked: Vec::new(),
                 history: Vec::new(),
+                sort: Vec::new(),
             },
             command_history: vec!["wget example.com".into()],
         };
