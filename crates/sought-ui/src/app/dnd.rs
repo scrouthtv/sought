@@ -1,6 +1,6 @@
 use super::message::{LoadMode, Message, Side};
 use super::Sought;
-use crate::dnd::{ExternalDragOutcome, ExternalInboundEvent};
+use crate::dnd::{DndPlatform, ExternalDragOutcome, ExternalInboundEvent};
 use iced::{window, Point, Task};
 use sought_fs::{EntryKind, FileOpKind, FileSystem, LocalFs};
 use std::path::PathBuf;
@@ -63,6 +63,51 @@ pub struct ExternalHoverState {
     pub pos: Option<Point>,
 }
 
+pub struct DndState {
+    pub(super) platform: Arc<dyn DndPlatform>,
+    pub(super) candidate: Option<DragCandidate>,
+    pub(super) active: Option<ActiveDrag>,
+    pub(super) external_hover: Option<ExternalHoverState>,
+    pub(super) pending_external_drops: Vec<PathBuf>,
+    pub(super) pending_external_drop_side: Option<Side>,
+}
+
+impl DndState {
+    pub(super) fn new(platform: Arc<dyn DndPlatform>) -> Self {
+        Self {
+            platform,
+            candidate: None,
+            active: None,
+            external_hover: None,
+            pending_external_drops: Vec::new(),
+            pending_external_drop_side: None,
+        }
+    }
+
+    pub fn active_drag(&self) -> Option<&ActiveDrag> {
+        self.active.as_ref()
+    }
+
+    pub fn external_hover(&self) -> Option<&ExternalHoverState> {
+        self.external_hover.as_ref()
+    }
+
+    pub(super) fn is_dragging(&self) -> bool {
+        self.candidate.is_some() || self.active.is_some()
+    }
+
+    pub(super) fn has_hovered_tab(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|d| d.hovered_tab.is_some())
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.candidate = None;
+        self.active = None;
+    }
+}
+
 fn format_external_hover_label(paths: &[PathBuf]) -> String {
     match paths {
         [] => "files".to_string(),
@@ -103,7 +148,7 @@ impl Sought {
     }
 
     pub(super) fn handoff_outbound_drag(&mut self) -> Task<Message> {
-        let Some(drag) = self.active_drag.take() else {
+        let Some(drag) = self.dnd.active.take() else {
             return Task::none();
         };
         let Some(paths): Option<Vec<PathBuf>> = drag
@@ -114,9 +159,9 @@ impl Sought {
         else {
             return Task::none();
         };
-        let dnd = Arc::clone(&self.dnd);
+        let dnd = Arc::clone(&self.dnd.platform);
         let prefer_move = self.modifiers.shift();
-        window::run(self.main_window, move |w| {
+        window::run(self.windows.main, move |w| {
             let (Ok(display), Ok(handle)) = (w.display_handle(), w.window_handle()) else {
                 return None;
             };
@@ -149,19 +194,19 @@ impl Sought {
         if idx < panel.entries.len() {
             panel.cursor = idx;
         }
-        self.drag_candidate = Some(DragCandidate {
+        self.dnd.candidate = Some(DragCandidate {
             side,
             idx,
-            origin: self.last_cursor_pos,
+            origin: self.pointer.last_cursor_pos,
         });
         Task::none()
     }
 
     pub(super) fn handle_left_pointer_released(&mut self) -> Task<Message> {
-        if let Some(candidate) = self.drag_candidate.take() {
+        if let Some(candidate) = self.dnd.candidate.take() {
             return self.handle_row_click(candidate.side, candidate.idx);
         }
-        if let Some(drag) = self.active_drag.take()
+        if let Some(drag) = self.dnd.active.take()
             && let Some(target) = drag.hover_target {
                 let dest_dir = target.dest_dir().clone();
                 let dst_fs = Arc::clone(&self.panel_tabs(target.side()).active_tab().fs);
@@ -184,7 +229,7 @@ impl Sought {
     }
 
     pub(super) fn handle_drag_row_hover(&mut self, side: Side, idx: usize) -> bool {
-        let Some(source_side) = self.active_drag.as_ref().map(|d| d.source_side) else {
+        let Some(source_side) = self.dnd.active.as_ref().map(|d| d.source_side) else {
             return false;
         };
         let target = {
@@ -206,14 +251,14 @@ impl Sought {
                 }
             })
         };
-        if let Some(drag) = &mut self.active_drag {
+        if let Some(drag) = &mut self.dnd.active {
             drag.hover_target = target;
         }
         true
     }
 
     pub(super) fn handle_row_hover_left(&mut self, side: Side, idx: usize) -> Task<Message> {
-        if let Some(drag) = &mut self.active_drag
+        if let Some(drag) = &mut self.dnd.active
             && matches!(&drag.hover_target, Some(DropTarget::Row { side: s, idx: i, .. }) if *s == side && *i == idx)
             {
                 drag.hover_target = None;
@@ -222,10 +267,10 @@ impl Sought {
     }
 
     pub(super) fn handle_panel_body_hovered(&mut self, side: Side) -> Task<Message> {
-        if let Some(source_side) = self.active_drag.as_ref().map(|d| d.source_side)
+        if let Some(source_side) = self.dnd.active.as_ref().map(|d| d.source_side)
             && side != source_side {
                 let dest_dir = self.panel_tabs(side).active_tab().cwd.clone();
-                if let Some(drag) = &mut self.active_drag
+                if let Some(drag) = &mut self.dnd.active
                     && !matches!(&drag.hover_target, Some(DropTarget::Row { side: s, .. }) if *s == side)
                     {
                         drag.hover_target = Some(DropTarget::Panel { side, dest_dir });
@@ -235,7 +280,7 @@ impl Sought {
     }
 
     pub(super) fn handle_panel_body_hover_left(&mut self, side: Side) -> Task<Message> {
-        if let Some(drag) = &mut self.active_drag
+        if let Some(drag) = &mut self.dnd.active
             && matches!(&drag.hover_target, Some(DropTarget::Panel { side: s, .. }) if *s == side)
             {
                 drag.hover_target = None;
@@ -246,7 +291,7 @@ impl Sought {
     pub(super) fn handle_tab_drag_hover(&mut self, side: Side, idx: usize) -> Task<Message> {
         let is_active_tab = self.panel_tabs(side).active == idx;
         if !is_active_tab
-            && let Some(drag) = &mut self.active_drag {
+            && let Some(drag) = &mut self.dnd.active {
                 let already_same =
                     matches!(drag.hovered_tab, Some((s, i, _)) if s == side && i == idx);
                 if !already_same {
@@ -257,7 +302,7 @@ impl Sought {
     }
 
     pub(super) fn handle_tab_drag_leave(&mut self, side: Side, idx: usize) -> Task<Message> {
-        if let Some(drag) = &mut self.active_drag
+        if let Some(drag) = &mut self.dnd.active
             && matches!(drag.hovered_tab, Some((s, i, _)) if s == side && i == idx) {
                 drag.hovered_tab = None;
             }
@@ -265,7 +310,7 @@ impl Sought {
     }
 
     pub(super) fn handle_drag_tab_hover_tick(&mut self) -> Task<Message> {
-        let switch_to = self.active_drag.as_ref().and_then(|d| {
+        let switch_to = self.dnd.active.as_ref().and_then(|d| {
             let (side, idx, started) = d.hovered_tab?;
             if started.elapsed() >= TAB_HOVER_DWELL {
                 Some((side, idx))
@@ -274,7 +319,7 @@ impl Sought {
             }
         });
         if let Some((side, idx)) = switch_to {
-            if let Some(drag) = &mut self.active_drag {
+            if let Some(drag) = &mut self.dnd.active {
                 drag.hovered_tab = None;
                 drag.hover_target = None;
             }
@@ -299,26 +344,26 @@ impl Sought {
     }
 
     pub(super) fn handle_cursor_moved(&mut self, position: Point) -> Task<Message> {
-        self.last_cursor_pos = position;
-        if self.active_drag.is_some() {
+        self.pointer.last_cursor_pos = position;
+        if self.dnd.active.is_some() {
             // On Wayland, holding the mouse button creates an implicit grab so the
             // compositor keeps sending motion events outside the window bounds instead
             // of `CursorLeft`. Detect crossing the window boundary here so outbound
             // OS drag handoff triggers reliably across all compositors.
             let outside = position.x <= 0.0
                 || position.y <= 0.0
-                || (self.window_width > 0.0 && position.x >= self.window_width - 1.0)
-                || (self.window_height > 0.0 && position.y >= self.window_height - 1.0);
+                || (self.windows.width > 0.0 && position.x >= self.windows.width - 1.0)
+                || (self.windows.height > 0.0 && position.y >= self.windows.height - 1.0);
             if outside {
                 return self.handoff_outbound_drag();
             }
             return Task::none();
         }
-        if let Some(candidate) = self.drag_candidate {
+        if let Some(candidate) = self.dnd.candidate {
             let dx = position.x - candidate.origin.x;
             let dy = position.y - candidate.origin.y;
             if (dx * dx + dy * dy).sqrt() >= DRAG_THRESHOLD_PX {
-                self.drag_candidate = None;
+                self.dnd.candidate = None;
                 let panel = self.panel_tabs(candidate.side).active_tab();
                 if let Some(entry) = panel.entries.get(candidate.idx)
                     && entry.kind != EntryKind::Parent {
@@ -341,7 +386,7 @@ impl Sought {
                             (vec![entry.path.clone()], entry.display_file_name())
                         };
                         if !sources.is_empty() {
-                            self.active_drag = Some(ActiveDrag {
+                            self.dnd.active = Some(ActiveDrag {
                                 source_side: candidate.side,
                                 source_fs: Arc::clone(&panel.fs),
                                 sources,
@@ -370,11 +415,11 @@ impl Sought {
         match evt {
             ExternalInboundEvent::Hovered { paths, pos } => {
                 let target_side = match pos {
-                    Some(p) if p.x >= self.window_width * 0.5 => Side::Right,
+                    Some(p) if p.x >= self.windows.width * 0.5 => Side::Right,
                     Some(_) => Side::Left,
                     None => self.active,
                 };
-                if let Some(hover) = &mut self.external_hover {
+                if let Some(hover) = &mut self.dnd.external_hover {
                     for p in paths {
                         if !hover.paths.contains(&p) {
                             hover.paths.push(p);
@@ -387,7 +432,7 @@ impl Sought {
                     }
                 } else {
                     let label = format_external_hover_label(&paths);
-                    self.external_hover = Some(ExternalHoverState {
+                    self.dnd.external_hover = Some(ExternalHoverState {
                         paths,
                         label,
                         target_side,
@@ -397,9 +442,9 @@ impl Sought {
                 Task::none()
             }
             ExternalInboundEvent::Motion { pos } => {
-                if let Some(hover) = &mut self.external_hover {
+                if let Some(hover) = &mut self.dnd.external_hover {
                     hover.pos = Some(pos);
-                    hover.target_side = if pos.x >= self.window_width * 0.5 {
+                    hover.target_side = if pos.x >= self.windows.width * 0.5 {
                         Side::Right
                     } else {
                         Side::Left
@@ -408,29 +453,29 @@ impl Sought {
                 Task::none()
             }
             ExternalInboundEvent::PathsResolved { paths } => {
-                if let Some(hover) = &mut self.external_hover {
+                if let Some(hover) = &mut self.dnd.external_hover {
                     hover.label = format_external_hover_label(&paths);
                     hover.paths = paths;
                 }
                 Task::none()
             }
             ExternalInboundEvent::Left => {
-                self.external_hover = None;
+                self.dnd.external_hover = None;
                 Task::none()
             }
             ExternalInboundEvent::Dropped { paths, pos } => {
-                self.external_hover = None;
+                self.dnd.external_hover = None;
                 let target_side = match pos {
-                    Some(p) if p.x >= self.window_width * 0.5 => Side::Right,
+                    Some(p) if p.x >= self.windows.width * 0.5 => Side::Right,
                     Some(_) => Side::Left,
                     None => self.active,
                 };
-                let was_empty = self.pending_external_drops.is_empty();
-                self.pending_external_drops.extend(paths);
-                self.pending_external_drop_side = Some(target_side);
-                if was_empty && !self.pending_external_drops.is_empty() {
-                    let dropped = std::mem::take(&mut self.pending_external_drops);
-                    let side = self.pending_external_drop_side.take().unwrap_or(self.active);
+                let was_empty = self.dnd.pending_external_drops.is_empty();
+                self.dnd.pending_external_drops.extend(paths);
+                self.dnd.pending_external_drop_side = Some(target_side);
+                if was_empty && !self.dnd.pending_external_drops.is_empty() {
+                    let dropped = std::mem::take(&mut self.dnd.pending_external_drops);
+                    let side = self.dnd.pending_external_drop_side.take().unwrap_or(self.active);
                     let dest_dir = self.panel_tabs(side).active_tab().cwd.clone();
                     let dst_fs = Arc::clone(&self.panel_tabs(side).active_tab().fs);
                     let kind = if self.modifiers.shift() {

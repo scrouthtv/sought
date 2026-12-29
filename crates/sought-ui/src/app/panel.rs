@@ -3,18 +3,113 @@ use crate::ui::panel::ROW_HEIGHT;
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::widget::Id;
 use iced::Task;
-use sought_config::{PanelSession, QuickFilterCase};
+use sought_config::{PanelSession, QuickFilterCase, TabHistorySession};
 use sought_fs::{
     sort_entries_by, CompiledFilter, EntryKind, FileEntry, FileSystem, SortKey, SortOrder,
     SortSpec,
 };
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
 const SCROLL_LOOKAHEAD_ROWS: f32 = 3.0;
+pub const MAX_TAB_HISTORY: usize = 50;
+
+/// Per-tab back/forward directory navigation history.
+/// Maintains the invariant `entries.len() >= 1` and `index < entries.len()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirHistory {
+    pub entries: Vec<PathBuf>,
+    pub index: usize,
+}
+
+impl DirHistory {
+    pub fn new(initial: PathBuf) -> Self {
+        Self {
+            entries: vec![initial],
+            index: 0,
+        }
+    }
+
+    pub fn from_session(saved: Option<&TabHistorySession>, cwd: &Path) -> Self {
+        if let Some(saved) = saved
+            && !saved.entries.is_empty()
+        {
+            let mut entries = saved.entries.clone();
+            let mut index = saved.index.min(entries.len() - 1);
+            if entries[index] != cwd {
+                return Self::new(cwd.to_path_buf());
+            }
+            if entries.len() > MAX_TAB_HISTORY {
+                let overflow = entries.len() - MAX_TAB_HISTORY;
+                if index >= overflow {
+                    entries.drain(0..overflow);
+                    index -= overflow;
+                } else {
+                    entries.truncate(MAX_TAB_HISTORY);
+                }
+            }
+            return Self { entries, index };
+        }
+        Self::new(cwd.to_path_buf())
+    }
+
+    pub fn push(&mut self, path: PathBuf) {
+        if self.entries.get(self.index) == Some(&path) {
+            return;
+        }
+        self.entries.truncate(self.index + 1);
+        self.entries.push(path);
+        if self.entries.len() > MAX_TAB_HISTORY {
+            let overflow = self.entries.len() - MAX_TAB_HISTORY;
+            self.entries.drain(0..overflow);
+        }
+        self.index = self.entries.len() - 1;
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.index > 0
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.index + 1 < self.entries.len()
+    }
+
+    pub fn back_target(&self) -> Option<(usize, PathBuf)> {
+        if self.index > 0 {
+            let idx = self.index - 1;
+            Some((idx, self.entries[idx].clone()))
+        } else {
+            None
+        }
+    }
+
+    pub fn forward_target(&self) -> Option<(usize, PathBuf)> {
+        let idx = self.index + 1;
+        self.entries.get(idx).cloned().map(|path| (idx, path))
+    }
+
+    pub fn entry_target(&self, idx: usize) -> Option<PathBuf> {
+        self.entries.get(idx).cloned()
+    }
+
+    pub fn jump_to(&mut self, idx: usize, expected: &Path) {
+        if self.entries.get(idx).map(PathBuf::as_path) == Some(expected) {
+            self.index = idx;
+        } else {
+            self.push(expected.to_path_buf());
+        }
+    }
+
+    pub fn to_session(&self) -> TabHistorySession {
+        TabHistorySession {
+            entries: self.entries.clone(),
+            index: self.index,
+        }
+    }
+}
 
 fn next_tab_id() -> u64 {
     NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed)
@@ -83,6 +178,8 @@ pub struct PanelState {
     pub id: u64,
     pub fs: Arc<dyn FileSystem>,
     pub cwd: PathBuf,
+    pub prev_cwd: Option<PathBuf>,
+    pub history: DirHistory,
     pub(super) all_entries: Vec<FileEntry>,
     pub entries: Vec<FileEntry>,
     pub filter: String,
@@ -92,6 +189,7 @@ pub struct PanelState {
     pub sort: SortSpec,
     pub error: Option<String>,
     pub loading: bool,
+    pub locked: bool,
     pub(crate) generation: u64,
     pub(super) mime_cancel: Arc<AtomicBool>,
     pub(super) sniffed_paths: HashSet<PathBuf>,
@@ -108,10 +206,13 @@ pub struct PanelState {
 impl PanelState {
     fn new_empty(fs: Arc<dyn FileSystem>, initial_path: PathBuf, scroll_id: &'static str) -> Self {
         let cached_breadcrumbs = fs.breadcrumbs(&initial_path);
+        let history = DirHistory::new(initial_path.clone());
         Self {
             id: next_tab_id(),
             fs,
             cwd: initial_path,
+            prev_cwd: None,
+            history,
             all_entries: Vec::new(),
             entries: Vec::new(),
             filter: String::new(),
@@ -121,6 +222,7 @@ impl PanelState {
             sort: SortSpec::default(),
             error: None,
             loading: false,
+            locked: false,
             generation: 0,
             mime_cancel: Arc::new(AtomicBool::new(false)),
             sniffed_paths: HashSet::new(),
@@ -140,6 +242,8 @@ impl PanelState {
             id: next_tab_id(),
             fs: Arc::clone(&other.fs),
             cwd: other.cwd.clone(),
+            prev_cwd: other.prev_cwd.clone(),
+            history: other.history.clone(),
             all_entries: other.all_entries.clone(),
             entries: other.all_entries.clone(),
             filter: String::new(),
@@ -149,6 +253,7 @@ impl PanelState {
             sort: other.sort,
             error: None,
             loading: false,
+            locked: false,
             generation: 0,
             mime_cancel: Arc::new(AtomicBool::new(false)),
             sniffed_paths: other.sniffed_paths.clone(),
@@ -204,7 +309,11 @@ impl PanelState {
         match mode {
             LoadMode::Navigate => {
                 self.error = None;
+                if self.cwd != target {
+                    self.prev_cwd = Some(self.cwd.clone());
+                }
                 self.cwd = target;
+                self.history.push(self.cwd.clone());
                 self.cached_breadcrumbs = self.fs.breadcrumbs(&self.cwd);
                 self.sniffed_paths.clear();
                 self.all_entries = entries.clone();
@@ -217,7 +326,11 @@ impl PanelState {
             }
             LoadMode::GoUp { select_name } => {
                 self.error = None;
+                if self.cwd != target {
+                    self.prev_cwd = Some(self.cwd.clone());
+                }
                 self.cwd = target;
+                self.history.push(self.cwd.clone());
                 self.cached_breadcrumbs = self.fs.breadcrumbs(&self.cwd);
                 self.sniffed_paths.clear();
                 self.all_entries = entries.clone();
@@ -232,6 +345,23 @@ impl PanelState {
                             .position(|e| e.display_file_name() == name)
                     })
                     .unwrap_or(0);
+                self.refresh_counts();
+            }
+            LoadMode::History { index } => {
+                self.error = None;
+                if self.cwd != target {
+                    self.prev_cwd = Some(self.cwd.clone());
+                }
+                self.cwd = target;
+                self.history.jump_to(index, &self.cwd);
+                self.cached_breadcrumbs = self.fs.breadcrumbs(&self.cwd);
+                self.sniffed_paths.clear();
+                self.all_entries = entries.clone();
+                self.entries = entries;
+                self.filter.clear();
+                self.filter_active = false;
+                self.cursor = 0;
+                self.marked.clear();
                 self.refresh_counts();
             }
             LoadMode::Reload {
@@ -678,14 +808,29 @@ impl TabGroup {
         default_path: PathBuf,
         scroll_id: &'static str,
     ) -> Self {
-        let (paths, active) = match session {
-            Some(s) if !s.tabs.is_empty() => (s.tabs.clone(), s.active),
-            _ => (vec![default_path], 0),
+        let (paths, active, locked, saved_history) = match session {
+            Some(s) if !s.tabs.is_empty() => (
+                s.tabs.clone(),
+                s.active,
+                s.locked.as_slice(),
+                s.history.as_slice(),
+            ),
+            _ => (vec![default_path], 0, &[][..], &[][..]),
         };
-        let tabs: Vec<PanelState> = paths
+        let mut tabs: Vec<PanelState> = paths
             .into_iter()
-            .map(|p| PanelState::new_empty(Arc::clone(&fs), p, scroll_id))
+            .enumerate()
+            .map(|(i, p)| {
+                let mut tab = PanelState::new_empty(Arc::clone(&fs), p, scroll_id);
+                tab.history = DirHistory::from_session(saved_history.get(i), &tab.cwd);
+                tab
+            })
             .collect();
+        for &idx in locked {
+            if let Some(tab) = tabs.get_mut(idx) {
+                tab.locked = true;
+            }
+        }
         let active = active.min(tabs.len().saturating_sub(1));
         Self { tabs, active }
     }
@@ -744,9 +889,10 @@ impl TabGroup {
         }
     }
 
-    /// Close the tab at `idx`. No-op if only one tab remains. Returns `true` if closed.
+    /// Close the tab at `idx`. No-op if only one tab remains or if the tab is locked.
+    /// Returns `true` if closed.
     pub fn close(&mut self, idx: usize) -> bool {
-        if self.tabs.len() <= 1 || idx >= self.tabs.len() {
+        if self.tabs.len() <= 1 || idx >= self.tabs.len() || self.tabs[idx].locked {
             return false;
         }
         let removed = self.tabs.remove(idx);
@@ -757,6 +903,13 @@ impl TabGroup {
             self.active = self.tabs.len() - 1;
         }
         true
+    }
+
+    /// Toggle the locked state of the tab at `idx`. Returns the new lock state, or `None` if out of bounds.
+    pub fn toggle_lock(&mut self, idx: usize) -> Option<bool> {
+        let tab = self.tabs.get_mut(idx)?;
+        tab.locked = !tab.locked;
+        Some(tab.locked)
     }
 
     /// Cycle to the next tab (wrapping around). Returns `true` if the active tab changed.
@@ -790,9 +943,17 @@ impl TabGroup {
     }
 
     pub fn to_session(&self) -> PanelSession {
+        let locked = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.locked.then_some(i))
+            .collect();
         PanelSession {
             active: self.active,
             tabs: self.tabs.iter().map(|t| t.cwd.clone()).collect(),
+            locked,
+            history: self.tabs.iter().map(|t| t.history.to_session()).collect(),
         }
     }
 }
@@ -1030,23 +1191,40 @@ mod tests {
         assert!(group.cycle_prev());
         assert_eq!(group.active, 2);
 
-        // Session export & restore preserves order and active index (clamping out-of-bounds).
+        // Closing a locked tab is a no-op even when multiple tabs are open.
+        assert_eq!(group.toggle_lock(0), Some(true));
+        assert!(group.tabs[0].locked);
+        assert!(!group.close(0));
+        assert_eq!(group.tabs.len(), 3);
+        assert_eq!(group.toggle_lock(0), Some(false));
+        assert!(!group.tabs[0].locked);
+        assert_eq!(group.toggle_lock(99), None);
+
+        // Session export & restore preserves order, locked indices, and active index.
+        assert_eq!(group.toggle_lock(0), Some(true));
         let session = group.to_session();
-        assert_eq!(session.active, 2);
-        assert_eq!(session.tabs.len(), 3);
+        assert_eq!(session.locked, vec![0]);
         let restored = TabGroup::from_session(
             Arc::clone(&fs),
             Some(&PanelSession {
                 active: 99,
                 tabs: session.tabs.clone(),
+                locked: vec![0, 99],
+                history: Vec::new(),
             }),
             PathBuf::from("/fallback"),
             "test-scroll",
         );
+        assert!(restored.tabs[0].locked);
+        assert!(!restored.tabs[1].locked);
+        assert!(!restored.tabs[2].locked);
         assert_eq!(restored.tabs.len(), 3);
         assert_eq!(restored.active, 2);
+        assert_eq!(session.active, 2);
+        assert_eq!(session.tabs.len(), 3);
 
-        // Closing an earlier tab shifts active index left.
+        // Unlock tab 0 before testing that closing an earlier tab shifts active index left.
+        assert_eq!(group.toggle_lock(0), Some(false));
         assert!(group.close(0));
         assert_eq!(group.active, 1);
         assert_eq!(group.active_tab().cwd, PathBuf::from("/beta"));
@@ -1267,5 +1445,62 @@ mod tests {
 
         assert_eq!(p.entries[2].mime_type, None);
         assert!(!p.sniffed_paths.contains(&p.entries[2].path));
+    }
+
+    #[test]
+    fn dir_history_push_truncates_forward_and_caps_size() {
+        let mut h = DirHistory::new(PathBuf::from("/a"));
+        assert!(!h.can_go_back());
+        assert!(!h.can_go_forward());
+
+        h.push(PathBuf::from("/a")); // duplicate current is ignored
+        assert_eq!(h.entries.len(), 1);
+
+        h.push(PathBuf::from("/b"));
+        h.push(PathBuf::from("/c"));
+        assert_eq!(h.index, 2);
+        assert_eq!(h.back_target(), Some((1, PathBuf::from("/b"))));
+        assert_eq!(h.forward_target(), None);
+
+        h.jump_to(1, Path::new("/b"));
+        assert!(h.can_go_back());
+        assert!(h.can_go_forward());
+        assert_eq!(h.forward_target(), Some((2, PathBuf::from("/c"))));
+
+        // Pushing a new path truncates forward history (/c).
+        h.push(PathBuf::from("/d"));
+        assert_eq!(
+            h.entries,
+            vec![PathBuf::from("/a"), PathBuf::from("/b"), PathBuf::from("/d")]
+        );
+        assert_eq!(h.index, 2);
+        assert!(!h.can_go_forward());
+
+        // Pushing beyond MAX_TAB_HISTORY drops the oldest entries.
+        for i in 0..MAX_TAB_HISTORY + 10 {
+            h.push(PathBuf::from(format!("/dir-{i}")));
+        }
+        assert_eq!(h.entries.len(), MAX_TAB_HISTORY);
+        assert_eq!(h.index, MAX_TAB_HISTORY - 1);
+    }
+
+    #[test]
+    fn dir_history_from_session_validates_against_cwd() {
+        let saved = TabHistorySession {
+            entries: vec![
+                PathBuf::from("/a"),
+                PathBuf::from("/b"),
+                PathBuf::from("/c"),
+            ],
+            index: 1,
+        };
+        let restored = DirHistory::from_session(Some(&saved), Path::new("/b"));
+        assert_eq!(restored.entries, saved.entries);
+        assert_eq!(restored.index, 1);
+
+        // If cwd disagrees with saved entry at index, reset cleanly to cwd.
+        let mismatched = DirHistory::from_session(Some(&saved), Path::new("/elsewhere"));
+        assert_eq!(mismatched.entries, vec![PathBuf::from("/elsewhere")]);
+        assert_eq!(mismatched.index, 0);
     }
 }

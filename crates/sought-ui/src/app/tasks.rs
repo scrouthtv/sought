@@ -7,8 +7,42 @@ use sought_config::SessionState;
 use sought_fs::{detect_mime_from_bytes, sort_entries_by, EntryKind, FileEntry};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
+
+pub(super) struct CoalescedWriter<S: ?Sized> {
+    store: Arc<S>,
+    lock: Arc<Mutex<()>>,
+    seq: Arc<AtomicU64>,
+}
+
+impl<S: ?Sized + Send + Sync + 'static> CoalescedWriter<S> {
+    pub(super) fn new(store: Arc<S>) -> Self {
+        Self {
+            store,
+            lock: Arc::new(Mutex::new(())),
+            seq: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub(super) fn enqueue<M, F>(&self, superseded: M, save: F) -> Task<M>
+    where
+        M: Send + 'static,
+        F: FnOnce(&S) -> M + Send + 'static,
+    {
+        let store = Arc::clone(&self.store);
+        let lock = Arc::clone(&self.lock);
+        let seq_counter = Arc::clone(&self.seq);
+        let my_seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+        spawn_blocking(move || {
+            let _guard = lock.lock().unwrap();
+            if seq_counter.load(Ordering::Acquire) > my_seq {
+                return superseded;
+            }
+            save(&store)
+        })
+    }
+}
 
 type BlockingJob = Box<dyn FnOnce() + Send + 'static>;
 
@@ -172,6 +206,9 @@ impl Sought {
         target: PathBuf,
         mode: LoadMode,
     ) -> Task<Message> {
+        if matches!(mode, LoadMode::Navigate | LoadMode::GoUp { .. }) {
+            self.console.clear_output();
+        }
         let tab_id = self.panel_tabs(side).active_tab().id;
         self.start_load_tab(side, tab_id, target, mode)
     }
@@ -208,7 +245,7 @@ impl Sought {
             return Task::none();
         }
 
-        let mut resolver = self.icons.resolver();
+        let mut resolver = self.appearance.icons.resolver();
 
         spawn_blocking_stream(move |tx| {
             if cancel.load(Ordering::Relaxed) {
@@ -305,36 +342,23 @@ impl Sought {
     }
 
     pub(super) fn persist_session(&self) -> Task<Message> {
-        let store = Arc::clone(&self.session_store);
-        let lock = Arc::clone(&self.session_save_lock);
-        let seq_counter = Arc::clone(&self.session_save_seq);
-        let my_seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
         let session = SessionState {
             left: self.left.to_session(),
             right: self.right.to_session(),
+            command_history: self.console.history.clone(),
         };
-        spawn_blocking(move || {
-            let _guard = lock.lock().unwrap();
-            if seq_counter.load(Ordering::Acquire) > my_seq {
-                return Message::SessionSaved(Ok(()));
-            }
-            Message::SessionSaved(store.save(&session))
-        })
+        self.session_writer
+            .enqueue(Message::SessionSaved(Ok(())), move |store| {
+                Message::SessionSaved(store.save(&session))
+            })
     }
 
     pub(super) fn persist_config(&self) -> Task<Message> {
-        let store = Arc::clone(&self.config_store);
-        let lock = Arc::clone(&self.config_save_lock);
-        let seq_counter = Arc::clone(&self.config_save_seq);
-        let my_seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
         let config = self.config.clone();
-        spawn_blocking(move || {
-            let _guard = lock.lock().unwrap();
-            if seq_counter.load(Ordering::Acquire) > my_seq {
-                return Message::ConfigSaved(Ok(()));
-            }
-            Message::ConfigSaved(store.save(&config))
-        })
+        self.config_writer
+            .enqueue(Message::ConfigSaved(Ok(())), move |store| {
+                Message::ConfigSaved(store.save(&config))
+            })
     }
 
     pub(super) fn restore_tab_scroll(&self, side: Side) -> Task<Message> {
@@ -357,6 +381,33 @@ impl Sought {
         let load_task = self.start_load_tab(side, tab_id, path, LoadMode::Navigate);
         let save_task = self.persist_session();
         Task::batch([scroll_task, load_task, save_task])
+    }
+
+    pub(super) fn history_back(&mut self, side: Side) -> Task<Message> {
+        let target = self.panel_tabs(side).active_tab().history.back_target();
+        if let Some((index, path)) = target {
+            self.start_load_active(side, path, LoadMode::History { index })
+        } else {
+            Task::none()
+        }
+    }
+
+    pub(super) fn history_forward(&mut self, side: Side) -> Task<Message> {
+        let target = self.panel_tabs(side).active_tab().history.forward_target();
+        if let Some((index, path)) = target {
+            self.start_load_active(side, path, LoadMode::History { index })
+        } else {
+            Task::none()
+        }
+    }
+
+    pub(super) fn history_jump(&mut self, side: Side, index: usize) -> Task<Message> {
+        let target = self.panel_tabs(side).active_tab().history.entry_target(index);
+        if let Some(path) = target {
+            self.start_load_active(side, path, LoadMode::History { index })
+        } else {
+            Task::none()
+        }
     }
 
     pub(super) fn go_up_active(&mut self) -> Task<Message> {
@@ -421,10 +472,13 @@ impl Sought {
 
         match result {
             Ok(entries) => {
-                let cwd_changed =
-                    matches!(mode, LoadMode::Navigate | LoadMode::GoUp { .. }) && tab.cwd != target;
+                let session_dirty = match &mode {
+                    LoadMode::Navigate | LoadMode::GoUp { .. } => tab.cwd != target,
+                    LoadMode::History { index } => tab.cwd != target || tab.history.index != *index,
+                    LoadMode::Reload { .. } => false,
+                };
                 let scroll_kind = match &mode {
-                    LoadMode::Navigate => 1u8,
+                    LoadMode::Navigate | LoadMode::History { .. } => 1u8,
                     LoadMode::GoUp { .. } => 2u8,
                     LoadMode::Reload {
                         scroll_into_view: true,
@@ -451,7 +505,7 @@ impl Sought {
                 };
 
                 let mut tasks = vec![scroll_task, self.start_mime_and_icons_task(side, tab_id)];
-                if cwd_changed {
+                if session_dirty {
                     tasks.push(self.persist_session());
                 }
                 Task::batch(tasks)
@@ -473,7 +527,7 @@ impl Sought {
         sniffed: Vec<PathBuf>,
         icons: ResolvedIcons,
     ) -> Task<Message> {
-        self.icons.apply_resolved(icons);
+        self.appearance.icons.apply_resolved(icons);
         if !mimes.is_empty() || !sniffed.is_empty() {
             let mime_map: HashMap<PathBuf, String> = mimes.into_iter().collect();
             if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id)
@@ -482,7 +536,7 @@ impl Sought {
                 tab.apply_mime_updates(&mime_map);
                 tab.mark_sniffed(&sniffed);
             }
-            if let Some((_, prop_entry)) = &mut self.properties_window
+            if let Some((_, prop_entry)) = &mut self.windows.properties
                 && let Some(mime) = mime_map.get(&prop_entry.path)
             {
                 prop_entry.mime_type = Some(mime.clone());

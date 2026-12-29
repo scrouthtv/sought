@@ -1,43 +1,42 @@
+mod command;
 mod dialogs;
 mod dnd;
 mod keyboard;
 mod message;
 mod panel;
 mod pointer;
+mod state;
 mod tasks;
 mod view;
 
 pub use dialogs::{ActiveOp, Dialog};
-pub use dnd::{ActiveDrag, DragCandidate, DropTarget, ExternalHoverState};
+pub use dnd::{ActiveDrag, DndState, DragCandidate, DropTarget, ExternalHoverState};
 pub use message::{LoadMode, Message, Side, TopMenu, CONSOLE_INPUT_ID, DIALOG_INPUT_ID, FILTER_INPUT_ID};
-pub use panel::{PanelState, TabGroup};
-pub use pointer::ContextMenuState;
+pub use panel::{DirHistory, PanelState, TabGroup, MAX_TAB_HISTORY};
+pub use pointer::{ContextMenuState, TabContextMenuState};
+pub use state::{Appearance, MenuState, OptionsState, WindowState};
 
 use crate::dnd::{DndPlatform, ExternalInboundEvent, SystemDndPlatform};
 use crate::icons::IconSet;
 use crate::launcher::{Launcher, SystemLauncher};
-use crate::theme::build_iced_theme;
-use crate::ui::options::CategoryId;
-use crate::ui::panel::ROW_HEIGHT;
 use dialogs::base_window_settings;
 use dnd::TAB_HOVER_TICK;
 use iced::keyboard::Modifiers;
 use iced::widget::{operation, Id};
 use iced::{event, mouse, time, window, Event, Point, Size, Subscription, Task, Theme};
-use pointer::{ColResizeState, RightDragState, RIGHT_HOLD_TICK};
+use pointer::{PointerState, RIGHT_HOLD_TICK};
 use sought_config::{
     load_or_init, Config, ConfigStore, NullConfigStore, NullSessionStore, SessionStore,
     TomlFileStore, TomlSessionStore,
 };
-use sought_fs::{FileEntry, FileOpKind, FileSystem, LocalFs};
+use sought_console::Console;
+use sought_fs::{FileOpKind, FileSystem, LocalFs};
 use sought_theme::{detect_theme, AppPalette};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
-
-const CHROME_HEIGHT_ESTIMATE: f32 = 220.0;
+use std::time::Duration;
+use tasks::CoalescedWriter;
 
 fn cursor_positions() -> &'static Mutex<HashMap<window::Id, (Point, u64)>> {
     static MAP: OnceLock<Mutex<HashMap<window::Id, (Point, u64)>>> = OnceLock::new();
@@ -62,21 +61,14 @@ pub(super) fn remove_cursor_pos(id: window::Id) {
 }
 
 pub struct Sought {
-    main_window: window::Id,
-    focused_window: Option<window::Id>,
-    about_window: Option<window::Id>,
-    properties_window: Option<(window::Id, FileEntry)>,
-    options_window: Option<window::Id>,
-    options_category: CategoryId,
-    expanded_categories: HashSet<CategoryId>,
-    config_store: Arc<dyn ConfigStore>,
-    session_store: Arc<dyn SessionStore>,
-    config_save_lock: Arc<Mutex<()>>,
-    config_save_seq: Arc<AtomicU64>,
-    session_save_lock: Arc<Mutex<()>>,
-    session_save_seq: Arc<AtomicU64>,
+    pub windows: WindowState,
+    pub dnd: DndState,
+    pub menus: MenuState,
+    pointer: PointerState,
+    appearance: Appearance,
+    config_writer: CoalescedWriter<dyn ConfigStore>,
+    session_writer: CoalescedWriter<dyn SessionStore>,
     launcher: Arc<dyn Launcher>,
-    dnd: Arc<dyn DndPlatform>,
     config: Config,
     config_warnings: Vec<String>,
     config_error: Option<String>,
@@ -85,28 +77,10 @@ pub struct Sought {
     left: TabGroup,
     right: TabGroup,
     active: Side,
-    console_input: String,
-    console_focused: bool,
+    console: Console,
     filter_focused: bool,
-    open_menu: Option<TopMenu>,
-    palette: AppPalette,
-    theme: Theme,
-    icons: IconSet,
-    last_click: Option<(Side, usize, Instant)>,
-    right_drag: Option<RightDragState>,
-    drag_candidate: Option<DragCandidate>,
-    active_drag: Option<ActiveDrag>,
-    external_hover: Option<ExternalHoverState>,
-    pending_external_drops: Vec<PathBuf>,
-    pending_external_drop_side: Option<Side>,
+    history_dropdown: Option<(Side, f32)>,
     modifiers: Modifiers,
-    context_menu: Option<ContextMenuState>,
-    last_cursor_pos: Point,
-    last_cursor_seq: u64,
-    hover_suppressed_at: Option<Point>,
-    col_resize: Option<ColResizeState>,
-    window_width: f32,
-    window_height: f32,
 }
 
 /// Injected dependencies for constructing [`Sought`] in production, E2E tests,
@@ -134,7 +108,6 @@ impl Sought {
     }
 
     fn from_deps(deps: AppDeps, main_window: window::Id) -> (Self, Task<Message>) {
-        let theme = build_iced_theme(deps.palette);
         let (config, config_warnings, config_error) = load_or_init(deps.config_store.as_ref());
 
         let saved_session = match deps.session_store.load() {
@@ -162,22 +135,20 @@ impl Sought {
         left.apply_sort_ignore_leading_dot_all(ignore_dot, case_mode);
         right.apply_sort_ignore_leading_dot_all(ignore_dot, case_mode);
 
+        let command_history = saved_session
+            .as_ref()
+            .map(|s| s.command_history.clone())
+            .unwrap_or_default();
+
         let mut app = Self {
-            main_window,
-            focused_window: Some(main_window),
-            about_window: None,
-            properties_window: None,
-            options_window: None,
-            options_category: CategoryId::FileBrowsing,
-            expanded_categories: HashSet::new(),
-            config_store: deps.config_store,
-            session_store: deps.session_store,
-            config_save_lock: Arc::new(Mutex::new(())),
-            config_save_seq: Arc::new(AtomicU64::new(0)),
-            session_save_lock: Arc::new(Mutex::new(())),
-            session_save_seq: Arc::new(AtomicU64::new(0)),
+            windows: WindowState::new(main_window, deps.window_size),
+            dnd: DndState::new(deps.dnd),
+            menus: MenuState::new(),
+            pointer: PointerState::new(),
+            appearance: Appearance::new(deps.palette, deps.icons),
+            config_writer: CoalescedWriter::new(deps.config_store),
+            session_writer: CoalescedWriter::new(deps.session_store),
             launcher: deps.launcher,
-            dnd: deps.dnd,
             config,
             config_warnings,
             config_error,
@@ -186,28 +157,10 @@ impl Sought {
             left,
             right,
             active: Side::Left,
-            console_input: String::new(),
-            console_focused: false,
+            console: Console::new(command_history),
             filter_focused: false,
-            open_menu: None,
-            palette: deps.palette,
-            theme,
-            icons: deps.icons,
-            last_click: None,
-            right_drag: None,
-            drag_candidate: None,
-            active_drag: None,
-            external_hover: None,
-            pending_external_drops: Vec::new(),
-            pending_external_drop_side: None,
+            history_dropdown: None,
             modifiers: Modifiers::empty(),
-            context_menu: None,
-            last_cursor_pos: Point::ORIGIN,
-            last_cursor_seq: 0,
-            hover_suppressed_at: None,
-            col_resize: None,
-            window_width: deps.window_size.width,
-            window_height: deps.window_size.height,
         };
 
         let initial_loads = app.load_all_initial_tabs();
@@ -282,14 +235,6 @@ impl Sought {
         )
     }
 
-    pub fn main_window_id(&self) -> window::Id {
-        self.main_window
-    }
-
-    pub fn focused_window(&self) -> Option<window::Id> {
-        self.focused_window
-    }
-
     pub fn active_side(&self) -> Side {
         self.active
     }
@@ -314,44 +259,21 @@ impl Sought {
         self.active_op.as_ref().map(|a| a.window_id)
     }
 
-    pub fn options_window(&self) -> Option<window::Id> {
-        self.options_window
+    pub fn console(&self) -> &Console {
+        &self.console
     }
 
-    pub fn about_window(&self) -> Option<window::Id> {
-        self.about_window
+    pub fn console_mut(&mut self) -> &mut Console {
+        &mut self.console
     }
 
-    pub fn properties_window(&self) -> Option<(window::Id, &FileEntry)> {
-        self.properties_window.as_ref().map(|(id, e)| (*id, e))
-    }
-
-    pub fn context_menu(&self) -> Option<&ContextMenuState> {
-        self.context_menu.as_ref()
-    }
-
-    pub fn active_drag(&self) -> Option<&ActiveDrag> {
-        self.active_drag.as_ref()
-    }
-
-    pub fn external_hover(&self) -> Option<&ExternalHoverState> {
-        self.external_hover.as_ref()
-    }
-
-    pub fn open_menu(&self) -> Option<TopMenu> {
-        self.open_menu
+    pub fn history_dropdown(&self) -> Option<Side> {
+        self.history_dropdown.map(|(side, _)| side)
     }
 
     pub fn title(&self, window: window::Id) -> String {
-        if Some(window) == self.about_window {
-            return "About sought".to_string();
-        }
-        if let Some((id, entry)) = &self.properties_window
-            && window == *id {
-                return format!("Properties - {}", entry.display_file_name());
-            }
-        if Some(window) == self.options_window {
-            return "Options".to_string();
+        if let Some(title) = self.windows.title_for(window) {
+            return title;
         }
         if let Some((id, dialog)) = &self.dialog
             && window == *id {
@@ -383,18 +305,37 @@ impl Sought {
     }
 
     pub fn theme(&self, _window: window::Id) -> Theme {
-        self.theme.clone()
+        self.appearance.theme.clone()
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
         let keyboard = iced::keyboard::listen().filter_map(|event| match event {
             iced::keyboard::Event::KeyPressed {
                 key,
+                modified_key,
                 physical_key,
                 location,
                 modifiers,
+                text,
                 ..
-            } => Some(Message::KeyPressed(key, physical_key, location, modifiers)),
+            } => {
+                // On layouts like German QWERTZ, `>` is produced with Shift+<, where `key` is
+                // the unmodified `<` while `modified_key`/`text` is `>`. Normalize it so `>`
+                // works across keyboard layouts.
+                let effective_key = if text.as_deref() == Some(">")
+                    || matches!(&modified_key, iced::keyboard::Key::Character(c) if c == ">")
+                {
+                    iced::keyboard::Key::Character(">".into())
+                } else {
+                    key
+                };
+                Some(Message::KeyPressed(
+                    effective_key,
+                    physical_key,
+                    location,
+                    modifiers,
+                ))
+            }
             iced::keyboard::Event::ModifiersChanged(mods) => Some(Message::ModifiersChanged(mods)),
             _ => None,
         });
@@ -462,7 +403,7 @@ impl Sought {
         {
             subs.push(time::every(Duration::from_millis(50)).map(|_| Message::PollActiveOp));
         }
-        if self.drag_candidate.is_some() || self.active_drag.is_some() {
+        if self.dnd.is_dragging() {
             subs.push(event::listen_with(|evt, _status, _id| match evt {
                 Event::Mouse(mouse::Event::CursorMoved { position }) => {
                     Some(Message::CursorMoved(position))
@@ -474,14 +415,10 @@ impl Sought {
                 _ => None,
             }));
         }
-        if self
-            .active_drag
-            .as_ref()
-            .is_some_and(|d| d.hovered_tab.is_some())
-        {
+        if self.dnd.has_hovered_tab() {
             subs.push(time::every(TAB_HOVER_TICK).map(|_| Message::DragTabHoverTick));
         }
-        if let Some(drag) = self.right_drag {
+        if let Some(drag) = self.pointer.right_drag {
             subs.push(event::listen_with(|evt, _status, _id| match evt {
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right))
                 | Event::Window(window::Event::Unfocused) => Some(Message::RightDragEnded),
@@ -491,7 +428,7 @@ impl Sought {
                 subs.push(time::every(RIGHT_HOLD_TICK).map(|_| Message::RightHoldTick));
             }
         }
-        if self.console_focused || (self.active_panel().filter_active && !self.filter_focused) {
+        if self.console.focused || (self.active_panel().filter_active && !self.filter_focused) {
             subs.push(event::listen_with(|evt, _status, id| match evt {
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                     Some(Message::CheckInputFocus(id))
@@ -499,7 +436,7 @@ impl Sought {
                 _ => None,
             }));
         }
-        if self.col_resize.is_some() {
+        if self.pointer.col_resize.is_some() {
             subs.push(event::listen_with(|evt, _status, _id| match evt {
                 Event::Mouse(mouse::Event::CursorMoved { position }) => {
                     Some(Message::ColumnResizeMove(position.x))
@@ -513,28 +450,22 @@ impl Sought {
     }
 
     pub(super) fn sync_cursor_pos(&mut self) {
-        if let Some((pos, seq)) = load_cursor_pos(self.main_window)
-            && seq != self.last_cursor_seq
-        {
-            self.last_cursor_seq = seq;
-            self.last_cursor_pos = pos;
-        }
+        self.pointer.sync_cursor(self.windows.main);
     }
 
     pub(super) fn dismiss_transient_ui(&mut self) {
-        self.console_focused = false;
+        self.console.focused = false;
         self.filter_focused = false;
-        self.open_menu = None;
-        self.context_menu = None;
+        self.menus.close_all();
+        self.history_dropdown = None;
     }
 
     pub(super) fn suppress_hover_cursor(&mut self) {
-        self.sync_cursor_pos();
-        self.hover_suppressed_at = Some(self.last_cursor_pos);
+        self.pointer.suppress_hover(self.windows.main);
     }
 
     fn fallback_viewport_height(&self) -> f32 {
-        (self.window_height - CHROME_HEIGHT_ESTIMATE).max(ROW_HEIGHT * 4.0)
+        self.windows.fallback_viewport_height()
     }
 
     fn scroll_id_for(side: Side) -> &'static str {
@@ -584,20 +515,15 @@ impl Sought {
                 Task::none()
             }
             Message::WindowResized(id, width, height) => {
-                if id == self.main_window {
-                    self.window_width = width;
-                    self.window_height = height;
-                }
+                self.windows.on_resized(id, width, height);
                 Task::none()
             }
             Message::WindowFocused(id) => {
-                self.focused_window = Some(id);
+                self.windows.on_focused(id);
                 Task::none()
             }
             Message::WindowUnfocused(id) => {
-                if self.focused_window == Some(id) {
-                    self.focused_window = None;
-                }
+                self.windows.on_unfocused(id);
                 Task::none()
             }
             Message::WindowClosed(id) => self.handle_window_closed(id),
@@ -621,24 +547,24 @@ impl Sought {
             Message::RowRightClicked(side, idx) => self.handle_row_right_clicked(side, idx),
             Message::RowHovered(side, idx) => self.handle_row_hovered(side, idx),
             Message::RightDragEnded => {
-                self.right_drag = None;
+                self.pointer.right_drag = None;
                 Task::none()
             }
             Message::CursorMoved(position) => self.handle_cursor_moved(position),
             Message::TouchpadScrolled(id, delta_y) => self.handle_touchpad_scrolled(id, delta_y),
             Message::RightHoldTick => self.handle_right_hold_tick(),
             Message::CloseContextMenu => {
-                self.context_menu = None;
+                self.menus.context = None;
                 Task::none()
             }
             Message::ContextToggleNewSubmenu => {
-                if let Some(menu) = &mut self.context_menu {
+                if let Some(menu) = &mut self.menus.context {
                     menu.new_submenu_open = !menu.new_submenu_open;
                 }
                 Task::none()
             }
             Message::ContextShowNewSubmenu => {
-                if let Some(menu) = &mut self.context_menu {
+                if let Some(menu) = &mut self.menus.context {
                     menu.new_submenu_open = true;
                 }
                 Task::none()
@@ -648,7 +574,7 @@ impl Sought {
             Message::ContextDelete => self.handle_context_delete(),
             Message::ContextProperties => self.handle_context_properties(),
             Message::ContextNewFolder => {
-                if let Some(menu) = self.context_menu.take() {
+                if let Some(menu) = self.menus.context.take() {
                     self.active = menu.side;
                     return self.open_dialog(Dialog::CreateDir {
                         input: String::new(),
@@ -657,7 +583,7 @@ impl Sought {
                 Task::none()
             }
             Message::ContextNewFile => {
-                if let Some(menu) = self.context_menu.take() {
+                if let Some(menu) = self.menus.context.take() {
                     self.active = menu.side;
                     return self.open_dialog(Dialog::CreateFile {
                         input: String::new(),
@@ -680,17 +606,31 @@ impl Sought {
                 self.dismiss_transient_ui();
                 self.start_load_active(side, target, LoadMode::Navigate)
             }
-            Message::TabSelected(side, idx) => {
+            Message::ToggleHistoryDropdown(side) => {
+                self.sync_cursor_pos();
                 self.active = side;
+                let was_open = self.history_dropdown.map(|(s, _)| s) == Some(side);
                 self.dismiss_transient_ui();
-                if self.panel_tabs_mut(side).select(idx) {
-                    let mime_task = self.on_tab_activated(side);
-                    let save_task = self.persist_session();
-                    let scroll_task = self.restore_tab_scroll(side);
-                    return Task::batch([scroll_task, mime_task, save_task]);
+                if !was_open {
+                    let y = if self.pointer.last_cursor_pos.y > 0.0 {
+                        self.pointer.last_cursor_pos.y + 12.0
+                    } else {
+                        126.0
+                    };
+                    self.history_dropdown = Some((side, y));
                 }
                 Task::none()
             }
+            Message::CloseHistoryDropdown => {
+                self.history_dropdown = None;
+                Task::none()
+            }
+            Message::HistoryEntryClicked(side, idx) => {
+                self.active = side;
+                self.dismiss_transient_ui();
+                self.history_jump(side, idx)
+            }
+            Message::TabSelected(side, idx) => self.handle_tab_selected(side, idx),
             Message::TabNew(side) => {
                 self.active = side;
                 self.dismiss_transient_ui();
@@ -711,30 +651,50 @@ impl Sought {
                 let save_task = self.persist_session();
                 Task::batch([scroll_task, load_task, save_task])
             }
-            Message::TabClose(side, idx) => {
-                self.dismiss_transient_ui();
-                if self.panel_tabs_mut(side).close(idx) {
-                    let mime_task = self.on_tab_activated(side);
-                    let save_task = self.persist_session();
-                    let scroll_task = self.restore_tab_scroll(side);
-                    return Task::batch([scroll_task, mime_task, save_task]);
-                }
+            Message::TabClose(side, idx) => self.handle_tab_close(side, idx),
+            Message::TabRightClicked(side, idx) => self.handle_tab_right_clicked(side, idx),
+            Message::TabContextClose => self.handle_tab_context_close(),
+            Message::TabContextToggleLock => self.handle_tab_context_toggle_lock(),
+            Message::CloseTabContextMenu => {
+                self.menus.tab_context = None;
                 Task::none()
             }
             Message::ConsoleChanged(value) => {
-                self.console_input = value;
+                self.console.input = value;
+                self.console.reset_history_nav();
                 Task::none()
             }
             Message::ConsoleFocused => {
-                self.console_focused = true;
+                self.console.focused = true;
                 self.filter_focused = false;
-                self.open_menu = None;
+                self.menus.open = None;
                 Task::none()
             }
             Message::ConsoleFocusChecked(focused) => {
-                self.console_focused = focused;
+                self.console.focused = focused;
                 Task::none()
             }
+            Message::ConsoleSubmit => self.handle_console_submit(),
+            Message::ConsoleClearOutput => {
+                self.console.clear_output();
+                Task::none()
+            }
+            Message::ConsoleCommandFinished {
+                id,
+                command,
+                result,
+                reload_cwd,
+                reload_fs,
+                in_terminal,
+            } => self.handle_console_command_finished(
+                id,
+                command,
+                result,
+                reload_cwd,
+                reload_fs.0,
+                in_terminal,
+            ),
+            Message::CloseCommandHelp => self.close_command_help(),
             Message::FilterChanged(value) => {
                 self.filter_focused = true;
                 let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
@@ -750,7 +710,7 @@ impl Sought {
                 panel.scroll_cursor_into_view(fallback_h)
             }
             Message::CheckInputFocus(id) => {
-                if id != self.main_window {
+                if id != self.windows.main {
                     return Task::none();
                 }
                 let mut tasks = Vec::new();
@@ -760,7 +720,7 @@ impl Sought {
                             .map(Message::FilterFocusChecked),
                     );
                 }
-                if self.console_focused {
+                if self.console.focused {
                     tasks.push(
                         operation::is_focused(Id::new(CONSOLE_INPUT_ID))
                             .map(Message::ConsoleFocusChecked),
@@ -773,7 +733,7 @@ impl Sought {
                 Task::none()
             }
             Message::ToggleMenu(menu) => {
-                self.open_menu = if self.open_menu == Some(menu) {
+                self.menus.open = if self.menus.open == Some(menu) {
                     None
                 } else {
                     Some(menu)
@@ -781,30 +741,30 @@ impl Sought {
                 Task::none()
             }
             Message::CloseMenus => {
-                self.open_menu = None;
+                self.menus.open = None;
                 Task::none()
             }
             Message::SelectAll => {
-                self.open_menu = None;
+                self.menus.open = None;
                 self.active_panel_mut().select_all();
                 Task::none()
             }
             Message::SelectNone => {
-                self.open_menu = None;
+                self.menus.open = None;
                 self.active_panel_mut().select_none();
                 Task::none()
             }
             Message::SelectSameExtension => {
-                self.open_menu = None;
+                self.menus.open = None;
                 self.active_panel_mut().select_same_extension();
                 Task::none()
             }
             Message::OpenOptions => self.open_options(),
             Message::CloseOptions => self.close_options(),
             Message::SelectOptionsCategory(category) => {
-                self.options_category = category;
-                if !self.expanded_categories.insert(category) {
-                    self.expanded_categories.remove(&category);
+                self.windows.options.category = category;
+                if !self.windows.options.expanded_categories.insert(category) {
+                    self.windows.options.expanded_categories.remove(&category);
                 }
                 Task::none()
             }
@@ -837,6 +797,14 @@ impl Sought {
                 self.config.file_browsing.column_widths.set(col, width);
                 Task::none()
             }
+            Message::SetCommandExecutionMode(mode) => {
+                self.config.command_line.execution_mode = mode;
+                self.persist_config()
+            }
+            Message::SetCommandFocusOnType(enabled) => {
+                self.config.command_line.focus_on_type = enabled;
+                self.persist_config()
+            }
             Message::PersistConfig => self.persist_config(),
             Message::ColumnResizeStart(col, dir) => self.handle_column_resize_start(col, dir),
             Message::ColumnResizeMove(x) => self.handle_column_resize_move(x),
@@ -850,7 +818,7 @@ impl Sought {
             Message::ResolveConflict(resolution) => self.handle_resolve_conflict(resolution),
             Message::CancelActiveOp => self.cancel_active_op(),
             Message::ReloadActive => {
-                self.open_menu = None;
+                self.menus.open = None;
                 let side = self.active;
                 let target = self.active_panel().cwd.clone();
                 self.start_load_active(
@@ -884,7 +852,7 @@ impl Sought {
                 icons,
             } => self.handle_mime_and_icons_ready(side, tab_id, generation, mimes, sniffed, icons),
             Message::PropertiesMimeReady { path, mime } => {
-                if let Some((_, prop_entry)) = &mut self.properties_window
+                if let Some((_, prop_entry)) = &mut self.windows.properties
                     && prop_entry.path == path && prop_entry.mime_type.is_none() {
                         prop_entry.mime_type = mime;
                     }
@@ -897,7 +865,7 @@ impl Sought {
                 dst_mime,
                 icons,
             } => {
-                self.icons.apply_resolved(icons);
+                self.appearance.icons.apply_resolved(icons);
                 if let Some(active) = &mut self.active_op
                     && let Some(conflict) = &mut active.progress.conflict
                 {

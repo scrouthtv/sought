@@ -9,7 +9,7 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
     button, column, container, mouse_area, row, scrollable, stack, text, text_input, Space,
 };
-use iced::{mouse, Element, Length, Padding};
+use iced::{font, mouse, Element, Font, Length, Padding};
 use sought_config::{BreadcrumbSeparator, FileBrowsingConfig, ResizableColumn};
 use sought_fs::{EntryKind, SortKey, SortOrder, SortSpec};
 use sought_theme::AppPalette;
@@ -65,17 +65,23 @@ fn view_tab_bar<'a>(
         let is_active_tab = idx == tab_group.active;
         let title = tab_title(&tab.cwd, TAB_TITLE_MAX_CHARS);
 
-        let title_btn = button(
-            text(title)
-                .size(FONT_SIZE - 1.0)
-                .wrapping(text::Wrapping::None),
-        )
-        .padding(Padding::from([2, 4]))
-        .style(flat_button_style(palette))
-        .on_press(Message::TabSelected(side, idx));
+        let mut title_text = text(title)
+            .size(FONT_SIZE - 1.0)
+            .wrapping(text::Wrapping::None);
+        if tab.locked {
+            title_text = title_text.font(Font {
+                weight: font::Weight::Bold,
+                ..Font::DEFAULT
+            });
+        }
+
+        let title_btn = button(title_text)
+            .padding(Padding::from([2, 4]))
+            .style(flat_button_style(palette))
+            .on_press(Message::TabSelected(side, idx));
 
         let mut content = row![title_btn].spacing(2).align_y(Vertical::Center);
-        if show_close {
+        if show_close && !tab.locked {
             let close_btn = button(
                 text("×")
                     .size(FONT_SIZE - 1.0)
@@ -99,7 +105,9 @@ fn view_tab_bar<'a>(
             ));
 
         let tab_interactive = mouse_area(tab_box)
+            .on_double_click(Message::TabClose(side, idx))
             .on_middle_press(Message::TabClose(side, idx))
+            .on_right_press(Message::TabRightClicked(side, idx))
             .on_enter(Message::TabDragHover(side, idx))
             .on_exit(Message::TabDragLeave(side, idx));
         tabs_row = tabs_row.push(tab_interactive);
@@ -121,6 +129,7 @@ fn view_tab_bar<'a>(
         .style(tab_bar_style(palette));
 
     mouse_area(bar)
+        .on_double_click(Message::TabNew(side))
         .on_middle_press(Message::TabNew(side))
         .into()
 }
@@ -183,6 +192,7 @@ fn col_separator<'a>(
 
 /// Render a single tabular file browsing panel (tab bar, breadcrumbs, sortable & resizable column
 /// headers, scrollable row list with optional bottom quick-filter overlay, and status footer).
+#[allow(clippy::too_many_arguments)]
 pub fn view_panel<'a>(
     side: Side,
     tab_group: &'a TabGroup,
@@ -191,6 +201,7 @@ pub fn view_panel<'a>(
     icons: &'a IconSet,
     browsing: &'a FileBrowsingConfig,
     drag_view: DragViewState,
+    history_open: bool,
 ) -> Element<'a, Message> {
     let panel = tab_group.active_tab();
     let tab_bar = view_tab_bar(side, tab_group, active, palette, drag_view.hovered_tab);
@@ -227,10 +238,32 @@ pub fn view_panel<'a>(
         );
     }
 
-    let path_bar = container(crumb_row)
-        .width(Length::Fill)
-        .padding(Padding::from([3, 6]))
-        .style(panel_header_style(palette, active));
+    let history_btn = button(
+        text("▾")
+            .size(FONT_SIZE)
+            .color(to_color(if history_open {
+                palette.accent
+            } else if panel.history.entries.len() > 1 {
+                palette.window_fg
+            } else {
+                palette.muted_fg
+            })),
+    )
+    .padding(Padding::from([2, 6]))
+    .style(flat_button_style(palette))
+    .on_press(Message::ToggleHistoryDropdown(side));
+
+    let path_bar = container(
+        row![
+            container(crumb_row).width(Length::Fill).clip(true),
+            history_btn,
+        ]
+        .spacing(4)
+        .align_y(Vertical::Center),
+    )
+    .width(Length::Fill)
+    .padding(Padding::from([3, 6]))
+    .style(panel_header_style(palette, active));
 
     let col_headers = container(
         row![
@@ -365,56 +398,36 @@ pub fn view_panel<'a>(
                 .align_x(Horizontal::Center)
                 .align_y(Vertical::Center),
             Space::new().width(SEP_W),
-            container(
-                text(entry.name.as_str())
-                    .size(FONT_SIZE)
-                    .width(Length::Fill)
-                    .align_x(Horizontal::Left)
-                    .wrapping(text::Wrapping::None),
-            )
-            .width(Length::Fill)
-            .clip(true),
+            text(entry.name.as_str())
+                .size(FONT_SIZE)
+                .width(Length::Fill)
+                .align_x(Horizontal::Left)
+                .wrapping(text::Wrapping::None),
             Space::new().width(SEP_W),
-            container(
-                text(entry.ext.as_str())
-                    .size(FONT_SIZE)
-                    .width(Length::Fill)
-                    .align_x(Horizontal::Left)
-                    .wrapping(text::Wrapping::None),
-            )
-            .width(ext_w)
-            .clip(true),
+            text(entry.ext.as_str())
+                .size(FONT_SIZE)
+                .width(ext_w)
+                .align_x(Horizontal::Left)
+                .wrapping(text::Wrapping::None),
             Space::new().width(SEP_W),
-            container(
-                text(entry.size_text.as_str())
-                    .size(FONT_SIZE)
-                    .width(Length::Fill)
-                    .align_x(Horizontal::Right)
-                    .wrapping(text::Wrapping::None),
-            )
-            .width(size_w)
-            .clip(true),
+            text(entry.size_text.as_str())
+                .size(FONT_SIZE)
+                .width(size_w)
+                .align_x(Horizontal::Right)
+                .wrapping(text::Wrapping::None),
             Space::new().width(SEP_W),
-            container(
-                text(entry.date_text.as_str())
-                    .size(FONT_SIZE)
-                    .width(Length::Fill)
-                    .align_x(Horizontal::Right)
-                    .wrapping(text::Wrapping::None),
-            )
-            .width(date_w)
-            .clip(true),
+            text(entry.date_text.as_str())
+                .size(FONT_SIZE)
+                .width(date_w)
+                .align_x(Horizontal::Right)
+                .wrapping(text::Wrapping::None),
             Space::new().width(SEP_W),
-            container(
-                text(entry.attr_text.as_str())
-                    .font(iced::Font::MONOSPACE)
-                    .size(FONT_SIZE)
-                    .width(Length::Fill)
-                    .align_x(Horizontal::Left)
-                    .wrapping(text::Wrapping::None),
-            )
-            .width(attr_w)
-            .clip(true),
+            text(entry.attr_text.as_str())
+                .font(iced::Font::MONOSPACE)
+                .size(FONT_SIZE)
+                .width(attr_w)
+                .align_x(Horizontal::Left)
+                .wrapping(text::Wrapping::None),
         ]
         .spacing(0)
         .height(Length::Fill)

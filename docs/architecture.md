@@ -4,6 +4,7 @@ This document describes `sought`'s workspace architecture, filesystem abstractio
 
 See also:
 - [Async Operations & UI Threading](async-operations.md) — background `Task` helpers, two-phase MIME/icon resolution, cancellation, and serialized persistence
+- [Command Line](command-line.md) — `sought-console`, built-ins, shortcuts, inline vs external execution, and history persistence
 - [Configuration](configuration.md) — `config.toml` schema, persistence, and adding new options
 - [Conflict Resolution](conflict-resolution.md) — interactive copy/move conflict protocol, auto-rename rules, and dialog UI
 - [Context Menu](context-menu.md) — right-click hold trigger, overlay rendering, and adding menu options
@@ -23,6 +24,7 @@ See also:
 | --- | --- | --- |
 | `sought-fs` | `crates/sought-fs` | `FileSystem` trait, `LocalFs`, `FileEntry`, sorting, wildcard filtering, MIME sniffing, formatting (`humansize`, `timeago`, `unix_mode`), and background copy/move (`ops`). Zero GUI dependencies. |
 | `sought-config` | `crates/sought-config` | TOML configuration schema, `ConfigStore` & `SessionStore` persistence traits (`config.toml` and `session.toml`), unknown-key validation. |
+| `sought-console` | `crates/sought-console` | GUI-free command line state (`Console`), quote-aware tokenizer, built-in parser & help metadata, `cd` path resolution, and shell/terminal invocation builders. |
 | `sought-theme` | `crates/sought-theme` | Toolkit-agnostic `AppPalette` (including semantic `danger_fg` / `warning_fg` / `success_fg`), KDE `kdeglobals`/`.colors` parsing (`rust-ini`), GTK `settings.ini` icon-theme fallback, Windows DWM accent / High Contrast detection, and `dark-light` fallback. |
 | `sought-ui` | `crates/sought-ui` | `iced` 0.14 multi-window desktop binary (`sought`), panels, menus, dialogs, context menu, icons, and external launcher. |
 
@@ -102,6 +104,7 @@ Spawned `Command` tools are detached with `stdin`/`stdout`/`stderr` redirected t
 
 - **`main_window: window::Id`**: Opened maximized on startup.
 - **`about_window: Option<window::Id>`**: Singleton About window (`Help → About`).
+- **`command_help_window: Option<window::Id>`**: Singleton Command Line Help popup (`help` built-in command).
 - **`options_window: Option<window::Id>`**: Singleton Options window (`Configuration → Options`).
 - **`properties_window: Option<(window::Id, FileEntry)>`**: Entry metadata window (context menu → `Properties`).
 - **`dialog: Option<(window::Id, Dialog)>`**: Active prompt/confirmation window (`CreateDir`, `CreateFile`, `Copy`, `Move`, `Rename`, `CopyToName`, `OpenWith`, `Delete`).
@@ -111,7 +114,14 @@ Spawned `Command` tools are detached with `stdin`/`stdout`/`stderr` redirected t
 
 ### Background Tasks & UI Responsiveness
 
-`crates/sought-ui/src/app/` splits state and handlers across focused modules (`mod.rs`, `tasks.rs`, `dialogs.rs`, `panel.rs`, `keyboard.rs`, `pointer.rs`, `dnd.rs`, `message.rs`, `view.rs`). All blocking work — directory reads, two-phase MIME sniffing and OS icon resolution, file creation/deletion/renaming, config/session persistence, and external process launching — is dispatched off the UI thread via `spawn_blocking` (bounded worker pool) / `spawn_blocking_stream` (dedicated thread) in `app/tasks.rs` with generation and cancellation guards. Panel file lists are also virtualized in `ui/panel.rs` so only visible rows are built per frame. See [Async Operations & UI Threading](async-operations.md) for the full design and MVU / UI-threading guidelines.
+`crates/sought-ui/src/app/` splits state and handlers across focused modules (`mod.rs`, `state.rs`, `command.rs`, `tasks.rs`, `dialogs.rs`, `panel.rs`, `keyboard.rs`, `pointer.rs`, `dnd.rs`, `message.rs`, `view.rs`). Related state is grouped onto dedicated structs on `Sought` (`windows: WindowState`, `dnd: DndState`, `menus: MenuState`, `pointer: PointerState`, `appearance: Appearance`, and `CoalescedWriter<S>`) with public accessors placed directly on those structs (e.g. `sought.windows.options_window()`, `sought.menus.open_menu()`, `sought.dnd.active_drag()`). Future features should extend the matching struct — or introduce a new cohesive struct — instead of adding flat fields directly to `struct Sought`. All blocking work — directory reads, two-phase MIME sniffing and OS icon resolution, file creation/deletion/renaming, config/session persistence, command execution, and external process launching — is dispatched off the UI thread via `spawn_blocking` (bounded worker pool) / `spawn_blocking_stream` (dedicated thread) in `app/tasks.rs` with generation and cancellation guards. Panel file lists are also virtualized in `ui/panel.rs` so only visible rows are built per frame. See [Async Operations & UI Threading](async-operations.md) for the full design and MVU / UI-threading guidelines.
+
+### Command Line & Built-ins (`crates/sought-console`, `app/command.rs`)
+
+Press `>` to focus the command line (`Escape` returns focus to the active panel; `Up`/`Down` navigate persistent history stored in `session.toml`, capped at 200 deduplicated entries). When `[command_line].focus_on_type` is enabled, typing any ASCII letter also focuses the command line (quick filtering always takes priority when active). The inline output strip automatically clears when changing directories or starting a file operation.
+
+- **Built-ins**: `cd [path | ~ | -]` (works on non-local `FileSystem` backends too), `pwd`, `export [KEY=VALUE]`, `unset KEY`, `refresh` / `reload`, `history`, `clear` / `cls`, `help` (opens `command_help_window`), and `exit` / `quit`.
+- **External commands**: Guarded by `fs.local_path(&cwd)` and executed off the UI thread via `Launcher::run_command` (default inline output strip above the bar, auto-reloading matching panels) or `Launcher::run_command_in_terminal` (external terminal kept open after exit), controlled by `[command_line].execution_mode`.
 
 ### Event Subscriptions & Idle Overhead
 

@@ -1,3 +1,4 @@
+use super::load_cursor_pos;
 use super::dialogs::Dialog;
 use super::message::{Message, Side};
 use super::Sought;
@@ -43,12 +44,59 @@ pub struct ContextMenuState {
     pub new_submenu_open: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TabContextMenuState {
+    pub side: Side,
+    pub tab_idx: usize,
+    pub position: Point,
+    pub locked: bool,
+    pub can_close: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ColResizeState {
     col: ResizableColumn,
     dir: f32,
     start_x: Option<f32>,
     start_width: u32,
+}
+
+pub(super) struct PointerState {
+    pub(super) last_click: Option<(Side, usize, Instant)>,
+    pub(super) last_tab_click: Option<(Side, usize, Instant)>,
+    pub(super) right_drag: Option<RightDragState>,
+    pub(super) col_resize: Option<ColResizeState>,
+    pub(super) last_cursor_pos: Point,
+    pub(super) last_cursor_seq: u64,
+    pub(super) hover_suppressed_at: Option<Point>,
+}
+
+impl PointerState {
+    pub(super) fn new() -> Self {
+        Self {
+            last_click: None,
+            last_tab_click: None,
+            right_drag: None,
+            col_resize: None,
+            last_cursor_pos: Point::ORIGIN,
+            last_cursor_seq: 0,
+            hover_suppressed_at: None,
+        }
+    }
+
+    pub(super) fn sync_cursor(&mut self, main_window: window::Id) {
+        if let Some((pos, seq)) = load_cursor_pos(main_window)
+            && seq != self.last_cursor_seq
+        {
+            self.last_cursor_seq = seq;
+            self.last_cursor_pos = pos;
+        }
+    }
+
+    pub(super) fn suppress_hover(&mut self, main_window: window::Id) {
+        self.sync_cursor(main_window);
+        self.hover_suppressed_at = Some(self.last_cursor_pos);
+    }
 }
 
 impl Sought {
@@ -69,12 +117,13 @@ impl Sought {
         };
 
         if self.config.file_browsing.open_folder_on_single_click && is_dir_like {
-            self.last_click = None;
+            self.pointer.last_click = None;
             return self.enter_selected();
         }
 
         let now = Instant::now();
         let is_double_click = self
+            .pointer
             .last_click
             .map(|(s, i, t)| {
                 s == side && i == idx && now.duration_since(t) <= double_click_window()
@@ -82,10 +131,10 @@ impl Sought {
             .unwrap_or(false);
 
         if is_double_click {
-            self.last_click = None;
+            self.pointer.last_click = None;
             return self.enter_selected();
         } else {
-            self.last_click = Some((side, idx, now));
+            self.pointer.last_click = Some((side, idx, now));
         }
 
         Task::none()
@@ -114,7 +163,7 @@ impl Sought {
         if idx < panel.entries.len() {
             panel.cursor = idx;
             let mark = panel.toggle_mark(idx).unwrap_or(true);
-            self.right_drag = Some(RightDragState {
+            self.pointer.right_drag = Some(RightDragState {
                 side,
                 mark,
                 last_idx: idx,
@@ -131,7 +180,7 @@ impl Sought {
             return Task::none();
         }
 
-        if let Some(mut drag) = self.right_drag {
+        if let Some(mut drag) = self.pointer.right_drag {
             if drag.side != side {
                 return Task::none();
             }
@@ -146,26 +195,26 @@ impl Sought {
                     panel.set_mark_range(drag.last_idx, idx, drag.mark);
                 }
                 drag.last_idx = idx;
-                self.right_drag = Some(drag);
+                self.pointer.right_drag = Some(drag);
             }
             return Task::none();
         }
 
         if self.config.file_browsing.open_folder_on_single_click
             && side == self.active
-            && self.open_menu.is_none()
-            && self.context_menu.is_none()
+            && self.menus.open.is_none()
+            && self.menus.context.is_none()
             && self.dialog.is_none()
             && self.active_op.is_none()
         {
             self.sync_cursor_pos();
-            if let Some(suppressed_pos) = self.hover_suppressed_at {
-                if (self.last_cursor_pos.x - suppressed_pos.x).abs() < 1.0
-                    && (self.last_cursor_pos.y - suppressed_pos.y).abs() < 1.0
+            if let Some(suppressed_pos) = self.pointer.hover_suppressed_at {
+                if (self.pointer.last_cursor_pos.x - suppressed_pos.x).abs() < 1.0
+                    && (self.pointer.last_cursor_pos.y - suppressed_pos.y).abs() < 1.0
                 {
                     return Task::none();
                 }
-                self.hover_suppressed_at = None;
+                self.pointer.hover_suppressed_at = None;
             }
             let panel = self.active_panel_mut();
             if idx < panel.entries.len() {
@@ -176,11 +225,11 @@ impl Sought {
     }
 
     pub(super) fn handle_touchpad_scrolled(&mut self, id: window::Id, delta_y: f32) -> Task<Message> {
-        if id != self.main_window || delta_y.abs() < f32::EPSILON {
+        if id != self.windows.main || delta_y.abs() < f32::EPSILON {
             return Task::none();
         }
         self.sync_cursor_pos();
-        let side = if self.last_cursor_pos.x < self.window_width * 0.5 {
+        let side = if self.pointer.last_cursor_pos.x < self.windows.width * 0.5 {
             Side::Left
         } else {
             Side::Right
@@ -206,7 +255,7 @@ impl Sought {
     }
 
     pub(super) fn handle_right_hold_tick(&mut self) -> Task<Message> {
-        let Some(mut drag) = self.right_drag else {
+        let Some(mut drag) = self.pointer.right_drag else {
             return Task::none();
         };
         if drag.moved {
@@ -225,22 +274,95 @@ impl Sought {
             {
                 panel.set_mark(drag.last_idx, !drag.mark);
             }
-            self.right_drag = None;
-            self.context_menu = Some(ContextMenuState {
+            self.pointer.right_drag = None;
+            self.menus.context = Some(ContextMenuState {
                 side: drag.side,
-                position: self.last_cursor_pos,
+                position: self.pointer.last_cursor_pos,
                 target_entry,
                 new_submenu_open: false,
             });
         } else {
             drag.hold_progress = progress;
-            self.right_drag = Some(drag);
+            self.pointer.right_drag = Some(drag);
+        }
+        Task::none()
+    }
+
+    pub(super) fn handle_tab_selected(&mut self, side: Side, idx: usize) -> Task<Message> {
+        self.active = side;
+        self.dismiss_transient_ui();
+
+        let now = Instant::now();
+        let is_double_click = self
+            .pointer
+            .last_tab_click
+            .map(|(s, i, t)| {
+                s == side && i == idx && now.duration_since(t) <= double_click_window()
+            })
+            .unwrap_or(false);
+
+        if is_double_click {
+            self.pointer.last_tab_click = None;
+            return self.handle_tab_close(side, idx);
+        }
+
+        self.pointer.last_tab_click = Some((side, idx, now));
+        if self.panel_tabs_mut(side).select(idx) {
+            let mime_task = self.on_tab_activated(side);
+            let save_task = self.persist_session();
+            let scroll_task = self.restore_tab_scroll(side);
+            return Task::batch([scroll_task, mime_task, save_task]);
+        }
+        Task::none()
+    }
+
+    pub(super) fn handle_tab_close(&mut self, side: Side, idx: usize) -> Task<Message> {
+        self.dismiss_transient_ui();
+        if self.panel_tabs_mut(side).close(idx) {
+            let mime_task = self.on_tab_activated(side);
+            let save_task = self.persist_session();
+            let scroll_task = self.restore_tab_scroll(side);
+            return Task::batch([scroll_task, mime_task, save_task]);
+        }
+        Task::none()
+    }
+
+    pub(super) fn handle_tab_right_clicked(&mut self, side: Side, idx: usize) -> Task<Message> {
+        self.sync_cursor_pos();
+        self.dismiss_transient_ui();
+        let tabs = self.panel_tabs(side);
+        let Some(tab) = tabs.tabs.get(idx) else {
+            return Task::none();
+        };
+        self.menus.tab_context = Some(TabContextMenuState {
+            side,
+            tab_idx: idx,
+            position: self.pointer.last_cursor_pos,
+            locked: tab.locked,
+            can_close: tabs.tabs.len() > 1 && !tab.locked,
+        });
+        Task::none()
+    }
+
+    pub(super) fn handle_tab_context_close(&mut self) -> Task<Message> {
+        let Some(menu) = self.menus.tab_context.take() else {
+            return Task::none();
+        };
+        self.handle_tab_close(menu.side, menu.tab_idx)
+    }
+
+    pub(super) fn handle_tab_context_toggle_lock(&mut self) -> Task<Message> {
+        let Some(menu) = self.menus.tab_context.take() else {
+            return Task::none();
+        };
+        if self.panel_tabs_mut(menu.side).toggle_lock(menu.tab_idx).is_some() {
+            return self.persist_session();
         }
         Task::none()
     }
 
     pub(super) fn handle_context_open_in_new_tab(&mut self) -> Task<Message> {
-        let Some(menu) = self.context_menu.take() else {
+        let Some(menu) = self.menus.context.take() else {
             return Task::none();
         };
         if let Some(entry) = menu.target_entry
@@ -251,7 +373,7 @@ impl Sought {
     }
 
     pub(super) fn handle_context_open_with(&mut self) -> Task<Message> {
-        let Some(menu) = self.context_menu.take() else {
+        let Some(menu) = self.menus.context.take() else {
             return Task::none();
         };
         if let Some(entry) = menu.target_entry
@@ -265,7 +387,7 @@ impl Sought {
     }
 
     pub(super) fn handle_context_delete(&mut self) -> Task<Message> {
-        let Some(menu) = self.context_menu.take() else {
+        let Some(menu) = self.menus.context.take() else {
             return Task::none();
         };
         self.active = menu.side;
@@ -283,7 +405,7 @@ impl Sought {
     }
 
     pub(super) fn handle_context_properties(&mut self) -> Task<Message> {
-        let Some(menu) = self.context_menu.take() else {
+        let Some(menu) = self.menus.context.take() else {
             return Task::none();
         };
         let Some(entry) = menu.target_entry else {
@@ -298,7 +420,7 @@ impl Sought {
         dir: f32,
     ) -> Task<Message> {
         let start_width = self.config.file_browsing.column_widths.get(col);
-        self.col_resize = Some(ColResizeState {
+        self.pointer.col_resize = Some(ColResizeState {
             col,
             dir,
             start_x: None,
@@ -308,7 +430,7 @@ impl Sought {
     }
 
     pub(super) fn handle_column_resize_move(&mut self, x: f32) -> Task<Message> {
-        if let Some(state) = &mut self.col_resize {
+        if let Some(state) = &mut self.pointer.col_resize {
             let start_x = *state.start_x.get_or_insert(x);
             let delta = ((x - start_x) * state.dir).round() as i32;
             let new_width = (state.start_width as i32 + delta).max(0) as u32;
@@ -321,7 +443,7 @@ impl Sought {
     }
 
     pub(super) fn handle_column_resize_end(&mut self) -> Task<Message> {
-        if self.col_resize.take().is_some() {
+        if self.pointer.col_resize.take().is_some() {
             return self.persist_config();
         }
         Task::none()

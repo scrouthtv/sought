@@ -81,6 +81,10 @@ cargo run -r -p sought-ui
 - Always chain `window::gain_focus` (and `operation::focus` + `operation::select_all` for text-input dialogs) **after** `window::open` completes via `open_task.then(...)`, never in parallel inside `Task::batch`.
 - See [`docs/windows-and-dialogs.md`](docs/windows-and-dialogs.md) for lifecycle, resizing, keyboard, and styling conventions.
 
+### 9. Group Concerns in `struct Sought`
+- Do **not** add new flat fields directly to `struct Sought` (`crates/sought-ui/src/app/mod.rs`) when they belong to a cohesive subsystem.
+- Place new state and its public accessors on the matching grouped struct instead — `windows: WindowState` (including `options: OptionsState`), `dnd: DndState`, `menus: MenuState`, `pointer: PointerState`, `appearance: Appearance`, or `CoalescedWriter<S>` — or introduce a new focused struct when adding a distinct concern.
+
 ---
 
 ## Where to Look

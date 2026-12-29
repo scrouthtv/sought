@@ -202,9 +202,9 @@ fn marking_selection_menus_and_right_drag() {
 
     // Use top menu `Mark` -> `Select All` via Simulator clicks!
     h.click_main("Mark");
-    assert_eq!(h.app.open_menu(), Some(TopMenu::Mark));
+    assert_eq!(h.app.menus.open_menu(), Some(TopMenu::Mark));
     h.click_main("Select All");
-    assert_eq!(h.app.open_menu(), None);
+    assert_eq!(h.app.menus.open_menu(), None);
     assert_eq!(
         h.app.active_panel().marked.len(),
         h.app.active_panel().entries.len() - 1 // excludes `..`
@@ -389,7 +389,7 @@ fn file_operations_create_copy_move_delete_and_collision_guard() {
     let folder_idx = h.cursor_index_of(Side::Left, "new_folder");
     h.update(Message::RowClicked(Side::Left, folder_idx));
     h.open_context_menu_on(Side::Left, folder_idx);
-    assert!(h.app.context_menu().is_some());
+    assert!(h.app.menus.context_menu().is_some());
     h.click_main("Delete");
     let (dlg_id, dlg) = h.app.dialog().expect("Delete dialog should open");
     assert!(matches!(dlg, Dialog::Delete { .. }));
@@ -405,19 +405,20 @@ fn context_menu_properties_options_and_about_windows() {
     // Right-click hold opens context menu on `README.md` and undoes initial mark toggle.
     let readme_idx = h.cursor_index_of(Side::Left, "README.md");
     h.open_context_menu_on(Side::Left, readme_idx);
-    assert!(h.app.context_menu().is_some());
+    assert!(h.app.menus.context_menu().is_some());
     assert!(h.app.active_panel().marked.is_empty());
 
     // Context menu -> Properties opens Properties window and renders without disk I/O.
     h.click_main("Properties");
     let (prop_id, entry) = h
         .app
+        .windows
         .properties_window()
         .expect("Properties window should open");
     assert_eq!(entry.display_file_name(), "README.md");
     h.assert_window_renders(prop_id, Size::new(460.0, 260.0));
     h.click_window(prop_id, Size::new(460.0, 260.0), "Close");
-    assert!(h.app.properties_window().is_none());
+    assert!(h.app.windows.properties_window().is_none());
 
     // Context menu -> Open with... records MockLauncher::OpenWith.
     h.open_context_menu_on(Side::Left, readme_idx);
@@ -436,7 +437,7 @@ fn context_menu_properties_options_and_about_windows() {
     // Configuration -> Options opens Options window, switches categories, and toggles setting.
     h.click_main("Configuration");
     h.click_main("Options");
-    let opt_id = h.app.options_window().expect("Options window should open");
+    let opt_id = h.app.windows.options_window().expect("Options window should open");
     h.assert_window_renders(opt_id, Size::new(680.0, 460.0));
     h.click_window(
         opt_id,
@@ -455,15 +456,15 @@ fn context_menu_properties_options_and_about_windows() {
     h.update(Message::SelectOptionsCategory(CategoryId::Color));
     h.assert_window_renders(opt_id, Size::new(680.0, 460.0));
     h.click_window(opt_id, Size::new(680.0, 460.0), "Close");
-    assert!(h.app.options_window().is_none());
+    assert!(h.app.windows.options_window().is_none());
 
     // Help -> About opens About window and closes via Escape.
     h.click_main("Help");
     h.click_main("About");
-    let about_id = h.app.about_window().expect("About window should open");
+    let about_id = h.app.windows.about_window().expect("About window should open");
     h.assert_window_renders(about_id, Size::new(400.0, 190.0));
     h.press_named(Named::Escape);
-    assert!(h.app.about_window().is_none());
+    assert!(h.app.windows.about_window().is_none());
 }
 
 #[test]
@@ -568,11 +569,11 @@ fn extra_modifiers_do_not_trigger_shortcuts() {
 
     // Alt+Escape must not close an open menu.
     h.click_main("Mark");
-    assert_eq!(h.app.open_menu(), Some(TopMenu::Mark));
+    assert_eq!(h.app.menus.open_menu(), Some(TopMenu::Mark));
     h.press_named_with_mods(Named::Escape, Modifiers::ALT);
-    assert_eq!(h.app.open_menu(), Some(TopMenu::Mark));
+    assert_eq!(h.app.menus.open_menu(), Some(TopMenu::Mark));
     h.press_named(Named::Escape);
-    assert_eq!(h.app.open_menu(), None);
+    assert_eq!(h.app.menus.open_menu(), None);
 
     // Quick filter active: Shift+Home must not move the list cursor.
     h.update(Message::SetQuickFilterShortcut(QuickFilterShortcut::CtrlAlt));
@@ -707,12 +708,12 @@ fn drag_and_drop_copy_default_and_shift_move_in_app() {
     // Start dragging `notes.txt` and drop onto `docs` in the same panel (Copy by default).
     h.update(Message::CursorMoved(iced::Point::new(100.0, 200.0)));
     h.update(Message::RowLeftPressed(Side::Left, notes_idx));
-    assert!(h.app.active_drag().is_none());
+    assert!(h.app.dnd.active_drag().is_none());
 
     // Moving past 6 px threshold promotes to active drag.
     h.update(Message::CursorMoved(iced::Point::new(120.0, 210.0)));
     assert_eq!(
-        h.app.active_drag().map(|d| d.label.as_str()),
+        h.app.dnd.active_drag().map(|d| d.label.as_str()),
         Some("notes.txt")
     );
     // Verify the floating drag badge renders cleanly.
@@ -760,19 +761,19 @@ fn drag_marked_vs_unmarked_items_and_parent_row() {
     h.update(Message::RowLeftPressed(Side::Left, notes_idx));
     h.update(Message::CursorMoved(iced::Point::new(120.0, 200.0)));
     assert_eq!(
-        h.app.active_drag().map(|d| d.sources.len()),
+        h.app.dnd.active_drag().map(|d| d.sources.len()),
         Some(1)
     );
     assert_eq!(h.app.left_tabs().active_tab().marked.len(), 2);
     // Escape cancels active drag cleanly.
     h.press_named(Named::Escape);
-    assert!(h.app.active_drag().is_none());
+    assert!(h.app.dnd.active_drag().is_none());
 
     // Dragging marked `Cargo.toml` drags ALL marked items into right panel's `Archive` folder.
     h.update(Message::CursorMoved(iced::Point::new(100.0, 200.0)));
     h.update(Message::RowLeftPressed(Side::Left, cargo_idx));
     h.update(Message::CursorMoved(iced::Point::new(120.0, 200.0)));
-    assert_eq!(h.app.active_drag().map(|d| d.sources.len()), Some(2));
+    assert_eq!(h.app.dnd.active_drag().map(|d| d.sources.len()), Some(2));
     h.update(Message::RowHovered(Side::Right, archive_idx));
     h.update(Message::LeftPointerReleased);
     h.wait_for_active_op();
@@ -802,7 +803,7 @@ fn drag_safety_parent_not_draggable_and_click_compatibility() {
     h.update(Message::CursorMoved(iced::Point::new(100.0, 180.0)));
     h.update(Message::RowLeftPressed(Side::Left, parent_idx));
     h.update(Message::CursorMoved(iced::Point::new(140.0, 180.0)));
-    assert!(h.app.active_drag().is_none());
+    assert!(h.app.dnd.active_drag().is_none());
     h.update(Message::LeftPointerReleased);
 
     // Pressing and releasing below 6 px still triggers normal selection / single-click open.
@@ -839,7 +840,7 @@ fn drag_hover_tab_switches_focus_and_external_move_reloads() {
 
     // Leaving tab without finishing dwell doesn't panic; Escape cancels.
     h.press_named(Named::Escape);
-    assert!(h.app.active_drag().is_none());
+    assert!(h.app.dnd.active_drag().is_none());
 
     // Simulate external Move completion reloading panels after an external mutation.
     h.fs.add_file("/home/alex/projects/sought/after_move.txt", b"x".as_slice());
@@ -852,9 +853,9 @@ fn drag_hover_tab_switches_focus_and_external_move_reloads() {
     h.update(Message::CursorMoved(iced::Point::new(100.0, 200.0)));
     h.update(Message::RowLeftPressed(Side::Left, notes_idx));
     h.update(Message::CursorMoved(iced::Point::new(120.0, 200.0)));
-    assert!(h.app.active_drag().is_some());
+    assert!(h.app.dnd.active_drag().is_some());
     h.update(Message::CursorMoved(iced::Point::new(-4.0, 200.0)));
-    assert!(h.app.active_drag().is_none());
+    assert!(h.app.dnd.active_drag().is_none());
 }
 
 #[test]
@@ -868,7 +869,7 @@ fn external_inbound_hover_tracks_pos_paths_and_renders_badge() {
         paths: Vec::new(),
         pos: Some(iced::Point::new(200.0, 300.0)),
     }));
-    let hover = h.app.external_hover().expect("hover should be active");
+    let hover = h.app.dnd.external_hover().expect("hover should be active");
     assert_eq!(hover.target_side, Side::Left);
     assert_eq!(hover.pos, Some(iced::Point::new(200.0, 300.0)));
     assert!(hover.paths.is_empty());
@@ -883,7 +884,7 @@ fn external_inbound_hover_tracks_pos_paths_and_renders_badge() {
             paths: vec![PathBuf::from("/tmp/sample.txt")],
         },
     ));
-    let hover = h.app.external_hover().expect("hover should still be active");
+    let hover = h.app.dnd.external_hover().expect("hover should still be active");
     assert_eq!(hover.target_side, Side::Right);
     assert_eq!(hover.pos, Some(iced::Point::new(900.0, 320.0)));
     assert_eq!(hover.paths, vec![PathBuf::from("/tmp/sample.txt")]);
@@ -891,7 +892,7 @@ fn external_inbound_hover_tracks_pos_paths_and_renders_badge() {
 
     // Leaving clears external hover state.
     h.update(Message::ExternalInbound(ExternalInboundEvent::Left));
-    assert!(h.app.external_hover().is_none());
+    assert!(h.app.dnd.external_hover().is_none());
 
     // winit-style sequential FileHovered events without coordinates accumulate paths.
     h.update(Message::ExternalInbound(ExternalInboundEvent::Hovered {
@@ -902,7 +903,7 @@ fn external_inbound_hover_tracks_pos_paths_and_renders_badge() {
         paths: vec![PathBuf::from("/tmp/b.txt")],
         pos: None,
     }));
-    let hover = h.app.external_hover().expect("hover should accumulate");
+    let hover = h.app.dnd.external_hover().expect("hover should accumulate");
     assert_eq!(hover.paths.len(), 2);
     assert_eq!(hover.pos, None);
     h.assert_window_renders(h.main_window(), TEST_WINDOW_SIZE);
@@ -1190,43 +1191,43 @@ fn focused_window_routes_enter_and_escape_without_hijacking() {
     // and Enter closes About.
     h.click_main("Help");
     h.click_main("About");
-    let about_id = h.app.about_window().expect("About window should open");
-    assert_eq!(h.app.focused_window(), Some(about_id));
+    let about_id = h.app.windows.about_window().expect("About window should open");
+    assert_eq!(h.app.windows.focused_window(), Some(about_id));
     let before_cursor = h.app.active_panel().cursor;
     h.press_named(Named::ArrowDown);
     assert_eq!(h.app.active_panel().cursor, before_cursor);
     h.press_named(Named::Enter);
-    assert!(h.app.about_window().is_none());
-    assert_eq!(h.app.focused_window(), Some(main_id));
+    assert!(h.app.windows.about_window().is_none());
+    assert_eq!(h.app.windows.focused_window(), Some(main_id));
 
     // Re-open About, then focus the main window: Enter must enter the selected folder
     // instead of closing About, and Escape must dismiss main-window menus first.
     h.click_main("Help");
     h.click_main("About");
-    assert!(h.app.about_window().is_some());
+    assert!(h.app.windows.about_window().is_some());
     h.update(Message::WindowFocused(main_id));
-    assert_eq!(h.app.focused_window(), Some(main_id));
+    assert_eq!(h.app.windows.focused_window(), Some(main_id));
 
     h.click_main("Mark");
-    assert_eq!(h.app.open_menu(), Some(TopMenu::Mark));
+    assert_eq!(h.app.menus.open_menu(), Some(TopMenu::Mark));
     h.press_named(Named::Escape);
-    assert_eq!(h.app.open_menu(), None);
-    assert!(h.app.about_window().is_some());
+    assert_eq!(h.app.menus.open_menu(), None);
+    assert!(h.app.windows.about_window().is_some());
 
     let crates_idx = h.cursor_index_of(Side::Left, "crates");
     h.update(Message::RowClicked(Side::Left, crates_idx));
     h.press_named(Named::Enter);
-    assert!(h.app.about_window().is_some());
+    assert!(h.app.windows.about_window().is_some());
     assert_eq!(
         h.app.active_panel().cwd,
         PathBuf::from("/home/alex/projects/sought/crates")
     );
 
     // Focusing About again lets Escape close it.
-    let about_id = h.app.about_window().unwrap();
+    let about_id = h.app.windows.about_window().unwrap();
     h.update(Message::WindowFocused(about_id));
     h.press_named(Named::Escape);
-    assert!(h.app.about_window().is_none());
+    assert!(h.app.windows.about_window().is_none());
 }
 
 #[test]
@@ -1249,4 +1250,401 @@ fn console_focus_blocks_shortcuts_and_releases_on_focus_check() {
     assert_eq!(h.app.active_panel().cursor, before_cursor + 1);
     h.press_char_with_mods("r", Modifiers::CTRL);
     assert!(h.active_entry_names().contains(&"console_new.txt".to_string()));
+}
+
+#[test]
+fn tab_double_click_closes_tab_and_context_menu_locks_tab() {
+    let mut h = TestHarness::new_with_fixture();
+
+    // Open a second tab in the left panel.
+    h.update(Message::TabNew(Side::Left));
+    assert_eq!(h.app.left_tabs().tabs.len(), 2);
+    assert_eq!(h.app.left_tabs().active, 1);
+
+    // Double-clicking a tab (two quick TabSelected messages on the same tab) closes it.
+    h.update(Message::TabSelected(Side::Left, 1));
+    h.update(Message::TabSelected(Side::Left, 1));
+    assert_eq!(h.app.left_tabs().tabs.len(), 1);
+
+    // Open a second tab again and test the right-click context menu.
+    h.update(Message::TabNew(Side::Left));
+    assert_eq!(h.app.left_tabs().tabs.len(), 2);
+
+    h.update(Message::TabRightClicked(Side::Left, 1));
+    let menu = h
+        .app
+        .menus
+        .tab_context_menu()
+        .expect("tab context menu should open");
+    assert_eq!(menu.side, Side::Left);
+    assert_eq!(menu.tab_idx, 1);
+    assert!(!menu.locked);
+    assert!(menu.can_close);
+
+    // Lock the tab via the context menu and verify it persists in session.toml.
+    h.click_main("Lock tab");
+    assert!(h.app.menus.tab_context_menu().is_none());
+    assert!(h.app.left_tabs().tabs[1].locked);
+
+    let saved = h
+        .session_store
+        .current()
+        .expect("session should be persisted after locking tab");
+    assert_eq!(saved.left.locked, vec![1]);
+
+    let restored = TestHarness::with_fs_and_stores(
+        h.fs.clone(),
+        PathBuf::from("/"),
+        PathBuf::from("/"),
+        MemoryConfigStore::new(),
+        MemorySessionStore::with_session(saved),
+    );
+    assert!(!restored.app.left_tabs().tabs[0].locked);
+    assert!(restored.app.left_tabs().tabs[1].locked);
+
+    // Locked tab cannot be closed via Ctrl+W, TabClose, or double-click.
+    h.press_char_with_mods("w", Modifiers::CTRL);
+    assert_eq!(h.app.left_tabs().tabs.len(), 2);
+    h.update(Message::TabClose(Side::Left, 1));
+    assert_eq!(h.app.left_tabs().tabs.len(), 2);
+    h.update(Message::TabSelected(Side::Left, 1));
+    h.update(Message::TabSelected(Side::Left, 1));
+    assert_eq!(h.app.left_tabs().tabs.len(), 2);
+
+    // Re-open the context menu on the locked tab: Close tab is disabled, Unlock tab is shown.
+    h.update(Message::TabRightClicked(Side::Left, 1));
+    let menu = h
+        .app
+        .menus
+        .tab_context_menu()
+        .expect("tab context menu should reopen");
+    assert!(menu.locked);
+    assert!(!menu.can_close);
+    h.update(Message::TabContextClose);
+    assert_eq!(h.app.left_tabs().tabs.len(), 2);
+
+    // Unlock the tab, then close it from the context menu.
+    h.update(Message::TabRightClicked(Side::Left, 1));
+    h.click_main("Unlock tab");
+    assert!(!h.app.left_tabs().tabs[1].locked);
+
+    h.update(Message::TabRightClicked(Side::Left, 1));
+    h.click_main("Close tab");
+    assert_eq!(h.app.left_tabs().tabs.len(), 1);
+    assert!(h.app.menus.tab_context_menu().is_none());
+
+    // Escape dismisses the tab context menu.
+    h.update(Message::TabRightClicked(Side::Left, 0));
+    assert!(h.app.menus.tab_context_menu().is_some());
+    assert!(!h.app.menus.tab_context_menu().unwrap().can_close);
+    h.press_named(Named::Escape);
+    assert!(h.app.menus.tab_context_menu().is_none());
+}
+
+#[test]
+fn console_focus_shortcut_builtins_and_history_navigation() {
+    let mut h = TestHarness::new_with_fixture();
+
+    // `>` (with or without Shift) focuses the command line.
+    h.press_char_with_mods(">", Modifiers::SHIFT);
+    assert!(h.app.console().focused);
+
+    // `pwd` displays active panel cwd.
+    h.update(Message::ConsoleChanged("pwd".into()));
+    h.update(Message::ConsoleSubmit);
+    assert_eq!(
+        h.app.console().output.as_ref().unwrap().stdout,
+        "/home/alex/projects/sought"
+    );
+
+    // `cd ..` and `cd -` navigate on MockFs.
+    h.update(Message::ConsoleChanged("cd ..".into()));
+    h.update(Message::ConsoleSubmit);
+    assert_eq!(h.app.active_panel().cwd, PathBuf::from("/home/alex/projects"));
+
+    h.update(Message::ConsoleChanged("cd -".into()));
+    h.update(Message::ConsoleSubmit);
+    assert_eq!(
+        h.app.active_panel().cwd,
+        PathBuf::from("/home/alex/projects/sought")
+    );
+
+    // `export` and `unset` manage session env vars.
+    h.update(Message::ConsoleChanged("export MY_VAR=hello".into()));
+    h.update(Message::ConsoleSubmit);
+    assert_eq!(
+        h.app.console().env.get("MY_VAR").map(String::as_str),
+        Some("hello")
+    );
+    h.update(Message::ConsoleChanged("unset MY_VAR".into()));
+    h.update(Message::ConsoleSubmit);
+    assert!(!h.app.console().env.contains_key("MY_VAR"));
+
+    // `history` displays recorded commands.
+    h.update(Message::ConsoleChanged("history".into()));
+    h.update(Message::ConsoleSubmit);
+    let hist_out = h.app.console().output.as_ref().unwrap().stdout.clone();
+    assert!(hist_out.contains("pwd"));
+    assert!(hist_out.contains("cd .."));
+
+    // `clear` removes the output strip.
+    h.update(Message::ConsoleChanged("clear".into()));
+    h.update(Message::ConsoleSubmit);
+    assert!(h.app.console().output.is_none());
+
+    // `refresh` reloads the active panel.
+    h.fs.add_file("/home/alex/projects/sought/refreshed.txt", b"x".as_slice());
+    h.update(Message::ConsoleChanged("refresh".into()));
+    h.update(Message::ConsoleSubmit);
+    assert!(h.active_entry_names().contains(&"refreshed.txt".to_string()));
+
+    // `help` opens the native popup window and Escape closes it.
+    h.update(Message::ConsoleChanged("help".into()));
+    h.update(Message::ConsoleSubmit);
+    assert!(h.app.windows.command_help_window().is_some());
+    h.press_named(Named::Escape);
+    assert!(h.app.windows.command_help_window().is_none());
+
+    // Up/Down history navigation preserves draft text.
+    h.update(Message::ConsoleFocused);
+    h.update(Message::ConsoleChanged("partial draft".into()));
+    h.press_named(Named::ArrowUp);
+    assert_eq!(h.app.console().input, "help");
+    h.press_named(Named::ArrowDown);
+    assert_eq!(h.app.console().input, "partial draft");
+
+    // Escape returns focus to the active panel.
+    h.press_named(Named::Escape);
+    assert!(!h.app.console().focused);
+
+    // Persisted command_history is saved in MemorySessionStore.
+    let saved = h
+        .session_store
+        .current()
+        .expect("session should be persisted after running commands");
+    assert!(saved.command_history.contains(&"pwd".to_string()));
+    assert!(saved.command_history.contains(&"help".to_string()));
+}
+
+#[test]
+fn console_external_commands_respect_execution_mode_and_local_guard() {
+    use sought_config::CommandExecutionMode;
+    use sought_console::CommandOutput;
+    use sought_ui::launcher::LaunchEvent;
+
+    // Non-local MockFs blocks external commands with an inline error.
+    let mut non_local = TestHarness::new_with_fixture();
+    non_local.update(Message::ConsoleChanged("touch nope.txt".into()));
+    non_local.update(Message::ConsoleSubmit);
+    assert!(non_local.launcher.take_events().is_empty());
+    let err = non_local
+        .app
+        .console()
+        .output
+        .as_ref()
+        .and_then(|o| o.error.as_deref())
+        .unwrap_or("");
+    assert!(err.contains("local filesystem"));
+
+    // Local-path MockFs in Inline mode runs via MockLauncher::RunCommand and passes env.
+    let mut local = TestHarness::new_with_local_mock_fixture();
+    local.launcher.set_next_command_result(Ok(CommandOutput {
+        exit_code: Some(0),
+        stdout: "142 budget-2026.csv\n".into(),
+        stderr: String::new(),
+    }));
+    local.update(Message::ConsoleChanged("export MODE=fast".into()));
+    local.update(Message::ConsoleSubmit);
+    local
+        .update(Message::ConsoleChanged("wc -l budget-2026.csv".into()));
+    local.update(Message::ConsoleSubmit);
+
+    let events = local.launcher.take_events();
+    assert_eq!(
+        events,
+        vec![LaunchEvent::RunCommand {
+            command: "wc -l budget-2026.csv".into(),
+            cwd: PathBuf::from("/home/alex/projects/sought"),
+            env: vec![("MODE".into(), "fast".into())],
+        }]
+    );
+    let out = local.app.console().output.as_ref().unwrap();
+    assert_eq!(out.exit_code, Some(0));
+    assert_eq!(out.stdout, "142 budget-2026.csv\n");
+
+    // ExternalTerminal mode runs via MockLauncher::RunCommandInTerminal.
+    local.update(Message::SetCommandExecutionMode(
+        CommandExecutionMode::ExternalTerminal,
+    ));
+    local.update(Message::ConsoleChanged("wget example.com".into()));
+    local.update(Message::ConsoleSubmit);
+    let events = local.launcher.take_events();
+    assert_eq!(
+        events,
+        vec![LaunchEvent::RunCommandInTerminal {
+            command: "wget example.com".into(),
+            cwd: PathBuf::from("/home/alex/projects/sought"),
+            env: vec![("MODE".into(), "fast".into())],
+        }]
+    );
+    let ext_out = local.app.console().output.as_ref().unwrap();
+    assert!(ext_out.in_terminal);
+    assert!(ext_out.stdout.contains("wget example.com"));
+}
+
+#[test]
+fn console_output_clears_on_dir_change_and_file_op_and_focus_on_type_respects_quick_filter() {
+    let mut h = TestHarness::new_with_fixture();
+
+    // Directory change via Backspace clears inline output.
+    h.update(Message::ConsoleChanged("pwd".into()));
+    h.update(Message::ConsoleSubmit);
+    assert!(h.app.console().output.is_some());
+    h.press_named(Named::Backspace);
+    assert!(h.app.console().output.is_none());
+
+    // Starting a file operation (Copy) clears inline output.
+    h.update(Message::ConsoleChanged("pwd".into()));
+    h.update(Message::ConsoleSubmit);
+    assert!(h.app.console().output.is_some());
+    let file_idx = h
+        .app
+        .active_panel()
+        .entries
+        .iter()
+        .position(|e| e.kind == sought_fs::EntryKind::File)
+        .unwrap_or(1);
+    h.update(Message::RowClicked(Side::Left, file_idx));
+    h.press_named(Named::F5);
+    assert!(h.app.dialog().is_some());
+    h.press_named(Named::Enter);
+    assert!(h.app.console().output.is_none());
+    // Cancel/wait cleanup if still running.
+    if h.app.active_op_window().is_some() {
+        h.update(Message::CancelActiveOp);
+    }
+
+    // With focus_on_type disabled (default), typing a letter does not focus the console.
+    h.press_char_with_mods("g", Modifiers::empty());
+    assert!(!h.app.console().focused);
+
+    // With focus_on_type enabled, typing a letter focuses the console and inserts it.
+    h.update(Message::SetCommandFocusOnType(true));
+    h.press_char_with_mods("l", Modifiers::empty());
+    assert!(h.app.console().focused);
+    assert_eq!(h.app.console().input, "l");
+    h.press_named(Named::Escape);
+    assert!(!h.app.console().focused);
+
+    // Quick filtering takes priority when active even with focus_on_type enabled.
+    h.update(Message::ConsoleChanged(String::new()));
+    h.press_char_with_mods("r", Modifiers::CTRL | Modifiers::ALT);
+    assert!(h.app.active_panel().filter_active);
+    h.press_char_with_mods("x", Modifiers::empty());
+    assert!(!h.app.console().focused);
+    assert!(h.app.console().input.is_empty());
+}
+
+#[test]
+fn tab_directory_history_keyboard_dropdown_and_session_persistence() {
+    use sought_config::TabHistorySession;
+
+    let primary = if cfg!(target_os = "macos") {
+        Modifiers::COMMAND
+    } else {
+        Modifiers::CTRL
+    };
+
+    let mut h = TestHarness::new_with_fixture();
+    let start = h.app.active_panel().cwd.clone();
+    assert_eq!(h.app.active_panel().history.entries, vec![start.clone()]);
+    assert_eq!(h.app.active_panel().history.index, 0);
+
+    // Navigate via breadcrumb up to parent, then to root.
+    let parent = start.parent().unwrap().to_path_buf();
+    let root = PathBuf::from("/");
+    h.update(Message::BreadcrumbClicked(Side::Left, parent.clone()));
+    h.update(Message::BreadcrumbClicked(Side::Left, root.clone()));
+    assert_eq!(h.app.active_panel().cwd, root);
+    assert_eq!(
+        h.app.active_panel().history.entries,
+        vec![start.clone(), parent.clone(), root.clone()]
+    );
+    assert_eq!(h.app.active_panel().history.index, 2);
+
+    // Ctrl/Cmd + Left moves backward in history.
+    h.press_named_with_mods(Named::ArrowLeft, primary);
+    assert_eq!(h.app.active_panel().cwd, parent);
+    assert_eq!(h.app.active_panel().history.index, 1);
+
+    // Ctrl/Cmd + Left again moves back to start.
+    h.press_named_with_mods(Named::ArrowLeft, primary);
+    assert_eq!(h.app.active_panel().cwd, start);
+    assert_eq!(h.app.active_panel().history.index, 0);
+
+    // Ctrl/Cmd + Right moves forward in history.
+    h.press_named_with_mods(Named::ArrowRight, primary);
+    assert_eq!(h.app.active_panel().cwd, parent);
+    assert_eq!(h.app.active_panel().history.index, 1);
+
+    // Extra modifier (Ctrl+Shift+Left) must not trigger history navigation.
+    h.press_named_with_mods(Named::ArrowLeft, primary | Modifiers::SHIFT);
+    assert_eq!(h.app.active_panel().cwd, parent);
+    assert_eq!(h.app.active_panel().history.index, 1);
+
+    // Toggle history dropdown, verify overlay renders, then click an entry to jump.
+    h.update(Message::ToggleHistoryDropdown(Side::Left));
+    assert_eq!(h.app.history_dropdown(), Some(Side::Left));
+    let mut ui = iced_test::Simulator::with_size(
+        iced::Settings::default(),
+        TEST_WINDOW_SIZE,
+        h.app.view(h.app.windows.main_window_id()),
+    );
+    let _ = ui
+        .find("/")
+        .expect("history dropdown should render root entry");
+    drop(ui);
+
+    // Escape closes the dropdown without changing cwd.
+    h.press_named(Named::Escape);
+    assert_eq!(h.app.history_dropdown(), None);
+    assert_eq!(h.app.active_panel().cwd, parent);
+
+    // Open dropdown again and select root (index 2).
+    h.update(Message::ToggleHistoryDropdown(Side::Left));
+    h.update(Message::HistoryEntryClicked(Side::Left, 2));
+    assert_eq!(h.app.history_dropdown(), None);
+    assert_eq!(h.app.active_panel().cwd, root);
+    assert_eq!(h.app.active_panel().history.index, 2);
+
+    // Session store persists per-tab history alongside tab paths.
+    let saved = h
+        .session_store
+        .current()
+        .expect("session should be persisted after navigation");
+    assert_eq!(
+        saved.left.history[0],
+        TabHistorySession {
+            entries: vec![start.clone(), parent.clone(), root.clone()],
+            index: 2,
+        }
+    );
+
+    // Restoring from a session store preserves each tab's history and index.
+    let mut saved_mid = saved.clone();
+    saved_mid.left.tabs[0] = parent.clone();
+    saved_mid.left.history[0].index = 1;
+    let restored = TestHarness::with_fs_and_stores(
+        h.fs.clone(),
+        start.clone(),
+        root.clone(),
+        MemoryConfigStore::new(),
+        MemorySessionStore::with_session(saved_mid),
+    );
+    assert_eq!(restored.app.active_panel().cwd, parent);
+    assert_eq!(restored.app.active_panel().history.index, 1);
+    assert_eq!(
+        restored.app.active_panel().history.entries,
+        vec![start, parent, root]
+    );
 }

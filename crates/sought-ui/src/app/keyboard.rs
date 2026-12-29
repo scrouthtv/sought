@@ -29,7 +29,8 @@ impl Sought {
     ) -> Task<Message> {
         self.modifiers = modifiers;
         if matches!(key, Key::Named(Named::Escape)) && modifiers.is_empty() {
-            if self.active_drag.take().is_some() || self.drag_candidate.take().is_some() {
+            if self.dnd.is_dragging() {
+                self.dnd.cancel();
                 return Task::none();
             }
             if self.dialog.is_some() {
@@ -42,18 +43,24 @@ impl Sought {
             {
                 return self.cancel_active_op();
             }
-            if self.focused_window.is_some() && self.focused_window == self.about_window {
+            if self.windows.focused.is_some() && self.windows.focused == self.windows.about {
                 return self.close_about();
             }
-            if self.focused_window.is_some()
-                && self.focused_window == self.properties_window.as_ref().map(|(id, _)| *id)
+            if self.windows.focused.is_some() && self.windows.focused == self.windows.command_help {
+                return self.close_command_help();
+            }
+            if self.windows.focused.is_some()
+                && self.windows.focused == self.windows.properties.as_ref().map(|(id, _)| *id)
             {
                 return self.close_properties();
             }
-            if self.focused_window.is_some() && self.focused_window == self.options_window {
+            if self.windows.focused.is_some() && self.windows.focused == self.windows.options.window {
                 return self.close_options();
             }
-            if self.context_menu.take().is_some() {
+            if self.menus.context.take().is_some()
+                || self.menus.tab_context.take().is_some()
+                || self.history_dropdown.take().is_some()
+            {
                 return Task::none();
             }
             if self.active_panel().filter_active {
@@ -63,8 +70,8 @@ impl Sought {
                 panel.clear_filter();
                 return panel.scroll_cursor_into_view(fallback_h);
             }
-            self.open_menu = None;
-            self.console_focused = false;
+            self.menus.open = None;
+            self.console.focused = false;
             return Task::none();
         }
 
@@ -72,28 +79,43 @@ impl Sought {
             if self.dialog.is_some() {
                 return self.confirm_dialog();
             }
-            if self.focused_window.is_some() && self.focused_window == self.about_window {
+            if self.windows.focused.is_some() && self.windows.focused == self.windows.about {
                 return self.close_about();
             }
-            if self.focused_window.is_some()
-                && self.focused_window == self.properties_window.as_ref().map(|(id, _)| *id)
+            if self.windows.focused.is_some() && self.windows.focused == self.windows.command_help {
+                return self.close_command_help();
+            }
+            if self.windows.focused.is_some()
+                && self.windows.focused == self.windows.properties.as_ref().map(|(id, _)| *id)
             {
                 return self.close_properties();
             }
         }
 
         // Ignore main-window shortcuts while a modal dialog, progress window, or non-modal
-        // secondary window (About / Properties / Options) has focus.
-        let non_modal_focused = self.focused_window.is_some_and(|w| {
-            Some(w) == self.about_window
-                || self.properties_window.as_ref().is_some_and(|(id, _)| *id == w)
-                || Some(w) == self.options_window
+        // secondary window (About / Properties / Options / Command Help) has focus.
+        let non_modal_focused = self.windows.focused.is_some_and(|w| {
+            Some(w) == self.windows.about
+                || Some(w) == self.windows.command_help
+                || self.windows.properties.as_ref().is_some_and(|(id, _)| *id == w)
+                || Some(w) == self.windows.options.window
         });
         if self.dialog.is_some() || self.active_op.is_some() || non_modal_focused {
             return Task::none();
         }
 
-        if self.console_focused {
+        if self.console.focused {
+            if modifiers.is_empty() {
+                match key {
+                    Key::Named(Named::ArrowUp) => {
+                        self.console.history_up();
+                    }
+                    Key::Named(Named::ArrowDown) => {
+                        self.console.history_down();
+                    }
+                    _ => {}
+                }
+            }
             return Task::none();
         }
 
@@ -274,7 +296,42 @@ impl Sought {
             return Task::none();
         }
 
+        // Primary+Left / Primary+Right: navigate backward / forward in the active tab's directory history.
+        if modifiers == primary {
+            match key {
+                Key::Named(Named::ArrowLeft) => return self.history_back(self.active),
+                Key::Named(Named::ArrowRight) => return self.history_forward(self.active),
+                _ => {}
+            }
+        }
+
         // Ctrl+Up / Ctrl+Down: move cursor to previous / next category for the active sort column.
+        // `>` focuses the command line (Shift is allowed since `>` is shifted on most layouts
+        // such as US Shift+. and German QWERTZ Shift+<). Placed after quick-filter handling so
+        // quick filtering always takes priority when active.
+        if (modifiers.is_empty() || modifiers == Modifiers::SHIFT)
+            && matches!(&key, Key::Character(c) if c == ">")
+        {
+            return self.focus_console();
+        }
+
+        // Optional: typing any ASCII letter focuses the command line and inserts that letter.
+        // Quick filtering takes priority whenever active.
+        if self.config.command_line.focus_on_type
+            && !self.active_panel().filter_active
+            && (modifiers.is_empty() || modifiers == Modifiers::SHIFT)
+            && let Key::Character(c) = &key
+            && c.len() == 1
+            && c.chars().next().is_some_and(|ch| ch.is_ascii_alphabetic())
+        {
+            let ch = if modifiers.shift() {
+                c.to_ascii_uppercase()
+            } else {
+                c.to_ascii_lowercase()
+            };
+            return self.focus_console_with_char(ch);
+        }
+
         if modifiers == Modifiers::CTRL {
             match key {
                 Key::Named(Named::ArrowUp) => {

@@ -4,12 +4,24 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// Persisted back/forward directory history for a single tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TabHistorySession {
+    pub entries: Vec<PathBuf>,
+    pub index: usize,
+}
+
 /// Persisted tab state for a single browsing panel.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PanelSession {
     pub active: usize,
     pub tabs: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub locked: Vec<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<TabHistorySession>,
 }
 
 /// Persisted session state across both browsing panels.
@@ -18,6 +30,8 @@ pub struct PanelSession {
 pub struct SessionState {
     pub left: PanelSession,
     pub right: PanelSession,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command_history: Vec<String>,
 }
 
 /// Abstract session persistence backend (allows mock stores in unit tests).
@@ -150,16 +164,37 @@ mod tests {
             left: PanelSession {
                 active: 1,
                 tabs: vec![PathBuf::from("/home/user"), PathBuf::from("/home/user/work")],
+                locked: vec![0],
+                history: vec![
+                    TabHistorySession {
+                        entries: vec![PathBuf::from("/"), PathBuf::from("/home/user")],
+                        index: 1,
+                    },
+                    TabHistorySession {
+                        entries: vec![
+                            PathBuf::from("/home/user"),
+                            PathBuf::from("/home/user/work"),
+                            PathBuf::from("/home/user/docs"),
+                        ],
+                        index: 1,
+                    },
+                ],
             },
             right: PanelSession {
                 active: 0,
                 tabs: vec![PathBuf::from("/"), PathBuf::from("/tmp")],
+                locked: Vec::new(),
+                history: Vec::new(),
             },
+            command_history: vec!["cd ..".into(), "touch test.txt".into()],
         };
 
         let raw = toml::to_string_pretty(&session).expect("serialize session");
         assert!(raw.contains("[left]"));
         assert!(raw.contains("[right]"));
+        assert!(raw.contains("locked = [0]"));
+        assert!(raw.contains("[[left.history]]"));
+        assert!(raw.contains("command_history = ["));
         let parsed: SessionState = toml::from_str(&raw).expect("parse session");
         assert_eq!(parsed, session);
     }
@@ -169,8 +204,13 @@ mod tests {
         let parsed: SessionState = toml::from_str("[left]\ntabs = [\"/tmp\"]\n").unwrap();
         assert_eq!(parsed.left.active, 0);
         assert_eq!(parsed.left.tabs, vec![PathBuf::from("/tmp")]);
+        assert!(parsed.left.locked.is_empty());
+        assert!(parsed.left.history.is_empty());
         assert_eq!(parsed.right.active, 0);
         assert!(parsed.right.tabs.is_empty());
+        assert!(parsed.right.locked.is_empty());
+        assert!(parsed.right.history.is_empty());
+        assert!(parsed.command_history.is_empty());
     }
 
     #[test]
@@ -185,11 +225,25 @@ mod tests {
             left: PanelSession {
                 active: 0,
                 tabs: vec![PathBuf::from("/a"), PathBuf::from("/b")],
+                locked: vec![1],
+                history: vec![
+                    TabHistorySession {
+                        entries: vec![PathBuf::from("/"), PathBuf::from("/a")],
+                        index: 1,
+                    },
+                    TabHistorySession {
+                        entries: vec![PathBuf::from("/b")],
+                        index: 0,
+                    },
+                ],
             },
             right: PanelSession {
                 active: 1,
                 tabs: vec![PathBuf::from("/c"), PathBuf::from("/d")],
+                locked: Vec::new(),
+                history: Vec::new(),
             },
+            command_history: vec!["pwd".into(), "wc -l budget-2026.csv".into()],
         };
         store.save(&session).expect("save session");
 
@@ -216,11 +270,16 @@ mod tests {
             left: PanelSession {
                 active: 0,
                 tabs: vec![PathBuf::from("/one")],
+                locked: Vec::new(),
+                history: Vec::new(),
             },
             right: PanelSession {
                 active: 0,
                 tabs: vec![PathBuf::from("/two")],
+                locked: Vec::new(),
+                history: Vec::new(),
             },
+            command_history: Vec::new(),
         };
         store.save(&first).expect("save first session");
 
@@ -228,11 +287,25 @@ mod tests {
             left: PanelSession {
                 active: 1,
                 tabs: vec![PathBuf::from("/three"), PathBuf::from("/four")],
+                locked: vec![0],
+                history: vec![
+                    TabHistorySession {
+                        entries: vec![PathBuf::from("/three")],
+                        index: 0,
+                    },
+                    TabHistorySession {
+                        entries: vec![PathBuf::from("/three"), PathBuf::from("/four")],
+                        index: 1,
+                    },
+                ],
             },
             right: PanelSession {
                 active: 0,
                 tabs: vec![PathBuf::from("/five")],
+                locked: Vec::new(),
+                history: Vec::new(),
             },
+            command_history: vec!["wget example.com".into()],
         };
         store.save(&second).expect("overwrite session");
 

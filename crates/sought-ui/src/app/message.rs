@@ -6,10 +6,24 @@ use iced::keyboard::{Key, Location, Modifiers};
 use iced::widget::scrollable;
 use iced::{window, Point};
 use sought_config::{
-    BreadcrumbSeparator, QuickFilterCase, QuickFilterShortcut, ResizableColumn,
+    BreadcrumbSeparator, CommandExecutionMode, QuickFilterCase, QuickFilterShortcut,
+    ResizableColumn,
 };
+use sought_console::CommandOutput;
 use sought_fs::{ConflictResolution, FileEntry, SortKey};
+use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Cloneable, `Debug`-printable wrapper around an `Arc<dyn FileSystem>` for `Message`.
+#[derive(Clone)]
+pub struct FsRef(pub Arc<dyn sought_fs::FileSystem>);
+
+impl fmt::Debug for FsRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FsRef(..)")
+    }
+}
 
 pub const CONSOLE_INPUT_ID: &str = "sought-console-input";
 pub const DIALOG_INPUT_ID: &str = "sought-dialog-input";
@@ -42,6 +56,9 @@ pub enum LoadMode {
     Navigate,
     GoUp {
         select_name: Option<String>,
+    },
+    History {
+        index: usize,
     },
     Reload {
         select_name: Option<String>,
@@ -84,9 +101,16 @@ pub enum Message {
     CloseProperties,
     SortColumnClicked(Side, SortKey),
     BreadcrumbClicked(Side, PathBuf),
+    ToggleHistoryDropdown(Side),
+    CloseHistoryDropdown,
+    HistoryEntryClicked(Side, usize),
     TabSelected(Side, usize),
     TabNew(Side),
     TabClose(Side, usize),
+    TabRightClicked(Side, usize),
+    TabContextClose,
+    TabContextToggleLock,
+    CloseTabContextMenu,
     PanelFocused(Side),
     PanelScrolled(Side, scrollable::Viewport),
     WindowResized(window::Id, f32, f32),
@@ -96,6 +120,17 @@ pub enum Message {
     ConsoleChanged(String),
     ConsoleFocused,
     ConsoleFocusChecked(bool),
+    ConsoleSubmit,
+    ConsoleClearOutput,
+    ConsoleCommandFinished {
+        id: u64,
+        command: String,
+        result: Result<CommandOutput, String>,
+        reload_cwd: PathBuf,
+        reload_fs: FsRef,
+        in_terminal: bool,
+    },
+    CloseCommandHelp,
     FilterChanged(String),
     FilterClose,
     CheckInputFocus(window::Id),
@@ -114,6 +149,8 @@ pub enum Message {
     SetSortIgnoreLeadingDot(bool),
     SetBreadcrumbSeparator(BreadcrumbSeparator),
     SetColumnWidth(ResizableColumn, u32),
+    SetCommandExecutionMode(CommandExecutionMode),
+    SetCommandFocusOnType(bool),
     PersistConfig,
     ColumnResizeStart(ResizableColumn, f32),
     ColumnResizeMove(f32),

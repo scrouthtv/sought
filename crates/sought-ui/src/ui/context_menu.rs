@@ -1,10 +1,12 @@
-use crate::app::{ContextMenuState, Message};
+use crate::app::{ContextMenuState, DirHistory, Message, Side, TabContextMenuState};
 use crate::theme::{
     dialog_button_style, divider_style, flat_button_style, menu_dropdown_style, to_color,
     toolbar_style,
 };
 use iced::alignment::{Horizontal, Vertical};
-use iced::widget::{button, column, container, mouse_area, progress_bar, row, text, Space};
+use iced::widget::{
+    button, column, container, mouse_area, progress_bar, row, scrollable, text, Space,
+};
 use iced::{Element, Length, Padding, Point, Size};
 use sought_fs::{format_size, EntryKind, FileEntry};
 use sought_theme::AppPalette;
@@ -12,6 +14,138 @@ use sought_theme::AppPalette;
 const MENU_WIDTH: f32 = 176.0;
 const SUBMENU_WIDTH: f32 = 140.0;
 const MENU_HEIGHT_ESTIMATE: f32 = 132.0;
+const TAB_MENU_WIDTH: f32 = 148.0;
+const TAB_MENU_HEIGHT_ESTIMATE: f32 = 64.0;
+const HISTORY_MENU_WIDTH: f32 = 300.0;
+const HISTORY_MENU_MAX_HEIGHT: f32 = 280.0;
+
+/// Floating dropdown listing a tab's directory history (most recent at the top).
+pub fn view_history_dropdown<'a>(
+    side: Side,
+    history: &'a DirHistory,
+    top_y: f32,
+    window_size: Size,
+    palette: AppPalette,
+) -> Element<'a, Message> {
+    let menu_w = HISTORY_MENU_WIDTH.min((window_size.width - 16.0).max(160.0));
+    let panel_w = (window_size.width - 18.0) * 0.5;
+    let right_edge = match side {
+        Side::Left => 6.0 + panel_w,
+        Side::Right => window_size.width - 6.0,
+    };
+    let left = (right_edge - menu_w).clamp(4.0, (window_size.width - menu_w - 4.0).max(4.0));
+    let top = top_y.clamp(4.0, (window_size.height - 64.0).max(4.0));
+
+    let mut items = column![].spacing(1).width(Length::Fill);
+    for (idx, path) in history.entries.iter().enumerate().rev() {
+        let is_current = idx == history.index;
+        let label = path.to_string_lossy().into_owned();
+        let marker = if is_current { "●" } else { " " };
+        let fg = if is_current {
+            to_color(palette.accent)
+        } else {
+            to_color(palette.window_fg)
+        };
+        let marker_fg = if is_current {
+            to_color(palette.accent)
+        } else {
+            to_color(palette.muted_fg)
+        };
+        let item = button(
+            row![
+                text(marker).size(10).color(marker_fg).width(12),
+                text(label)
+                    .size(13)
+                    .color(fg)
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(4)
+            .align_y(Vertical::Center),
+        )
+        .width(Length::Fill)
+        .padding(Padding::from([5, 10]))
+        .style(flat_button_style(palette))
+        .on_press(Message::HistoryEntryClicked(side, idx));
+
+        items = items.push(container(item).width(Length::Fill).clip(true));
+    }
+
+    let list_height = ((history.entries.len() as f32) * 28.0 + 6.0).min(HISTORY_MENU_MAX_HEIGHT);
+    let dropdown = container(scrollable(items).height(Length::Fixed(list_height)))
+        .width(menu_w)
+        .padding(2)
+        .style(menu_dropdown_style(palette));
+
+    let overlay = container(dropdown)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(Padding {
+            top,
+            left,
+            right: 0.0,
+            bottom: 0.0,
+        });
+
+    mouse_area(overlay)
+        .on_press(Message::CloseHistoryDropdown)
+        .into()
+}
+
+/// Floating context menu opened by right-clicking a tab.
+pub fn view_tab_context_menu<'a>(
+    menu: &'a TabContextMenuState,
+    window_size: Size,
+    palette: AppPalette,
+) -> Element<'a, Message> {
+    let close_btn: Element<'a, Message> = if menu.can_close {
+        context_item("Close tab", palette, Message::TabContextClose)
+    } else {
+        container(
+            text("Close tab")
+                .size(13)
+                .color(to_color(palette.muted_fg)),
+        )
+        .width(Length::Fill)
+        .padding(Padding::from([6, 12]))
+        .into()
+    };
+
+    let lock_label = if menu.locked {
+        "Unlock tab"
+    } else {
+        "Lock tab"
+    };
+    let lock_btn = context_item(lock_label, palette, Message::TabContextToggleLock);
+
+    let main_menu = container(column![close_btn, lock_btn].spacing(1))
+        .width(TAB_MENU_WIDTH)
+        .padding(2)
+        .style(menu_dropdown_style(palette));
+
+    let left = menu
+        .position
+        .x
+        .clamp(4.0, (window_size.width - TAB_MENU_WIDTH - 4.0).max(4.0));
+    let top = menu
+        .position
+        .y
+        .clamp(4.0, (window_size.height - TAB_MENU_HEIGHT_ESTIMATE - 4.0).max(4.0));
+
+    let overlay = container(main_menu)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(Padding {
+            top,
+            left,
+            right: 0.0,
+            bottom: 0.0,
+        });
+
+    mouse_area(overlay)
+        .on_press(Message::CloseTabContextMenu)
+        .into()
+}
 
 /// Compact progress indicator shown next to the cursor while holding right-click.
 pub fn view_hold_indicator<'a>(

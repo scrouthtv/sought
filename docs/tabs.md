@@ -25,15 +25,19 @@ The tab bar is rendered directly above the breadcrumb bar inside each panel (`vi
 | Action | Trigger |
 | --- | --- |
 | Switch to a tab | Left-click the tab title (also focuses that panel) |
-| Open new tab (duplicate of active tab's folder) | Click `+`, middle-click empty tab bar space, or press `Ctrl+T` |
-| Close a tab | Click `×` (shown when > 1 tab), middle-click the tab, or press `Ctrl+W` |
+| Open new tab (duplicate of active tab's folder) | Click `+`, middle-click or double-click empty tab bar space, or press `Ctrl+T` |
+| Close a tab | Click `×` (shown when > 1 tab and unlocked), middle-click or double-click the tab, use the tab context menu, or press `Ctrl+W` |
+| Open tab context menu | Right-click a tab (`Close tab`, `Lock tab` / `Unlock tab`) |
 | Cycle to next tab (wraps) | `Ctrl+Tab` |
 | Cycle to previous tab (wraps) | `Ctrl+Shift+Tab` |
+| Navigate backward / forward in tab directory history | `Ctrl/Cmd+Left` / `Ctrl/Cmd+Right` |
+| Show tab directory history dropdown | Click `▾` at the right margin of the breadcrumb bar |
 | Switch focus between left and right panels | Plain `Tab` |
 
 Notes:
 - New tabs are inserted immediately **after** the active tab (`active + 1`) and focused right away.
 - The last remaining tab in a panel cannot be closed (`TabGroup::close` is a no-op when `tabs.len() <= 1`).
+- Locking a tab renders its title in **bold**, hides its `×` button, and disables closing it via `Ctrl+W`, middle-click, double-click, or the context menu (`TabGroup::close` is a no-op when `locked` is `true`).
 - Middle-clicks on a tab are captured by the tab's own `mouse_area`, so middle-clicking the sole remaining tab does not bubble up to open a new tab on the bar.
 - Context menu items can also open a folder in a new tab via `Sought::open_path_in_new_tab`.
 - During drag-and-drop, hovering over a tab emits `TabDragHover` / `TabDragLeave`; dwelling for `350 ms` (`TAB_HOVER_DWELL` in `crates/sought-ui/src/app/dnd.rs`) switches to that tab.
@@ -56,15 +60,17 @@ pub struct TabGroup {
 Each tab is an independent `PanelState` with its own:
 - Stable numeric `id` (used to route async directory loads and MIME/icon results to the right tab even after tabs are inserted or closed)
 - Filesystem handle (`Arc<dyn FileSystem>`), `cwd`, entries (`all_entries`, `entries`), `sort`, `cursor`, `marked`, and quick-filter state (`filter`, `filter_active`)
+- Directory navigation history (`DirHistory`: ordered `entries` capped at `MAX_TAB_HISTORY = 50` plus current `index`, duplicated when opening a duplicate tab and restored from `session.toml`)
 - Loading state (`loading`, `stale`, `generation`), cancellation token (`mime_cancel`), error message (`error`), and scroll position (`scroll_y`, `viewport_height`)
 
 Key operations on `TabGroup`:
 - **`from_session(fs, session, default_path, scroll_id)`**: Creates one `PanelState` per saved path (or a single default tab if the session is missing or empty) and clamps `active` to a valid index.
 - **`open_duplicate(scroll_id)`**: Clones the active tab's `fs`, `cwd`, `entries`, and `sort` into a new tab at `active + 1`, focuses it, and returns its `id` so the caller can trigger a background refresh.
 - **`open_path(path, scroll_id)`**: Opens a new empty tab at `path` at `active + 1`, focuses it, and returns its `id` for async loading.
-- **`close(idx)`**: Refuses to close the last tab; cancels any in-flight background MIME sniffing for the closed tab and adjusts `active` to stay in bounds.
+- **`close(idx)`**: Refuses to close the last tab or a locked tab; cancels any in-flight background MIME sniffing for the closed tab and adjusts `active` to stay in bounds.
+- **`toggle_lock(idx)`**: Toggles a tab's `locked` flag (persisted to `session.toml`).
 - **`cycle_next()` / `cycle_prev()`**: Moves `active` modulo `tabs.len()`.
-- **`to_session()`**: Exports `{ active, tabs: cwds }` as a `PanelSession`.
+- **`to_session()`**: Exports `{ active, tabs: cwds, locked }` as a `PanelSession`.
 
 Switching or closing tabs calls `restore_tab_scroll` to sync the panel's `scrollable` widget to the newly active tab's saved `scroll_y`.
 
@@ -86,13 +92,22 @@ Open tabs are stored separately from user settings in `session.toml`, located al
 [left]
 active = 0
 tabs = ["/home/user", "/home/user/projects"]
+locked = [0]
+
+[[left.history]]
+entries = ["/home/user"]
+index = 0
+
+[[left.history]]
+entries = ["/home/user", "/home/user/projects", "/home/user/docs"]
+index = 1
 
 [right]
 active = 1
 tabs = ["/", "/tmp"]
 ```
 
-Both `SessionState` and `PanelSession` derive `#[serde(default)]`, so missing or partial tables fall back to empty defaults cleanly.
+`locked` holds zero-based indices of locked tabs and is omitted when empty. `history` is parallel to `tabs` (`history[i]` stores the visited directory list and current index for `tabs[i]`) and is omitted when empty. If a saved history entry at `index` does not match the restored tab path, that tab's history resets cleanly to `[cwd]`. Both `SessionState`, `PanelSession`, and `TabHistorySession` derive `#[serde(default)]`, so missing or partial tables fall back to empty defaults cleanly.
 
 ### Storage Trait & Implementations
 

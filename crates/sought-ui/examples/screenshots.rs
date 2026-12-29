@@ -4,6 +4,7 @@ use iced::futures::StreamExt;
 use iced::{Settings, Size, Task};
 use iced_test::simulator::Simulator;
 use sought_config::{MemoryConfigStore, MemorySessionStore, PanelSession, SessionState};
+use sought_console::{CommandOutput, ConsoleOutput};
 use sought_fs::{FileSystem, MockFs, MockMeta};
 use sought_theme::AppPalette;
 use sought_ui::app::{AppDeps, Message, Side, Sought};
@@ -40,6 +41,19 @@ fn main() {
         AppPalette::default_light(),
         &out_dir.join("conflict-light.png"),
     );
+    capture_console_screenshot(
+        AppPalette::default_dark(),
+        ConsoleOutput {
+            command: "wc -l budget-2026.csv".to_string(),
+            stdout: "142 budget-2026.csv".to_string(),
+            stderr: String::new(),
+            exit_code: Some(0),
+            error: None,
+            running: false,
+            in_terminal: false,
+        },
+        &out_dir.join("console-inline.png"),
+    );
 
     println!(
         "Generated screenshots in {}",
@@ -58,6 +72,8 @@ fn capture_main_screen(palette: AppPalette, output_path: &Path) {
                 PathBuf::from("/home/alex/projects/sought"),
                 PathBuf::from("/home/alex/projects/sought/crates"),
             ],
+            locked: Vec::new(),
+            history: Vec::new(),
         },
         right: PanelSession {
             active: 0,
@@ -65,7 +81,10 @@ fn capture_main_screen(palette: AppPalette, output_path: &Path) {
                 PathBuf::from("/home/alex/Documents"),
                 PathBuf::from("/home/alex/Downloads"),
             ],
+            locked: Vec::new(),
+            history: Vec::new(),
         },
+        command_history: Vec::new(),
     };
 
     let (mut app, init_task) = Sought::with_deps(AppDeps {
@@ -107,12 +126,53 @@ fn capture_main_screen(palette: AppPalette, output_path: &Path) {
         let _ = app.update(Message::RowClicked(Side::Left, idx));
     }
 
-    let win = app.main_window_id();
+    let win = app.windows.main_window_id();
     let theme = app.theme(win);
     let mut ui = Simulator::with_size(Settings::default(), SCREENSHOT_SIZE, app.view(win));
     let snapshot = ui
         .snapshot(&theme)
         .expect("render main screen snapshot");
+    save_snapshot(snapshot, output_path);
+}
+
+fn capture_console_screenshot(
+    palette: AppPalette,
+    console_output: ConsoleOutput,
+    output_path: &Path,
+) {
+    let fs = Arc::new(build_showcase_fs());
+    let fs_dyn: Arc<dyn FileSystem> = fs as Arc<dyn FileSystem>;
+
+    let (mut app, init_task) = Sought::with_deps(AppDeps {
+        left_fs: Arc::clone(&fs_dyn),
+        right_fs: fs_dyn,
+        left_start: PathBuf::from("/home/alex/projects/sought"),
+        right_start: PathBuf::from("/home/alex/Documents"),
+        config_store: Arc::new(MemoryConfigStore::new()),
+        session_store: Arc::new(MemorySessionStore::new()),
+        launcher: Arc::new(MockLauncher::new()),
+        dnd: Arc::new(NoopDndPlatform),
+        palette,
+        icons: IconSet::embedded(palette.is_dark),
+        window_size: SCREENSHOT_SIZE,
+    });
+    drain_task(&mut app, init_task);
+
+    // Ensure unused-import warning doesn't trigger if CommandOutput is used later.
+    let _ = CommandOutput {
+        exit_code: console_output.exit_code,
+        stdout: console_output.stdout.clone(),
+        stderr: console_output.stderr.clone(),
+    };
+    app.console_mut().set_output(console_output);
+    app.console_mut().focused = true;
+
+    let win = app.windows.main_window_id();
+    let theme = app.theme(win);
+    let mut ui = Simulator::with_size(Settings::default(), SCREENSHOT_SIZE, app.view(win));
+    let snapshot = ui
+        .snapshot(&theme)
+        .expect("render console screenshot snapshot");
     save_snapshot(snapshot, output_path);
 }
 

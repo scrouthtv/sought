@@ -88,7 +88,7 @@ impl TestHarness {
     }
 
     pub fn main_window(&self) -> window::Id {
-        self.app.main_window_id()
+        self.app.windows.main_window_id()
     }
 
     /// Execute any background `Task<Message>` outputs synchronously so E2E tests exercise

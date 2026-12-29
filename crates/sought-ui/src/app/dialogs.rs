@@ -73,17 +73,20 @@ pub(super) fn base_window_settings() -> window::Settings {
 impl Sought {
     pub(super) fn handle_window_closed(&mut self, id: window::Id) -> Task<Message> {
         super::remove_cursor_pos(id);
-        if self.focused_window == Some(id) && id != self.main_window {
-            self.focused_window = Some(self.main_window);
+        if self.windows.focused == Some(id) && id != self.windows.main {
+            self.windows.focused = Some(self.windows.main);
         }
-        if Some(id) == self.about_window {
-            self.about_window = None;
+        if Some(id) == self.windows.about {
+            self.windows.about = None;
             Task::none()
-        } else if self.properties_window.as_ref().map(|(w, _)| *w) == Some(id) {
-            self.properties_window = None;
+        } else if Some(id) == self.windows.command_help {
+            self.windows.command_help = None;
             Task::none()
-        } else if Some(id) == self.options_window {
-            self.options_window = None;
+        } else if self.windows.properties.as_ref().map(|(w, _)| *w) == Some(id) {
+            self.windows.properties = None;
+            Task::none()
+        } else if Some(id) == self.windows.options.window {
+            self.windows.options.window = None;
             Task::none()
         } else if self.dialog.as_ref().map(|(w, _)| *w) == Some(id) {
             self.dialog = None;
@@ -93,7 +96,7 @@ impl Sought {
                 active.op.cancel();
             }
             Task::none()
-        } else if id == self.main_window {
+        } else if id == self.windows.main {
             iced::exit()
         } else {
             Task::none()
@@ -101,7 +104,7 @@ impl Sought {
     }
 
     pub(super) fn open_dialog(&mut self, dialog: Dialog) -> Task<Message> {
-        self.open_menu = None;
+        self.menus.open = None;
         let selection = match &dialog {
             Dialog::Delete { .. } => DialogSelection::None,
             Dialog::Rename { source, input } | Dialog::CopyToName { source, input } => {
@@ -124,7 +127,7 @@ impl Sought {
             ..base_window_settings()
         });
         self.dialog = Some((id, dialog));
-        self.focused_window = Some(id);
+        self.windows.focused = Some(id);
 
         let focus_task = open_task.then(move |opened_id| match selection {
             DialogSelection::None => window::gain_focus(opened_id),
@@ -149,8 +152,8 @@ impl Sought {
 
     pub(super) fn close_dialog(&mut self) -> Task<Message> {
         if let Some((id, _)) = self.dialog.take() {
-            if self.focused_window == Some(id) {
-                self.focused_window = Some(self.main_window);
+            if self.windows.focused == Some(id) {
+                self.windows.focused = Some(self.windows.main);
             }
             window::close(id)
         } else {
@@ -324,9 +327,9 @@ impl Sought {
     }
 
     pub(super) fn open_options(&mut self) -> Task<Message> {
-        self.open_menu = None;
-        if let Some(id) = self.options_window {
-            self.focused_window = Some(id);
+        self.menus.open = None;
+        if let Some(id) = self.windows.options.window {
+            self.windows.focused = Some(id);
             window::gain_focus(id)
         } else {
             let (id, task) = window::open(window::Settings {
@@ -334,16 +337,16 @@ impl Sought {
                 position: window::Position::Centered,
                 ..base_window_settings()
             });
-            self.options_window = Some(id);
-            self.focused_window = Some(id);
+            self.windows.options.window = Some(id);
+            self.windows.focused = Some(id);
             task.then(window::gain_focus)
         }
     }
 
     pub(super) fn close_options(&mut self) -> Task<Message> {
-        if let Some(id) = self.options_window.take() {
-            if self.focused_window == Some(id) {
-                self.focused_window = Some(self.main_window);
+        if let Some(id) = self.windows.options.window.take() {
+            if self.windows.focused == Some(id) {
+                self.windows.focused = Some(self.windows.main);
             }
             window::close(id)
         } else {
@@ -352,9 +355,9 @@ impl Sought {
     }
 
     pub(super) fn open_about(&mut self) -> Task<Message> {
-        self.open_menu = None;
-        if let Some(id) = self.about_window {
-            self.focused_window = Some(id);
+        self.menus.open = None;
+        if let Some(id) = self.windows.about {
+            self.windows.focused = Some(id);
             window::gain_focus(id)
         } else {
             let (id, task) = window::open(window::Settings {
@@ -363,16 +366,16 @@ impl Sought {
                 position: window::Position::Centered,
                 ..base_window_settings()
             });
-            self.about_window = Some(id);
-            self.focused_window = Some(id);
+            self.windows.about = Some(id);
+            self.windows.focused = Some(id);
             task.then(window::gain_focus)
         }
     }
 
     pub(super) fn close_about(&mut self) -> Task<Message> {
-        if let Some(id) = self.about_window.take() {
-            if self.focused_window == Some(id) {
-                self.focused_window = Some(self.main_window);
+        if let Some(id) = self.windows.about.take() {
+            if self.windows.focused == Some(id) {
+                self.windows.focused = Some(self.windows.main);
             }
             window::close(id)
         } else {
@@ -394,15 +397,15 @@ impl Sought {
             Task::none()
         };
 
-        if let Some((old_id, _)) = self.properties_window.take() {
+        if let Some((old_id, _)) = self.windows.properties.take() {
             let (id, open_task) = window::open(window::Settings {
                 size: Size::new(460.0, 260.0),
                 resizable: false,
                 position: window::Position::Centered,
                 ..base_window_settings()
             });
-            self.properties_window = Some((id, entry));
-            self.focused_window = Some(id);
+            self.windows.properties = Some((id, entry));
+            self.windows.focused = Some(id);
             return Task::batch([
                 window::close(old_id),
                 open_task.then(window::gain_focus),
@@ -415,15 +418,15 @@ impl Sought {
             position: window::Position::Centered,
             ..base_window_settings()
         });
-        self.properties_window = Some((id, entry));
-        self.focused_window = Some(id);
+        self.windows.properties = Some((id, entry));
+        self.windows.focused = Some(id);
         Task::batch([open_task.then(window::gain_focus), sniff_task])
     }
 
     pub(super) fn close_properties(&mut self) -> Task<Message> {
-        if let Some((id, _)) = self.properties_window.take() {
-            if self.focused_window == Some(id) {
-                self.focused_window = Some(self.main_window);
+        if let Some((id, _)) = self.windows.properties.take() {
+            if self.windows.focused == Some(id) {
+                self.windows.focused = Some(self.windows.main);
             }
             window::close(id)
         } else {
@@ -501,6 +504,7 @@ impl Sought {
         dst_fs: Arc<dyn FileSystem>,
         select_on_complete: Option<(Side, String)>,
     ) -> Task<Message> {
+        self.console.clear_output();
         let initial_progress = op.progress();
 
         let (id, open_task) = window::open(window::Settings {
@@ -552,7 +556,7 @@ impl Sought {
         let mut tasks = Vec::new();
         if prog.conflict.is_some() && !had_conflict {
             if let Some(conflict) = prog.conflict.clone() {
-                let mut resolver = self.icons.resolver();
+                let mut resolver = self.appearance.icons.resolver();
                 let icon_src_fs = Arc::clone(&src_fs);
                 let icon_dst_fs = Arc::clone(&dst_fs);
                 let icon_task = spawn_blocking(move || {
