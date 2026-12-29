@@ -69,7 +69,7 @@ cargo run -p sought-ui --example screenshots --features papirus-icons
 
 The E2E suite lives in:
 - `crates/sought-ui/tests/common/mod.rs` — reusable `TestHarness` and `build_fixture_fs()`.
-- `crates/sought-ui/tests/e2e.rs` — 18 integration tests covering the full application.
+- `crates/sought-ui/tests/e2e/` — 45 integration tests split by concern into a single `e2e` test binary (`main.rs` + 10 submodules: `async_fs.rs`, `clipboard.rs`, `console.rs`, `dnd.rs`, `file_ops.rs`, `navigation.rs`, `preview.rs`, `sorting_and_filtering.rs`, `tabs.rs`, `windows_and_keyboard.rs`). Filter by module with e.g. `cargo test -p sought-ui --test e2e clipboard::`.
 
 ### How `TestHarness` Works
 
@@ -90,7 +90,7 @@ The E2E suite lives in:
 
 ### Writing a New E2E Test
 
-Add a `#[test]` function to `crates/sought-ui/tests/e2e.rs`:
+Add a `#[test]` function to the matching submodule under `crates/sought-ui/tests/e2e/` (e.g. `navigation.rs`, `file_ops.rs`, `clipboard.rs`):
 
 ```rust
 #[test]
@@ -111,19 +111,18 @@ fn my_new_workflow() {
 }
 ```
 
-### Currently Covered Areas in `tests/e2e.rs`
+### Currently Covered Areas in `tests/e2e/`
 
-- Startup, dual-panel navigation (`Tab`, arrows, `PageUp`/`PageDown`, `Ctrl+Up`/`Ctrl+Down` category jumps, `Home`/`End`, `Enter`, `Backspace`), breadcrumbs, single-click folder opening, and reload (`Ctrl+R`)
-- Tabs (`Ctrl+T`, `Ctrl+Tab`, `Ctrl+W`) and `SessionState` persistence/restore round-trip
-- Sorting (`Name`, `Ext`, `Size`, `Date`, `Attr`) and column resize config persistence
-- Marking (`Space`, `Mark → Select All`, `Ctrl+Shift+A`, `Ctrl+NumpadAdd`) and right-click drag range selection
-- Quick filter (`Ctrl+Alt+<letter>`, `Insensitive`/`Smart` case modes, `Alt`/`None` shortcuts, `Escape`)
-- File operations (`F7` create dir, `Shift+F4` create file, `F5` copy + collision guard, `Shift+F5` copy to new name, `F6` move, `Shift+F6` rename, context menu delete)
-- Context menu, `Properties`, `Options`, and `About` windows (including headless rendering)
-- External launcher recording (`Enter`, `F4`, `F9`, `Open with...`) and non-local FS blocking of OS launchers
-- Exact modifier matching regression checks (`extra_modifiers_do_not_trigger_shortcuts`)
-- Stale async directory-load / MIME-update cancellation and async local MIME sniffing
-- In-app drag-and-drop (copy default, `Shift` move, marked vs. unmarked items, parent row safety, tab hover switch) and external inbound DnD hover/badge rendering
+- **`navigation.rs`** (5 tests): startup, dual-panel navigation (`Tab`, arrows, `PageUp`/`PageDown`, `Ctrl+Up`/`Ctrl+Down` category jumps, `Home`/`End`, `Enter`, `Backspace` cursor preservation), breadcrumbs & separator options, single-click folder opening, reload (`Ctrl+R`), and drive bar navigation / mount / unmount / hotplug
+- **`tabs.rs`** (5 tests): tabs (`Ctrl+T`, `Ctrl+Tab`, `Ctrl+W`, double-click close, locking & locked-tab navigation guard), directory history dropdown & persistence, per-tab sort order, and `SessionState` persistence/restore round-trip
+- **`sorting_and_filtering.rs`** (4 tests): sorting (`Name`, `Ext`, `Size`, `Date`, `Attr`, ignore leading dot), column resize config persistence, marking (`Space`, `Mark → Select All`, `Ctrl+Shift+A`, `Ctrl+NumpadAdd`, right-click drag range selection), and quick filter (`Ctrl+Alt+<letter>`, `Insensitive`/`Smart` case modes, `Alt`/`None` shortcuts, `Escape`)
+- **`file_ops.rs`** (3 tests): file operations (`F7` create dir, `Shift+F4` create file, `F5` copy + collision guard, `Shift+F5` copy to new name, `F6` move, `Shift+F6` rename, context menu delete) and filesystem watch debouncing/reload
+- **`dnd.rs`** (5 tests): in-app drag-and-drop (copy default, `Shift` move, marked vs. unmarked items, parent row safety, tab hover switch) and external inbound DnD hover/badge rendering
+- **`windows_and_keyboard.rs`** (6 tests): headless main-screen rendering, context menu, `Properties`, `Options`, and `About` windows, focused-window `Enter`/`Escape` routing, exact modifier matching (`extra_modifiers_do_not_trigger_shortcuts`), external launcher recording (`Enter`, `F4`, `F9`, `Open with...`), and non-local FS blocking of OS launchers
+- **`console.rs`** (5 tests): command line focus gating & release, built-ins & history navigation, `cd -<n>` history offset, external execution mode / local guard, and output clearing on directory change or file ops
+- **`preview.rs`** (5 tests): standalone `F3` preview window & inline Quick View shortcuts, Rust code viewer default, image-to-text viewer switching, hover-driven Quick View in single-click mode, and native pinch-to-zoom routing
+- **`clipboard.rs`** (5 tests): copy/paste (same-dir duplicate & conflict), cut dimming & clear-on-paste, non-local FS virtual path safety & copy paths, create file from PNG/text clipboard data, and edit/context menu rendering with text-input isolation
+- **`async_fs.rs`** (2 tests): stale async directory-load / MIME-update cancellation and async local MIME sniffing
 
 ### Common Pitfalls
 
@@ -147,8 +146,39 @@ renders screenshots headlessly using `MockFs`, `MemoryConfigStore`, `MemorySessi
 | --- | --- | --- |
 | `docs/screenshots/main-dark.png` | `capture_main_screen(AppPalette::default_dark(), ...)` | `1280 × 768` (rendered at 2× scale by `iced_test`) |
 | `docs/screenshots/main-light.png` | `capture_main_screen(AppPalette::default_light(), ...)` | `1280 × 768` (rendered at 2× scale by `iced_test`) |
-| `docs/screenshots/conflict-dark.png` | `capture_conflict_dialog(AppPalette::default_dark(), ...)` | `560 × 290` (rendered at 2× scale by `iced_test`) |
-| `docs/screenshots/conflict-light.png` | `capture_conflict_dialog(AppPalette::default_light(), ...)` | `560 × 290` (rendered at 2× scale by `iced_test`) |
+| `docs/screenshots/conflict-dark.png` | `capture_conflict_dialog(AppPalette::default_dark(), ...)` | `1280 × 768` (composite: `620 × 290` modal dialog over main window) |
+| `docs/screenshots/conflict-light.png` | `capture_conflict_dialog(AppPalette::default_light(), ...)` | `1280 × 768` (composite: `620 × 290` modal dialog over main window) |
+| `docs/screenshots/console-inline-dark.png` | `capture_console_screenshot(AppPalette::default_dark(), ...)` | `1280 × 768` (rendered at 2× scale by `iced_test`) |
+| `docs/screenshots/console-inline-light.png` | `capture_console_screenshot(AppPalette::default_light(), ...)` | `1280 × 768` (rendered at 2× scale by `iced_test`) |
+| `docs/screenshots/quick-view-code-dark.png` | `capture_quick_view_code(AppPalette::default_dark(), ...)` | `1280 × 768` (rendered at 2× scale by `iced_test`) |
+| `docs/screenshots/quick-view-code-light.png` | `capture_quick_view_code(AppPalette::default_light(), ...)` | `1280 × 768` (rendered at 2× scale by `iced_test`) |
+| `docs/screenshots/preview-image-dark.png` | `capture_preview_image_window(AppPalette::default_dark(), ...)` | `1280 × 768` (composite: `860 × 640` `F3` preview over main window; skipped if gitignored asset is absent) |
+| `docs/screenshots/preview-image-light.png` | `capture_preview_image_window(AppPalette::default_light(), ...)` | `1280 × 768` (composite: `860 × 640` `F3` preview over main window; skipped if gitignored asset is absent) |
+
+### Compositing Multiple Windows, Dialogs & Popups
+
+`examples/screenshots.rs` provides native `iced` widget-level compositing (`render_composite_snapshot`) that stacks arbitrary secondary windows, dialogs, and popups on top of a parent window inside a single `iced::widget::stack!` and renders them in one `Simulator` pass (zero extra dependencies, native `tiny-skia` SDF blurred drop shadows, and 2× HiDPI synthetic title bars):
+
+```rust
+let snapshot = render_composite_snapshot(
+    &app,
+    palette,
+    app.windows.main_window_id(),
+    SCREENSHOT_SIZE,
+    &[OverlayLayer {
+        window_id: dialog_id,
+        size: DIALOG_SIZE,
+        placement: WindowPlacement::Centered, // or CenterOffset { dx, dy } / At { x, y }
+        chrome: WindowChrome::Titled(app.title(dialog_id)), // or WindowChrome::Frameless
+        backdrop_alpha: MODAL_BACKDROP_ALPHA, // 0.28 for modal dialogs, 0.0 for non-modal windows
+    }],
+);
+save_snapshot(snapshot, output_path);
+```
+
+- **`WindowPlacement`**: `Centered`, `CenterOffset { dx, dy }` (for cascading multiple windows), or explicit `At { x, y }`.
+- **`WindowChrome`**: `Titled(String)` (OS-neutral `28 px` themed title bar, `1 px` border, rounded corners, and soft drop shadow) or `Frameless` (border + drop shadow only, suitable for popups).
+- **`backdrop_alpha`**: optional dark scrim drawn directly beneath a layer (`0.28` for modal dialogs, `0.0` for non-modal windows like the `F3` previewer).
 
 ### How `save_snapshot` Works
 
@@ -229,4 +259,10 @@ Follow these steps in `crates/sought-ui/examples/screenshots.rs` to capture a ne
 
 ### Combining Dark & Light Screenshots (Optional)
 
-`docs/screenshots/combine.py` (Python + Pillow) can composite a dark and light pair with an oblique center split into a single showcase image (such as `docs/screenshots/main-split.png`).
+`docs/screenshots/combine.py` (Python + Pillow) composites every `*-dark.png` / `*-light.png` pair in `docs/screenshots/` into a matching `*-split.png` showcase image with an oblique center split (`--slant 0.1` by default):
+
+```bash
+python3 docs/screenshots/combine.py
+```
+
+You can also pass `--dark`, `--light`, and optionally `--output` to combine a single pair, or override `--dir`, `--slant`, `--line-width`, and `--line-color`.

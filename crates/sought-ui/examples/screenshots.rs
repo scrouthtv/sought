@@ -1,7 +1,12 @@
+use iced::alignment::{Horizontal, Vertical};
+use iced::futures::StreamExt;
 use iced::keyboard::key::{Named, Physical};
 use iced::keyboard::{Key, Location, Modifiers};
-use iced::futures::StreamExt;
-use iced::{Settings, Size, Task};
+use iced::widget::{column, container, row, stack, text, Space};
+use iced::{
+    window, Background, Border, Color, Element, Length, Padding, Settings, Shadow, Size, Task,
+    Vector,
+};
 use iced_test::simulator::Simulator;
 use sought_clipboard::MockClipboard;
 use sought_config::{MemoryConfigStore, MemorySessionStore, PanelSession, SessionState};
@@ -10,7 +15,7 @@ use sought_drives::{
     DriveId, DriveInfo, DriveKind, DriveManager, DriveState, DriveTarget, MockDriveManager,
 };
 use sought_fs::{FileSystem, MockFs, MockMeta};
-use sought_theme::AppPalette;
+use sought_theme::{AppPalette, Rgb};
 use sought_ui::app::{AppDeps, Message, Side, Sought};
 use sought_ui::dnd::NoopDndPlatform;
 use sought_ui::icons::IconSet;
@@ -22,7 +27,9 @@ use std::time::{Duration, UNIX_EPOCH};
 
 const SCREENSHOT_SIZE: Size = Size::new(1280.0, 768.0);
 const CONFLICT_DIALOG_SIZE: Size = Size::new(620.0, 290.0);
-const PREVIEW_WINDOW_SIZE: Size = Size::new(900.0, 680.0);
+const PREVIEW_WINDOW_SIZE: Size = Size::new(860.0, 640.0);
+const TITLE_BAR_HEIGHT: f32 = 28.0;
+const MODAL_BACKDROP_ALPHA: f32 = 0.28;
 
 fn main() {
     let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -46,18 +53,24 @@ fn main() {
         AppPalette::default_light(),
         &out_dir.join("conflict-light.png"),
     );
+    let console_sample = || ConsoleOutput {
+        command: "wc -l budget-2026.csv".to_string(),
+        stdout: "142 budget-2026.csv".to_string(),
+        stderr: String::new(),
+        exit_code: Some(0),
+        error: None,
+        running: false,
+        in_terminal: false,
+    };
     capture_console_screenshot(
         AppPalette::default_dark(),
-        ConsoleOutput {
-            command: "wc -l budget-2026.csv".to_string(),
-            stdout: "142 budget-2026.csv".to_string(),
-            stderr: String::new(),
-            exit_code: Some(0),
-            error: None,
-            running: false,
-            in_terminal: false,
-        },
-        &out_dir.join("console-inline.png"),
+        console_sample(),
+        &out_dir.join("console-inline-dark.png"),
+    );
+    capture_console_screenshot(
+        AppPalette::default_light(),
+        console_sample(),
+        &out_dir.join("console-inline-light.png"),
     );
     capture_quick_view_code(
         AppPalette::default_dark(),
@@ -441,15 +454,20 @@ fn capture_preview_image_window(palette: AppPalette, image_bytes: Vec<u8>, outpu
         .keys()
         .next()
         .expect("standalone preview window should open");
-    let theme = app.theme(preview_id);
-    let mut ui = Simulator::with_size(
-        Settings::default(),
-        PREVIEW_WINDOW_SIZE,
-        app.view(preview_id),
+    let preview_title = app.title(preview_id);
+    let snapshot = render_composite_snapshot(
+        &app,
+        palette,
+        app.windows.main_window_id(),
+        SCREENSHOT_SIZE,
+        &[OverlayLayer {
+            window_id: preview_id,
+            size: PREVIEW_WINDOW_SIZE,
+            placement: WindowPlacement::Centered,
+            chrome: WindowChrome::Titled(preview_title),
+            backdrop_alpha: 0.0,
+        }],
     );
-    let snapshot = ui
-        .snapshot(&theme)
-        .expect("render standalone image preview snapshot");
     save_snapshot(snapshot, output_path);
 }
 
@@ -514,19 +532,212 @@ fn capture_conflict_dialog(palette: AppPalette, output_path: &Path) {
         std::thread::sleep(Duration::from_millis(5));
     }
     let conflict_id = conflict_win.expect("conflict window should open");
-    let theme = app.theme(conflict_id);
-    let mut ui = Simulator::with_size(
-        Settings::default(),
-        CONFLICT_DIALOG_SIZE,
-        app.view(conflict_id),
+    let conflict_title = app.title(conflict_id);
+    let snapshot = render_composite_snapshot(
+        &app,
+        palette,
+        app.windows.main_window_id(),
+        SCREENSHOT_SIZE,
+        &[OverlayLayer {
+            window_id: conflict_id,
+            size: CONFLICT_DIALOG_SIZE,
+            placement: WindowPlacement::Centered,
+            chrome: WindowChrome::Titled(conflict_title),
+            backdrop_alpha: MODAL_BACKDROP_ALPHA,
+        }],
     );
-    let snapshot = ui
-        .snapshot(&theme)
-        .expect("render conflict dialog snapshot");
-    drop(ui);
     save_snapshot(snapshot, output_path);
 
     let _ = app.update(Message::CancelActiveOp);
+}
+
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+enum WindowPlacement {
+    /// Centered horizontally and vertically inside the canvas.
+    Centered,
+    /// Centered, then nudged by `(dx, dy)` logical pixels.
+    CenterOffset { dx: f32, dy: f32 },
+    /// Explicit top-left `(x, y)` logical coordinates inside the canvas.
+    At { x: f32, y: f32 },
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+enum WindowChrome {
+    /// OS-neutral synthetic title bar with the given title, border, and drop shadow.
+    Titled(String),
+    /// No title bar — only themed border and drop shadow.
+    Frameless,
+}
+
+struct OverlayLayer {
+    window_id: window::Id,
+    size: Size,
+    placement: WindowPlacement,
+    chrome: WindowChrome,
+    /// Optional dimmed backdrop drawn directly beneath this layer (`0.0` = none).
+    backdrop_alpha: f32,
+}
+
+fn rgb_to_color(rgb: Rgb) -> Color {
+    Color::from_rgb8(rgb.r, rgb.g, rgb.b)
+}
+
+fn render_composite_snapshot(
+    app: &Sought,
+    palette: AppPalette,
+    base_window: window::Id,
+    canvas_size: Size,
+    overlays: &[OverlayLayer],
+) -> iced_test::simulator::Snapshot {
+    let theme = app.theme(base_window);
+    let base_layer: Element<'_, Message> = container(app.view(base_window))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into();
+
+    let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(1 + overlays.len() * 2);
+    layers.push(base_layer);
+
+    let border_color = rgb_to_color(palette.border);
+    let window_bg = rgb_to_color(palette.window_bg);
+    let title_bg = rgb_to_color(palette.button_bg);
+    let title_fg = rgb_to_color(palette.window_fg);
+    let muted_fg = rgb_to_color(palette.muted_fg);
+    let shadow_alpha = if palette.is_dark { 0.55 } else { 0.30 };
+
+    for layer in overlays {
+        if layer.backdrop_alpha > 0.0 {
+            let alpha = layer.backdrop_alpha.clamp(0.0, 1.0);
+            layers.push(
+                container(Space::new())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, alpha))),
+                        ..Default::default()
+                    })
+                    .into(),
+            );
+        }
+
+        let body: Element<'_, Message> = container(app.view(layer.window_id))
+            .width(Length::Fixed(layer.size.width))
+            .height(Length::Fixed(layer.size.height))
+            .clip(true)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(window_bg)),
+                ..Default::default()
+            })
+            .into();
+
+        let (frame_content, total_height): (Element<'_, Message>, f32) = match &layer.chrome {
+            WindowChrome::Titled(title) => {
+                let title_bar = container(
+                    row![
+                        text(title.clone())
+                            .size(12)
+                            .color(title_fg)
+                            .width(Length::Fill)
+                            .align_x(Horizontal::Left)
+                            .wrapping(text::Wrapping::None),
+                        text("×")
+                            .size(14)
+                            .color(muted_fg)
+                            .align_x(Horizontal::Center)
+                            .align_y(Vertical::Center),
+                    ]
+                    .spacing(8)
+                    .align_y(Vertical::Center),
+                )
+                .width(Length::Fixed(layer.size.width))
+                .height(Length::Fixed(TITLE_BAR_HEIGHT))
+                .padding(Padding::from([0.0, 10.0]))
+                .align_y(Vertical::Center)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(title_bg)),
+                    border: Border {
+                        color: Color::TRANSPARENT,
+                        width: 0.0,
+                        radius: iced::border::Radius {
+                            top_left: 5.0,
+                            top_right: 5.0,
+                            bottom_right: 0.0,
+                            bottom_left: 0.0,
+                        },
+                    },
+                    ..Default::default()
+                });
+
+                let separator = container(Space::new())
+                    .width(Length::Fixed(layer.size.width))
+                    .height(Length::Fixed(1.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(border_color)),
+                        ..Default::default()
+                    });
+
+                (
+                    column![title_bar, separator, body]
+                        .width(Length::Fixed(layer.size.width))
+                        .into(),
+                    layer.size.height + TITLE_BAR_HEIGHT + 1.0,
+                )
+            }
+            WindowChrome::Frameless => (body, layer.size.height),
+        };
+
+        let total_width = layer.size.width + 2.0;
+        let total_height = total_height + 2.0;
+
+        let framed = container(frame_content)
+            .clip(true)
+            .padding(1)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(window_bg)),
+                border: Border {
+                    color: border_color,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, shadow_alpha),
+                    offset: Vector::new(0.0, 8.0),
+                    blur_radius: 24.0,
+                },
+                ..Default::default()
+            });
+
+        let (left, top) = match layer.placement {
+            WindowPlacement::Centered => (
+                ((canvas_size.width - total_width) * 0.5).max(0.0),
+                ((canvas_size.height - total_height) * 0.5).max(0.0),
+            ),
+            WindowPlacement::CenterOffset { dx, dy } => (
+                ((canvas_size.width - total_width) * 0.5 + dx).max(0.0),
+                ((canvas_size.height - total_height) * 0.5 + dy).max(0.0),
+            ),
+            WindowPlacement::At { x, y } => (x.max(0.0), y.max(0.0)),
+        };
+
+        layers.push(
+            container(framed)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(Padding {
+                    top,
+                    left,
+                    right: 0.0,
+                    bottom: 0.0,
+                })
+                .into(),
+        );
+    }
+
+    let composed: Element<'_, Message> = stack(layers).width(Length::Fill).height(Length::Fill).into();
+    let mut ui = Simulator::with_size(Settings::default(), canvas_size, composed);
+    ui.snapshot(&theme).expect("render composite snapshot")
 }
 
 fn save_snapshot(snapshot: iced_test::simulator::Snapshot, output_path: &Path) {

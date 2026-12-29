@@ -1,0 +1,359 @@
+use crate::common::{TestHarness, TEST_WINDOW_SIZE};
+use iced::keyboard::key::Named;
+use iced::keyboard::Modifiers;
+use iced::Size;
+use sought_config::{
+    BreadcrumbSeparator, MemoryConfigStore, MemorySessionStore,
+};
+use sought_fs::{MockFs, SortKey};
+use sought_ui::app::{Message, Side};
+use sought_ui::ui::options::CategoryId;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[test]
+fn startup_navigation_breadcrumbs_and_reload() {
+    let mut h = TestHarness::new_with_fixture();
+
+    assert_eq!(h.app.active_side(), Side::Left);
+    assert_eq!(
+        h.app.active_panel().cwd,
+        PathBuf::from("/home/alex/projects/sought")
+    );
+    assert_eq!(
+        h.app.inactive_panel().cwd,
+        PathBuf::from("/home/alex/Documents")
+    );
+
+    // Switch active panel with Tab.
+    h.press_named(Named::Tab);
+    assert_eq!(h.app.active_side(), Side::Right);
+    h.press_named(Named::Tab);
+    assert_eq!(h.app.active_side(), Side::Left);
+
+    // Navigate with ArrowDown, End, Home.
+    h.press_named(Named::ArrowDown);
+    assert_eq!(h.app.active_panel().cursor, 1);
+    h.press_named(Named::End);
+    assert_eq!(
+        h.app.active_panel().cursor,
+        h.app.active_panel().entries.len() - 1
+    );
+    h.press_named(Named::Home);
+    assert_eq!(h.app.active_panel().cursor, 0);
+
+    // Enter `crates` folder via Enter, then go back up via Backspace (restoring cursor on `crates`).
+    let crates_idx = h.cursor_index_of(Side::Left, "crates");
+    for _ in 0..crates_idx {
+        h.press_named(Named::ArrowDown);
+    }
+    h.press_named(Named::Enter);
+    assert_eq!(
+        h.app.active_panel().cwd,
+        PathBuf::from("/home/alex/projects/sought/crates")
+    );
+    assert!(h.active_entry_names().contains(&"lib.rs".to_string()));
+
+    h.press_named(Named::Backspace);
+    assert_eq!(
+        h.app.active_panel().cwd,
+        PathBuf::from("/home/alex/projects/sought")
+    );
+    assert_eq!(
+        h.app.active_panel().entries[h.app.active_panel().cursor].display_file_name(),
+        "crates"
+    );
+
+    // Breadcrumb click jumps directly to `/home/alex`.
+    h.update(Message::BreadcrumbClicked(
+        Side::Left,
+        PathBuf::from("/home/alex"),
+    ));
+    assert_eq!(h.app.active_panel().cwd, PathBuf::from("/home/alex"));
+
+    // Single-click folder opening when enabled in config.
+    h.update(Message::SetOpenFolderOnSingleClick(true));
+    let docs_idx = h.cursor_index_of(Side::Left, "Documents");
+    h.update(Message::RowClicked(Side::Left, docs_idx));
+    assert_eq!(
+        h.app.active_panel().cwd,
+        PathBuf::from("/home/alex/Documents")
+    );
+
+    // External MockFs mutation picked up by Ctrl+R reload.
+    h.fs.add_file("/home/alex/Documents/fresh.txt", b"hi".as_slice());
+    h.press_char_with_mods("r", Modifiers::CTRL);
+    assert!(h.active_entry_names().contains(&"fresh.txt".to_string()));
+}
+
+#[test]
+fn page_up_down_and_ctrl_category_navigation() {
+    let fs = Arc::new(MockFs::new(true));
+    fs.add_dir("/work");
+    for i in 0..25 {
+        let prefix = match i {
+            0..=7 => "alpha",
+            8..=15 => "beta",
+            _ => "gamma",
+        };
+        let ext = match i % 3 {
+            0 => "md",
+            1 => "rs",
+            _ => "txt",
+        };
+        fs.add_file(format!("/work/{prefix}_{i:02}.{ext}"), b"data".as_slice());
+    }
+    let mut h = TestHarness::with_fs_and_stores(
+        fs,
+        PathBuf::from("/work"),
+        PathBuf::from("/work"),
+        MemoryConfigStore::new(),
+        MemorySessionStore::new(),
+    );
+
+    // PageDown moves cursor down by a page; PageUp moves it back up.
+    assert_eq!(h.app.active_panel().cursor, 0);
+    h.press_named(Named::PageDown);
+    let after_page_down = h.app.active_panel().cursor;
+    assert!(after_page_down > 1);
+    h.press_named(Named::PageUp);
+    assert_eq!(h.app.active_panel().cursor, 0);
+
+    // Ctrl+Down / Ctrl+Up jump between starting-letter categories when sorted by Name.
+    h.press_named_with_mods(Named::ArrowDown, Modifiers::CTRL);
+    assert_eq!(
+        h.app.active_panel().entries[h.app.active_panel().cursor].display_file_name(),
+        "alpha_00.md"
+    );
+    h.press_named_with_mods(Named::ArrowDown, Modifiers::CTRL);
+    assert_eq!(
+        h.app.active_panel().entries[h.app.active_panel().cursor].display_file_name(),
+        "beta_08.txt"
+    );
+    h.press_named_with_mods(Named::ArrowDown, Modifiers::CTRL);
+    assert_eq!(
+        h.app.active_panel().entries[h.app.active_panel().cursor].display_file_name(),
+        "gamma_16.rs"
+    );
+    h.press_named_with_mods(Named::ArrowUp, Modifiers::CTRL);
+    assert_eq!(
+        h.app.active_panel().entries[h.app.active_panel().cursor].display_file_name(),
+        "beta_08.txt"
+    );
+
+    // Sort by Extension: Ctrl+Down jumps between extensions (.. -> md -> rs -> txt).
+    h.update(Message::SortColumnClicked(Side::Left, SortKey::Ext));
+    h.press_named(Named::Home);
+    assert_eq!(h.app.active_panel().entries[h.app.active_panel().cursor].name, "..");
+    h.press_named_with_mods(Named::ArrowDown, Modifiers::CTRL);
+    assert_eq!(h.app.active_panel().entries[h.app.active_panel().cursor].ext, "md");
+    h.press_named_with_mods(Named::ArrowDown, Modifiers::CTRL);
+    assert_eq!(h.app.active_panel().entries[h.app.active_panel().cursor].ext, "rs");
+    h.press_named_with_mods(Named::ArrowDown, Modifiers::CTRL);
+    assert_eq!(h.app.active_panel().entries[h.app.active_panel().cursor].ext, "txt");
+    h.press_named_with_mods(Named::ArrowUp, Modifiers::CTRL);
+    assert_eq!(h.app.active_panel().entries[h.app.active_panel().cursor].ext, "rs");
+}
+
+#[test]
+fn backspace_go_up_preserves_cursor_against_synthetic_hover() {
+    let fs = Arc::new(MockFs::new(true));
+    for i in 0..45 {
+        fs.add_dir(format!("/home/test/dir_{i:02}"));
+    }
+    fs.add_dir("/home/test/Videos");
+    fs.add_file("/home/test/Videos/clip.mp4", b"video".as_slice());
+
+    let mut h = TestHarness::with_fs_and_stores(
+        fs,
+        PathBuf::from("/home/test/Videos"),
+        PathBuf::from("/home/test"),
+        MemoryConfigStore::new(),
+        MemorySessionStore::new(),
+    );
+    h.update(Message::SetOpenFolderOnSingleClick(true));
+    assert!(h.app.config().file_browsing.open_folder_on_single_click);
+
+    // Go up via Backspace: cursor should land on `Videos` (well past the first page).
+    h.press_named(Named::Backspace);
+    assert_eq!(h.app.active_panel().cwd, PathBuf::from("/home/test"));
+    let videos_idx = h.cursor_index_of(Side::Left, "Videos");
+    assert!(videos_idx > 20);
+    assert_eq!(h.app.active_panel().cursor, videos_idx);
+
+    // A synthetic RowHovered fired by scroll_to while the mouse stays still must NOT steal cursor.
+    h.update(Message::RowHovered(Side::Left, 30));
+    assert_eq!(h.app.active_panel().cursor, videos_idx);
+
+    // Once the mouse actually moves, hover selection resumes normally.
+    h.update(Message::CursorMoved(iced::Point::new(120.0, 240.0)));
+    h.update(Message::RowHovered(Side::Left, 30));
+    assert_eq!(h.app.active_panel().cursor, 30);
+}
+
+#[test]
+fn breadcrumb_separator_option_renders_and_persists() {
+    let mut h = TestHarness::new_with_fixture();
+    let win = h.main_window();
+
+    assert_eq!(
+        h.app.config().file_browsing.breadcrumb_separator,
+        BreadcrumbSeparator::Chevron
+    );
+    h.interact_window(win, TEST_WINDOW_SIZE, |ui| {
+        assert!(ui.find(">").is_ok());
+    });
+
+    h.update(Message::SetBreadcrumbSeparator(BreadcrumbSeparator::OsSpecific));
+    assert_eq!(
+        h.app.config().file_browsing.breadcrumb_separator,
+        BreadcrumbSeparator::OsSpecific
+    );
+    assert_eq!(
+        h.config_store
+            .current()
+            .unwrap()
+            .file_browsing
+            .breadcrumb_separator,
+        BreadcrumbSeparator::OsSpecific
+    );
+    h.interact_window(win, TEST_WINDOW_SIZE, |ui| {
+        assert!(ui.find(">").is_err());
+        assert!(ui.find("/").is_ok());
+    });
+}
+
+#[test]
+fn drive_bar_navigation_mount_unmount_hotplug_and_options() {
+    let mut h = TestHarness::new_with_local_mock_fixture();
+    let main_id = h.main_window();
+
+    // Default fixture hides `efi` (hint_ignore = true) and shows Home, /, data, and unmounted USB.
+    let labels: Vec<String> = h.app.drives.drives().iter().map(|d| d.label.clone()).collect();
+    assert!(labels.contains(&"Home".to_string()));
+    assert!(labels.contains(&"/".to_string()));
+    assert!(labels.contains(&"data".to_string()));
+    assert!(labels.contains(&"USB".to_string()));
+    assert!(!labels.contains(&"EFI".to_string()));
+    h.assert_window_renders(main_id, TEST_WINDOW_SIZE);
+
+    // Enabling show_ignored reveals the EFI volume and persists config.
+    h.update(Message::SetShowIgnoredDrives(true));
+    assert!(h.app.drives.drives().iter().any(|d| d.label == "EFI"));
+    assert!(h.config_store.current().expect("saved config").drives.show_ignored);
+
+    // Left-click mounted `data` drive navigates to `/data`.
+    h.update(Message::DriveClicked(
+        Side::Left,
+        sought_drives::DriveId("data".into()),
+    ));
+    assert_eq!(h.app.left_tabs().active_tab().cwd, PathBuf::from("/data"));
+
+    // Enter `/data/backups`, switch to `/`, then test LastVisited vs Root behavior.
+    h.update(Message::BreadcrumbClicked(
+        Side::Left,
+        PathBuf::from("/data/backups"),
+    ));
+    assert_eq!(
+        h.app.left_tabs().active_tab().cwd,
+        PathBuf::from("/data/backups")
+    );
+
+    h.update(Message::DriveClicked(
+        Side::Left,
+        sought_drives::DriveId("root".into()),
+    ));
+    assert_eq!(h.app.left_tabs().active_tab().cwd, PathBuf::from("/"));
+
+    // In default Root mode, clicking `data` returns to `/data`.
+    h.update(Message::DriveClicked(
+        Side::Left,
+        sought_drives::DriveId("data".into()),
+    ));
+    assert_eq!(h.app.left_tabs().active_tab().cwd, PathBuf::from("/data"));
+
+    // In LastVisited mode, switching away and back restores `/data/backups`.
+    h.update(Message::SetDriveClickBehavior(
+        sought_config::DriveClickBehavior::LastVisited,
+    ));
+    h.update(Message::BreadcrumbClicked(
+        Side::Left,
+        PathBuf::from("/data/backups"),
+    ));
+    assert_eq!(
+        h.app.left_tabs().active_tab().cwd,
+        PathBuf::from("/data/backups")
+    );
+    h.update(Message::DriveClicked(
+        Side::Left,
+        sought_drives::DriveId("root".into()),
+    ));
+    h.update(Message::DriveClicked(
+        Side::Left,
+        sought_drives::DriveId("data".into()),
+    ));
+    assert_eq!(
+        h.app.left_tabs().active_tab().cwd,
+        PathBuf::from("/data/backups")
+    );
+
+    // Left-click unmounted USB mounts asynchronously and navigates into it.
+    h.update(Message::DriveClicked(
+        Side::Left,
+        sought_drives::DriveId("usb".into()),
+    ));
+    assert_eq!(
+        h.app.left_tabs().active_tab().cwd,
+        PathBuf::from("/run/media/mock/USB")
+    );
+    assert!(h.drives.take_calls().contains(&"mount:usb".to_string()));
+
+    // Middle-clicking a drive opens it in a new tab.
+    let tabs_before = h.app.left_tabs().tabs.len();
+    h.update(Message::DriveMiddleClicked(
+        Side::Left,
+        sought_drives::DriveId("data".into()),
+    ));
+    assert_eq!(h.app.left_tabs().tabs.len(), tabs_before + 1);
+    assert_eq!(h.app.left_tabs().active_tab().cwd, PathBuf::from("/data"));
+
+    // Right-click context menu renders and unmounting the active USB drive falls back to Home.
+    h.update(Message::TabSelected(Side::Left, 0));
+    assert_eq!(
+        h.app.left_tabs().active_tab().cwd,
+        PathBuf::from("/run/media/mock/USB")
+    );
+    h.update(Message::DriveRightClicked(
+        Side::Left,
+        sought_drives::DriveId("usb".into()),
+    ));
+    assert!(h.app.menus.drive_context_menu().is_some());
+    h.assert_window_renders(main_id, TEST_WINDOW_SIZE);
+    h.update(Message::DriveContextUnmount);
+    assert_eq!(
+        h.app.left_tabs().active_tab().cwd,
+        PathBuf::from("/home/alex")
+    );
+    assert!(h.drives.take_calls().contains(&"unmount:usb".to_string()));
+
+    // Ejecting a drive removes it on hotplug refresh.
+    h.update(Message::DriveRightClicked(
+        Side::Left,
+        sought_drives::DriveId("usb".into()),
+    ));
+    h.update(Message::DriveContextEject);
+    assert!(!h.app.drives.drives().iter().any(|d| d.label == "USB"));
+
+    // Hotplug event reloads updated drive list.
+    let mut updated = crate::common::build_fixture_drives();
+    updated.retain(|d| d.id.0 != "data");
+    h.drives.set_drives(updated);
+    h.update(Message::DriveHotplugChanged);
+    assert!(!h.app.drives.drives().iter().any(|d| d.label == "data"));
+
+    // Options → Drives category renders cleanly.
+    h.update(Message::OpenOptions);
+    h.update(Message::SelectOptionsCategory(CategoryId::Drives));
+    let opts_id = h.app.windows.options_window().expect("options window open");
+    h.assert_window_renders(opts_id, Size::new(720.0, 480.0));
+}
