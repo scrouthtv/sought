@@ -56,7 +56,7 @@ pub fn extract_nsworkspace_icon(path: &Path) -> Option<image::Handle> {
         let mut rgba = std::slice::from_raw_parts(data_ptr, size * size * 4).to_vec();
 
         // Unpremultiply alpha from Cocoa's premultiplied RGBA buffer.
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             let a = px[3] as u16;
             if a > 0 && a < 255 {
                 px[0] = ((px[0] as u16 * 255) / a).min(255) as u8;

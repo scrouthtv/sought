@@ -155,7 +155,7 @@ pub fn extract_shell_icon(path: &Path) -> Option<image::Handle> {
         }
 
         // Convert BGRA -> RGBA.
-        for chunk in bgra.chunks_exact_mut(4) {
+        for chunk in bgra.as_chunks_mut::<4>().0 {
             chunk.swap(0, 2);
         }
 

@@ -117,8 +117,9 @@ impl Drop for WinDriveWatcher {
 
 impl DriveWatcher for WinDriveWatcher {}
 
-static GLOBAL_WATCH_CB: std::sync::Mutex<Option<Box<dyn Fn(DriveChangeEvent) + Send + Sync>>> =
-    std::sync::Mutex::new(None);
+type WatchCallback = Box<dyn Fn(DriveChangeEvent) + Send + Sync>;
+
+static GLOBAL_WATCH_CB: std::sync::Mutex<Option<WatchCallback>> = std::sync::Mutex::new(None);
 
 unsafe extern "system" fn wnd_proc(
     hwnd: *mut std::ffi::c_void,
