@@ -85,8 +85,12 @@ fn decode_file_uri(uri: &str) -> Option<PathBuf> {
     #[cfg(not(unix))]
     {
         let s = String::from_utf8(bytes).ok()?;
-        let s = s.strip_prefix('/').unwrap_or(&s);
-        Some(PathBuf::from(s))
+        // Strip the leading `/` only for Windows drive-letter URIs like `/C:/foo`.
+        let stripped = match s.as_bytes() {
+            [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => &s[1..],
+            _ => &s,
+        };
+        Some(PathBuf::from(stripped))
     }
 }
 
