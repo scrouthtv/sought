@@ -24,9 +24,9 @@ When introducing new features that don't match an existing crate, consider creat
 `.cargo/config.toml` sets `ICED_TEST_BACKEND = "tiny-skia"` so headless `iced_test` rendering runs on CPU without X11/Wayland or a GPU.
 
 ```bash
-# Required before finishing any task
+# Required before finishing any task (run only on our workspace crates via --workspace)
 cargo test --workspace
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets --no-deps
 
 # Regenerate main-screen screenshots (dark + light) after UI changes
 cargo run -p sought-ui --example screenshots --features papirus-icons
@@ -34,6 +34,20 @@ cargo run -p sought-ui --example screenshots --features papirus-icons
 # Run the desktop app (use release mode for smooth UI performance)
 cargo run -r -p sought-ui
 ```
+
+---
+
+## Git & GitHub Workflow
+
+- **Use `gh` CLI**: Always use `gh` for GitHub operations (issues, comments, PRs, labels, CI runs, repo metadata) instead of curling the GitHub API directly — `gh` authentication is already configured and more reliable.
+- **Branch Naming**: Branch from `main` using a short, descriptive prefixed name:
+  - `feat/<topic>` — new features or enhancements
+  - `fix/<topic>` — bug fixes
+  - `docs/<topic>` — documentation, templates, or `AGENTS.md` updates
+  - `ci/<topic>` — CI workflows and repo automation
+  - `refactor/<topic>` — internal refactors with no behavior change
+- **Commit Messages**: Use imperative mood with a concise, capitalized subject line (e.g. `Fix menu bar single-click and hover switching (#9)`), referencing the relevant issue number (`(#12)` or `Fixes #12` in the PR description).
+- **Focused Pull Requests**: Keep each PR strictly focused and on-topic. Do not bundle unrelated bugs, clippy warnings, or cleanups noticed along the way into the same PR — open a separate PR or file an issue instead.
 
 ---
 
@@ -46,7 +60,7 @@ cargo run -r -p sought-ui
 
 ### 2. Docs and Screenshots
 - For all new or changed behavior add or update unit tests and hermetic E2E in `crates/sought-ui/tests/e2e.rs`.
-- Always run `cargo test --workspace` and `cargo clippy --workspace --all-targets` before finishing.
+- Always run `cargo test --workspace` and `cargo clippy --workspace --all-targets --no-deps` before finishing (limiting tests and clippy to our workspace crates).
 - Always update the relevant `docs/*.md` file when architecture, config, or behavior changes
 - Regenerate screenshots as required.
 
