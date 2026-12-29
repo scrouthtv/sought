@@ -24,7 +24,7 @@ def combine_split(
     dark_path: Path,
     light_path: Path,
     output_path: Path,
-    slant_ratio: float = 0.04,
+    slant_ratio: float = 0.1,
     line_width: int = 6,
     line_color: tuple[int, int, int, int] = (61, 174, 233, 255),
 ) -> None:
@@ -75,31 +75,66 @@ def combine_split(
     print(f"Saved {output_path} ({w}x{h})")
 
 
+def combine_all(
+    directory: Path,
+    slant_ratio: float = 0.1,
+    line_width: int = 6,
+    line_color: tuple[int, int, int, int] = (61, 174, 233, 255),
+) -> None:
+    """Combine every *-dark.png / *-light.png pair in `directory` into *-split.png."""
+    dark_files = sorted(directory.glob("*-dark.png"))
+    combined_count = 0
+    for dark_path in dark_files:
+        stem = dark_path.name.removesuffix("-dark.png")
+        light_path = directory / f"{stem}-light.png"
+        if not light_path.is_file():
+            print(f"Skipping {dark_path.name} (missing {light_path.name})")
+            continue
+        output_path = directory / f"{stem}-split.png"
+        combine_split(
+            dark_path=dark_path,
+            light_path=light_path,
+            output_path=output_path,
+            slant_ratio=slant_ratio,
+            line_width=line_width,
+            line_color=line_color,
+        )
+        combined_count += 1
+    if combined_count == 0:
+        print(f"No *-dark.png / *-light.png pairs found in {directory}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--dir",
+        type=Path,
+        default=Path(__file__).resolve().parent,
+        help="Directory to scan for *-dark.png / *-light.png pairs (default: script directory)",
+    )
+    parser.add_argument(
         "--dark",
         type=Path,
-        default=Path("main-dark.png"),
-        help="Path to the dark screenshot",
+        default=None,
+        help="Path to a single dark screenshot (requires --light)",
     )
     parser.add_argument(
         "--light",
         type=Path,
-        default=Path("main-light.png"),
-        help="Path to the light screenshot",
+        default=None,
+        help="Path to a single light screenshot (requires --dark)",
     )
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("main-split.png"),
-        help="Path for the combined output image",
+        default=None,
+        help="Path for the combined output image when using --dark and --light",
     )
     parser.add_argument(
         "--slant",
         type=float,
-        default=0.04,
-        help="Oblique slant as a fraction of image width (default: 0.04)",
+        default=0.1,
+        help="Oblique slant as a fraction of image width (default: 0.1)",
     )
     parser.add_argument(
         "--line-width",
@@ -115,14 +150,28 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    combine_split(
-        dark_path=args.dark,
-        light_path=args.light,
-        output_path=args.output,
-        slant_ratio=args.slant,
-        line_width=args.line_width,
-        line_color=args.line_color,
-    )
+    if args.dark is not None or args.light is not None:
+        if args.dark is None or args.light is None:
+            parser.error("--dark and --light must be provided together")
+        output = args.output
+        if output is None:
+            stem = args.dark.name.removesuffix("-dark.png")
+            output = args.dark.parent / f"{stem}-split.png"
+        combine_split(
+            dark_path=args.dark,
+            light_path=args.light,
+            output_path=output,
+            slant_ratio=args.slant,
+            line_width=args.line_width,
+            line_color=args.line_color,
+        )
+    else:
+        combine_all(
+            directory=args.dir,
+            slant_ratio=args.slant,
+            line_width=args.line_width,
+            line_color=args.line_color,
+        )
 
 
 if __name__ == "__main__":
