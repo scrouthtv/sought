@@ -43,10 +43,9 @@ pub enum IconHandle {
 
 ### Two-Phase Caching
 
-To avoid disk I/O or OS shell calls during rendering, `IconSet` separates loading from lookup:
-1. **`IconSet::warm_cache(&mut self, entries: &[FileEntry])`**: synchronous cache population helper kept for unit tests and direct callers. File panels and conflict dialogs resolve icons asynchronously via `IconResolver` on background threads (`spawn_blocking` / `spawn_blocking_stream`) and merge results with `IconSet::apply_resolved`.
-2. **Background resolution**: `app/tasks.rs` creates an `IconResolver` snapshot and runs MIME plus platform icon resolution in a blocking stream when the directory listing or MIME information changes. Its `ResolvedIcons` result is merged into `IconSet` with `apply_resolved`.
-3. **`IconSet::icon_for(&self, entry: &FileEntry, is_local: bool) -> IconHandle`**: pure `O(1)` `HashMap` lookup during `view()`. `is_local` prevents host XDG `special_dirs` from being applied to remote or mock entries whose paths happen to collide with host paths.
+To avoid disk I/O or OS shell calls during rendering, `IconSet` separates background resolution from lookup:
+1. **Background resolution**: `app/tasks.rs` and `app/dialogs.rs` create an `IconResolver` snapshot and run MIME plus platform icon resolution off the UI thread (`spawn_blocking` / `spawn_blocking_stream`), merging `ResolvedIcons` back into `IconSet` with `apply_resolved`. On macOS, AppKit `NSWorkspace`/`NSGraphicsContext` drawing is batched onto the main queue via `dispatch_async_f` while alpha unpremultiplication stays on the worker thread.
+2. **`IconSet::icon_for(&self, entry: &FileEntry, is_local: bool) -> IconHandle`**: pure `O(1)` `HashMap` lookup during `view()`. `is_local` prevents host XDG `special_dirs` from being applied to remote or mock entries whose paths happen to collide with host paths.
 
 | Cache Field | Key | Used For |
 | --- | --- | --- |
@@ -54,7 +53,7 @@ To avoid disk I/O or OS shell calls during rendering, `IconSet` separates loadin
 | `path_cache` | `PathBuf` | Per-path icons on Windows (folders, `.exe`, `.ico`, `.lnk`, `.cur`) and macOS (directories, `.app`); also receives resolved per-path entries from the background task. |
 | `mime_cache` | `String` | Linux MIME strings (e.g. `application/pdf`), Windows extensions (`win-ext:<ext>`), macOS extensions (`mac-ext:<ext>`). |
 
-> **Note:** `warm_cache` stores the resolved handle (or the generic file handle on failure) in `mime_cache`, preventing repeated misses for that MIME key during the same session. Linux name lookup additionally caches negative entries in `icon_name_cache`.
+> **Note:** `IconResolver` caches resolved handles (and negative lookups in `icon_name_cache` on Linux) so repeated directory reloads avoid redundant OS icon queries during the same session.
 
 ---
 
@@ -145,7 +144,7 @@ On Windows (including Windows 11), `extract_shell_icon(path)` queries the Shell 
 
 ### Windows Troubleshooting
 
-- **Extensionless files all share one icon**: because regular files are cached under `win-ext:`, all extensionless files share `"win-ext:"`. If a file has no extension and needs per-file shell lookup, add it to the `per_path` condition in `IconSet::warm_cache`.
+- **Extensionless files all share one icon**: because regular files are cached under `win-ext:`, all extensionless files share `"win-ext:"`. If a file has no extension and needs per-file shell lookup, add it to the `per_path` condition in `IconResolver::resolve_platform_entries`.
 - **Transparency glitches on legacy monochrome icons**: when `info.hbmColor.is_null()`, `extract_shell_icon` currently reads `hbmMask` directly without applying the separate AND/XOR mask to punch out alpha.
 - **Resource leaks**: ensure every early return after `SHGetFileInfoW` calls `DestroyIcon(h_icon)` and every `CreateCompatibleDC` has a matching `DeleteDC`.
 - **Blurry icons on high-DPI displays**: `SHGFI_SMALLICON` requests the system small icon (typically 16×16). Switching to `SHGFI_LARGEICON` (32×32) or `SHGetImageList` gives sharper downscaled icons if needed.
@@ -177,7 +176,7 @@ On macOS, `extract_nsworkspace_icon(path)` uses AppKit via `objc2`, `objc2-found
 - **Dark fringes / halos around semi-transparent edges**: caused by premultiplied vs straight alpha mismatch. Check the unpremultiplication loop in `icons_mac.rs`.
 - **Non-UTF-8 paths return fallback icon**: `path.to_str()?` returns `None` for invalid UTF-8 paths.
 - **Extensionless files share one icon**: cached under `"mac-ext:"`, same tradeoff as Windows.
-- **Crashing or empty context**: AppKit drawing (`NSGraphicsContext::setCurrentContext`) is performed by `extract_nsworkspace_icon`. The directory task currently calls `resolve_platform_entries` from a blocking stream, so if AppKit requires main-thread use in a future runtime configuration, this extraction must be moved or dispatched back to the UI/main thread.
+- **Main-thread AppKit safety**: `extract_nsworkspace_icons_batch` dispatches `NSWorkspace::iconForFile` + `NSGraphicsContext` drawing onto the macOS main queue (`_dispatch_main_q`) via `dispatch_async_f` in a single batch per directory, while keeping RGBA unpremultiplication and `image::Handle` creation on the background worker thread.
 - **Crispness on Retina displays**: `size` is hardcoded to `32` pixels, which provides 2× supersampling when rendered at `16.0` logical pixels.
 
 ---
@@ -222,7 +221,7 @@ In `crates/sought-ui/src/ui/panel.rs`, `EntryKind::SymlinkDir` and `EntryKind::S
 | [`crates/sought-fs/src/local.rs`](../crates/sought-fs/src/local.rs) | Lists local entries with `mime_type: None` (populated asynchronously via `FileSystem::detect_mime`) and guards regular files so FIFOs/devices never block |
 | [`crates/sought-ui/src/app_icon.rs`](../crates/sought-ui/src/app_icon.rs) | Cross-platform application icon (`window_icon`, Linux XDG desktop/SVG registration, Windows `WM_SETICON`, macOS `NSApplication` icon) |
 | [`crates/sought-ui/build.rs`](../crates/sought-ui/build.rs) | Rasterizes `docs/sought.svg` to `OUT_DIR/sought.png` and embeds `sought.ico` as a Win32 PE resource in `sought.exe` on Windows |
-| [`crates/sought-ui/src/icons.rs`](../crates/sought-ui/src/icons.rs) | `IconHandle`, `IconSet`, caching (`warm_cache` / `icon_for`), Linux theme lookup, special XDG folders, inline SVG fallbacks |
+| [`crates/sought-ui/src/icons.rs`](../crates/sought-ui/src/icons.rs) | `IconHandle`, `IconSet`, `IconResolver`, caching (`warm_cache` / `icon_for`), Linux theme lookup, special XDG folders, inline SVG fallbacks |
 | [`crates/sought-ui/src/icons_win.rs`](../crates/sought-ui/src/icons_win.rs) | Windows `SHGetFileInfoW` → RGBA extraction |
 | [`crates/sought-ui/src/icons_mac.rs`](../crates/sought-ui/src/icons_mac.rs) | macOS `NSWorkspace::iconForFile` → RGBA extraction |
 | [`crates/sought-ui/src/papirus.rs`](../crates/sought-ui/src/papirus.rs) | Optional bundled Papirus-style category SVGs (`--features papirus-icons`) |
