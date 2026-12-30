@@ -1,4 +1,4 @@
-use crate::app::{Dialog, Message, TopMenu, CONSOLE_INPUT_ID, DIALOG_INPUT_ID};
+use crate::app::{Dialog, Message, QuickFilterMode, TopMenu, CONSOLE_INPUT_ID, DIALOG_INPUT_ID};
 use crate::icons::IconSet;
 use crate::theme::{
     console_input_style, dialog_button_style, dialog_primary_button_style, divider_style,
@@ -10,7 +10,7 @@ use iced::widget::{
     tooltip, Space,
 };
 use iced::{Element, Font, Length, Padding};
-use sought_config::{CommandExecutionMode, FontSpec, QuickFilterMode, MIN_FONT_SIZE};
+use sought_config::{CommandExecutionMode, FontSpec, MIN_FONT_SIZE};
 use sought_console::{Console, ConsoleOutput, BUILTIN_HELP};
 use sought_fs::{
     format_size, ConflictResolution, FileConflict, FileEntry, FileOpKind, FileOpProgress,
@@ -462,11 +462,12 @@ pub fn view_edit_dropdown<'a>(palette: AppPalette) -> Element<'a, Message> {
 
 pub fn view_mark_dropdown<'a>(
     palette: AppPalette,
-    default_mode: QuickFilterMode,
+    hide_non_matching: bool,
 ) -> Element<'a, Message> {
-    let (search_shortcut, filter_shortcut) = match default_mode {
-        QuickFilterMode::Search => (SHORTCUT_QUICK_DEFAULT, SHORTCUT_QUICK_ALT),
-        QuickFilterMode::Filter => (SHORTCUT_QUICK_ALT, SHORTCUT_QUICK_DEFAULT),
+    let (search_shortcut, filter_shortcut) = if hide_non_matching {
+        (SHORTCUT_QUICK_ALT, SHORTCUT_QUICK_DEFAULT)
+    } else {
+        (SHORTCUT_QUICK_DEFAULT, SHORTCUT_QUICK_ALT)
     };
     let items = column![
         menu_item_row(

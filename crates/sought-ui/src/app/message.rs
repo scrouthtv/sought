@@ -1,4 +1,5 @@
 use super::panel::LoadedDirectory;
+use super::panel::QuickFilterMode;
 use super::watch::{WatchHandle, WatchKey};
 use crate::dnd::{ExternalDragOutcome, ExternalInboundEvent};
 use crate::icons::ResolvedIcons;
@@ -10,8 +11,8 @@ use iced::{window, Point};
 use sought_clipboard::ClipboardContent;
 use sought_config::{
     BreadcrumbSeparator, CommandExecutionMode, CustomColorSlot, DirectTypingAction,
-    DriveClickBehavior, FontArea, QuickFilterCase, QuickFilterMode, QuickFilterShortcut,
-    QuickViewTabBehavior, ResizableColumn, RightClickMode, ThemeMode,
+    DriveClickBehavior, FontArea, QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior,
+    ResizableColumn, RightClickMode, ThemeMode,
 };
 use sought_console::CommandOutput;
 use sought_drives::{DriveId, DriveInfo};
@@ -238,7 +239,7 @@ pub enum Message {
     SetOpenFolderOnSingleClick(bool),
     SetAdvanceCursorOnSelect(bool),
     SetAutoRefresh(bool),
-    SetQuickFilterDefaultMode(QuickFilterMode),
+    SetQuickFilterHideNonMatching(bool),
     SetQuickFilterCase(QuickFilterCase),
     SetQuickFilterShortcut(QuickFilterShortcut),
     SetSortIgnoreLeadingDot(bool),
