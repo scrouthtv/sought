@@ -6,6 +6,7 @@ members = [
     "crates/sought-console",
     "crates/sought-drives",
     "crates/sought-fs",
+    "crates/sought-palette",
     "crates/sought-preview",
     "crates/sought-theme",
     "crates/sought-ui",

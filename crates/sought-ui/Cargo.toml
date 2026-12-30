@@ -28,6 +28,7 @@ sought-config = { path = "../sought-config" }
 sought-console = { path = "../sought-console" }
 sought-drives = { path = "../sought-drives" }
 sought-fs = { path = "../sought-fs" }
+sought-palette = { path = "../sought-palette" }
 sought-preview = { path = "../sought-preview", default-features = false }
 sought-theme = { path = "../sought-theme" }
 iced = { version = "0.14", features = ["svg", "image", "smol"] }

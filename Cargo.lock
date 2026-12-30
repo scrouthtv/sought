@@ -4689,6 +4689,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sought-palette"
+version = "0.1.0"
+
+[[package]]
 name = "sought-preview"
 version = "0.1.0"
 dependencies = [
@@ -4732,6 +4736,7 @@ dependencies = [
  "sought-console",
  "sought-drives",
  "sought-fs",
+ "sought-palette",
  "sought-preview",
  "sought-theme",
  "wayland-backend",

@@ -1,6 +1,6 @@
 pub mod session;
 pub use session::{
-    MemorySessionStore, NullSessionStore, PanelSession, SessionState, SessionStore,
+    FrecencyRecord, MemorySessionStore, NullSessionStore, PanelSession, SessionState, SessionStore,
     TabHistorySession, TabSortKey, TabSortOrder, TabSortSession, TomlSessionStore,
 };
 

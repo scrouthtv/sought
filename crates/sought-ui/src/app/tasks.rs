@@ -423,6 +423,8 @@ impl Sought {
             left: self.left.to_session(),
             right: self.right.to_session(),
             command_history: self.console.history.clone(),
+            folder_frecency: self.palette.folder_frecency_records(),
+            action_frecency: self.palette.action_frecency_records(),
         };
         self.session_writer
             .enqueue(Message::SessionSaved(Ok(())), move |store| {

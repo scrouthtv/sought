@@ -11,6 +11,7 @@ use crate::ui::context_menu::{
     view_hold_indicator, view_properties_window, view_tab_context_menu,
 };
 use crate::ui::options::{view_options_window, OptionsViewState};
+use crate::ui::palette::view_command_palette;
 use crate::ui::panel::{view_panel, DragViewState};
 use iced::widget::{column, mouse_area, row, stack};
 use iced::{window, Element, Length, Padding, Point, Size};
@@ -257,7 +258,18 @@ impl Sought {
             .padding(Padding::ZERO)
             .into();
 
-        if let Some(menu) = &self.menus.context {
+        if self.palette.is_open() {
+            stack![
+                with_menu,
+                view_command_palette(
+                    &self.palette,
+                    win_size,
+                    self.appearance.palette,
+                    &self.appearance.icons,
+                )
+            ]
+            .into()
+        } else if let Some(menu) = &self.menus.context {
             stack![with_menu, view_context_menu(menu, win_size, self.appearance.palette)].into()
         } else if let Some(menu) = &self.menus.tab_context {
             stack![
