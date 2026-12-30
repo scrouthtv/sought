@@ -10,8 +10,8 @@ use iced::{window, Point};
 use sought_clipboard::ClipboardContent;
 use sought_config::{
     BreadcrumbSeparator, CommandExecutionMode, CustomColorSlot, DirectTypingAction,
-    DriveClickBehavior, FontArea, QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior,
-    ResizableColumn, RightClickMode, ThemeMode,
+    DriveClickBehavior, FontArea, QuickFilterCase, QuickFilterMode, QuickFilterShortcut,
+    QuickViewTabBehavior, ResizableColumn, RightClickMode, ThemeMode,
 };
 use sought_console::CommandOutput;
 use sought_drives::{DriveId, DriveInfo};
@@ -186,7 +186,11 @@ pub enum Message {
         in_terminal: bool,
     },
     CloseCommandHelp,
+    OpenQuickFilter(QuickFilterMode),
     FilterChanged(String),
+    FilterToggleMode,
+    FilterToggleRegex,
+    FilterCycleCase,
     FilterClose,
     CheckInputFocus(window::Id),
     FilterFocusChecked(bool),
@@ -234,6 +238,7 @@ pub enum Message {
     SetOpenFolderOnSingleClick(bool),
     SetAdvanceCursorOnSelect(bool),
     SetAutoRefresh(bool),
+    SetQuickFilterDefaultMode(QuickFilterMode),
     SetQuickFilterCase(QuickFilterCase),
     SetQuickFilterShortcut(QuickFilterShortcut),
     SetSortIgnoreLeadingDot(bool),

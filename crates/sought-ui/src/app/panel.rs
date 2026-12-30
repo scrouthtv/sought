@@ -3,7 +3,9 @@ use crate::ui::panel::ROW_HEIGHT;
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::widget::Id;
 use iced::Task;
-use sought_config::{PanelSession, QuickFilterCase, TabHistorySession, TabSortSession};
+use sought_config::{
+    PanelSession, QuickFilterCase, QuickFilterMode, TabHistorySession, TabSortSession,
+};
 use sought_fs::{
     sort_entries_by, CompiledFilter, EntryKind, FileEntry, FileSystem, SortKey, SortOrder,
     SortSpec,
@@ -218,6 +220,11 @@ pub struct PanelState {
     visible_indices: Vec<usize>,
     pub filter: String,
     pub filter_active: bool,
+    pub filter_mode: QuickFilterMode,
+    pub filter_regex: bool,
+    pub filter_case_mode: QuickFilterCase,
+    pub filter_regex_error: Option<String>,
+    pub search_matches: Vec<usize>,
     pub cursor: usize,
     pub marked: HashSet<PathBuf>,
     pub sort: SortSpec,
@@ -253,6 +260,11 @@ impl PanelState {
             visible_indices: Vec::new(),
             filter: String::new(),
             filter_active: false,
+            filter_mode: QuickFilterMode::default(),
+            filter_regex: false,
+            filter_case_mode: QuickFilterCase::default(),
+            filter_regex_error: None,
+            search_matches: Vec::new(),
             cursor: 0,
             marked: HashSet::new(),
             sort: SortSpec::default(),
@@ -286,6 +298,11 @@ impl PanelState {
             visible_indices: (0..other.all_entries.len()).collect(),
             filter: String::new(),
             filter_active: false,
+            filter_mode: QuickFilterMode::default(),
+            filter_regex: false,
+            filter_case_mode: QuickFilterCase::default(),
+            filter_regex_error: None,
+            search_matches: Vec::new(),
             cursor: 0,
             marked: HashSet::new(),
             sort: other.sort,
@@ -434,8 +451,7 @@ impl PanelState {
                 self.visible_indices = (0..entries.len()).collect();
                 self.all_entries = entries;
                 self.indices_by_path = indices_by_path;
-                self.filter.clear();
-                self.filter_active = false;
+                self.reset_filter_state();
                 self.cursor = 0;
                 self.marked.clear();
                 self.refresh_counts();
@@ -452,8 +468,7 @@ impl PanelState {
                 self.visible_indices = (0..entries.len()).collect();
                 self.all_entries = entries;
                 self.indices_by_path = indices_by_path;
-                self.filter.clear();
-                self.filter_active = false;
+                self.reset_filter_state();
                 self.marked.clear();
                 self.cursor = select_name
                     .and_then(|name| {
@@ -475,8 +490,7 @@ impl PanelState {
                 self.visible_indices = (0..entries.len()).collect();
                 self.all_entries = entries;
                 self.indices_by_path = indices_by_path;
-                self.filter.clear();
-                self.filter_active = false;
+                self.reset_filter_state();
                 self.cursor = 0;
                 self.marked.clear();
                 self.refresh_counts();
@@ -563,45 +577,123 @@ impl PanelState {
         self.resort_entries(case_mode);
     }
 
-    pub fn apply_filter(&mut self, case_mode: QuickFilterCase) {
-        let previous_path = self.cursor_entry().map(|entry| entry.path.clone());
-        self.rebuild_filter(case_mode, previous_path.as_deref());
+    fn reset_filter_state(&mut self) {
+        self.filter.clear();
+        self.filter_active = false;
+        self.filter_regex = false;
+        self.filter_regex_error = None;
+        self.search_matches.clear();
     }
 
-    fn rebuild_filter(&mut self, case_mode: QuickFilterCase, previous_path: Option<&Path>) {
-        self.icon_work.checked_viewport = None;
-        if self.filter.is_empty() {
-            self.visible_indices = (0..self.all_entries.len()).collect();
+    pub fn open_filter(
+        &mut self,
+        mode: QuickFilterMode,
+        case_mode: QuickFilterCase,
+        initial_query: String,
+    ) {
+        self.filter_active = true;
+        self.filter_mode = mode;
+        self.filter_regex = false;
+        self.filter_case_mode = case_mode;
+        self.filter_regex_error = None;
+        self.filter = initial_query;
+        self.apply_filter(case_mode);
+    }
+
+    pub fn apply_filter(&mut self, default_case_mode: QuickFilterCase) {
+        let previous_path = self.cursor_entry().map(|entry| entry.path.clone());
+        self.rebuild_filter(default_case_mode, previous_path.as_deref());
+    }
+
+    fn rebuild_filter(&mut self, default_case_mode: QuickFilterCase, previous_path: Option<&Path>) {
+        let case_mode = if self.filter_active {
+            self.filter_case_mode
         } else {
-            let case_sensitive = case_mode.is_case_sensitive(&self.filter);
-            let compiled = CompiledFilter::new(&self.filter, case_sensitive);
-            self.visible_indices = self
-                .all_entries
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, e)| {
-                    let matched = e.kind == EntryKind::Parent
-                        || compiled.matches_chars(
-                            e.name
-                                .chars()
-                                .chain((!e.ext.is_empty()).then_some('.'))
-                                .chain(e.ext.chars()),
-                        );
-                    matched.then_some(idx)
-                })
-                .collect();
+            default_case_mode
+        };
+        if self.filter.is_empty() {
+            self.icon_work.checked_viewport = None;
+            self.filter_regex_error = None;
+            self.search_matches.clear();
+            self.visible_indices = (0..self.all_entries.len()).collect();
+            self.cursor = previous_path
+                .and_then(|path| self.indices_by_path.get(path))
+                .and_then(|index| self.visible_indices.binary_search(index).ok())
+                .unwrap_or(0);
+            self.refresh_counts();
+            return;
         }
-        self.cursor = previous_path
-            .and_then(|path| self.indices_by_path.get(path))
-            .and_then(|index| self.visible_indices.binary_search(index).ok())
-            .unwrap_or(0);
-        if !self.filter.is_empty()
-            && self
-                .cursor_entry()
-                .is_some_and(|e| e.kind == EntryKind::Parent)
-            && self.visible_indices.len() > 1
-        {
-            self.cursor += 1;
+
+        let case_sensitive = case_mode.is_case_sensitive(&self.filter);
+        let compiled = if self.filter_regex {
+            match CompiledFilter::new_regex(&self.filter, case_sensitive) {
+                Ok(c) => {
+                    self.filter_regex_error = None;
+                    c
+                }
+                Err(err) => {
+                    self.filter_regex_error = Some(err);
+                    return;
+                }
+            }
+        } else {
+            self.filter_regex_error = None;
+            CompiledFilter::new(&self.filter, case_sensitive)
+        };
+
+        self.icon_work.checked_viewport = None;
+        let entry_matches = |e: &FileEntry| {
+            compiled.matches_chars(
+                e.name
+                    .chars()
+                    .chain((!e.ext.is_empty()).then_some('.'))
+                    .chain(e.ext.chars()),
+            )
+        };
+
+        match self.filter_mode {
+            QuickFilterMode::Filter => {
+                self.search_matches.clear();
+                self.visible_indices = self
+                    .all_entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, e)| {
+                        let matched = e.kind == EntryKind::Parent || entry_matches(e);
+                        matched.then_some(idx)
+                    })
+                    .collect();
+                self.cursor = previous_path
+                    .and_then(|path| self.indices_by_path.get(path))
+                    .and_then(|index| self.visible_indices.binary_search(index).ok())
+                    .unwrap_or(0);
+                if self
+                    .cursor_entry()
+                    .is_some_and(|e| e.kind == EntryKind::Parent)
+                    && self.visible_indices.len() > 1
+                {
+                    self.cursor += 1;
+                }
+            }
+            QuickFilterMode::Search => {
+                self.visible_indices = (0..self.all_entries.len()).collect();
+                self.search_matches = self
+                    .all_entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, e)| {
+                        (e.kind != EntryKind::Parent && entry_matches(e)).then_some(idx)
+                    })
+                    .collect();
+                self.cursor = previous_path
+                    .and_then(|path| self.indices_by_path.get(path))
+                    .copied()
+                    .unwrap_or(0)
+                    .min(self.visible_indices.len().saturating_sub(1));
+                if !self.search_matches.is_empty() && !self.is_search_match(self.cursor) {
+                    self.cursor = self.search_matches[0];
+                }
+            }
         }
         self.refresh_counts();
     }
@@ -611,9 +703,61 @@ impl PanelState {
         self.apply_filter(case_mode);
     }
 
+    pub fn is_search_match(&self, idx: usize) -> bool {
+        self.search_matches.binary_search(&idx).is_ok()
+    }
+
+    pub fn next_search_match(&mut self) -> bool {
+        if self.search_matches.is_empty() {
+            return false;
+        }
+        let next = self
+            .search_matches
+            .iter()
+            .copied()
+            .find(|&idx| idx > self.cursor)
+            .unwrap_or(self.search_matches[0]);
+        if next != self.cursor {
+            self.cursor = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn prev_search_match(&mut self) -> bool {
+        if self.search_matches.is_empty() {
+            return false;
+        }
+        let prev = self
+            .search_matches
+            .iter()
+            .rev()
+            .copied()
+            .find(|&idx| idx < self.cursor)
+            .unwrap_or(*self.search_matches.last().unwrap());
+        if prev != self.cursor {
+            self.cursor = prev;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `(1-based current match index, total matches)` for the Search mode counter.
+    pub fn search_match_position(&self) -> (usize, usize) {
+        let total = self.search_matches.len();
+        if total == 0 {
+            return (0, 0);
+        }
+        match self.search_matches.binary_search(&self.cursor) {
+            Ok(pos) => (pos + 1, total),
+            Err(_) => (0, total),
+        }
+    }
+
     pub fn clear_filter(&mut self) {
-        self.filter.clear();
-        self.filter_active = false;
+        self.reset_filter_state();
         self.apply_filter(QuickFilterCase::default());
     }
 
@@ -1041,6 +1185,7 @@ impl TabGroup {
 
     pub fn apply_filter_all(&mut self, case_mode: QuickFilterCase) {
         for tab in &mut self.tabs {
+            tab.filter_case_mode = case_mode;
             tab.apply_filter(case_mode);
         }
     }
@@ -1192,6 +1337,8 @@ mod tests {
         index_test_entries(&mut p);
 
         p.filter_active = true;
+        p.filter_mode = QuickFilterMode::Filter;
+        p.filter_case_mode = QuickFilterCase::Insensitive;
         assert_eq!(p.cursor, 0);
         p.set_filter("do".to_string(), QuickFilterCase::Insensitive);
         let names: Vec<String> = p
@@ -1213,6 +1360,7 @@ mod tests {
 
         // Reset to `do` for smart case checks.
         p.cursor = 0;
+        p.filter_case_mode = QuickFilterCase::Smart;
         p.set_filter("do".to_string(), QuickFilterCase::Smart);
         assert_eq!(p.filtered_count(), 2);
         assert_eq!(p.cursor, 1);

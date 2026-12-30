@@ -7,7 +7,8 @@ use iced::keyboard::{Key, Location, Modifiers};
 use iced::widget::{operation, Id};
 use iced::Task;
 use sought_config::{
-    DirectTypingAction, QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior,
+    DirectTypingAction, QuickFilterCase, QuickFilterMode, QuickFilterShortcut,
+    QuickViewTabBehavior,
 };
 use sought_fs::EntryKind;
 use sought_preview::PreviewAction;
@@ -324,6 +325,22 @@ impl Sought {
             return Task::none();
         }
 
+        // Primary+S: open quick search/filter bar (in default mode), or toggle Search/Filter if already open.
+        // Primary+Shift+S: open bar directly in the non-default mode (or switch to it if open).
+        if matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("s")) {
+            if modifiers == primary {
+                if self.active_panel().filter_active {
+                    return self.toggle_quick_filter_mode();
+                }
+                let default_mode = self.config.file_browsing.quick_filter_default_mode;
+                return self.open_quick_filter(default_mode);
+            }
+            if modifiers == (primary | Modifiers::SHIFT) {
+                let alt_mode = self.config.file_browsing.quick_filter_default_mode.toggle();
+                return self.open_quick_filter(alt_mode);
+            }
+        }
+
         // Quick filter trigger shortcut (configurable: Ctrl+Alt, Alt, or None; Shift allowed for uppercase).
         let trigger_matches = match self.config.file_browsing.quick_filter_shortcut {
             QuickFilterShortcut::CtrlAlt => {
@@ -369,16 +386,38 @@ impl Sought {
                 match key {
                     Key::Named(Named::ArrowUp) => {
                         let panel = self.active_panel_mut();
-                        if panel.cursor > 0 {
+                        let moved = if panel.filter_mode == QuickFilterMode::Search
+                            && !panel.filter.is_empty()
+                        {
+                            panel.prev_search_match()
+                        } else if panel.cursor > 0 {
                             panel.cursor -= 1;
-                            return panel.scroll_cursor_into_view(fallback_h);
+                            true
+                        } else {
+                            false
+                        };
+                        if moved {
+                            let scroll = panel.scroll_cursor_into_view(fallback_h);
+                            let qv = self.sync_quick_view();
+                            return Task::batch([scroll, qv]);
                         }
                     }
                     Key::Named(Named::ArrowDown) => {
                         let panel = self.active_panel_mut();
-                        if panel.cursor + 1 < panel.entry_count() {
+                        let moved = if panel.filter_mode == QuickFilterMode::Search
+                            && !panel.filter.is_empty()
+                        {
+                            panel.next_search_match()
+                        } else if panel.cursor + 1 < panel.entry_count() {
                             panel.cursor += 1;
-                            return panel.scroll_cursor_into_view(fallback_h);
+                            true
+                        } else {
+                            false
+                        };
+                        if moved {
+                            let scroll = panel.scroll_cursor_into_view(fallback_h);
+                            let qv = self.sync_quick_view();
+                            return Task::batch([scroll, qv]);
                         }
                     }
                     Key::Named(Named::PageUp) => {
@@ -429,6 +468,15 @@ impl Sought {
             && matches!(&key, Key::Character(c) if c == ">")
         {
             return self.focus_console();
+        }
+
+        // `/` opens the quick search/filter bar in the configured default mode (vim-style).
+        // Shift is allowed since `/` is shifted on some layouts (e.g. German QWERTZ Shift+7).
+        if (modifiers.is_empty() || modifiers == Modifiers::SHIFT)
+            && matches!(&key, Key::Character(c) if c == "/")
+        {
+            let default_mode = self.config.file_browsing.quick_filter_default_mode;
+            return self.open_quick_filter(default_mode);
         }
 
         // Optional: typing any ASCII letter directly in the active panel triggers the
@@ -714,8 +762,40 @@ impl Sought {
         }
     }
 
+    pub(super) fn open_quick_filter(&mut self, mode: QuickFilterMode) -> Task<Message> {
+        let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
+        let fallback_h = self.fallback_viewport_height();
+        self.filter_focused = true;
+        let panel = self.active_panel_mut();
+        if panel.filter_active {
+            if panel.filter_mode != mode {
+                panel.filter_mode = mode;
+                panel.apply_filter(case_mode);
+            }
+        } else {
+            panel.open_filter(mode, case_mode, String::new());
+        }
+        let scroll = panel.scroll_cursor_into_view(fallback_h);
+        let qv = self.sync_quick_view();
+        Task::batch([scroll, qv, operation::focus(Id::new(FILTER_INPUT_ID))])
+    }
+
+    pub(super) fn toggle_quick_filter_mode(&mut self) -> Task<Message> {
+        let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
+        let fallback_h = self.fallback_viewport_height();
+        self.filter_focused = true;
+        let panel = self.active_panel_mut();
+        panel.filter_mode = panel.filter_mode.toggle();
+        panel.apply_filter(case_mode);
+        let scroll = panel.scroll_cursor_into_view(fallback_h);
+        let qv = self.sync_quick_view();
+        Task::batch([scroll, qv, operation::focus(Id::new(FILTER_INPUT_ID))])
+    }
+
     fn start_quick_filter_with_char(&mut self, c: &str, shift: bool) -> Task<Message> {
         let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
+        let default_mode = self.config.file_browsing.quick_filter_default_mode;
+        let fallback_h = self.fallback_viewport_height();
         let letter = if case_mode == QuickFilterCase::Insensitive {
             c.to_ascii_lowercase()
         } else if shift {
@@ -726,12 +806,13 @@ impl Sought {
         self.filter_focused = true;
         let panel = self.active_panel_mut();
         if !panel.filter_active {
-            panel.filter_active = true;
-            panel.set_filter(letter, case_mode);
-            return Task::batch([
-                panel.scroll_to_top(),
-                operation::focus(Id::new(FILTER_INPUT_ID)),
-            ]);
+            panel.open_filter(default_mode, case_mode, letter);
+            let scroll = match default_mode {
+                QuickFilterMode::Filter => panel.scroll_to_top(),
+                QuickFilterMode::Search => panel.scroll_cursor_into_view(fallback_h),
+            };
+            let qv = self.sync_quick_view();
+            return Task::batch([scroll, qv, operation::focus(Id::new(FILTER_INPUT_ID))]);
         }
         operation::focus(Id::new(FILTER_INPUT_ID))
     }

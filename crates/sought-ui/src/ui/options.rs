@@ -11,7 +11,8 @@ use iced::widget::{
 use iced::{Element, Length, Padding, Size};
 use sought_config::{
     BreadcrumbSeparator, CommandExecutionMode, Config, CustomColorSlot, DirectTypingAction,
-    DriveClickBehavior, FontArea, QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior,
+    DriveClickBehavior, FontArea, QuickFilterCase, QuickFilterMode, QuickFilterShortcut,
+    QuickViewTabBehavior,
     ResizableColumn, RightClickMode, ThemeMode, MAX_CHUNK_SIZE_KB, MAX_COLUMN_WIDTH, MAX_FONT_SIZE,
     MAX_MAX_AUTO_LOAD_MB, MIN_CHUNK_SIZE_KB, MIN_FONT_SIZE, MIN_MAX_AUTO_LOAD_MB,
     MIN_RIGHT_CLICK_HOLD_MS,
@@ -445,6 +446,17 @@ pub fn view_options_window<'a>(state: OptionsViewState<'a>) -> Element<'a, Messa
                     DirectTypingAction::ALL,
                     config.file_browsing.direct_typing_action,
                     Message::SetDirectTypingAction,
+                    palette,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center),
+            row![
+                text("Quick search/filter default mode:").size(13).width(220),
+                options_pick_list(
+                    QuickFilterMode::ALL,
+                    config.file_browsing.quick_filter_default_mode,
+                    Message::SetQuickFilterDefaultMode,
                     palette,
                 ),
             ]
