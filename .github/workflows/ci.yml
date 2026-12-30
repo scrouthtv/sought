@@ -98,6 +98,7 @@ jobs:
 
           total_lines = 0
           doc_lines = 0
+          rs_files = []
           for line in diff.splitlines():
               parts = line.split("\t", 2)
               if len(parts) != 3:
@@ -109,6 +110,21 @@ jobs:
               total_lines += changed
               if path.startswith("docs/") or path.endswith(".md"):
                   doc_lines += changed
+              elif path.endswith(".rs"):
+                  rs_files.append(path)
+
+          if rs_files:
+              patch = subprocess.check_output(
+                  ["git", "diff", "-U0", f"origin/{base}...HEAD", "--", *rs_files],
+                  text=True,
+              )
+              for line in patch.splitlines():
+                  if line.startswith(("+++", "---")):
+                      continue
+                  if line.startswith(("+", "-")):
+                      stripped = line[1:].lstrip()
+                      if (stripped.startswith("///") and not stripped.startswith("////")) or stripped.startswith("//!"):
+                          doc_lines += 1
 
           if total_lines == 0:
               print("No non-test/non-lockfile line changes detected; skipping docs metric.")
@@ -119,7 +135,7 @@ jobs:
           if doc_lines * 100 < total_lines * 2:
               print(
                   f"::error::Documentation changes are {pct:.2f}% (< 2.00% threshold). "
-                  "Please update relevant docs/*.md, README.md, or AGENTS.md files "
+                  "Please update relevant docs/*.md, README.md, AGENTS.md, or Rust doc comments "
                   "(or add the 'skip-docs-metric' label for pure internal refactors)."
               )
               sys.exit(1)
