@@ -131,8 +131,7 @@ impl Sought {
             Dialog::Rename { source, input } | Dialog::CopyToName { source, input } => {
                 let is_dir = self
                     .active_panel()
-                    .entries
-                    .iter()
+                    .visible_entries()
                     .find(|e| e.path == *source)
                     .is_some_and(|e| e.kind.is_dir_like());
                 stem_selection(input, is_dir)

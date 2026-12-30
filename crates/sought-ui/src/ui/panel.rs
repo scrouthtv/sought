@@ -444,7 +444,7 @@ pub fn view_panel<'a>(
     }
 
     const OVERSCAN_ROWS: usize = 12;
-    let total_rows = panel.entries.len();
+    let total_rows = panel.entry_count();
     let view_h = if panel.viewport_height > 0.0 {
         panel.viewport_height
     } else {
@@ -460,8 +460,7 @@ pub fn view_panel<'a>(
     }
 
     for (idx, entry) in panel
-        .entries
-        .iter()
+        .visible_entries()
         .enumerate()
         .skip(start)
         .take(end.saturating_sub(start))
@@ -668,12 +667,12 @@ pub fn view_panel<'a>(
     let status_text = if panel.loading {
         "Loading...".to_string()
     } else if panel.marked.is_empty() {
-        format!("{} items", panel.entries.len())
+        format!("{} items", panel.entry_count())
     } else {
         format!(
             "{} marked / {} items",
             panel.marked.len(),
-            panel.entries.len()
+            panel.entry_count()
         )
     };
     let footer = container(

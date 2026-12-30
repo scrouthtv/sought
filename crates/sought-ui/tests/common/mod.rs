@@ -293,8 +293,7 @@ impl TestHarness {
     pub fn active_entry_names(&self) -> Vec<String> {
         self.app
             .active_panel()
-            .entries
-            .iter()
+            .visible_entries()
             .map(|e| e.display_file_name())
             .collect()
     }
@@ -313,8 +312,7 @@ impl TestHarness {
             Side::Right => self.app.right_tabs().active_tab(),
         };
         panel
-            .entries
-            .iter()
+            .visible_entries()
             .position(|e| e.display_file_name() == name)
             .unwrap_or_else(|| panic!("entry '{name}' not found in {side:?} panel"))
     }

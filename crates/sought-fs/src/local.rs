@@ -106,6 +106,51 @@ impl FileSystem for LocalFs {
         Ok(entries)
     }
 
+    fn scan_totals(&self, path: &Path) -> Result<(usize, u64), String> {
+        fn walk_dir(dir: &Path, files: &mut usize, bytes: &mut u64) -> Result<(), String> {
+            let read_dir = fs::read_dir(dir)
+                .map_err(|err| format!("Cannot open '{}': {err}", dir.display()))?;
+            for dir_entry in read_dir {
+                let Ok(dir_entry) = dir_entry else {
+                    continue;
+                };
+                if let Ok(ft) = dir_entry.file_type() {
+                    if ft.is_dir() {
+                        walk_dir(&dir_entry.path(), files, bytes)?;
+                        continue;
+                    }
+                    if ft.is_file() {
+                        *files += 1;
+                        *bytes += dir_entry.metadata().map(|m| m.len()).unwrap_or(0);
+                        continue;
+                    }
+                }
+                walk_path(&dir_entry.path(), files, bytes)?;
+            }
+            Ok(())
+        }
+
+        fn walk_path(path: &Path, files: &mut usize, bytes: &mut u64) -> Result<(), String> {
+            match fs::metadata(path) {
+                Ok(meta) if meta.is_dir() => walk_dir(path, files, bytes),
+                Ok(meta) => {
+                    *files += 1;
+                    *bytes += meta.len();
+                    Ok(())
+                }
+                Err(_) => {
+                    *files += 1;
+                    Ok(())
+                }
+            }
+        }
+
+        let mut files = 0usize;
+        let mut bytes = 0u64;
+        walk_path(path, &mut files, &mut bytes)?;
+        Ok((files, bytes))
+    }
+
     fn exists(&self, path: &Path) -> bool {
         fs::symlink_metadata(path).is_ok()
     }

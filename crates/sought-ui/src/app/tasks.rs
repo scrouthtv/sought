@@ -6,10 +6,15 @@ use iced::widget::operation::{self, AbsoluteOffset};
 use iced::Task;
 use sought_config::SessionState;
 use sought_fs::{detect_mime_from_bytes, sort_entries_by, EntryKind, FileEntry};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const PHASE2_SNIFF_BATCH_SIZE: usize = 64;
+const PHASE2_SNIFF_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+const VISIBLE_SNIFF_OVERSCAN_ROWS: usize = 16;
 
 pub(super) struct CoalescedWriter<S: ?Sized> {
     store: Arc<S>,
@@ -207,23 +212,64 @@ impl Sought {
         let cancel = Arc::clone(&tab.mime_cancel);
         let fs = Arc::clone(&tab.fs);
 
+        let mut seen_existing_mimes: HashSet<&str> = HashSet::new();
         let mut existing_mimes: Vec<String> = Vec::new();
-        let mut pending_files: Vec<(PathBuf, String, bool)> = Vec::new();
-        for entry in &tab.all_entries {
+        let mut visible_pending: Vec<(PathBuf, String, bool)> = Vec::new();
+        let mut offscreen_pending: Vec<(PathBuf, String, bool)> = Vec::new();
+
+        // Prioritize currently visible rows (plus small overscan) so icons in view resolve first.
+        let row_h = tab.row_height.max(1.0);
+        let view_h = if tab.viewport_height > 0.0 {
+            tab.viewport_height
+        } else {
+            self.fallback_viewport_height()
+        };
+        let first_visible = (tab.scroll_y / row_h).floor().max(0.0) as usize;
+        let visible_rows = (view_h / row_h).ceil().max(1.0) as usize;
+        let vis_start = first_visible.saturating_sub(VISIBLE_SNIFF_OVERSCAN_ROWS);
+        let vis_end = first_visible
+            .saturating_add(visible_rows)
+            .saturating_add(VISIBLE_SNIFF_OVERSCAN_ROWS)
+            .min(tab.visible_indices.len());
+        let visible_all_indices: HashSet<usize> = if vis_start < vis_end {
+            tab.visible_indices[vis_start..vis_end]
+                .iter()
+                .copied()
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
+        for (all_idx, entry) in tab.all_entries.iter().enumerate() {
             if entry.kind.is_dir_like() {
                 continue;
             }
             if let Some(existing) = &entry.mime_type {
-                existing_mimes.push(existing.clone());
+                if !self.appearance.icons.has_mime(existing)
+                    && seen_existing_mimes.insert(existing.as_str())
+                {
+                    existing_mimes.push(existing.clone());
+                }
             } else if !tab.sniffed_paths.contains(&entry.path) {
                 let raw_name = entry.display_file_name();
                 let is_exec = entry.attr_text.starts_with('-') && entry.attr_text.contains('x');
-                pending_files.push((entry.path.clone(), raw_name, is_exec));
+                let item = (entry.path.clone(), raw_name, is_exec);
+                if visible_all_indices.contains(&all_idx) {
+                    visible_pending.push(item);
+                } else {
+                    offscreen_pending.push(item);
+                }
             }
         }
+        visible_pending.extend(offscreen_pending);
+        let pending_files = visible_pending;
 
         #[cfg(any(windows, target_os = "macos"))]
-        let platform_entries = tab.all_entries.clone();
+        let platform_entries = if self.appearance.icons.is_offline() {
+            Vec::new()
+        } else {
+            tab.all_entries.clone()
+        };
         #[cfg(not(any(windows, target_os = "macos")))]
         let platform_entries: Vec<FileEntry> = Vec::new();
 
@@ -286,14 +332,16 @@ impl Sought {
                 });
             }
 
-            // Phase 2: async content sniffing via the backend's `FileSystem::detect_mime`.
+            // Phase 2: async content sniffing via the backend's `FileSystem::detect_mime`,
+            // flushed incrementally so visible icons appear immediately in large directories.
             if sniff_candidates.is_empty() {
                 return;
             }
 
             let mut phase2_mimes: Vec<(PathBuf, String)> = Vec::new();
             let mut phase2_mime_names: Vec<String> = Vec::new();
-            let mut phase2_sniffed: Vec<PathBuf> = Vec::with_capacity(sniff_candidates.len());
+            let mut phase2_sniffed: Vec<PathBuf> = Vec::new();
+            let mut last_flush = Instant::now();
 
             for (path, raw_name, is_exec) in sniff_candidates {
                 if cancel.load(Ordering::Relaxed) {
@@ -306,9 +354,28 @@ impl Sought {
                     phase2_mimes.push((path.clone(), mime));
                 }
                 phase2_sniffed.push(path);
+
+                if phase2_sniffed.len() >= PHASE2_SNIFF_BATCH_SIZE
+                    || last_flush.elapsed() >= PHASE2_SNIFF_FLUSH_INTERVAL
+                {
+                    let phase2_icons = resolver.resolve_mimes(&phase2_mime_names);
+                    if !cancel.load(Ordering::Relaxed) {
+                        let _ = tx.unbounded_send(Message::MimeAndIconsReady {
+                            side,
+                            tab_id,
+                            generation,
+                            mimes: std::mem::take(&mut phase2_mimes),
+                            sniffed: std::mem::take(&mut phase2_sniffed),
+                            icons: phase2_icons,
+                        });
+                    }
+                    phase2_mime_names.clear();
+                    last_flush = Instant::now();
+                }
             }
 
-            if cancel.load(Ordering::Relaxed) || (phase2_mimes.is_empty() && phase2_sniffed.is_empty())
+            if cancel.load(Ordering::Relaxed)
+                || (phase2_mimes.is_empty() && phase2_sniffed.is_empty())
             {
                 return;
             }
@@ -431,7 +498,7 @@ impl Sought {
         let side = self.active;
         let (entry, fs) = {
             let panel = self.active_panel();
-            (panel.entries.get(panel.cursor).cloned(), Arc::clone(&panel.fs))
+            (panel.cursor_entry().cloned(), Arc::clone(&panel.fs))
         };
 
         let Some(entry) = entry else {

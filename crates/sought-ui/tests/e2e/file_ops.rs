@@ -160,11 +160,21 @@ fn shift_f6_rename_and_shift_f5_copy_to_new_name_in_same_folder() {
     // Shift+F5 on `notes.txt` -> copy to `notes_backup.txt` in the same folder.
     let readme_idx = h.cursor_index_of(Side::Left, "README.md");
     assert!(
-        h.app.active_panel().entries[notes_idx].mime_type.is_some(),
+        h.app
+            .active_panel()
+            .entry(notes_idx)
+            .unwrap()
+            .mime_type
+            .is_some(),
         "notes.txt should have a MIME type before Shift+F5"
     );
     assert!(
-        h.app.active_panel().entries[readme_idx].mime_type.is_some(),
+        h.app
+            .active_panel()
+            .entry(readme_idx)
+            .unwrap()
+            .mime_type
+            .is_some(),
         "README.md should have a MIME type before Shift+F5"
     );
     h.update(Message::RowClicked(Side::Left, notes_idx));
@@ -178,14 +188,18 @@ fn shift_f6_rename_and_shift_f5_copy_to_new_name_in_same_folder() {
     assert!(h.fs.exists(Path::new("/home/alex/projects/sought/notes.txt")));
     assert!(h.fs.exists(Path::new("/home/alex/projects/sought/notes_backup.txt")));
     assert_eq!(
-        h.app.active_panel().entries[h.app.active_panel().cursor].display_file_name(),
+        h.app
+            .active_panel()
+            .cursor_entry()
+            .unwrap()
+            .display_file_name(),
         "notes_backup.txt"
     );
     // Existing and newly copied files must retain/receive their MIME types after reload.
     for name in ["notes.txt", "README.md", "notes_backup.txt"] {
         let idx = h.cursor_index_of(Side::Left, name);
         assert!(
-            h.app.active_panel().entries[idx].mime_type.is_some(),
+            h.app.active_panel().entry(idx).unwrap().mime_type.is_some(),
             "{name} should retain its MIME type after Shift+F5 reload"
         );
     }
@@ -201,7 +215,11 @@ fn shift_f6_rename_and_shift_f5_copy_to_new_name_in_same_folder() {
     assert!(!h.fs.exists(Path::new("/home/alex/projects/sought/notes_backup.txt")));
     assert!(h.fs.exists(Path::new("/home/alex/projects/sought/notes_renamed.txt")));
     assert_eq!(
-        h.app.active_panel().entries[h.app.active_panel().cursor].display_file_name(),
+        h.app
+            .active_panel()
+            .cursor_entry()
+            .unwrap()
+            .display_file_name(),
         "notes_renamed.txt"
     );
 
@@ -312,16 +330,14 @@ fn fs_watch_debounces_listener_creation_and_reloads_active_panel() {
         .app
         .left_tabs()
         .active_tab()
-        .entries
-        .iter()
+        .visible_entries()
         .map(|e| e.display_file_name())
         .collect();
     let right_names: Vec<String> = h
         .app
         .right_tabs()
         .active_tab()
-        .entries
-        .iter()
+        .visible_entries()
         .map(|e| e.display_file_name())
         .collect();
     assert!(left_names.contains(&"shared_update.txt".to_string()));

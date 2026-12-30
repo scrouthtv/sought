@@ -264,7 +264,12 @@ fn capture_main_screen(palette: AppPalette, output_path: &Path) {
 
     // Highlight `README.md` on the active left panel and mark two items to showcase
     // both cursor selection and marked-row styling.
-    let left_entries = app.left_tabs().active_tab().entries.clone();
+    let left_entries: Vec<_> = app
+        .left_tabs()
+        .active_tab()
+        .visible_entries()
+        .cloned()
+        .collect();
     if let Some(idx) = left_entries
         .iter()
         .position(|e| e.display_file_name() == "Cargo.toml")
@@ -386,7 +391,12 @@ fn capture_quick_view_code(palette: AppPalette, output_path: &Path) {
     drain_task(&mut app, init_task);
 
     // Select `build.rs` in the left panel and toggle inline Quick View with Ctrl+Q.
-    let left_entries = app.left_tabs().active_tab().entries.clone();
+    let left_entries: Vec<_> = app
+        .left_tabs()
+        .active_tab()
+        .visible_entries()
+        .cloned()
+        .collect();
     let code_idx = left_entries
         .iter()
         .position(|e| e.display_file_name() == "build.rs")
@@ -444,7 +454,12 @@ fn capture_preview_image_window(palette: AppPalette, image_bytes: Vec<u8>, outpu
     drain_task(&mut app, init_task);
 
     // Select `beach-fishing.jpg` and open it in a standalone F3 preview window.
-    let left_entries = app.left_tabs().active_tab().entries.clone();
+    let left_entries: Vec<_> = app
+        .left_tabs()
+        .active_tab()
+        .visible_entries()
+        .cloned()
+        .collect();
     let img_idx = left_entries
         .iter()
         .position(|e| e.display_file_name() == "beach-fishing.jpg")
@@ -517,7 +532,12 @@ fn capture_conflict_dialog(palette: AppPalette, output_path: &Path) {
     drain_task(&mut app, init_task);
 
     // Select `README.md` and trigger F5 Copy -> Confirm to hit the conflict dialog.
-    let left_entries = app.left_tabs().active_tab().entries.clone();
+    let left_entries: Vec<_> = app
+        .left_tabs()
+        .active_tab()
+        .visible_entries()
+        .cloned()
+        .collect();
     let readme_idx = left_entries
         .iter()
         .position(|e| e.display_file_name() == "README.md")

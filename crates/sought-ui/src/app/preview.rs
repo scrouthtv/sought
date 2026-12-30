@@ -60,7 +60,7 @@ impl Sought {
     pub(super) fn open_preview_selected(&mut self) -> Task<Message> {
         let (entry, fs) = {
             let panel = self.active_panel();
-            (panel.entries.get(panel.cursor).cloned(), Arc::clone(&panel.fs))
+            (panel.cursor_entry().cloned(), Arc::clone(&panel.fs))
         };
         let Some(entry) = entry else {
             return Task::none();
@@ -133,7 +133,7 @@ impl Sought {
         }
         let (entry, fs) = {
             let panel = self.active_panel();
-            (panel.entries.get(panel.cursor).cloned(), Arc::clone(&panel.fs))
+            (panel.cursor_entry().cloned(), Arc::clone(&panel.fs))
         };
         let Some(entry) = entry else {
             return Task::none();
@@ -158,7 +158,7 @@ impl Sought {
         }
         let (entry, fs) = {
             let panel = self.active_panel();
-            (panel.entries.get(panel.cursor).cloned(), Arc::clone(&panel.fs))
+            (panel.cursor_entry().cloned(), Arc::clone(&panel.fs))
         };
         let Some(entry) = entry else {
             return Task::none();

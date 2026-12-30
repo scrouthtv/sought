@@ -196,8 +196,7 @@ fn console_output_clears_on_dir_change_and_file_op_and_direct_typing_actions() {
     let file_idx = h
         .app
         .active_panel()
-        .entries
-        .iter()
+        .visible_entries()
         .position(|e| e.kind == sought_fs::EntryKind::File)
         .unwrap_or(1);
     h.update(Message::RowClicked(Side::Left, file_idx));
