@@ -24,7 +24,9 @@ Right-click behavior is configurable via `[file_browsing].right_click_mode` (`"h
   3. If the cursor enters a different row before the hold delay elapses (`Message::RowHovered`), `drag.moved` becomes `true`, the hold timer stops, and right-drag range marking takes over.
   4. Once `hold_progress >= 1.0`, `RightHoldTick` reverts the initial mark toggle on the target row, clears `right_drag`, and opens `ContextMenuState`.
 - **Instant context menu (`right_click_mode = "instant_menu"`)**:
-  - Pressing right-click focuses the row and opens `ContextMenuState` immediately without toggling selection or starting a right-drag.
+  - Pressing right-click focuses the row and starts a `RightDragState` with `instant_menu: true` without toggling selection or running the hold timer.
+  - Releasing on the same row without moving (`!drag.moved`) opens `ContextMenuState` immediately without marking the row.
+  - Dragging onto a different row before releasing (`Message::RowHovered`) cancels the context menu and range-marks the dragged rows just like hold mode.
 
 ### State Model
 

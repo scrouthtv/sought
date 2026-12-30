@@ -13,7 +13,7 @@ use sought_config::{
     BreadcrumbSeparator, CommandExecutionMode, Config, CustomColorSlot, DirectTypingAction,
     DriveClickBehavior, FontArea, QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior,
     ResizableColumn, RightClickMode, ThemeMode, MAX_CHUNK_SIZE_KB, MAX_COLUMN_WIDTH, MAX_FONT_SIZE,
-    MAX_MAX_AUTO_LOAD_MB, MIN_CHUNK_SIZE_KB, MIN_COLUMN_WIDTH, MIN_FONT_SIZE, MIN_MAX_AUTO_LOAD_MB,
+    MAX_MAX_AUTO_LOAD_MB, MIN_CHUNK_SIZE_KB, MIN_FONT_SIZE, MIN_MAX_AUTO_LOAD_MB,
     MIN_RIGHT_CLICK_HOLD_MS,
 };
 use sought_theme::{AppPalette, Rgb};
