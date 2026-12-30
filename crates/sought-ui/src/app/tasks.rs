@@ -217,11 +217,12 @@ impl Sought {
         }
 
         let visible = tab.viewport_rows(self.fallback_viewport_height());
-        let viewport = visible.start.saturating_sub(ICON_OVERSCAN_ROWS)
-            ..visible
-                .end
-                .saturating_add(ICON_OVERSCAN_ROWS)
-                .min(tab.entry_count());
+        let overscanned = |margin| {
+            visible.start.saturating_sub(margin)
+                ..visible.end.saturating_add(margin).min(tab.entry_count())
+        };
+        let refill = overscanned(ICON_OVERSCAN_ROWS / 2);
+        let viewport = overscanned(ICON_OVERSCAN_ROWS);
         let work = &mut self.panel_tabs_mut(side).active_tab_mut().icon_work;
         if work.in_flight {
             if work.checked_viewport.as_ref().is_none_or(|previous| {
@@ -232,7 +233,12 @@ impl Sought {
             }
             return Task::none();
         }
-        if work.checked_viewport.as_ref() == Some(&viewport) {
+        // Refill when half the overscan has been used, so small scrolls reuse the previous job.
+        if work
+            .checked_viewport
+            .as_ref()
+            .is_some_and(|checked| checked.start <= refill.start && checked.end >= refill.end)
+        {
             return Task::none();
         }
         work.checked_viewport = Some(viewport.clone());
@@ -392,15 +398,22 @@ impl Sought {
     pub(super) fn apply_resolved_icons(&mut self, icons: ResolvedIcons) {
         if !icons.path_icons.is_empty() {
             let fallback_height = self.fallback_viewport_height();
-            let visible_paths = [&self.left, &self.right].into_iter().flat_map(|group| {
+            let viewport_paths = [&self.left, &self.right].into_iter().flat_map(|group| {
                 let tab = group.active_tab();
-                let rows = tab.viewport_rows(fallback_height);
+                let visible = tab.viewport_rows(fallback_height);
+                let rows = tab
+                    .icon_work
+                    .checked_viewport
+                    .as_ref()
+                    .filter(|checked| checked.start <= visible.start && checked.end >= visible.end)
+                    .cloned()
+                    .unwrap_or(visible);
                 tab.visible_entries()
                     .skip(rows.start)
                     .take(rows.len())
                     .map(|entry| entry.path.as_path())
             });
-            self.appearance.icons.touch_path_icons(visible_paths);
+            self.appearance.icons.touch_path_icons(viewport_paths);
         }
         self.appearance.icons.apply_resolved(icons);
     }

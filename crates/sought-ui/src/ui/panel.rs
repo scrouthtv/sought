@@ -7,7 +7,7 @@ use crate::theme::{
 };
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
-    button, column, container, mouse_area, row, scrollable, stack, text, text_input, tooltip,
+    button, column, container, mouse_area, row, scrollable, sensor, stack, text, text_input, tooltip,
     Space,
 };
 use iced::{font, mouse, Element, Font, Length, Padding};
@@ -284,9 +284,9 @@ pub fn view_panel<'a>(
     let list_font = sought_preview::resolve_optional_font(file_list_font);
     let attr_font = sought_preview::resolve_font(file_list_font, Font::MONOSPACE);
     let list_font_size = file_list_font.clamped_size() as f32;
-    let row_h = row_height_for_font_size(file_list_font.clamped_size());
     let icon_size = icon_size_for_font_size(file_list_font.clamped_size());
     let panel = tab_group.active_tab();
+    let row_h = panel.row_height;
     let is_local_panel = panel.fs.local_path(&panel.cwd).is_some();
     let drive_bar = if show_drive_bar && !drives.drives().is_empty() {
         Some(view_drive_bar(
@@ -445,15 +445,9 @@ pub fn view_panel<'a>(
 
     const OVERSCAN_ROWS: usize = 12;
     let total_rows = panel.entry_count();
-    let view_h = if panel.viewport_height > 0.0 {
-        panel.viewport_height
-    } else {
-        1080.0
-    };
-    let first_visible = (panel.scroll_y / row_h).floor().max(0.0) as usize;
-    let visible_rows = (view_h / row_h).ceil().max(1.0) as usize;
-    let start = first_visible.saturating_sub(OVERSCAN_ROWS).min(total_rows);
-    let end = (first_visible + visible_rows + OVERSCAN_ROWS).min(total_rows);
+    let visible = panel.viewport_rows(1080.0);
+    let start = visible.start.saturating_sub(OVERSCAN_ROWS);
+    let end = visible.end.saturating_add(OVERSCAN_ROWS).min(total_rows);
 
     if start > 0 {
         rows = rows.push(Space::new().width(Length::Fill).height(start as f32 * row_h));
@@ -615,12 +609,24 @@ pub fn view_panel<'a>(
         );
     }
 
+    let tab_id = panel.id;
+    let measure_viewport = move |size: iced::Size| Message::PanelViewportResized {
+        side,
+        tab_id,
+        height: size.height,
+    };
+    // Scrollable's on_scroll stops reporting bounds when all content fits.
     let list = mouse_area(
-        scrollable(rows)
-            .id(panel.scroll_id.clone())
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .on_scroll(move |viewport| Message::PanelScrolled(side, viewport)),
+        sensor(
+            scrollable(rows)
+                .id(panel.scroll_id.clone())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .on_scroll(move |viewport| Message::PanelScrolled(side, viewport)),
+        )
+        .key(tab_id)
+        .on_show(measure_viewport)
+        .on_resize(measure_viewport),
     )
     .on_enter(Message::PanelBodyHovered(side))
     .on_exit(Message::PanelBodyHoverLeft(side));

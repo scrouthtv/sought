@@ -550,7 +550,7 @@ impl IconSet {
         }
     }
 
-    /// Refresh the recency of cached native icons in either visible panel before merging a batch.
+    /// Refresh the recency of native icons used or prefetched by either visible panel.
     pub(crate) fn touch_path_icons<'a>(&mut self, paths: impl Iterator<Item = &'a Path>) {
         self.path_cache_clock += 1;
         for path in paths {
