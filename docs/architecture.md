@@ -30,6 +30,7 @@ See also:
 | `sought-config` | `crates/sought-config` | TOML configuration schema, `ConfigStore` & `SessionStore` persistence traits (`config.toml` and `session.toml`), unknown-key validation. |
 | `sought-console` | `crates/sought-console` | GUI-free command line state (`Console`), quote-aware tokenizer, built-in parser & help metadata, `cd` path resolution, and shell/terminal invocation builders. |
 | `sought-drives` | `crates/sought-drives` | GUI-free `DriveManager` trait, `MockDriveManager`, UUID-aware labeling (`sought_fs::format_size`), and platform backends (Linux UDisks2 + `/proc/self/mountinfo`, Windows Win32 + `WM_DEVICECHANGE`, macOS `diskutil` + `/Volumes` watcher). |
+| `sought-elevate` | `crates/sought-elevate` | GUI-free elevated helper daemon (`sought-helper` + `sought --elevated-helper`), allowlisted binary IPC protocol, OS-native caller authentication (Linux Polkit/`SO_PEERCRED`, Windows secured Named Pipe, macOS XPC/`LOCAL_PEERCRED`), `ElevatedFs`, `ElevationManager`, and `MockElevationManager`. See [Permissions & Privilege Elevation](permissions-and-elevation.md). |
 | `sought-theme` | `crates/sought-theme` | Toolkit-agnostic `AppPalette` (including semantic `danger_fg` / `warning_fg` / `success_fg`), KDE `kdeglobals`/`.colors` parsing (`rust-ini`), GTK `settings.ini` icon-theme fallback, Windows DWM accent / High Contrast detection, and `dark-light` fallback. |
 | `sought-ui` | `crates/sought-ui` | `iced` 0.14 multi-window desktop binary (`sought`), panels, menus, dialogs, context menu, icons, and external launcher. |
 

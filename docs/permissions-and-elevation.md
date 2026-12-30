@@ -1,0 +1,61 @@
+# Permissions & Privilege Elevation
+
+`sought` always runs **un-elevated**. When a filesystem operation fails due to insufficient permissions, `sought` surfaces a detailed diagnosis and asks the user to confirm before delegating **only** the approved operation to a short-lived elevated helper process.
+
+---
+
+## 1. Structured Permission Errors (`sought-fs::error`)
+
+All `FileSystem` operations return `Result<T, FsError>`. When an OS error reports `PermissionDenied` (`EACCES`/`EPERM` on Unix, `ERROR_ACCESS_DENIED`/`ERROR_PRIVILEGE_NOT_HELD` on Windows), `FsError::from_io` builds a detailed, context-aware explanation describing the exact failure:
+
+- `OpenRead`: *"No read permission on source file `<path>` (mode ..., owned by `user:group`)."*
+- `ReadDir`: *"No read or traverse permission on folder `<path>`."*
+- `CreateDir` / `CreateFile` / `CreateWrite`: *"No write permission on destination folder `<parent>`."*
+- `Overwrite`: *"No write or delete permission on existing file `<path>` to overwrite it."*
+- `RemoveFile` / `RemoveDir`: *"No delete permission on `<path>` (requires write permission on parent folder `<parent>`)."*
+- `Rename`: *"No move/rename permission between `<src_parent>` and `<dst_parent>`."*
+- `SetPermissions`: *"Not permitted to change permissions on `<path>`."*
+
+Background MIME magic sniffing (`LocalFs::detect_mime`) and directory watching (`sought-fs::watch`) remain strictly un-elevated and never prompt.
+
+---
+
+## 2. Elevated Helper Security Model (`crates/sought-elevate`)
+
+`sought-elevate` is a GUI-free crate implementing a strictly allowlisted binary `FileSystem` RPC server (zero shell execution, zero arbitrary process spawning, zero temp-file tokens).
+
+### Security Invariants Across All Backends
+
+1. **Active Inactivity Expiration & Disconnect Termination**:
+   - `server::serve_connection` enforces real read timeouts (`set_read_timeout` via `SO_RCVTIMEO` on Unix and overlapped `WaitForMultipleObjects([io_event, peer_process], timeout)` on Windows) so idle sessions actively expire and close even when the peer sends nothing.
+   - Server-side idle timeout is clamped to `MAX_IDLE_TIMEOUT_SECS = 3600`, and `--idle-timeout 0` runs in strict **one-shot mode** (executes a single operation, then exits immediately).
+   - Sessions terminate immediately on peer EOF/disconnect and via OS parent-death watchdogs (`pidfd_open` + `/proc/<pid>/stat` starttime on Linux, `OpenProcess(SYNCHRONIZE)` on Windows, `kqueue(EVFILT_PROC, NOTE_EXIT)` on macOS).
+2. **No Downgrade Fallback on Authentication Failures**:
+   - **Linux**: `org.sought.Helper` Polkit D-Bus errors only fall back to `pkexec` when the D-Bus service is genuinely uninstalled (`ServiceUnknown` / `NameHasNoOwner` / `Spawn.ServiceNotFound`) and (in release builds) no system service manifest exists on disk. `Cancelled`, `Denied`, `Failed`, `NoReply`, and `IpcError` never fall back.
+   - **macOS**: Production builds use XPC + `Security.framework` (`AuthorizationExternalForm`) exclusively (`dev_osascript` is compiled out in release builds). Even in debug builds, `should_fallback_to_dev_osascript` never falls back on `Cancelled`, `AuthFailed` (including peer code-signing failures), or `IpcError`.
+   - **Windows**: Single UAC + Secured Named Pipe path with no weaker fallback.
+3. **Non-Inheritable IPC Handles by Default**:
+   - **Linux & macOS**: Every socketpair (`SOCK_CLOEXEC`), listener, accepted/connected stream, received FD, `pidfd`, and `kqueue` FD has `FD_CLOEXEC` explicitly enforced.
+   - **Windows**: Every named pipe, overlapped event, and process handle is created with `bInheritHandle = 0` and explicitly cleared with `SetHandleInformation(..., HANDLE_FLAG_INHERIT, 0)`.
+4. **Administrator-Protected Installations & Dependencies**:
+   - Production builds (`!debug_assertions`) check system admin-installed helper locations first and require `verify_admin_protected_binary` on the binary and every ancestor directory up to the root (root-owned, non-symlink, `mode & 0o022 == 0` on Unix; owned by `BUILTIN\Administrators` or `NT AUTHORITY\SYSTEM` on Windows).
+   - Linux strips `LD_PRELOAD`/`LD_LIBRARY_PATH`/`LD_AUDIT`/`GCONV_PATH`/`IFS` and invokes `/usr/bin/pkexec`; Windows calls `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` + `SetDllDirectoryW("")` and spawns with `lpDirectory = %SystemRoot%\System32`; macOS ships Hardened Runtime (`packaging/macos/entitlements.plist`) with mutual `xpc_connection_set_peer_code_signing_requirement` (Team ID + identifier).
+   - Reference system manifests live under `packaging/polkit/org.sought.helper.policy`, `packaging/dbus/org.sought.Helper.service`, `packaging/dbus/org.sought.Helper.conf`, `packaging/macos/org.sought.helper.plist`, and `packaging/macos/entitlements.plist`.
+5. **Symlink, Junction, and TOCTOU Race Protection (`safe_fs::SafeElevatedFs`)**:
+   - Every elevated RPC runs through `SafeElevatedFs` (not raw `LocalFs`):
+     - **Unix**: Component-by-component `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` parent pinning, `openat(..., O_NOFOLLOW | O_NONBLOCK)` + `fstat` regular-file verification, `O_CREAT | O_EXCL | O_NOFOLLOW` atomic creation, `fchmod` on opened FDs, `renameat`/`mkdirat`/`unlinkat`, and `fdopendir` + `fstatat(AT_SYMLINK_NOFOLLOW)` recursive delete that never recurses into symlinks.
+     - **Windows**: Rejects relative/UNC/device paths, walks ancestors with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` rejecting any `FILE_ATTRIBUTE_REPARSE_POINT` (blocking both NTFS symlinks and directory junctions), updates attributes via `SetFileInformationByHandle`, and never recurses into junctions/symlinks on delete.
+6. **Zero Privileged File Paths in Shell Commands**:
+   - All target filesystem paths travel strictly inside length-prefixed binary RPC frames over the authenticated IPC stream — never on `argv` or interpolated into shell commands.
+7. **Cross-Process Same-User Unauthorized-Connection Integration Tests**:
+   - `crates/sought-elevate/tests/security_integration.rs` spawns real separate `sought-helper` OS processes running as the same user to verify `SO_PEERCRED` PID/UID rejection, active idle expiry, disconnect termination, `FD_CLOEXEC` non-inheritance across `execve`, `SafeElevatedFs` symlink/TOCTOU blocking, and admin-protected path validation.
+
+---
+
+## 3. Configuration (`[elevation]`)
+
+```toml
+[elevation]
+idle_timeout_secs = 300
+show_inaccessible_indicator = true
+```
