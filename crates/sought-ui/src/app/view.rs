@@ -253,7 +253,14 @@ impl Sought {
             .into();
 
         if let Some(menu) = &self.menus.context {
-            stack![with_menu, view_context_menu(menu, win_size, self.appearance.palette)].into()
+            let always_open = self.modifiers.shift()
+                && self.app_registry.default_app_support()
+                    == sought_apps::DefaultAppSupport::Direct;
+            stack![
+                with_menu,
+                view_context_menu(menu, always_open, win_size, self.appearance.palette)
+            ]
+            .into()
         } else if let Some(menu) = &self.menus.tab_context {
             stack![
                 with_menu,

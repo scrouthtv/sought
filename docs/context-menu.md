@@ -35,14 +35,16 @@ pub struct ContextMenuState {
     pub side: Side,
     pub position: Point,
     pub target_entry: Option<FileEntry>,
-    pub new_submenu_open: bool,
+    pub open_submenu: Option<ContextSubmenu>,
+    pub open_with: Option<OpenWithMenuState>,
 }
 ```
 
 - `side`: Panel (`Left` or `Right`) where the menu was opened.
 - `position`: Cursor coordinates (`Sought::last_cursor_pos`), clamped to the window bounds when rendering.
 - `target_entry`: Cloned `FileEntry` under the cursor, used to enable/disable or conditionally show entry-specific options (for example, folder-only actions check `entry.kind.is_dir_like()`).
-- `new_submenu_open`: Tracks whether the nested `New ▸` submenu is currently open.
+- `open_submenu`: Tracks whether the nested `New ▸` or `Open with ▸` submenu is currently open.
+- `open_with`: `Some` only when `target_entry` is a local non-directory file (`fs.local_path(&entry.path).is_some()`). Eagerly kicks off a background `spawn_blocking` task via `AppRegistry::apps_for_file` + `IconResolver::resolve_app_icons` as soon as the context menu opens.
 
 ### Overlay & Dismissal
 
@@ -55,7 +57,7 @@ In `Sought::view()`, when `self.context_menu` is `Some`, `view_context_menu` is 
 | Option | Visibility / Enabled Condition | Message | Behavior |
 | --- | --- | --- | --- |
 | **Open in new tab** | Shown only when `target_entry` is a directory (`kind.is_dir_like()`) | `ContextOpenInNewTab` | Opens the target directory in a new tab in the same panel (inserted right after the active tab and focused). |
-| **Open with...** | Enabled when `target_entry.is_some()` (no-op on `..`) | `ContextOpenWith` | Opens the `Dialog::OpenWith` prompt to launch the entry with a custom command. |
+| **Open with ▸** | Shown only for local files (hidden for directories, `..`, and non-local backends) | `ContextOpenWithApp` / `ContextOpenWith` | Hovering or clicking opens a second-level submenu listing recommended OS apps (with 16 px native icons and `(default)` badge) plus **More options...** to open the searchable `Dialog::OpenWith` window. On Linux/macOS (`DefaultAppSupport::Direct`), holding **Shift** switches the label to **Always open with ▸**, setting the chosen app as OS default before launching (or pre-checking the checkbox when opening **More options...**). See [Open With & OS Default Applications](open-with.md). |
 | **Copy** | Enabled when `target_entry.is_some()` | `ContextCopy` | Copies marked items (or focused entry) to the clipboard (`Ctrl/Cmd+C`). |
 | **Cut** | Enabled when `target_entry.is_some()` | `ContextCut` | Cuts marked items (or focused entry) and dims them in matching `FileSystem` panels (`Ctrl/Cmd+X`). |
 | **Copy Path** | Enabled when `target_entry.is_some()` | `ContextCopyPaths` | Copies path string(s) as newline-separated plain text (`Ctrl/Cmd+Shift+C`). Works on non-local backends. |

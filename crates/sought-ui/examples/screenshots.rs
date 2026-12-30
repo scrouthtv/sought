@@ -8,6 +8,7 @@ use iced::{
     Vector,
 };
 use iced_test::simulator::Simulator;
+use sought_apps::{AppInfo, DefaultAppSupport, MockAppRegistry};
 use sought_clipboard::MockClipboard;
 use sought_config::{MemoryConfigStore, MemorySessionStore, PanelSession, SessionState};
 use sought_console::{CommandOutput, ConsoleOutput};
@@ -89,6 +90,14 @@ fn main() {
     capture_options_color_window(
         AppPalette::default_light(),
         &out_dir.join("color-options-light.png"),
+    );
+    capture_open_with_submenu(
+        AppPalette::default_dark(),
+        &out_dir.join("open-with-submenu-dark.png"),
+    );
+    capture_open_with_submenu(
+        AppPalette::default_light(),
+        &out_dir.join("open-with-submenu-light.png"),
     );
 
     let sample_image_path = out_dir.join("assets/beach-fishing.jpg");
@@ -252,6 +261,7 @@ fn capture_main_screen(palette: AppPalette, output_path: &Path) {
         config_store: Arc::new(MemoryConfigStore::new()),
         session_store: Arc::new(MemorySessionStore::with_session(session)),
         launcher: Arc::new(MockLauncher::new()),
+        app_registry: Arc::new(MockAppRegistry::new()),
         dnd: Arc::new(NoopDndPlatform),
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
@@ -316,6 +326,7 @@ fn capture_console_screenshot(
         config_store: Arc::new(MemoryConfigStore::new()),
         session_store: Arc::new(MemorySessionStore::new()),
         launcher: Arc::new(MockLauncher::new()),
+        app_registry: Arc::new(MockAppRegistry::new()),
         dnd: Arc::new(NoopDndPlatform),
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
@@ -380,6 +391,7 @@ fn capture_quick_view_code(palette: AppPalette, output_path: &Path) {
         config_store: Arc::new(MemoryConfigStore::new()),
         session_store: Arc::new(MemorySessionStore::with_session(session)),
         launcher: Arc::new(MockLauncher::new()),
+        app_registry: Arc::new(MockAppRegistry::new()),
         dnd: Arc::new(NoopDndPlatform),
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
@@ -443,6 +455,7 @@ fn capture_preview_image_window(palette: AppPalette, image_bytes: Vec<u8>, outpu
         config_store: Arc::new(MemoryConfigStore::new()),
         session_store: Arc::new(MemorySessionStore::new()),
         launcher: Arc::new(MockLauncher::new()),
+        app_registry: Arc::new(MockAppRegistry::new()),
         dnd: Arc::new(NoopDndPlatform),
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
@@ -521,6 +534,7 @@ fn capture_conflict_dialog(palette: AppPalette, output_path: &Path) {
         config_store: Arc::new(MemoryConfigStore::new()),
         session_store: Arc::new(MemorySessionStore::new()),
         launcher: Arc::new(MockLauncher::new()),
+        app_registry: Arc::new(MockAppRegistry::new()),
         dnd: Arc::new(NoopDndPlatform),
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
@@ -591,6 +605,7 @@ fn capture_options_color_window(palette: AppPalette, output_path: &Path) {
         config_store: Arc::new(MemoryConfigStore::new()),
         session_store: Arc::new(MemorySessionStore::new()),
         launcher: Arc::new(MockLauncher::new()),
+        app_registry: Arc::new(MockAppRegistry::new()),
         dnd: Arc::new(NoopDndPlatform),
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
@@ -624,6 +639,98 @@ fn capture_options_color_window(palette: AppPalette, output_path: &Path) {
             backdrop_alpha: 0.0,
         }],
     );
+    save_snapshot(snapshot, output_path);
+}
+
+fn capture_open_with_submenu(palette: AppPalette, output_path: &Path) {
+    let fs: Arc<dyn FileSystem> = Arc::new(build_showcase_fs().with_local_paths(true));
+    let config_store = MemoryConfigStore::new();
+    let session_store = MemorySessionStore::new();
+    let app_registry = MockAppRegistry::new()
+        .with_default_support(DefaultAppSupport::Direct)
+        .with_recommended_apps(vec![
+            AppInfo {
+                id: "org.kde.kate.desktop".to_string(),
+                name: "Kate".to_string(),
+                command_hint: Some("kate".to_string()),
+                icon: None,
+                is_default: true,
+                is_recommended: true,
+            },
+            AppInfo {
+                id: "code.desktop".to_string(),
+                name: "Visual Studio Code".to_string(),
+                command_hint: Some("code".to_string()),
+                icon: None,
+                is_default: false,
+                is_recommended: true,
+            },
+            AppInfo {
+                id: "org.gnome.TextEditor.desktop".to_string(),
+                name: "Text Editor".to_string(),
+                command_hint: Some("gnome-text-editor".to_string()),
+                icon: None,
+                is_default: false,
+                is_recommended: true,
+            },
+            AppInfo {
+                id: "libreoffice-writer.desktop".to_string(),
+                name: "LibreOffice Writer".to_string(),
+                command_hint: Some("libreoffice".to_string()),
+                icon: None,
+                is_default: false,
+                is_recommended: true,
+            },
+        ]);
+
+    let (mut app, init_task) = Sought::with_deps(AppDeps {
+        left_fs: Arc::clone(&fs),
+        right_fs: fs,
+        left_start: PathBuf::from("/home/alex/projects/sought"),
+        right_start: PathBuf::from("/home/alex/Documents"),
+        config_store: Arc::new(config_store),
+        session_store: Arc::new(session_store),
+        launcher: Arc::new(MockLauncher::new()),
+        app_registry: Arc::new(app_registry),
+        dnd: Arc::new(NoopDndPlatform),
+        gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
+        clipboard: Arc::new(MockClipboard::new()),
+        drive_manager: showcase_drive_manager(),
+        palette,
+        icons: IconSet::embedded(palette.is_dark),
+        window_size: SCREENSHOT_SIZE,
+    });
+    drain_task(&mut app, init_task);
+
+    let target_idx = app
+        .active_panel()
+        .visible_entries()
+        .position(|e| e.display_file_name() == "Cargo.toml")
+        .or_else(|| {
+            app.active_panel()
+                .visible_entries()
+                .position(|e| !e.kind.is_dir_like() && e.display_file_name() != "..")
+        })
+        .expect("showcase file should exist");
+
+    let t = app.update(Message::CursorMoved(iced::Point::new(220.0, 220.0)));
+    drain_task(&mut app, t);
+    let t = app.update(Message::RowRightClicked(Side::Left, target_idx));
+    drain_task(&mut app, t);
+    std::thread::sleep(Duration::from_millis(460));
+    let t = app.update(Message::RightHoldTick);
+    drain_task(&mut app, t);
+    let t = app.update(Message::ContextShowOpenWithSubmenu);
+    drain_task(&mut app, t);
+
+    let main_id = app.windows.main_window_id();
+    let mut sim = Simulator::with_settings(
+        Settings::default(),
+        app.view(main_id),
+    );
+    let snapshot = sim
+        .snapshot(&app.theme(main_id))
+        .expect("render open-with submenu screenshot snapshot");
     save_snapshot(snapshot, output_path);
 }
 

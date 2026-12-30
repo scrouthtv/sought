@@ -172,6 +172,35 @@ impl Sought {
             }
         }
 
+        if let Some((_, Dialog::OpenWith(state))) = &mut self.dialog
+            && modifiers.is_empty()
+            && matches!(key, Key::Named(Named::ArrowDown | Named::ArrowUp))
+        {
+            let ids = state.filtered_ids();
+            if !ids.is_empty() {
+                let next_idx = match (
+                    &state.selected_id,
+                    matches!(key, Key::Named(Named::ArrowDown)),
+                ) {
+                    (Some(cur), down) => {
+                        if let Some(pos) = ids.iter().position(|id| id == cur) {
+                            if down {
+                                (pos + 1).min(ids.len() - 1)
+                            } else {
+                                pos.saturating_sub(1)
+                            }
+                        } else {
+                            0
+                        }
+                    }
+                    (None, true) => 0,
+                    (None, false) => ids.len() - 1,
+                };
+                state.selected_id = Some(ids[next_idx].clone());
+            }
+            return Task::none();
+        }
+
         if self
             .active_op
             .as_ref()

@@ -36,12 +36,13 @@ fn context_menu_properties_options_and_about_windows() {
     h.click_window(prop_id, Size::new(460.0, 260.0), "Close");
     assert!(h.app.windows.properties_window().is_none());
 
-    // Context menu -> Open with... records MockLauncher::OpenWith.
+    // Context menu -> Open with ▸ -> More options... records MockLauncher::OpenWith for custom command.
     h.open_context_menu_on(Side::Left, readme_idx);
-    h.click_main("Open with...");
+    h.update(Message::ContextShowOpenWithSubmenu);
+    h.click_main("More options...");
     let (dlg_id, _) = h.app.dialog().expect("OpenWith dialog should open");
     h.update(Message::DialogInputChanged("code --wait".to_string()));
-    h.click_window(dlg_id, Size::new(460.0, 150.0), "Open");
+    h.click_window(dlg_id, Size::new(460.0, 480.0), "Open");
     assert_eq!(
         h.launch_events(),
         vec![LaunchEvent::OpenWith {
@@ -529,4 +530,267 @@ fn options_dropdown_escape_closes_only_dropdown_and_longest_option_does_not_wrap
     // Second Escape closes the Options window itself.
     h.press_named(Named::Escape);
     assert!(h.app.windows.options_window().is_none());
+}
+
+fn sample_recommended_apps() -> Vec<sought_apps::AppInfo> {
+    vec![
+        sought_apps::AppInfo {
+            id: "org.kde.kate.desktop".to_string(),
+            name: "Kate".to_string(),
+            command_hint: Some("kate".to_string()),
+            icon: None,
+            is_default: true,
+            is_recommended: true,
+        },
+        sought_apps::AppInfo {
+            id: "code.desktop".to_string(),
+            name: "VS Code".to_string(),
+            command_hint: Some("code".to_string()),
+            icon: None,
+            is_default: false,
+            is_recommended: true,
+        },
+    ]
+}
+
+fn sample_all_apps() -> Vec<sought_apps::AppInfo> {
+    let mut apps = sample_recommended_apps();
+    apps.push(sought_apps::AppInfo {
+        id: "org.gimp.GIMP.desktop".to_string(),
+        name: "GIMP".to_string(),
+        command_hint: Some("gimp".to_string()),
+        icon: None,
+        is_default: false,
+        is_recommended: false,
+    });
+    apps
+}
+
+#[test]
+fn open_with_submenu_hidden_for_dirs_parent_and_non_local() {
+    let mut h = TestHarness::new_with_local_mock_fixture();
+    let parent_idx = 0;
+    h.open_context_menu_on(Side::Left, parent_idx);
+    assert!(
+        h.app
+            .menus
+            .context_menu()
+            .expect("menu open")
+            .open_with
+            .is_none(),
+        "Open with must be hidden on .."
+    );
+    h.update(Message::CloseContextMenu);
+
+    let dir_idx = h
+        .app
+        .active_panel()
+        .visible_entries()
+        .position(|e| e.kind.is_dir_like() && e.display_file_name() != "..")
+        .expect("fixture dir");
+    h.open_context_menu_on(Side::Left, dir_idx);
+    assert!(
+        h.app
+            .menus
+            .context_menu()
+            .expect("menu open")
+            .open_with
+            .is_none(),
+        "Open with must be hidden on directories"
+    );
+
+    // Non-local MockFs must also hide Open with.
+    let mut remote = TestHarness::new_with_fixture();
+    let file_idx = remote
+        .app
+        .active_panel()
+        .visible_entries()
+        .position(|e| e.display_file_name() == "README.md")
+        .expect("README.md");
+    remote.open_context_menu_on(Side::Left, file_idx);
+    assert!(
+        remote
+            .app
+            .menus
+            .context_menu()
+            .expect("menu open")
+            .open_with
+            .is_none(),
+        "Open with must be hidden on non-local filesystems"
+    );
+}
+
+#[test]
+fn open_with_submenu_launch_and_shift_always_open() {
+    let mut h = TestHarness::new_with_local_mock_fixture();
+    h.app_registry.set_recommended_apps(sample_recommended_apps());
+    h.app_registry.set_all_apps(sample_all_apps());
+
+    let readme_idx = h
+        .app
+        .active_panel()
+        .visible_entries()
+        .position(|e| e.display_file_name() == "README.md")
+        .expect("README.md");
+
+    // Normal click launches without setting default.
+    h.open_context_menu_on(Side::Left, readme_idx);
+    h.update(Message::ContextShowOpenWithSubmenu);
+    h.click_main("VS Code");
+    assert_eq!(
+        h.app_registry.take_events(),
+        vec![sought_apps::AppRegistryEvent::LaunchApp {
+            app_id: "code.desktop".to_string(),
+            path: PathBuf::from("/home/alex/projects/sought/README.md"),
+        }]
+    );
+
+    // Holding Shift switches label to "Always open with" and sets default before launching.
+    h.open_context_menu_on(Side::Left, readme_idx);
+    h.update(Message::ModifiersChanged(Modifiers::SHIFT));
+    let main_id = h.main_window();
+    let win_size = h.window_size;
+    h.interact_window(main_id, win_size, |ui| {
+        assert!(ui.find("Always open with").is_ok());
+    });
+    h.update(Message::ContextShowOpenWithSubmenu);
+    h.click_main("VS Code");
+    assert_eq!(
+        h.app_registry.take_events(),
+        vec![
+            sought_apps::AppRegistryEvent::SetDefaultApp {
+                app_id: "code.desktop".to_string(),
+                path: PathBuf::from("/home/alex/projects/sought/README.md"),
+                mime_type: Some("text/markdown".to_string()),
+            },
+            sought_apps::AppRegistryEvent::LaunchApp {
+                app_id: "code.desktop".to_string(),
+                path: PathBuf::from("/home/alex/projects/sought/README.md"),
+            },
+        ]
+    );
+
+    // Shift + "More options..." pre-checks "Always open files of this type with this application".
+    h.open_context_menu_on(Side::Left, readme_idx);
+    h.update(Message::ContextShowOpenWithSubmenu);
+    h.click_main("More options...");
+    match h.app.dialog().map(|(_, d)| d) {
+        Some(sought_ui::app::Dialog::OpenWith(state)) => {
+            assert!(state.always_use);
+            assert_eq!(state.all_apps.len(), 3);
+        }
+        other => panic!("expected Dialog::OpenWith, got {other:?}"),
+    }
+    h.update(Message::ModifiersChanged(Modifiers::empty()));
+}
+
+#[test]
+fn open_with_dialog_filter_and_default_checkbox() {
+    let mut h = TestHarness::new_with_local_mock_fixture();
+    h.app_registry.set_recommended_apps(sample_recommended_apps());
+    h.app_registry.set_all_apps(sample_all_apps());
+
+    let readme_idx = h
+        .app
+        .active_panel()
+        .visible_entries()
+        .position(|e| e.display_file_name() == "README.md")
+        .expect("README.md");
+
+    h.open_context_menu_on(Side::Left, readme_idx);
+    h.update(Message::ContextShowOpenWithSubmenu);
+    h.click_main("More options...");
+    let (dlg_id, _) = h.app.dialog().expect("OpenWith dialog open");
+    h.assert_window_renders(dlg_id, Size::new(460.0, 480.0));
+
+    // Filter down to GIMP in "All Applications", enable "Always open...", and confirm.
+    h.update(Message::DialogInputChanged("gimp".to_string()));
+    h.update(Message::OpenWithToggleAlwaysUse(true));
+    h.click_window(dlg_id, Size::new(460.0, 480.0), "Open");
+
+    assert_eq!(
+        h.app_registry.take_events(),
+        vec![
+            sought_apps::AppRegistryEvent::SetDefaultApp {
+                app_id: "org.gimp.GIMP.desktop".to_string(),
+                path: PathBuf::from("/home/alex/projects/sought/README.md"),
+                mime_type: Some("text/markdown".to_string()),
+            },
+            sought_apps::AppRegistryEvent::LaunchApp {
+                app_id: "org.gimp.GIMP.desktop".to_string(),
+                path: PathBuf::from("/home/alex/projects/sought/README.md"),
+            },
+        ]
+    );
+}
+
+#[test]
+fn open_with_windows_system_chooser_mode() {
+    use std::sync::Arc;
+    let fs = Arc::new(crate::common::build_fixture_fs().with_local_paths(true));
+    let app_registry = sought_apps::MockAppRegistry::new()
+        .with_default_support(sought_apps::DefaultAppSupport::SystemChooser)
+        .with_recommended_apps(sample_recommended_apps());
+    let fs_dyn: Arc<dyn sought_fs::FileSystem> = Arc::clone(&fs) as Arc<dyn sought_fs::FileSystem>;
+    let (app, init_task) = sought_ui::app::Sought::with_deps(sought_ui::app::AppDeps {
+        left_fs: Arc::clone(&fs_dyn),
+        right_fs: fs_dyn,
+        left_start: PathBuf::from("/home/alex/projects/sought"),
+        right_start: PathBuf::from("/home/alex/Documents"),
+        config_store: Arc::new(sought_config::MemoryConfigStore::new()),
+        session_store: Arc::new(sought_config::MemorySessionStore::new()),
+        launcher: Arc::new(sought_ui::launcher::MockLauncher::new()),
+        app_registry: Arc::new(app_registry.clone()),
+        dnd: Arc::new(sought_ui::dnd::NoopDndPlatform),
+        gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
+        clipboard: Arc::new(sought_clipboard::MockClipboard::new()),
+        drive_manager: Arc::new(sought_drives::MockDriveManager::new(
+            crate::common::build_fixture_drives(),
+        )),
+        palette: sought_theme::AppPalette::default_dark(),
+        icons: sought_ui::icons::IconSet::embedded(true),
+        window_size: crate::common::TEST_WINDOW_SIZE,
+    });
+    let mut h = TestHarness {
+        app,
+        fs,
+        config_store: sought_config::MemoryConfigStore::new(),
+        session_store: sought_config::MemorySessionStore::new(),
+        launcher: sought_ui::launcher::MockLauncher::new(),
+        app_registry: app_registry.clone(),
+        clipboard: sought_clipboard::MockClipboard::new(),
+        drives: Arc::new(sought_drives::MockDriveManager::new(
+            crate::common::build_fixture_drives(),
+        )),
+        window_size: crate::common::TEST_WINDOW_SIZE,
+    };
+    h.run_task(init_task);
+
+    let readme_idx = h
+        .app
+        .active_panel()
+        .visible_entries()
+        .position(|e| e.display_file_name() == "README.md")
+        .expect("README.md");
+
+    // Shift must NOT switch label to "Always open with" when SystemChooser is required.
+    h.open_context_menu_on(Side::Left, readme_idx);
+    h.update(Message::ModifiersChanged(Modifiers::SHIFT));
+    let main_id = h.main_window();
+    let win_size = h.window_size;
+    h.interact_window(main_id, win_size, |ui| {
+        assert!(ui.find("Open with").is_ok());
+        assert!(ui.find("Always open with").is_err());
+    });
+
+    h.update(Message::ContextShowOpenWithSubmenu);
+    h.click_main("More options...");
+    let (dlg_id, _) = h.app.dialog().expect("OpenWith dialog open");
+    h.click_window(dlg_id, Size::new(460.0, 480.0), "Change default in Windows...");
+    assert_eq!(
+        app_registry.take_events(),
+        vec![sought_apps::AppRegistryEvent::OpenSystemChooser {
+            path: PathBuf::from("/home/alex/projects/sought/README.md"),
+        }]
+    );
 }

@@ -143,6 +143,7 @@ pub struct MenuState {
     pub(super) context: Option<ContextMenuState>,
     pub(super) tab_context: Option<TabContextMenuState>,
     pub(super) drive_context: Option<DriveContextMenuState>,
+    pub(super) open_with_gen: u64,
 }
 
 impl MenuState {

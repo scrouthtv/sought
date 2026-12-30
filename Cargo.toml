@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/sought-apps",
     "crates/sought-clipboard",
     "crates/sought-config",
     "crates/sought-console",

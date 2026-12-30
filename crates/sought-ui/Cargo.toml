@@ -23,6 +23,7 @@ preview-markdown = ["sought-preview/markdown"]
 preview-pdf = ["sought-preview/pdf"]
 
 [dependencies]
+sought-apps = { path = "../sought-apps" }
 sought-clipboard = { path = "../sought-clipboard" }
 sought-config = { path = "../sought-config" }
 sought-console = { path = "../sought-console" }

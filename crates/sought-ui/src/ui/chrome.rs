@@ -1,4 +1,4 @@
-use crate::app::{Dialog, Message, TopMenu, CONSOLE_INPUT_ID, DIALOG_INPUT_ID};
+use crate::app::{Dialog, Message, OpenWithDialogState, TopMenu, CONSOLE_INPUT_ID, DIALOG_INPUT_ID};
 use crate::icons::IconSet;
 use crate::theme::{
     console_input_style, dialog_button_style, dialog_primary_button_style, divider_style,
@@ -6,8 +6,8 @@ use crate::theme::{
 };
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
-    button, column, container, mouse_area, progress_bar, row, scrollable, text, text_input,
-    tooltip, Space,
+    button, checkbox, column, container, mouse_area, progress_bar, row, scrollable, text,
+    text_input, tooltip, Space,
 };
 use iced::{Element, Font, Length, Padding};
 use sought_config::{CommandExecutionMode, FontSpec, MIN_FONT_SIZE};
@@ -734,17 +734,8 @@ pub fn view_dialog_window<'a>(dialog: &'a Dialog, palette: AppPalette) -> Elemen
                 "Copy",
             )
         }
-        Dialog::OpenWith { path, app } => {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.to_string_lossy().into_owned());
-            (
-                format!("Open '{name}' with:"),
-                "Application command (e.g. kate, code, gimp)",
-                app.as_str(),
-                "Open",
-            )
+        Dialog::OpenWith(state) => {
+            return view_open_with_dialog(state, palette);
         }
         Dialog::CreateFromClipboard { .. } | Dialog::Delete { .. } | Dialog::LockedTabNotice => {
             unreachable!()
@@ -774,6 +765,231 @@ pub fn view_dialog_window<'a>(dialog: &'a Dialog, palette: AppPalette) -> Elemen
                     .padding(Padding::from([6, 16]))
                     .style(dialog_primary_button_style(palette))
                     .on_press(Message::DialogConfirm),
+            ]
+            .spacing(8),
+        ]
+        .spacing(10)
+        .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .padding(18)
+    .style(toolbar_style(palette))
+    .into()
+}
+
+fn open_with_app_row<'a>(
+    app: &'a sought_apps::AppInfo,
+    icon: Option<&'a crate::icons::IconHandle>,
+    selected: bool,
+    palette: AppPalette,
+) -> Element<'a, Message> {
+    let mut r = row![].spacing(8).align_y(Vertical::Center);
+    if let Some(icon) = icon {
+        r = r.push(icon.view(16.0));
+    } else {
+        r = r.push(Space::new().width(16).height(16));
+    }
+    let label_color = if selected {
+        to_color(palette.selection_fg)
+    } else {
+        to_color(palette.view_fg)
+    };
+    r = r.push(
+        text(&app.name)
+            .size(13)
+            .color(label_color)
+            .width(Length::Fill)
+            .wrapping(text::Wrapping::None),
+    );
+    if app.is_default {
+        r = r.push(
+            text("(default)")
+                .size(11)
+                .color(if selected {
+                    to_color(palette.selection_fg)
+                } else {
+                    to_color(palette.muted_fg)
+                }),
+        );
+    } else if let Some(hint) = &app.command_hint {
+        r = r.push(
+            text(hint)
+                .size(11)
+                .color(if selected {
+                    to_color(palette.selection_fg)
+                } else {
+                    to_color(palette.muted_fg)
+                }),
+        );
+    }
+
+    let btn = button(r)
+        .width(Length::Fill)
+        .padding(Padding::from([6, 10]))
+        .on_press(Message::OpenWithAppSelected(app.id.clone()));
+
+    if selected {
+        btn.style(move |_theme, _status| button::Style {
+            background: Some(iced::Background::Color(to_color(palette.selection_bg))),
+            text_color: to_color(palette.selection_fg),
+            border: iced::Border::default().rounded(3),
+            ..Default::default()
+        })
+        .into()
+    } else {
+        btn.style(flat_button_style(palette)).into()
+    }
+}
+
+fn view_open_with_dialog<'a>(
+    state: &'a OpenWithDialogState,
+    palette: AppPalette,
+) -> Element<'a, Message> {
+    let name = state
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| state.path.to_string_lossy().into_owned());
+
+    let input = text_input("Filter applications or enter a command...", &state.query)
+        .id(DIALOG_INPUT_ID)
+        .on_input(Message::DialogInputChanged)
+        .on_submit(Message::DialogConfirm)
+        .size(13)
+        .padding(Padding::from([6, 8]))
+        .style(console_input_style(palette));
+
+    let (recommended, all_apps) = state.filtered_sections();
+    let mut list = column![].spacing(2);
+
+    if !recommended.is_empty() {
+        list = list.push(
+            container(
+                text("Recommended")
+                    .size(11)
+                    .color(to_color(palette.muted_fg)),
+            )
+            .padding(Padding::from([4, 8])),
+        );
+        for app in &recommended {
+            let selected = state.selected_id.as_deref() == Some(app.id.as_str());
+            list = list.push(open_with_app_row(
+                app,
+                state.icons.get(&app.id),
+                selected,
+                palette,
+            ));
+        }
+    }
+
+    if !all_apps.is_empty() || state.all_apps_loading {
+        if !recommended.is_empty() {
+            list = list.push(
+                container(Space::new().width(Length::Fill).height(1))
+                    .style(divider_style(palette)),
+            );
+        }
+        list = list.push(
+            container(
+                text("All Applications")
+                    .size(11)
+                    .color(to_color(palette.muted_fg)),
+            )
+            .padding(Padding::from([4, 8])),
+        );
+        if state.all_apps_loading && all_apps.is_empty() {
+            list = list.push(
+                container(
+                    text("Loading applications...")
+                        .size(12)
+                        .color(to_color(palette.muted_fg)),
+                )
+                .padding(Padding::from([6, 10])),
+            );
+        } else {
+            for app in &all_apps {
+                let selected = state.selected_id.as_deref() == Some(app.id.as_str());
+                list = list.push(open_with_app_row(
+                    app,
+                    state.icons.get(&app.id),
+                    selected,
+                    palette,
+                ));
+            }
+        }
+    }
+
+    if recommended.is_empty() && all_apps.is_empty() && !state.all_apps_loading {
+        let hint = if state.query.trim().is_empty() {
+            "No applications found.".to_string()
+        } else {
+            format!("Press Enter to run '{}' as a custom command", state.query.trim())
+        };
+        list = list.push(
+            container(text(hint).size(12).color(to_color(palette.muted_fg)))
+                .padding(Padding::from([12, 10])),
+        );
+    }
+
+    let list_box = container(scrollable(list).height(Length::Fill))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(4)
+        .style(move |_theme| container::Style {
+            background: Some(iced::Background::Color(to_color(palette.view_bg))),
+            border: iced::Border {
+                color: to_color(palette.border),
+                width: 1.0,
+                radius: 4.0.into(),
+            },
+            ..Default::default()
+        });
+
+    let default_control: Element<'a, Message> = match state.default_support {
+        sought_apps::DefaultAppSupport::Direct => {
+            let can_set_default = state.selected_id.is_some();
+            let cb = checkbox(state.always_use && can_set_default)
+                .label("Always open files of this type with this application")
+                .size(16)
+                .text_size(12);
+            if can_set_default {
+                cb.on_toggle(Message::OpenWithToggleAlwaysUse).into()
+            } else {
+                cb.into()
+            }
+        }
+        sought_apps::DefaultAppSupport::SystemChooser => button(
+            text("Change default in Windows...").size(12),
+        )
+        .padding(Padding::from([5, 10]))
+        .style(dialog_button_style(palette))
+        .on_press(Message::OpenWithSystemChooser)
+        .into(),
+        sought_apps::DefaultAppSupport::Unsupported => Space::new().height(0).into(),
+    };
+
+    let can_open = state.selected_id.is_some() || !state.query.trim().is_empty();
+    let mut open_btn = button(text("Open").size(13))
+        .padding(Padding::from([6, 16]))
+        .style(dialog_primary_button_style(palette));
+    if can_open {
+        open_btn = open_btn.on_press(Message::DialogConfirm);
+    }
+
+    container(
+        column![
+            text(format!("Open '{name}' with:")).size(13),
+            input,
+            list_box,
+            default_control,
+            row![
+                Space::new().width(Length::Fill),
+                button(text("Cancel").size(13))
+                    .padding(Padding::from([6, 16]))
+                    .style(dialog_button_style(palette))
+                    .on_press(Message::DialogCancel),
+                open_btn,
             ]
             .spacing(8),
         ]
