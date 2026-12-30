@@ -43,10 +43,10 @@ pub fn apps_for_file(path: &Path) -> Vec<AppInfo> {
     let mut apps = Vec::new();
     let mut seen = HashSet::new();
 
-    if let Some(def) = &default_path {
-        if seen.insert(def.clone()) {
-            apps.push(app_info_from_bundle(def.clone(), true, true));
-        }
+    if let Some(def) = &default_path
+        && seen.insert(def.clone())
+    {
+        apps.push(app_info_from_bundle(def.clone(), true, true));
     }
 
     let urls = ws.URLsForApplicationsToOpenURL(&file_url);
@@ -93,7 +93,7 @@ pub fn all_apps() -> Vec<AppInfo> {
     for root in roots {
         collect_app_bundles(&root, 2, &mut seen, &mut apps);
     }
-    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps.sort_by_key(|a| a.name.to_lowercase());
     apps
 }
 
