@@ -1,13 +1,14 @@
 use crate::app::Message;
 use crate::theme::{
-    dialog_button_style, divider_style, row_button_style, to_color, toolbar_style,
+    dialog_button_style, divider_style, pick_list_menu_style, row_button_style, to_color,
+    toolbar_style,
 };
 use iced::alignment::Vertical;
 use iced::widget::{
-    button, checkbox, column, container, pick_list, row, scrollable, slider, text, text_input,
-    Space,
+    button, checkbox, column, container, keyed_column, pick_list, row, scrollable, slider, text,
+    text_input, Space,
 };
-use iced::{Element, Length, Padding};
+use iced::{Element, Length, Padding, Size};
 use sought_config::{
     BreadcrumbSeparator, CommandExecutionMode, Config, CustomColorSlot, DirectTypingAction,
     DriveClickBehavior, FontArea, QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior,
@@ -93,11 +94,34 @@ pub const CATEGORY_TREE: &[CategoryNode] = &[
 
 const TREE_PANE_WIDTH: f32 = 210.0;
 
+/// Default logical window size for the native Options window, wide enough that
+/// the longest dropdown option (`"Hold for menu (right-drag selects)"`) fits
+/// on a single line without wrapping.
+pub const OPTIONS_WINDOW_SIZE: Size = Size::new(820.0, 520.0);
+
+fn options_pick_list<'a, T>(
+    options: &'a [T],
+    selected: T,
+    on_select: impl Fn(T) -> Message + 'a,
+    palette: AppPalette,
+) -> iced::widget::PickList<'a, T, &'a [T], T, Message>
+where
+    T: ToString + PartialEq + Clone + 'a,
+{
+    pick_list(options, Some(selected), on_select)
+        .on_open(Message::OptionsDropdownOpened)
+        .on_close(Message::OptionsDropdownClosed)
+        .menu_style(pick_list_menu_style(palette))
+        .text_size(13)
+        .padding(Padding::from([4, 8]))
+}
+
 /// Borrowed inputs for rendering the native Options window.
 pub struct OptionsViewState<'a> {
     pub selected: CategoryId,
     pub expanded: &'a HashSet<CategoryId>,
     pub color_inputs: &'a HashMap<CustomColorSlot, String>,
+    pub dropdown_reset_gen: u64,
     pub config: &'a Config,
     pub config_warnings: &'a [String],
     pub config_error: Option<&'a str>,
@@ -112,6 +136,7 @@ pub fn view_options_window<'a>(state: OptionsViewState<'a>) -> Element<'a, Messa
         selected,
         expanded,
         color_inputs,
+        dropdown_reset_gen,
         config,
         config_warnings,
         config_error,
@@ -313,13 +338,12 @@ pub fn view_options_window<'a>(state: OptionsViewState<'a>) -> Element<'a, Messa
         CategoryId::CommandLine => column![
             row![
                 text("Command execution:").size(13).width(220),
-                pick_list(
+                options_pick_list(
                     CommandExecutionMode::ALL,
-                    Some(config.command_line.execution_mode),
+                    config.command_line.execution_mode,
                     Message::SetCommandExecutionMode,
-                )
-                .text_size(13)
-                .padding(Padding::from([4, 8])),
+                    palette,
+                ),
             ]
             .spacing(8)
             .align_y(Vertical::Center),
@@ -352,13 +376,12 @@ pub fn view_options_window<'a>(state: OptionsViewState<'a>) -> Element<'a, Messa
                 Space::new().height(4),
                 row![
                     text("Clicking a mounted drive:").size(13).width(220),
-                    pick_list(
+                    options_pick_list(
                         DriveClickBehavior::ALL,
-                        Some(config.drives.click_behavior),
+                        config.drives.click_behavior,
                         Message::SetDriveClickBehavior,
-                    )
-                    .text_size(13)
-                    .padding(Padding::from([4, 8])),
+                        palette,
+                    ),
                 ]
                 .spacing(8)
                 .align_y(Vertical::Center),
@@ -407,61 +430,56 @@ pub fn view_options_window<'a>(state: OptionsViewState<'a>) -> Element<'a, Messa
             Space::new().height(4),
             row![
                 text("Breadcrumb separator:").size(13).width(220),
-                pick_list(
+                options_pick_list(
                     BreadcrumbSeparator::ALL,
-                    Some(config.file_browsing.breadcrumb_separator),
+                    config.file_browsing.breadcrumb_separator,
                     Message::SetBreadcrumbSeparator,
-                )
-                .text_size(13)
-                .padding(Padding::from([4, 8])),
+                    palette,
+                ),
             ]
             .spacing(8)
             .align_y(Vertical::Center),
             row![
                 text("Direct typing in panel:").size(13).width(220),
-                pick_list(
+                options_pick_list(
                     DirectTypingAction::ALL,
-                    Some(config.file_browsing.direct_typing_action),
+                    config.file_browsing.direct_typing_action,
                     Message::SetDirectTypingAction,
-                )
-                .text_size(13)
-                .padding(Padding::from([4, 8])),
+                    palette,
+                ),
             ]
             .spacing(8)
             .align_y(Vertical::Center),
             row![
                 text("Quick filter case sensitivity:").size(13).width(220),
-                pick_list(
+                options_pick_list(
                     QuickFilterCase::ALL,
-                    Some(config.file_browsing.quick_filter_case_sensitivity),
+                    config.file_browsing.quick_filter_case_sensitivity,
                     Message::SetQuickFilterCase,
-                )
-                .text_size(13)
-                .padding(Padding::from([4, 8])),
+                    palette,
+                ),
             ]
             .spacing(8)
             .align_y(Vertical::Center),
             row![
                 text("Quick filter shortcut:").size(13).width(220),
-                pick_list(
+                options_pick_list(
                     QuickFilterShortcut::ALL,
-                    Some(config.file_browsing.quick_filter_shortcut),
+                    config.file_browsing.quick_filter_shortcut,
                     Message::SetQuickFilterShortcut,
-                )
-                .text_size(13)
-                .padding(Padding::from([4, 8])),
+                    palette,
+                ),
             ]
             .spacing(8)
             .align_y(Vertical::Center),
             row![
                 text("Right-click behavior:").size(13).width(220),
-                pick_list(
+                options_pick_list(
                     RightClickMode::ALL,
-                    Some(config.file_browsing.right_click_mode),
+                    config.file_browsing.right_click_mode,
                     Message::SetRightClickMode,
-                )
-                .text_size(13)
-                .padding(Padding::from([4, 8])),
+                    palette,
+                ),
             ]
             .spacing(8)
             .align_y(Vertical::Center),
@@ -506,12 +524,12 @@ pub fn view_options_window<'a>(state: OptionsViewState<'a>) -> Element<'a, Messa
                     text("Quick View Tab key:")
                         .size(13)
                         .color(to_color(palette.window_fg)),
-                    pick_list(
+                    options_pick_list(
                         QuickViewTabBehavior::ALL,
-                        Some(config.preview.quick_view_tab_behavior),
+                        config.preview.quick_view_tab_behavior,
                         Message::SetQuickViewTabBehavior,
-                    )
-                    .text_size(13),
+                        palette,
+                    ),
                 ]
                 .spacing(10)
                 .align_y(Vertical::Center),
@@ -556,13 +574,26 @@ pub fn view_options_window<'a>(state: OptionsViewState<'a>) -> Element<'a, Messa
         }
     };
 
+    // Alternate between a stateless `column` and a stateful `keyed_column` whenever
+    // `dropdown_reset_gen` bumps. `iced`'s `Tree::diff` compares widget `Tag`s, so flipping
+    // between the two guarantees the subtree is recreated and any open `pick_list` resets
+    // `is_open` to `false` (whereas changing a single `keyed_column` entry's key alone
+    // keeps the existing child `Tree` alive when child count is unchanged).
+    let settings_wrapper: Element<'a, Message> = if dropdown_reset_gen.is_multiple_of(2) {
+        column![settings_body].width(Length::Fill).into()
+    } else {
+        keyed_column([(0u64, settings_body)])
+            .width(Length::Fill)
+            .into()
+    };
+
     let right_pane = container(
         column![
             text(selected.title()).size(18),
             container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)),
             Space::new().height(4),
             scrollable(
-                container(settings_body)
+                container(settings_wrapper)
                     .width(Length::Fill)
                     .padding(Padding {
                         top: 0.0,

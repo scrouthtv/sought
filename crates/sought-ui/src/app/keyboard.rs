@@ -119,6 +119,12 @@ impl Sought {
                 return self.close_properties();
             }
             if self.windows.focused.is_some() && self.windows.focused == self.windows.options.window {
+                if self.windows.options.open_dropdown_count > 0 {
+                    self.windows.options.open_dropdown_count = 0;
+                    self.windows.options.dropdown_reset_gen =
+                        self.windows.options.dropdown_reset_gen.wrapping_add(1);
+                    return Task::none();
+                }
                 return self.close_options();
             }
             if self.menus.context.take().is_some()

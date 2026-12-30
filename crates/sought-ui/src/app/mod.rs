@@ -900,6 +900,7 @@ impl Sought {
                 Task::batch([save, refresh])
             }
             Message::SetDriveClickBehavior(mode) => {
+                self.windows.options.open_dropdown_count = 0;
                 self.config.drives.click_behavior = mode;
                 self.persist_config()
             }
@@ -1068,7 +1069,18 @@ impl Sought {
             }
             Message::OpenOptions => self.open_options(),
             Message::CloseOptions => self.close_options(),
+            Message::OptionsDropdownOpened => {
+                self.windows.options.open_dropdown_count =
+                    self.windows.options.open_dropdown_count.saturating_add(1);
+                Task::none()
+            }
+            Message::OptionsDropdownClosed => {
+                self.windows.options.open_dropdown_count =
+                    self.windows.options.open_dropdown_count.saturating_sub(1);
+                Task::none()
+            }
             Message::SelectOptionsCategory(category) => {
+                self.windows.options.open_dropdown_count = 0;
                 self.windows.options.category = category;
                 if !self.windows.options.expanded_categories.insert(category) {
                     self.windows.options.expanded_categories.remove(&category);
@@ -1188,12 +1200,14 @@ impl Sought {
                 self.persist_config()
             }
             Message::SetQuickFilterCase(mode) => {
+                self.windows.options.open_dropdown_count = 0;
                 self.config.file_browsing.quick_filter_case_sensitivity = mode;
                 self.left.apply_filter_all(mode);
                 self.right.apply_filter_all(mode);
                 self.persist_config()
             }
             Message::SetQuickFilterShortcut(shortcut) => {
+                self.windows.options.open_dropdown_count = 0;
                 self.config.file_browsing.quick_filter_shortcut = shortcut;
                 self.persist_config()
             }
@@ -1209,10 +1223,12 @@ impl Sought {
                 self.persist_config()
             }
             Message::SetBreadcrumbSeparator(separator) => {
+                self.windows.options.open_dropdown_count = 0;
                 self.config.file_browsing.breadcrumb_separator = separator;
                 self.persist_config()
             }
             Message::SetRightClickMode(mode) => {
+                self.windows.options.open_dropdown_count = 0;
                 self.config.file_browsing.right_click_mode = mode;
                 self.persist_config()
             }
@@ -1226,10 +1242,12 @@ impl Sought {
                 Task::none()
             }
             Message::SetCommandExecutionMode(mode) => {
+                self.windows.options.open_dropdown_count = 0;
                 self.config.command_line.execution_mode = mode;
                 self.persist_config()
             }
             Message::SetDirectTypingAction(action) => {
+                self.windows.options.open_dropdown_count = 0;
                 self.config.file_browsing.direct_typing_action = action;
                 self.persist_config()
             }
@@ -1242,6 +1260,7 @@ impl Sought {
                 Task::none()
             }
             Message::SetQuickViewTabBehavior(behavior) => {
+                self.windows.options.open_dropdown_count = 0;
                 self.config.preview.quick_view_tab_behavior = behavior;
                 self.persist_config()
             }
