@@ -204,6 +204,7 @@ pub struct PanelState {
     pub scroll_id: Id,
     pub(crate) scroll_y: f32,
     pub(crate) viewport_height: f32,
+    pub row_height: f32,
     last_page_move: Option<LastPageMove>,
 }
 
@@ -238,6 +239,7 @@ impl PanelState {
             scroll_id: Id::new(scroll_id),
             scroll_y: 0.0,
             viewport_height: 0.0,
+            row_height: ROW_HEIGHT,
             last_page_move: None,
         }
     }
@@ -270,6 +272,7 @@ impl PanelState {
             scroll_id: Id::new(scroll_id),
             scroll_y: 0.0,
             viewport_height: other.viewport_height,
+            row_height: other.row_height,
             last_page_move: None,
         }
     }
@@ -656,7 +659,7 @@ impl PanelState {
         } else {
             fallback_view_h
         };
-        ((view_h / ROW_HEIGHT).floor() as usize)
+        ((view_h / self.row_height.max(1.0)).floor() as usize)
             .saturating_sub(1)
             .max(1)
     }
@@ -765,12 +768,13 @@ impl PanelState {
         } else {
             fallback_view_h
         };
-        let content_h = self.entries.len() as f32 * ROW_HEIGHT;
+        let row_h = self.row_height.max(1.0);
+        let content_h = self.entries.len() as f32 * row_h;
         let max_scroll = (content_h - view_h).max(0.0);
 
-        let margin = SCROLL_LOOKAHEAD_ROWS * ROW_HEIGHT;
-        let row_top = self.cursor as f32 * ROW_HEIGHT;
-        let row_bottom = row_top + ROW_HEIGHT;
+        let margin = SCROLL_LOOKAHEAD_ROWS * row_h;
+        let row_top = self.cursor as f32 * row_h;
+        let row_bottom = row_top + row_h;
 
         let new_y = if row_bottom > self.scroll_y + view_h - margin {
             (row_bottom - view_h + margin).clamp(0.0, max_scroll)

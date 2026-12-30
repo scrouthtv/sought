@@ -39,7 +39,7 @@ pub enum IconHandle {
 }
 ```
 
-`IconHandle::view(size)` renders either an `iced::widget::svg` or an `iced::widget::image` at the requested logical size (`16.0` in file rows, `18.0` in the reload toolbar button, `28.0` in tab icons, `9.0` for the symlink badge).
+`IconHandle::view(size)` renders either an `iced::widget::svg` or an `iced::widget::image` at the requested logical size. In file rows, both icon size and row height scale dynamically with `[fonts.file_list].size` (`row_height = (font_size + 9).max(18)`, `icon_size = row_height` — `22.0` px at the default `13` px font) with zero top, bottom, or left row padding, so icons rely on their own built-in canvas padding. Each row icon is centered horizontally and vertically within its visual column cell (`0..icon_w + SEP_W * 0.5`, between the left panel border and the column divider line), while filenames remain aligned with the `Name` column header (`icon_w + SEP_W`). The reload toolbar button uses `18.0`, conflict dialog icons use `28.0`, and symlink badges scale proportionally (`(icon_size * 0.45).round().clamp(8, 18)` px, `10.0` px at default).
 
 ### Two-Phase Caching
 
@@ -83,12 +83,22 @@ On Linux, `filter_existing_themes` then removes theme names that are not found b
 2. Standard Freedesktop conversion: `mime.replace('/', "-")` (e.g. `application/pdf` → `application-pdf`).
 3. Category fallbacks (`image-x-generic`, `audio-x-generic`, `video-x-generic`, `font-x-generic`, `text-html`, `text-x-script`, `package-x-generic`, `application-x-executable`, `application-octet-stream`, `text-x-generic`).
 
-`resolve_candidates` queries each `(theme, name)` pair using:
+`resolve_candidates` selects the smallest available platform bucket `>= desired_px` via `next_icon_bucket`:
+
+| Platform | Available Buckets | Selection Strategy |
+| --- | --- | --- |
+| **Linux** | `16`, `22`, `24`, `32`, `48`, `64` | Next larger/equal SVG bucket for the logical icon size |
+| **Windows** | `32`, `48`, `256` | `2×` HiDPI supersampling via `SHGFI_LARGEICON` (`32`), `SHIL_EXTRALARGE` (`48`), `SHIL_JUMBO` (`256`) |
+| **macOS** | `32`, `64`, `128`, `256` | `2×` HiDPI supersampling via `NSWorkspace::iconForFile` into `NSBitmapImageRep` |
+
+When `[fonts.file_list].size` changes into a different bucket, `IconSet::reset_for_size` clears caches and reloads base icons asynchronously via `spawn_blocking` → `Message::BaseIconsReloaded`, then re-runs the background panel icon resolver.
+
+On Linux, `resolve_candidates` queries each `(theme, name)` pair using:
 
 ```rust
 freedesktop_icons::lookup(name)
     .with_theme(theme)
-    .with_size(22)
+    .with_size(icon_size)
     .with_cache()
     .force_svg()
     .find()
@@ -197,7 +207,7 @@ When enabled (`cargo build -p sought-ui --features papirus-icons`), `resolve_can
 
 ### Symlink Overlay Badge
 
-In `crates/sought-ui/src/ui/panel.rs`, `EntryKind::SymlinkDir` and `EntryKind::SymlinkFile` render their underlying icon (folder or MIME icon) inside an `18×18` container and overlay `icons.symlink_badge.view(9.0)` aligned bottom-right using `iced::widget::stack!`. The badge itself is loaded from `emblem-symbolic-link` with an inline SVG arrow fallback (`FALLBACK_SYMLINK_BADGE_SVG`).
+In `crates/sought-ui/src/ui/panel.rs`, `EntryKind::SymlinkDir` and `EntryKind::SymlinkFile` render their underlying icon (folder or MIME icon) inside an `icon_size × icon_size` container and overlay `icons.symlink_badge.view((icon_size * 0.45).round().clamp(8.0, 18.0))` aligned bottom-right using `iced::widget::stack!`. The badge itself is loaded from `emblem-symbolic-link` with an inline SVG arrow fallback (`FALLBACK_SYMLINK_BADGE_SVG`).
 
 ---
 
@@ -225,6 +235,6 @@ In `crates/sought-ui/src/ui/panel.rs`, `EntryKind::SymlinkDir` and `EntryKind::S
 | [`crates/sought-ui/src/icons_win.rs`](../crates/sought-ui/src/icons_win.rs) | Windows `SHGetFileInfoW` → RGBA extraction |
 | [`crates/sought-ui/src/icons_mac.rs`](../crates/sought-ui/src/icons_mac.rs) | macOS `NSWorkspace::iconForFile` → RGBA extraction |
 | [`crates/sought-ui/src/papirus.rs`](../crates/sought-ui/src/papirus.rs) | Optional bundled Papirus-style category SVGs (`--features papirus-icons`) |
-| [`crates/sought-ui/src/ui/panel.rs`](../crates/sought-ui/src/ui/panel.rs) | Icon rendering (`16.0`), vertical centering, and symlink badge overlay (`stack!`) |
+| [`crates/sought-ui/src/ui/panel.rs`](../crates/sought-ui/src/ui/panel.rs) | Dynamic icon/row sizing (`row_height_for_font_size`, `icon_size_for_font_size`), zero-padding icon cell centering, header alignment, and symlink badge overlay (`stack!`) |
 | [`crates/sought-ui/src/app/tasks.rs`](../crates/sought-ui/src/app/tasks.rs) | Runs background MIME & platform icon resolution for startup and directory updates, then sends `ResolvedIcons` back to the UI |
 | [`crates/sought-ui/src/app/dialogs.rs`](../crates/sought-ui/src/app/dialogs.rs) | Resolves file conflict dialog icons asynchronously via `IconResolver` and `Message::ConflictIconsReady` |

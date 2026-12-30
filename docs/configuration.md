@@ -122,7 +122,7 @@ All `[color]` settings can be changed live under **Configuration → Options →
 
 Independent typeface and size settings for three UI areas, configured under **Configuration → Options → Appearance**:
 
-- `[fonts.file_list]` — file panel rows (row height scales automatically with font size)
+- `[fonts.file_list]` — file panel rows (row height and icon size scale automatically with font size)
 - `[fonts.toolbar]` — menu bar, icon bar, and toolbar tooltips
 - `[fonts.previewer]` — preview header and text/code/hex viewer contents (line height scales automatically with font size)
 
@@ -158,7 +158,7 @@ Fixed-width columns in logical pixels; values changed through the Options slider
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `icon` | `u32` | `26` | Width of the icon column. |
+| `icon` | `u32` | `20` | Width of the icon column (minimum `16` px; expands automatically to fit larger file-list icons). |
 | `ext` | `u32` | `72` | Width of the extension column. |
 | `size` | `u32` | `76` | Width of the size column. |
 | `date` | `u32` | `74` | Width of the date column. |

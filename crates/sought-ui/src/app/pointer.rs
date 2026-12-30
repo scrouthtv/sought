@@ -2,7 +2,7 @@ use super::load_cursor_pos;
 use super::dialogs::Dialog;
 use super::message::{Message, Side};
 use super::Sought;
-use crate::ui::panel::ROW_HEIGHT;
+use crate::ui::panel::row_height_for_font_size;
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::{window, Point, Task};
 use sought_config::ResizableColumn;
@@ -254,13 +254,14 @@ impl Sought {
             return Task::none();
         }
         let fallback_h = self.fallback_viewport_height();
+        let row_h = row_height_for_font_size(self.config.fonts.file_list.clamped_size());
         let panel = self.panel_tabs_mut(side).active_tab_mut();
         let view_h = if panel.viewport_height > 0.0 {
             panel.viewport_height
         } else {
             fallback_h
         };
-        let max_scroll = (panel.entries.len() as f32 * ROW_HEIGHT - view_h).max(0.0);
+        let max_scroll = (panel.entries.len() as f32 * row_h - view_h).max(0.0);
         let new_y = (panel.scroll_y + extra).clamp(0.0, max_scroll);
         if (new_y - panel.scroll_y).abs() < 0.5 {
             return Task::none();
