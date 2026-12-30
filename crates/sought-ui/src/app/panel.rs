@@ -341,7 +341,7 @@ impl PanelState {
             .map(|&all_idx| &self.all_entries[all_idx])
     }
 
-    pub(super) fn viewport_rows(&self, fallback_height: f32) -> Range<usize> {
+    pub(crate) fn viewport_rows(&self, fallback_height: f32) -> Range<usize> {
         let row_height = self.row_height.max(1.0);
         let height = if self.viewport_height > 0.0 {
             self.viewport_height
@@ -356,6 +356,24 @@ impl PanelState {
             .saturating_add(1)
             .min(self.entry_count());
         first..end
+    }
+
+    pub(super) fn resize_viewport(&mut self, height: f32) -> Task<Message> {
+        self.viewport_height = height;
+        let content_height = self.entry_count() as f32 * self.row_height;
+        let max_scroll = (content_height - height).max(0.0);
+        if self.scroll_y <= max_scroll {
+            return Task::none();
+        }
+
+        self.scroll_y = max_scroll;
+        operation::scroll_to(
+            self.scroll_id.clone(),
+            AbsoluteOffset {
+                x: 0.0,
+                y: max_scroll,
+            },
+        )
     }
 
     fn refresh_counts(&mut self) {
@@ -950,6 +968,7 @@ impl TabGroup {
         let ignore_leading_dot = active.sort.ignore_leading_dot;
         let mut tab = PanelState::new_empty(fs, path, scroll_id);
         tab.sort.ignore_leading_dot = ignore_leading_dot;
+        tab.row_height = active.row_height;
         let tab_id = tab.id;
         let insert_idx = self.active + 1;
         self.tabs.insert(insert_idx, tab);

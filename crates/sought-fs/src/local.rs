@@ -13,6 +13,21 @@ use std::time::SystemTime;
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LocalFs;
 
+/// A resolvable directory link is cyclic if it leads back to an ancestor in this source tree.
+fn directory_link_is_cyclic(
+    root: &Path,
+    link: &Path,
+    canonicalize: impl Fn(&Path) -> Option<PathBuf>,
+) -> bool {
+    let Some(target) = canonicalize(link) else {
+        return false;
+    };
+    link.ancestors()
+        .skip(1)
+        .take_while(|ancestor| ancestor.starts_with(root))
+        .any(|ancestor| canonicalize(ancestor).as_ref() == Some(&target))
+}
+
 impl FileSystem for LocalFs {
     fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
         let mut entries = self.read_directory_unsorted(path)?;
@@ -111,14 +126,30 @@ impl FileSystem for LocalFs {
         path: &Path,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<(usize, u64)>, String> {
-        fn count_path(path: PathBuf, directories: &mut Vec<PathBuf>, totals: &mut (usize, u64)) {
+        fn count_path(
+            path: PathBuf,
+            root: &Path,
+            directories: &mut Vec<PathBuf>,
+            totals: &mut (usize, u64),
+        ) -> Result<(), String> {
             match fs::metadata(&path) {
-                Ok(metadata) if metadata.is_dir() => directories.push(path),
+                Ok(metadata) if metadata.is_dir() => {
+                    if path != root
+                        && directory_link_is_cyclic(root, &path, |entry| fs::canonicalize(entry).ok())
+                    {
+                        return Err(format!(
+                            "Directory link '{}' points back to an ancestor",
+                            path.display()
+                        ));
+                    }
+                    directories.push(path);
+                }
                 metadata => {
                     totals.0 += 1;
                     totals.1 += metadata.map_or(0, |metadata| metadata.len());
                 }
             }
+            Ok(())
         }
 
         if cancelled() {
@@ -126,7 +157,7 @@ impl FileSystem for LocalFs {
         }
         let mut directories = Vec::new();
         let mut totals = (0, 0);
-        count_path(path.to_path_buf(), &mut directories, &mut totals);
+        count_path(path.to_path_buf(), path, &mut directories, &mut totals)?;
         while let Some(dir) = directories.pop() {
             if cancelled() {
                 return Ok(None);
@@ -150,7 +181,7 @@ impl FileSystem for LocalFs {
                         totals.0 += 1;
                         totals.1 += entry.metadata().map_or(0, |metadata| metadata.len());
                     }
-                    _ => count_path(entry.path(), &mut directories, &mut totals),
+                    _ => count_path(entry.path(), path, &mut directories, &mut totals)?,
                 }
             }
         }
@@ -354,5 +385,33 @@ impl FileSystem for LocalFs {
             modified,
             mime_type: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_link_to_an_ancestor_in_the_source_is_cyclic() {
+        let root = Path::new("tree");
+        let canonicalize = |path: &Path| {
+            [
+                ("tree", "actual/tree"),
+                ("tree/alias", "actual/outside"),
+                ("tree/alias/back", "actual/tree"),
+                ("tree/alias/again", "actual/outside"),
+                ("tree/another_alias", "actual/outside"),
+            ]
+            .into_iter()
+            .find_map(|(name, target)| (Path::new(name) == path).then(|| PathBuf::from(target)))
+        };
+
+        for link in ["tree/alias/back", "tree/alias/again"] {
+            assert!(directory_link_is_cyclic(root, Path::new(link), canonicalize));
+        }
+        for link in ["tree/alias", "tree/another_alias", "tree/broken"] {
+            assert!(!directory_link_is_cyclic(root, Path::new(link), canonicalize));
+        }
     }
 }

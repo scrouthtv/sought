@@ -80,7 +80,9 @@ Recursive copies and moves (`start_copy_interactive`, `start_move_interactive`) 
 
 A tab runs one viewport job per directory generation. A jump past its queued rows requests cancellation and checks the newest viewport as soon as the worker finishes. Navigation and tab closure also cancel pending work. The UI ignores results for stale generations and applies icon handles only for the current icon size. Paths already sniffed stay cached through reloads while their size and modification time match.
 
-The native path cache refreshes the recency of visible icons in both panels before merging a batch. When the cache reaches its 2,048-entry limit, it evicts only enough older entries to fit the new icons.
+A layout sensor measures the list when its tab becomes visible or its bounds change. It reports the new height even when the list fits and the scrollable stops sending viewport updates. Rendering and icon scheduling both use the measured height, and the panel clamps its scroll offset if the content is shorter than the new viewport.
+
+Small scrolls reuse the previous icon job while its coverage still extends eight rows beyond the viewport, or to the end of the listing. The next job restores the full 16-row overscan. The native path cache refreshes the recency of visible and prefetched icons in both panels before merging a batch. When the cache reaches its 2,048-entry limit, it evicts only enough older entries to fit the new icons.
 
 ### Serialized & Coalesced Persistence
 Rapid config or session updates (for example, clicking several options or navigating quickly) could race if spawned freely. Both `persist_config` and `persist_session` pair a `Mutex<()>` with a monotonic `AtomicU64` sequence number:

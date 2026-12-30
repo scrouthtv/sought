@@ -163,6 +163,11 @@ pub enum Message {
     SetHiddenMountsInput(String),
     PanelFocused(Side),
     PanelScrolled(Side, scrollable::Viewport),
+    PanelViewportResized {
+        side: Side,
+        tab_id: u64,
+        height: f32,
+    },
     WindowResized(window::Id, f32, f32),
     WindowFocused(window::Id),
     WindowUnfocused(window::Id),

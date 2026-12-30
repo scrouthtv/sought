@@ -56,6 +56,7 @@ Every panel owns an `Arc<dyn FileSystem>` (`crates/sought-fs/src/lib.rs`). Imple
 - **Mutations & streams**: `create_dir`, `create_file`, `open_read`, `create_write`, `remove_file`, `remove_dir_all`.
 - **Optional hooks**:
   - `scan_totals` counts files and bytes for transfer progress. `scan_totals_cancellable` also accepts a cancellation callback and returns `None` if interrupted. The default walker uses `read_directory_unsorted`. `LocalFs` reads directory entries and metadata directly, with one open directory handle at a time.
+  - Local transfer pre-scans reject directory links that resolve to an ancestor in the selected source tree. Links to other directories are included in the totals as usual.
   - `try_rename(&self, src, dest) -> Result<bool, String>`: fast intra-FS move (e.g. `std::fs::rename`). Return `Ok(true)` if handled, or `Ok(false)` to fall back to streaming copy + delete (used by `LocalFs` on cross-device `EXDEV` errors).
   - `canonicalize(&self, path) -> Option<PathBuf>`: resolves symlinks/relative paths for intra-FS self-descendant safety checks.
   - `local_path(&self, path) -> Option<PathBuf>`: returns `Some(path)` only for host-backed filesystems (`LocalFs`). Guards OS per-path icon extraction, XDG `special_dirs` matching, external app/terminal launching (`Enter`/`F4`/`F9`/`Open with...`), and outbound `file://` drag-and-drop.

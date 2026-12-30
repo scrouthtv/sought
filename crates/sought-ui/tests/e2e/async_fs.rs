@@ -156,13 +156,13 @@ fn reload_after_deleting_the_cursor_row_uses_the_fallback() {
 }
 
 #[cfg(target_os = "linux")]
-fn viewport_fixture() -> TestHarness {
+fn viewport_fixture(count: usize) -> TestHarness {
     use sought_fs::MockFs;
     use std::sync::Arc;
 
     let dir = PathBuf::from("/mock/scripts");
     let fs = Arc::new(MockFs::new(true));
-    for index in 0..240 {
+    for index in 0..count {
         fs.add_file(
             dir.join(format!("script_{index:03}")),
             b"#!/bin/sh\necho ok\n",
@@ -197,7 +197,7 @@ fn has_shell_mime(h: &TestHarness, name: &str) -> bool {
 fn extensionless_files_are_sniffed_when_scrolled_into_view() {
     use iced::keyboard::key::Named;
 
-    let mut h = viewport_fixture();
+    let mut h = viewport_fixture(240);
     assert!(has_shell_mime(&h, "script_000"));
     assert!(!has_shell_mime(&h, "script_120"));
     assert!(!has_shell_mime(&h, "script_239"));
@@ -213,7 +213,7 @@ fn extensionless_files_are_sniffed_when_scrolled_into_view() {
 #[cfg(target_os = "linux")]
 #[test]
 fn viewport_changes_wait_for_the_in_flight_job_and_resolve_the_latest_rows() {
-    let mut h = viewport_fixture();
+    let mut h = viewport_fixture(240);
     let first = h.app.update(Message::FilterChanged("script_120".into()));
     // Hold the first task's messages, as if its worker has not reported completion yet.
     h.update(Message::FilterChanged("script_160".into()));
@@ -227,7 +227,7 @@ fn viewport_changes_wait_for_the_in_flight_job_and_resolve_the_latest_rows() {
 fn a_tall_viewport_delivers_content_sniff_results_in_bounded_batches() {
     use iced::futures::{StreamExt, executor::block_on};
 
-    let mut h = viewport_fixture();
+    let mut h = viewport_fixture(240);
     let resize = h
         .app
         .update(Message::WindowResized(h.main_window(), 1024.0, 3200.0));
@@ -251,4 +251,56 @@ fn a_tall_viewport_delivers_content_sniff_results_in_bounded_batches() {
     assert!(batches >= 2);
     assert!(has_shell_mime(&h, "script_100"));
     assert!(!has_shell_mime(&h, "script_239"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_resize_that_removes_the_scrollbar_measures_and_fills_the_whole_viewport() {
+    use iced::{Event, Size, keyboard::key::Named, window};
+    use std::time::Instant;
+
+    fn redraw(h: &mut TestHarness, height: f32) {
+        let id = h.main_window();
+        h.update(Message::WindowResized(id, 1024.0, height));
+        h.interact_window(id, Size::new(1024.0, height), |ui| {
+            let _ = ui.simulate([Event::Window(window::Event::RedrawRequested(Instant::now()))]);
+        });
+    }
+
+    let mut h = viewport_fixture(96);
+    redraw(&mut h, 440.0);
+    h.press_named(Named::End);
+    assert!(has_shell_mime(&h, "script_095"));
+    assert!(!has_shell_mime(&h, "script_055"));
+
+    redraw(&mut h, 3200.0);
+    assert!(has_shell_mime(&h, "script_055"));
+    h.interact_window(h.main_window(), Size::new(1024.0, 3200.0), |ui| {
+        for name in ["script_000", "script_055", "script_095"] {
+            assert!(ui.find(name).unwrap().visible_bounds().is_some());
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_small_viewport_change_reuses_icon_overscan() {
+    let mut h = viewport_fixture(240);
+    let tab_id = h.app.active_panel().id;
+    let row_height = h.app.active_panel().row_height;
+    let measure = |height| Message::PanelViewportResized {
+        side: Side::Left,
+        tab_id,
+        height,
+    };
+
+    h.update(measure(1400.0));
+    assert!(!has_shell_mime(&h, "script_080"));
+
+    let from_one_extra_row = h.app.update(measure(1400.0 + row_height));
+    assert_eq!(from_one_extra_row.units(), 0);
+    assert!(!has_shell_mime(&h, "script_080"));
+
+    h.update(measure(1400.0 + 9.0 * row_height));
+    assert!(has_shell_mime(&h, "script_080"));
 }

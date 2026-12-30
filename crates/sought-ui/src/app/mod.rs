@@ -638,6 +638,18 @@ impl Sought {
                 panel.viewport_height = viewport.bounds().height;
                 Task::none()
             }
+            Message::PanelViewportResized {
+                side,
+                tab_id,
+                height,
+            } => {
+                let panel = self.panel_tabs_mut(side).active_tab_mut();
+                if panel.id == tab_id {
+                    panel.resize_viewport(height)
+                } else {
+                    Task::none()
+                }
+            }
             Message::WindowResized(id, width, height) => {
                 self.windows.on_resized(id, width, height);
                 Task::none()
