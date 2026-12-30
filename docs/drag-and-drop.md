@@ -14,21 +14,24 @@ Because `iced` 0.14 (`winit` 0.30.13) does not provide outbound drag-and-drop on
 ```mermaid
 flowchart TD
     subgraph UI["sought-ui (iced 0.14)"]
-        Press["RowLeftPressed(side, idx)"] -->|"move >= 6 px"| Active["ActiveDrag (in-app)"]
-        Active -->|"hover row / panel / tab"| Visual["Floating badge + target highlight + tab dwell"]
-        Active -->|"Left release inside window"| InAppDrop["start_file_op_between(src_fs, dst_fs, Copy/Move)"]
-        Active -->|"CursorMoved outside bounds OR CursorLeft"| Handoff["handoff_outbound_drag()"]
-        ExtEvent["ExternalInboundEvent"] --> ExtHover["ExternalHoverState (badge + panel highlight)"]
-        ExtEvent -->|"Dropped"| ExtDrop["start_file_op_between(LocalFs, dst_fs, Copy/Move)"]
+        Press["RowLeftPressed(side, idx)"] -->|"move >= 6 px"| Active["ActiveDrag (native-first for local paths)"]
+        Active -->|"immediately starts OS drag + measures DropZones"| Native["start_native_outbound_drag()"]
+        Active -->|"non-local FS / noop backend"| InApp["In-app mouse_area drag"]
+        ExtEvent["ExternalInboundEvent (Hovered / Motion / ActionChanged / Left / Dropped)"] -->|"native self-drag"| SelfRoute["Hit-test DropZones -> folder / tab / panel + floating badge"]
+        ExtEvent -->|"external app drag"| ExtHover["ExternalHoverState -> DropZones hit-test + badge"]
+        SelfRoute -->|"Dropped inside sought"| InAppDrop["start_file_op_between(src_fs, dst_fs, Copy/Move)"]
+        ExtHover -->|"Dropped"| ExtDrop["start_file_op_between(LocalFs, dst_fs, Copy/Move)"]
     end
 
     subgraph Platform["crates/sought-ui/src/dnd/"]
-        Handoff --> Wayland["wayland.rs: wl_data_device.start_drag"]
-        Handoff --> X11["x11.rs: x11rb XDnD v5 source"]
-        Handoff --> Win["windows.rs: OLE DoDragDrop (CF_HDROP)"]
-        Handoff --> Mac["macos.rs: NSView beginDraggingSessionWithItems"]
-        WaylandIn["wayland.rs: wl_data_device enter/motion/drop + hover peek"] --> ExtEvent
-        WinitIn["X11 / Windows / macOS: iced::window::Event"] --> ExtEvent
+        Native --> Wayland["wayland.rs: wl_data_device.start_drag"]
+        Native --> X11["x11.rs: x11rb XDnD v5 source + self-window coords"]
+        Native --> Win["windows.rs: OLE DoDragDrop + COM IDropTarget"]
+        Native --> Mac["macos.rs: NSView beginDraggingSessionWithItems"]
+        WaylandIn["wayland.rs: wl_data_device enter/motion/action/drop"] --> ExtEvent
+        X11In["x11.rs: self-window MotionNotify/ButtonRelease"] --> ExtEvent
+        WinIn["windows.rs: COM IDropTarget (logical x, y)"] --> ExtEvent
+        WinitIn["X11 / macOS external: iced::window::Event"] --> ExtEvent
     end
 ```
 
@@ -61,9 +64,10 @@ flowchart TD
 | **In-app drop targets** | Folder rows (including symlinked folders) in either panel, the `..` parent row in either panel, and the other panel's body (`cwd`). |
 | **No-op safety** | Rejects dropping an item onto itself, into its own descendant, or into the directory it already resides in (`is_valid_drop_target`). |
 | **Tab hover-to-focus** | Hovering an inactive tab during an active drag focuses that tab after a `350 ms` dwell (`TAB_HOVER_DWELL`) so you can drop directly into any open tab. |
-| **Outbound handoff** | Starts as an in-app drag inside `sought`. When `CursorMoved` crosses the window boundary (`x <= 0`, `y <= 0`, `x >= width - 1`, `y >= height - 1` — critical under Wayland implicit grabs where `CursorLeft` does not fire) or `CursorLeft` arrives, `handoff_outbound_drag()` clears the in-app badge and invokes `DndPlatform::start_outbound_drag`. |
-| **External action & refresh** | Advertises **Copy + Move**. If an external target completes a **Move**, `ExternalDragFinished(ExternalDragOutcome::Moved)` reloads all tabs. |
-| **Cancel** | Pressing `Escape` cancels an active in-app drag or pending drag candidate. |
+| **Native-first start (`Alt+Tab` safe)** | As soon as the `6 px` drag threshold is crossed for `local_path()` entries, `sought` immediately starts the native OS/compositor drag (`DndPlatform::start_outbound_drag`) and measures `DropZones` (panel scrollable bounds and tab bounds via `iced::advanced::widget::operate`). Because the OS drag is active from the start, `Alt+Tab` / `Cmd+Tab` / Overview / taskbar hover carry the drag seamlessly to other windows. Leaving `sought` hides the floating in-app badge (`over_self = false`) while keeping the OS drag alive. Non-local `FileSystem` backends (or `Unsupported` / noop backends) fall back cleanly to in-app `mouse_area` dragging. |
+| **Coordinate-based drop targeting** | Both native self-drags and coordinate-bearing external inbound drags hit-test `(x, y)` against measured `DropZones`, supporting specific folder rows, `..`, tab hover-to-focus (`350 ms`), and panel bodies. |
+| **External action & refresh** | Advertises **Copy + Move**. Platform `ActionChanged` events sync the `Copy` / `Move` badge and operation kind with the OS/compositor. If an external target completes a **Move**, `ExternalDragFinished(ExternalDragOutcome::Moved)` reloads all tabs (skipped when a self-drop was already handled internally). |
+| **Cancel & focus loss** | Pressing `Escape` cancels an active in-app drag or pending drag candidate. `WindowUnfocused` cancels non-native in-app drags so they never linger as zombies, while keeping native OS drags alive across window switches. |
 
 ---
 
@@ -89,20 +93,21 @@ flowchart TD
 - Binds `wl_data_device_manager` (v3) → `wl_data_device` for both outbound and inbound DnD.
 - Implements `event_created_child!` on `Dispatch<WlDataDevice, ()>` for `EVT_DATA_OFFER_OPCODE => (WlDataOffer, ())` and handles `Event::Selection` to clean up non-DnD clipboard offers.
 - Polls `event_queue.prepare_read()` alongside a non-blocking `pipe2` wakeup FD so outbound drag requests wake the background thread immediately.
-- **Inbound hover hint**: On `Enter`, spawns a background thread (`sought-wayland-hover-read`) to peek `text/uri-list` and send `ExternalInboundEvent::PathsResolved` if the source app serves data eagerly. Falls back to `"Copy files"` / `"Move files"` if unavailable. Exact `(x, y)` coordinates from `Enter`/`Motion` drive both panel targeting and the floating badge.
-- **Implicit grab boundary handoff**: Because Wayland compositors hold an implicit pointer grab while dragging and keep delivering out-of-bounds `CursorMoved` events instead of `CursorLeft`, `app/dnd.rs` detects crossing the window border in `handle_cursor_moved`.
+- **Inbound hover hint & self-drag fast path**: On `Enter`, skips redundant `text/uri-list` pipe reads for self-drags (`active_source.is_some()`), and for external drags spawns `sought-wayland-hover-read` to peek filenames. Tracks `wl_data_offer::Event::Action` (`ActionChanged`) so `Shift` Copy/Move stays synced with the compositor.
+- **Native-first `Alt+Tab` support**: Starting `wl_data_device.start_drag` immediately at the `6 px` threshold guarantees a valid `last_press_serial` and active implicit grab before any `Alt+Tab` / Overview switch occurs.
 
 ### Linux X11 (`x11.rs`)
-- Inbound drops use `iced::window::Event::{FileHovered, FileDropped, FilesHoveredLeft}` (which provide file paths but not cursor coordinates, so the badge anchors near the top-center of the active panel).
-- Outbound drags spawn `sought-x11-xdnd`, create an unmapped helper window to own `XdndSelection`, grab the pointer, walk the window tree for `XdndAware` / `XdndProxy`, and speak XDnD v5 (`XdndEnter`, `XdndPosition`, `XdndStatus`, `XdndDrop`, `SelectionRequest` for `text/uri-list` and `text/plain`, `XdndFinished`).
+- External inbound drops use `iced::window::Event::{FileHovered, FileDropped, FilesHoveredLeft}`.
+- Outbound drags start immediately at the `6 px` threshold on `sought-x11-xdnd`, create an unmapped helper window to own `XdndSelection`, grab the pointer, and walk the window tree for `XdndAware` / `XdndProxy`.
+- When the pointer is over `sought`'s own window (`source_window`), `x11.rs` translates root coordinates to window-local `(x, y)` via `translate_coordinates` and emits `ExternalInboundEvent::{Hovered, Motion, ActionChanged, Dropped}` so in-app folder/tab/panel targeting works seamlessly. Updates `Shift` (Copy/Move) dynamically from `MotionNotify.state`.
 
 ### Windows (`windows.rs`)
-- Inbound drops use `iced::window::Event`.
-- Outbound drags build an `HGLOBAL` `DROPFILES` buffer (`fWide = 1`, UTF-16 double-null-terminated paths) and pass minimal COM `IDataObject` and `IDropSource` vtable implementations (with explicit `unsafe` blocks per Rust Edition 2024) to `OleInitialize` + `DoDragDrop`.
+- `attach_window` registers a minimal COM `IDropTarget` (`RevokeDragDrop` + `RegisterDragDrop`) on the main `HWND` that converts `POINTL` screen coordinates via `ScreenToClient` + `GetDpiForWindow` into logical `(x, y)` coordinates and emits `ExternalInboundEvent::{Hovered, Motion, ActionChanged, Left, Dropped}` for both external and self-drags.
+- Outbound drags start immediately at the `6 px` threshold via `OleInitialize` + `DoDragDrop` (`CF_HDROP` UTF-16 `DROPFILES`), enabling native `Alt+Tab` and taskbar hover.
 
 ### macOS (`macos.rs`)
 - Inbound drops use `iced::window::Event`.
-- Outbound drags wrap each path in `NSURL::fileURLWithPath` → `NSDraggingItem` (`AnyThread`), instantiate `SoughtDragSource` (`MainThreadOnly` `NSDraggingSource` advertising `Copy | Move`), and call `NSView::beginDraggingSessionWithItems_event_source`, sending completion back over a `oneshot::Sender`.
+- Outbound drags start immediately at the `6 px` threshold (while `NSApp.currentEvent` is the live mouse-drag `NSEvent`), wrapping each path in `NSURL::fileURLWithPath` → `NSDraggingItem` (`AnyThread`) and calling `NSView::beginDraggingSessionWithItems_event_source`, enabling native `Cmd+Tab` and Mission Control dragging.
 
 ---
 

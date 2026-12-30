@@ -36,6 +36,10 @@ pub enum ExternalInboundEvent {
     PathsResolved {
         paths: Vec<PathBuf>,
     },
+    /// Platform/compositor reported a Copy/Move action change (e.g. Shift pressed/released).
+    ActionChanged {
+        is_move: bool,
+    },
     Left,
     Dropped {
         paths: Vec<PathBuf>,
@@ -50,6 +54,12 @@ pub enum ExternalInboundEvent {
 /// the OS drag session finishes. (On Windows, Win32's `DoDragDrop` is an OS-mandated STA
 /// modal loop that runs on the HWND-owning thread with zero file I/O.)
 pub trait DndPlatform: Send + Sync {
+    /// Whether this platform backend can drive a native OS/compositor drag session.
+    /// Headless/noop backends return `false` so drags stay in-app.
+    fn supports_native_drag(&self) -> bool {
+        true
+    }
+
     /// Attach platform hooks to the main window (e.g. Wayland secondary event queue for
     /// button-press serial tracking and inbound `wl_data_device` events).
     /// Returns an optional stream of inbound events when the platform provides them outside `winit`.
@@ -74,6 +84,10 @@ pub trait DndPlatform: Send + Sync {
 pub struct NoopDndPlatform;
 
 impl DndPlatform for NoopDndPlatform {
+    fn supports_native_drag(&self) -> bool {
+        false
+    }
+
     fn attach_window(
         &self,
         _display: RawDisplayHandle,
@@ -99,6 +113,8 @@ impl DndPlatform for NoopDndPlatform {
 pub struct SystemDndPlatform {
     #[cfg(target_os = "linux")]
     wayland_bridge: std::sync::Mutex<Option<wayland::WaylandDndBridge>>,
+    #[cfg(target_os = "linux")]
+    x11_inbound_tx: std::sync::Mutex<Option<mpsc::UnboundedSender<ExternalInboundEvent>>>,
 }
 
 impl SystemDndPlatform {
@@ -106,6 +122,8 @@ impl SystemDndPlatform {
         Self {
             #[cfg(target_os = "linux")]
             wayland_bridge: std::sync::Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            x11_inbound_tx: std::sync::Mutex::new(None),
         }
     }
 }
@@ -124,23 +142,42 @@ impl DndPlatform for SystemDndPlatform {
     ) -> Option<mpsc::UnboundedReceiver<ExternalInboundEvent>> {
         #[cfg(target_os = "linux")]
         {
-            if let (RawDisplayHandle::Wayland(d), RawWindowHandle::Wayland(w)) = (display, window) {
-                match wayland::WaylandDndBridge::attach(d.display.as_ptr(), w.surface.as_ptr()) {
-                    Ok((bridge, rx)) => {
-                        if let Ok(mut slot) = self.wayland_bridge.lock() {
-                            *slot = Some(bridge);
+            match (display, window) {
+                (RawDisplayHandle::Wayland(d), RawWindowHandle::Wayland(w)) => {
+                    match wayland::WaylandDndBridge::attach(d.display.as_ptr(), w.surface.as_ptr())
+                    {
+                        Ok((bridge, rx)) => {
+                            if let Ok(mut slot) = self.wayland_bridge.lock() {
+                                *slot = Some(bridge);
+                            }
+                            Some(rx)
                         }
-                        return Some(rx);
-                    }
-                    Err(err) => {
-                        eprintln!("Warning: Wayland DnD bridge unavailable: {err}");
-                        return None;
+                        Err(err) => {
+                            eprintln!("Warning: Wayland DnD bridge unavailable: {err}");
+                            None
+                        }
                     }
                 }
+                (RawDisplayHandle::Xlib(_), RawWindowHandle::Xlib(_))
+                | (RawDisplayHandle::Xcb(_), RawWindowHandle::Xcb(_)) => {
+                    let (tx, rx) = mpsc::unbounded();
+                    if let Ok(mut slot) = self.x11_inbound_tx.lock() {
+                        *slot = Some(tx);
+                    }
+                    Some(rx)
+                }
+                _ => None,
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = display;
+            if let RawWindowHandle::Win32(w) = window {
+                return windows::attach_drop_target(w.hwnd.get());
             }
             None
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (display, window);
             None
@@ -174,10 +211,12 @@ impl DndPlatform for SystemDndPlatform {
                     }
                 }
                 (RawDisplayHandle::Xlib(_), RawWindowHandle::Xlib(w)) => {
-                    x11::start_outbound_drag(w.window as u32, paths, prefer_move, tx);
+                    let inbound_tx = self.x11_inbound_tx.lock().ok().and_then(|g| g.clone());
+                    x11::start_outbound_drag(w.window as u32, paths, prefer_move, tx, inbound_tx);
                 }
                 (RawDisplayHandle::Xcb(_), RawWindowHandle::Xcb(w)) => {
-                    x11::start_outbound_drag(w.window.get(), paths, prefer_move, tx);
+                    let inbound_tx = self.x11_inbound_tx.lock().ok().and_then(|g| g.clone());
+                    x11::start_outbound_drag(w.window.get(), paths, prefer_move, tx, inbound_tx);
                 }
                 _ => {
                     let _ = tx.send(ExternalDragOutcome::Unsupported(

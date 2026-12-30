@@ -468,12 +468,29 @@ impl Dispatch<WlDataOffer, ()> for WaylandState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_data_offer::Event::Offer { mime_type } = event {
-            state
-                .offer_mimes
-                .entry(offer.id())
-                .or_default()
-                .push(mime_type);
+        match event {
+            wl_data_offer::Event::Offer { mime_type } => {
+                state
+                    .offer_mimes
+                    .entry(offer.id())
+                    .or_default()
+                    .push(mime_type);
+            }
+            wl_data_offer::Event::Action { dnd_action } => {
+                if state
+                    .current_offer
+                    .as_ref()
+                    .is_some_and(|o| o.id() == offer.id())
+                    && let WEnum::Value(action) = dnd_action
+                {
+                    let _ = state.inbound_tx.unbounded_send(
+                        ExternalInboundEvent::ActionChanged {
+                            is_move: action == DndAction::Move,
+                        },
+                    );
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -517,6 +534,7 @@ impl Dispatch<WlDataDevice, ()> for WaylandState {
                     .is_some_and(|m| m.iter().any(|s| s == "text/uri-list"));
 
                 if has_uri_list {
+                    let is_self_drag = state.active_source.is_some();
                     offer.accept(serial, Some("text/uri-list".to_string()));
                     if offer.version() >= 3 {
                         offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Copy);
@@ -527,10 +545,13 @@ impl Dispatch<WlDataDevice, ()> for WaylandState {
                         paths: Vec::new(),
                         pos: Some(pos),
                     });
-                    // Best-effort non-blocking peek of filenames during hover so the floating
-                    // badge can show "Copy xyz.txt" / "Copy N items" when the source app serves
-                    // `text/uri-list` eagerly before Drop.
-                    if let Ok((read_fd, write_fd)) = create_pipe(false) {
+                    // For external drags, do a best-effort non-blocking peek of filenames during
+                    // hover so the floating badge can show "Copy xyz.txt" / "Copy N items" when
+                    // the source app serves `text/uri-list` eagerly before Drop. Skip for
+                    // self-drags because `Sought` already holds the exact source paths and label.
+                    if !is_self_drag
+                        && let Ok((read_fd, write_fd)) = create_pipe(false)
+                    {
                         offer.receive("text/uri-list".to_string(), write_fd.as_fd());
                         drop(write_fd);
                         let inbound_tx = state.inbound_tx.clone();
@@ -576,7 +597,14 @@ impl Dispatch<WlDataDevice, ()> for WaylandState {
                     return;
                 };
                 let pos = state.last_motion_pos.take();
-                if let Ok((read_fd, write_fd)) = create_pipe(false) {
+                if state.active_source.is_some() {
+                    // Self-drop: `Sought` already has the exact `source_fs` and `sources`, so
+                    // avoid piping `text/uri-list` back to ourselves.
+                    let _ = state.inbound_tx.unbounded_send(ExternalInboundEvent::Dropped {
+                        paths: Vec::new(),
+                        pos,
+                    });
+                } else if let Ok((read_fd, write_fd)) = create_pipe(false) {
                     offer.receive("text/uri-list".to_string(), write_fd.as_fd());
                     drop(write_fd);
                     let inbound_tx = state.inbound_tx.clone();

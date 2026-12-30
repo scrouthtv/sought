@@ -8,7 +8,7 @@ use crate::theme::{
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
     button, column, container, mouse_area, row, scrollable, sensor, stack, text, text_input, tooltip,
-    Space,
+    Id, Space,
 };
 use iced::{font, mouse, Element, Font, Length, Padding};
 use sought_config::{
@@ -40,6 +40,14 @@ const ROW_PAD_RIGHT: f32 = 4.0;
 const FONT_SIZE: f32 = 13.0;
 const TAB_MAX_WIDTH: f32 = 160.0;
 const TAB_TITLE_MAX_CHARS: usize = 18;
+
+/// Deterministic widget `Id` for a tab item so DnD hit-testing can query its layout bounds.
+pub fn tab_widget_id(side: Side, idx: usize) -> Id {
+    match side {
+        Side::Left => Id::from(format!("sought-tab-left-{idx}")),
+        Side::Right => Id::from(format!("sought-tab-right-{idx}")),
+    }
+}
 
 /// Format a directory path as a tab title using its folder name (or full path for roots),
 /// abbreviated with `"..."` if it exceeds `max_chars`.
@@ -168,6 +176,7 @@ fn view_tab_bar<'a>(
         }
 
         let tab_box = container(content)
+            .id(tab_widget_id(side, idx))
             .max_width(TAB_MAX_WIDTH)
             .clip(true)
             .padding(Padding::from([1, 3]))
