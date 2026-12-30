@@ -17,8 +17,10 @@ pub use clipboard::ClipboardState;
 pub use dialogs::{ActiveOp, Dialog};
 pub use dnd::{ActiveDrag, DndState, DragCandidate, DropTarget, ExternalHoverState};
 pub use drives::{DriveContextMenuState, DriveState};
-pub use message::{LoadMode, Message, Side, TopMenu, CONSOLE_INPUT_ID, DIALOG_INPUT_ID, FILTER_INPUT_ID};
-pub use panel::{DirHistory, PanelState, TabGroup, MAX_TAB_HISTORY};
+pub use message::{
+    CONSOLE_INPUT_ID, DIALOG_INPUT_ID, FILTER_INPUT_ID, LoadMode, Message, Side, TopMenu,
+};
+pub use panel::{DirHistory, LoadedDirectory, MAX_TAB_HISTORY, PanelState, TabGroup};
 pub use pointer::{ContextMenuState, TabContextMenuState};
 pub use preview::{PreviewState, QuickViewState};
 pub use state::{Appearance, MenuState, OptionsState, WindowState};
@@ -612,6 +614,18 @@ impl Sought {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.update_message(message);
+        // Programmatic scrolling, filtering, and tab switches change the viewport as well.
+        let left_icons = self.update_viewport_icons(Side::Left);
+        let right_icons = self.update_viewport_icons(Side::Right);
+        if left_icons.units() == 0 && right_icons.units() == 0 {
+            task
+        } else {
+            Task::batch([task, left_icons, right_icons])
+        }
+    }
+
+    fn update_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::PanelFocused(side) => {
                 self.set_active_side(side);
@@ -1178,10 +1192,8 @@ impl Sought {
                     return Task::none();
                 }
                 self.appearance.icons = *new_icons;
-                let left_task = self.start_mime_and_icons_task(Side::Left, self.left.active_tab().id);
-                let right_task =
-                    self.start_mime_and_icons_task(Side::Right, self.right.active_tab().id);
-                Task::batch([left_task, right_task])
+                self.invalidate_icon_viewports();
+                Task::none()
             }
             Message::SetOpenFolderOnSingleClick(enabled) => {
                 self.config.file_browsing.open_folder_on_single_click = enabled;
@@ -1359,15 +1371,47 @@ impl Sought {
                 generation,
                 mimes,
                 sniffed,
+                icon_size,
                 icons,
             } => {
-                let task = self.handle_mime_and_icons_ready(side, tab_id, generation, mimes, sniffed, icons);
-                if side == self.active && self.preview.is_quick_view_active() {
-                    let qv_task = self.sync_quick_view();
-                    Task::batch([task, qv_task])
-                } else {
-                    task
+                let tabs = match side {
+                    Side::Left => &mut self.left,
+                    Side::Right => &mut self.right,
+                };
+                let active_tab = tabs.active_tab().id == tab_id;
+                let Some(tab) = tabs.find_tab_mut(tab_id) else {
+                    return Task::none();
+                };
+                if tab.generation != generation {
+                    return Task::none();
                 }
+                if let Some((_, entry)) = &mut self.windows.properties
+                    && let Some((_, mime)) = mimes.iter().find(|(path, _)| path == &entry.path)
+                {
+                    entry.mime_type = Some(mime.clone());
+                }
+                tab.mark_sniffed(sniffed);
+                tab.apply_mime_updates(mimes);
+                if icon_size == self.appearance.icons.icon_size() {
+                    self.apply_resolved_icons(icons);
+                }
+                if active_tab && side == self.active && self.preview.is_quick_view_active() {
+                    self.sync_quick_view()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::ViewportIconsFinished {
+                side,
+                tab_id,
+                generation,
+            } => {
+                if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id)
+                    && tab.generation == generation
+                {
+                    tab.icon_work.in_flight = false;
+                }
+                Task::none()
             }
             Message::PropertiesMimeReady { path, mime } => {
                 if let Some((_, prop_entry)) = &mut self.windows.properties
@@ -1383,7 +1427,7 @@ impl Sought {
                 dst_mime,
                 icons,
             } => {
-                self.appearance.icons.apply_resolved(icons);
+                self.apply_resolved_icons(icons);
                 if let Some(active) = &mut self.active_op
                     && let Some(conflict) = &mut active.progress.conflict
                 {
@@ -1456,6 +1500,12 @@ impl Sought {
         }
     }
 
+    fn invalidate_icon_viewports(&mut self) {
+        for tab in self.left.tabs.iter_mut().chain(&mut self.right.tabs) {
+            tab.icon_work.checked_viewport = None;
+        }
+    }
+
     fn sync_file_list_font_metrics(&mut self, font_size: u16) -> Task<Message> {
         self.sync_panel_row_heights();
         let icon_px = crate::ui::panel::icon_size_for_font_size(font_size) as u16;
@@ -1464,6 +1514,7 @@ impl Sought {
             return Task::none();
         }
         self.appearance.icons.reset_for_size(new_bucket);
+        self.invalidate_icon_viewports();
         if self.appearance.icons.is_offline() {
             return Task::none();
         }

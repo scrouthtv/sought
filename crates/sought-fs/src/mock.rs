@@ -27,6 +27,8 @@ struct MockState {
     rename_calls: usize,
 }
 
+type DirectoryReadHook = dyn Fn(&Path) + Send + Sync;
+
 type WatcherList = Arc<Mutex<Vec<(u64, PathBuf, Arc<WatchCallback>)>>>;
 
 struct MockDirWatcher {
@@ -74,6 +76,7 @@ pub struct MockFs {
     watchers: WatcherList,
     allow_rename: bool,
     expose_local_paths: bool,
+    directory_read_hook: Option<Arc<DirectoryReadHook>>,
 }
 
 impl MockFs {
@@ -85,6 +88,7 @@ impl MockFs {
             watchers: Arc::new(Mutex::new(Vec::new())),
             allow_rename,
             expose_local_paths: false,
+            directory_read_hook: None,
         }
     }
 
@@ -93,6 +97,15 @@ impl MockFs {
     /// a local filesystem with a mock launcher.
     pub fn with_local_paths(mut self, expose: bool) -> Self {
         self.expose_local_paths = expose;
+        self
+    }
+
+    /// Observe or pause a directory read before the mock acquires its state lock.
+    pub fn with_directory_read_hook(
+        mut self,
+        hook: impl Fn(&Path) + Send + Sync + 'static,
+    ) -> Self {
+        self.directory_read_hook = Some(Arc::new(hook));
         self
     }
 
@@ -219,6 +232,9 @@ impl FileSystem for MockFs {
     }
 
     fn read_directory_unsorted(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
+        if let Some(hook) = &self.directory_read_hook {
+            hook(path);
+        }
         let state = self.state.lock().unwrap();
         if !state.dirs.contains(path) {
             return Err(format!("not found: {}", path.display()));

@@ -105,16 +105,24 @@ pub trait FileSystem: Send + Sync {
     fn read_directory_unsorted(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
         self.read_directory(path)
     }
-    /// Recursively count files and total bytes under `path` for transfer progress estimation.
-    ///
-    /// The default implementation walks via [`Self::read_directory_unsorted`], while backends such
-    /// as [`LocalFs`] override it with a lightweight stat walk that avoids `FileEntry` allocation
-    /// and display-string formatting.
+    /// Recursively count files and bytes for transfer progress estimation.
     fn scan_totals(&self, path: &Path) -> Result<(usize, u64), String> {
-        let mut files = 0usize;
-        let mut bytes = 0u64;
-        scan_totals_default(self, path, &mut files, &mut bytes)?;
-        Ok((files, bytes))
+        self.scan_totals_cancellable(path, &|| false)?
+            .ok_or_else(|| "Transfer scan cancelled".to_owned())
+    }
+    /// Walk a source tree for transfer totals, returning `None` if cancelled.
+    ///
+    /// The default checks cancellation between entries read by
+    /// [`Self::read_directory_unsorted`]. Backends with streaming directory reads can
+    /// override it to check before reading each entry.
+    fn scan_totals_cancellable(
+        &self,
+        path: &Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<(usize, u64)>, String> {
+        let mut totals = (0, 0);
+        let completed = scan_totals_default(self, path, cancelled, &mut totals)?;
+        Ok((completed && !cancelled()).then_some(totals))
     }
     /// Returns `true` if `path` exists (including symlinks).
     fn exists(&self, path: &Path) -> bool;
@@ -328,22 +336,25 @@ fn entry_name_chars(
 fn scan_totals_default<F: FileSystem + ?Sized>(
     fs: &F,
     path: &Path,
-    files_total: &mut usize,
-    bytes_total: &mut u64,
-) -> Result<(), String> {
+    cancelled: &dyn Fn() -> bool,
+    totals: &mut (usize, u64),
+) -> Result<bool, String> {
+    if cancelled() {
+        return Ok(false);
+    }
     if fs.is_dir(path) {
-        let entries = fs.read_directory_unsorted(path)?;
-        for entry in entries {
-            if entry.kind == EntryKind::Parent {
-                continue;
+        for entry in fs.read_directory_unsorted(path)? {
+            if entry.kind != EntryKind::Parent
+                && !scan_totals_default(fs, &entry.path, cancelled, totals)?
+            {
+                return Ok(false);
             }
-            scan_totals_default(fs, &entry.path, files_total, bytes_total)?;
         }
     } else {
-        *files_total += 1;
-        *bytes_total += fs.file_size(path).unwrap_or(0);
+        totals.0 += 1;
+        totals.1 += fs.file_size(path).unwrap_or(0);
     }
-    Ok(())
+    Ok(true)
 }
 
 fn cmp_chars_ci(
@@ -654,6 +665,31 @@ mod tests {
                 "reverse mismatch for ({b:?}, {a:?})"
             );
         }
+    }
+
+    #[test]
+    fn scan_totals_can_stop_inside_a_single_source_tree() {
+        let fs = MockFs::new(true);
+        for index in 0..32 {
+            fs.add_file(format!("/mock/tree/nested/{index}.txt"), b"hello");
+        }
+        let checks = std::cell::Cell::new(0);
+        let cancelled = || {
+            checks.set(checks.get() + 1);
+            checks.get() >= 5
+        };
+        let source = Path::new("/mock/tree");
+
+        assert_eq!(
+            fs.scan_totals_cancellable(source, &cancelled).unwrap(),
+            None
+        );
+        assert_eq!(checks.get(), 5);
+        assert_eq!(fs.scan_totals(source).unwrap(), (32, 160));
+        assert_eq!(
+            LocalFs.scan_totals_cancellable(source, &|| true).unwrap(),
+            None
+        );
     }
 
     #[test]

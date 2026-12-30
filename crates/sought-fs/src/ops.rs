@@ -158,8 +158,8 @@ impl FileOperation {
         cvar.notify_all();
     }
 
-    /// Request cooperative cancellation; checked between files, on every 1 MiB chunk,
-    /// and immediately wakes any paused conflict prompt.
+    /// Request cooperative cancellation during the source scan, between files, and on every
+    /// 1 MiB chunk. Also wakes any paused conflict prompt.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         let (_, cvar) = &*self.conflict_sync;
@@ -634,13 +634,16 @@ fn run_operation(
     // Pre-scan streaming items to compute total files and bytes.
     let mut files_total = ctx.progress.lock().unwrap().files_done;
     let mut bytes_total = 0u64;
+    let cancelled = || ctx.cancelled.load(Ordering::SeqCst);
     for (src, _, _) in &streaming_sources {
-        if ctx.cancelled.load(Ordering::SeqCst) {
+        let Some((files, bytes)) = src_fs.scan_totals_cancellable(src, &cancelled)? else {
             return Ok(());
-        }
-        let (files, bytes) = src_fs.scan_totals(src)?;
+        };
         files_total += files;
         bytes_total += bytes;
+    }
+    if cancelled() {
+        return Ok(());
     }
 
     {

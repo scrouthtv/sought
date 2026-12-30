@@ -44,13 +44,13 @@ pub enum IconHandle {
 ### Two-Phase Caching
 
 To avoid disk I/O or OS shell calls during rendering, `IconSet` separates background resolution from lookup:
-1. **Background resolution**: `app/tasks.rs` and `app/dialogs.rs` create an `IconResolver` snapshot and run MIME plus platform icon resolution off the UI thread (`spawn_blocking` / `spawn_blocking_stream`), merging `ResolvedIcons` back into `IconSet` with `apply_resolved`. On tab switches, `start_mime_and_icons_task` checks `IconSet::has_mime` and skips spawning a background task entirely when all MIME types and platform entries are already cached. On macOS, AppKit `NSWorkspace`/`NSGraphicsContext` drawing is batched onto the main queue via `dispatch_async_f` while alpha unpremultiplication stays on the worker thread.
+1. **Background resolution**. The panel schedules visible entries and a small overscan margin, and the conflict dialog requests icons for its two entries. `IconResolver` resolves those requests on a worker and returns `ResolvedIcons` to `IconSet`. A viewport with cached MIME and platform icons needs no worker. macOS sends small AppKit drawing batches to the main queue and unpremultiplies alpha on the worker.
 2. **`IconSet::icon_for(&self, entry: &FileEntry, is_local: bool) -> IconHandle`**: pure `O(1)` `HashMap` lookup during `view()`. `is_local` prevents host XDG `special_dirs` from being applied to remote or mock entries whose paths happen to collide with host paths.
 
 | Cache Field | Key | Used For |
 | --- | --- | --- |
 | `special_dirs` | `PathBuf` | Linux XDG user directories (`Desktop`, `Documents`, `Downloads`, `Music`, `Pictures`, `Videos`, `Home`), populated once in `IconSet::load`. |
-| `path_cache` | `PathBuf` | Per-path icons on Windows (folders, `.exe`, `.ico`, `.lnk`, `.cur`) and macOS (directories, `.app`); also receives resolved per-path entries from the background task. Capped at `MAX_PATH_CACHE_ENTRIES` (`2048`) to bound memory over long sessions. |
+| `path_cache` | `PathBuf` | Per-path icons on Windows (folders, `.exe`, `.ico`, `.lnk`, `.cur`) and macOS (directories, `.app`); also receives resolved per-path entries from the background task. The 2,048-entry limit evicts older paths incrementally and favors icons visible in either panel. |
 | `mime_cache` | `String` | Linux MIME strings (e.g. `application/pdf`), Windows extensions (`win-ext:<ext>`), macOS extensions (`mac-ext:<ext>`). |
 
 > **Note:** `IconResolver` caches resolved handles (and negative lookups in `icon_name_cache` on Linux) so repeated directory reloads avoid redundant OS icon queries during the same session.
@@ -154,7 +154,7 @@ On Windows (including Windows 11), `extract_shell_icon(path)` queries the Shell 
 
 ### Windows Troubleshooting
 
-- **Extensionless files all share one icon**: because regular files are cached under `win-ext:`, all extensionless files share `"win-ext:"`. If a file has no extension and needs per-file shell lookup, add it to the `per_path` condition in `IconResolver::resolve_platform_entries`.
+- **Extensionless files all share one icon**: because regular files are cached under `win-ext:`, all extensionless files share `"win-ext:"`. If a file has no extension and needs per-file shell lookup, add it to the `platform_icon_is_per_path` condition.
 - **Transparency glitches on legacy monochrome icons**: when `info.hbmColor.is_null()`, `extract_shell_icon` currently reads `hbmMask` directly without applying the separate AND/XOR mask to punch out alpha.
 - **Resource leaks**: ensure every early return after `SHGetFileInfoW` calls `DestroyIcon(h_icon)` and every `CreateCompatibleDC` has a matching `DeleteDC`.
 - **Blurry icons on high-DPI displays**: `SHGFI_SMALLICON` requests the system small icon (typically 16×16). Switching to `SHGFI_LARGEICON` (32×32) or `SHGetImageList` gives sharper downscaled icons if needed.
@@ -186,7 +186,7 @@ On macOS, `extract_nsworkspace_icon(path)` uses AppKit via `objc2`, `objc2-found
 - **Dark fringes / halos around semi-transparent edges**: caused by premultiplied vs straight alpha mismatch. Check the unpremultiplication loop in `icons_mac.rs`.
 - **Non-UTF-8 paths return fallback icon**: `path.to_str()?` returns `None` for invalid UTF-8 paths.
 - **Extensionless files share one icon**: cached under `"mac-ext:"`, same tradeoff as Windows.
-- **Main-thread AppKit safety**: `extract_nsworkspace_icons_batch` dispatches `NSWorkspace::iconForFile` + `NSGraphicsContext` drawing onto the macOS main queue (`_dispatch_main_q`) via `dispatch_async_f` in a single batch per directory, while keeping RGBA unpremultiplication and `image::Handle` creation on the background worker thread.
+- **Main-thread AppKit safety**: `extract_nsworkspace_icons_batch` dispatches `NSWorkspace::iconForFile` + `NSGraphicsContext` drawing onto the macOS main queue (`_dispatch_main_q`) via `dispatch_async_f` in bounded batches for the current viewport, while keeping RGBA unpremultiplication and `image::Handle` creation on the background worker thread.
 - **Crispness on Retina displays**: `size` is hardcoded to `32` pixels, which provides 2× supersampling when rendered at `16.0` logical pixels.
 
 ---

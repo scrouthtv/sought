@@ -1,7 +1,6 @@
-use crate::common::TestHarness;
 #[cfg(target_os = "linux")]
 use crate::common::TEST_WINDOW_SIZE;
-#[cfg(target_os = "linux")]
+use crate::common::TestHarness;
 use sought_config::{MemoryConfigStore, MemorySessionStore};
 use sought_ui::app::{Message, Side};
 #[cfg(target_os = "linux")]
@@ -25,7 +24,7 @@ fn stale_directory_load_and_mime_updates_are_ignored() {
         generation: 0,
         target: PathBuf::from("/stale/path"),
         mode: LoadMode::Navigate,
-        result: Ok(Vec::new()),
+        result: Ok(Vec::new().into()),
     });
     assert_eq!(h.app.active_panel().cwd, initial_cwd);
     assert_eq!(h.app.active_panel().entry_count(), initial_count);
@@ -40,6 +39,7 @@ fn stale_directory_load_and_mime_updates_are_ignored() {
             "application/x-stale-bogus".to_string(),
         )],
         sniffed: Vec::new(),
+        icon_size: 16,
         icons: ResolvedIcons::default(),
     });
     let readme = h
@@ -128,71 +128,127 @@ fn async_mime_sniffing_populates_extensionless_script() {
     );
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn batched_phase2_mime_sniffing_populates_many_extensionless_files() {
+fn reload_after_deleting_the_cursor_row_uses_the_fallback() {
     use sought_fs::{FileSystem, MockFs};
-    use sought_theme::AppPalette;
-    use sought_ui::app::{AppDeps, Sought};
-    use sought_ui::icons::IconSet;
-    use sought_ui::launcher::MockLauncher;
+    use std::path::Path;
     use std::sync::Arc;
 
-    let dir = PathBuf::from("/mock/many_scripts");
-    let mock_fs = Arc::new(MockFs::new(true));
-    // Exceeds PHASE2_SNIFF_BATCH_SIZE (64) to exercise incremental batch flushing.
-    let count = 150usize;
-    for i in 0..count {
-        mock_fs.add_file(
-            dir.join(format!("script_{i:03}")),
-            b"#!/bin/sh\necho ok\n".as_slice(),
+    let fs = Arc::new(MockFs::new(true));
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs.add_file(format!("/work/{name}"), b"content".as_slice());
+    }
+    fs.add_dir("/other");
+    let mut h = TestHarness::with_fs_and_stores(
+        Arc::clone(&fs),
+        PathBuf::from("/work"),
+        PathBuf::from("/other"),
+        MemoryConfigStore::new(),
+        MemorySessionStore::new(),
+    );
+    let index = h.cursor_index_of(Side::Left, "b.txt");
+    h.update(Message::RowClicked(Side::Left, index));
+    fs.remove_file(Path::new("/work/b.txt")).unwrap();
+    h.press_char_with_mods("r", crate::common::primary_mod());
+
+    assert_eq!(h.active_entry_names(), ["..", "a.txt", "c.txt"]);
+    assert_eq!(h.app.active_panel().cursor, 0);
+}
+
+#[cfg(target_os = "linux")]
+fn viewport_fixture() -> TestHarness {
+    use sought_fs::MockFs;
+    use std::sync::Arc;
+
+    let dir = PathBuf::from("/mock/scripts");
+    let fs = Arc::new(MockFs::new(true));
+    for index in 0..240 {
+        fs.add_file(
+            dir.join(format!("script_{index:03}")),
+            b"#!/bin/sh\necho ok\n",
         );
     }
+    fs.add_dir("/other");
+    TestHarness::with_fs_and_stores(
+        fs,
+        dir,
+        PathBuf::from("/other"),
+        MemoryConfigStore::new(),
+        MemorySessionStore::new(),
+    )
+}
 
-    let fs: Arc<dyn FileSystem> = mock_fs.clone();
-    let clipboard = sought_clipboard::MockClipboard::new();
-    let drives = Arc::new(sought_drives::MockDriveManager::new(
-        crate::common::build_fixture_drives(),
-    ));
-    let (app, init_task) = Sought::with_deps(AppDeps {
-        left_fs: Arc::clone(&fs),
-        right_fs: fs,
-        left_start: dir.clone(),
-        right_start: dir.clone(),
-        config_store: Arc::new(MemoryConfigStore::new()),
-        session_store: Arc::new(MemorySessionStore::new()),
-        launcher: Arc::new(MockLauncher::new()),
-        dnd: Arc::new(NoopDndPlatform),
-        gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
-        clipboard: Arc::new(clipboard.clone()),
-        drive_manager: Arc::clone(&drives) as Arc<dyn sought_drives::DriveManager>,
-        palette: AppPalette::default_dark(),
-        icons: IconSet::embedded(true),
-        window_size: TEST_WINDOW_SIZE,
-    });
+#[cfg(target_os = "linux")]
+fn has_shell_mime(h: &TestHarness, name: &str) -> bool {
+    let index = h.cursor_index_of(Side::Left, name);
+    matches!(
+        h.app
+            .active_panel()
+            .entry(index)
+            .unwrap()
+            .mime_type
+            .as_deref(),
+        Some("application/x-shellscript" | "text/x-shellscript")
+    )
+}
 
-    let mut h = TestHarness {
-        app,
-        fs: mock_fs,
-        config_store: MemoryConfigStore::new(),
-        session_store: MemorySessionStore::new(),
-        launcher: MockLauncher::new(),
-        clipboard,
-        drives,
-        window_size: TEST_WINDOW_SIZE,
-    };
-    h.run_task(init_task);
+#[cfg(target_os = "linux")]
+#[test]
+fn extensionless_files_are_sniffed_when_scrolled_into_view() {
+    use iced::keyboard::key::Named;
 
-    let sniffed_count = h
+    let mut h = viewport_fixture();
+    assert!(has_shell_mime(&h, "script_000"));
+    assert!(!has_shell_mime(&h, "script_120"));
+    assert!(!has_shell_mime(&h, "script_239"));
+
+    h.press_named(Named::End);
+    assert!(has_shell_mime(&h, "script_239"));
+    assert!(!has_shell_mime(&h, "script_120"));
+
+    h.update(Message::FilterChanged("script_120".into()));
+    assert!(has_shell_mime(&h, "script_120"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn viewport_changes_wait_for_the_in_flight_job_and_resolve_the_latest_rows() {
+    let mut h = viewport_fixture();
+    let first = h.app.update(Message::FilterChanged("script_120".into()));
+    // Hold the first task's messages, as if its worker has not reported completion yet.
+    h.update(Message::FilterChanged("script_160".into()));
+    assert!(!has_shell_mime(&h, "script_160"));
+    h.run_task(first);
+    assert!(has_shell_mime(&h, "script_160"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tall_viewport_delivers_content_sniff_results_in_bounded_batches() {
+    use iced::futures::{StreamExt, executor::block_on};
+
+    let mut h = viewport_fixture();
+    let resize = h
         .app
-        .active_panel()
-        .visible_entries()
-        .filter(|e| {
-            matches!(
-                e.mime_type.as_deref(),
-                Some("application/x-shellscript") | Some("text/x-shellscript")
-            )
-        })
-        .count();
-    assert_eq!(sniffed_count, count);
+        .update(Message::WindowResized(h.main_window(), 1024.0, 3200.0));
+    let mut stream = iced_runtime::task::into_stream(resize).unwrap();
+    let mut batches = 0;
+    while let Some(action) = block_on(stream.next()) {
+        if let iced_runtime::Action::Output(message) = action {
+            if let Message::MimeAndIconsReady {
+                side: Side::Left,
+                sniffed,
+                ..
+            } = &message
+                && !sniffed.is_empty()
+            {
+                assert!(sniffed.len() <= 64);
+                batches += 1;
+            }
+            h.update(message);
+        }
+    }
+    assert!(batches >= 2);
+    assert!(has_shell_mime(&h, "script_100"));
+    assert!(!has_shell_mime(&h, "script_239"));
 }
