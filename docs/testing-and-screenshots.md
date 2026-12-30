@@ -152,6 +152,8 @@ renders screenshots headlessly using `MockFs`, `MemoryConfigStore`, `MemorySessi
 | `docs/screenshots/console-inline-light.png` | `capture_console_screenshot(AppPalette::default_light(), ...)` | `1280 × 768` (rendered at 2× scale by `iced_test`) |
 | `docs/screenshots/quick-view-code-dark.png` | `capture_quick_view_code(AppPalette::default_dark(), ...)` | `1280 × 768` (rendered at 2× scale by `iced_test`) |
 | `docs/screenshots/quick-view-code-light.png` | `capture_quick_view_code(AppPalette::default_light(), ...)` | `1280 × 768` (rendered at 2× scale by `iced_test`) |
+| `docs/screenshots/color-options-dark.png` | `capture_options_color_window(AppPalette::default_dark(), ...)` | `1280 × 768` (composite: `680 × 460` Options window over main window) |
+| `docs/screenshots/color-options-light.png` | `capture_options_color_window(AppPalette::default_light(), ...)` | `1280 × 768` (composite: `680 × 460` Options window over main window) |
 | `docs/screenshots/preview-image-dark.png` | `capture_preview_image_window(AppPalette::default_dark(), ...)` | `1280 × 768` (composite: `860 × 640` `F3` preview over main window; skipped if gitignored asset is absent) |
 | `docs/screenshots/preview-image-light.png` | `capture_preview_image_window(AppPalette::default_light(), ...)` | `1280 × 768` (composite: `860 × 640` `F3` preview over main window; skipped if gitignored asset is absent) |
 
