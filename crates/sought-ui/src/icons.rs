@@ -3,7 +3,7 @@ use iced::Element;
 use sought_fs::{icon_candidates_for_mime, EntryKind, FileEntry};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const FALLBACK_FOLDER_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#3daee9"><path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></svg>"##;
 const FALLBACK_PARENT_LIGHT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#4b5563" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5V20"/></svg>"##;
@@ -90,6 +90,12 @@ pub struct ResolvedIcons {
     pub icon_names: Vec<((usize, String), Option<IconHandle>)>,
 }
 
+impl ResolvedIcons {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.mime_icons.is_empty() && self.path_icons.is_empty() && self.icon_names.is_empty()
+    }
+}
+
 /// Thread-safe snapshot of [`IconSet`] lookup state used to resolve OS icons off the UI thread.
 #[derive(Clone)]
 pub struct IconResolver {
@@ -107,6 +113,9 @@ impl IconResolver {
     /// Resolve icons for newly discovered MIME types off the UI thread.
     pub fn resolve_mimes(&mut self, mimes: &[String]) -> ResolvedIcons {
         let mut out = ResolvedIcons::default();
+        if mimes.iter().all(|mime| self.known_mimes.contains(mime)) {
+            return out;
+        }
         let initial_name_keys: HashSet<(usize, String)> =
             self.icon_name_cache.keys().cloned().collect();
 
@@ -160,12 +169,7 @@ impl IconResolver {
             let Some(local_path) = fs.local_path(&entry.path) else {
                 continue;
             };
-            let per_path = entry.kind.is_dir_like()
-                || matches!(
-                    entry.ext.to_lowercase().as_str(),
-                    "exe" | "ico" | "lnk" | "cur"
-                );
-            if per_path {
+            if platform_icon_is_per_path(entry) {
                 if self.known_paths.insert(entry.path.clone())
                     && let Some(handle) =
                         crate::icons_win::extract_shell_icon(&local_path, self.icon_size)
@@ -175,7 +179,7 @@ impl IconResolver {
                 }
                 continue;
             }
-            let ext_key = format!("win-ext:{}", entry.ext.to_lowercase());
+            let ext_key = platform_extension_key(entry);
             if self.known_mimes.insert(ext_key.clone())
                 && let Some(handle) =
                     crate::icons_win::extract_shell_icon(&local_path, self.icon_size)
@@ -199,15 +203,14 @@ impl IconResolver {
                 let Some(local_path) = fs.local_path(&entry.path) else {
                     continue;
                 };
-                let per_path = entry.kind.is_dir_like() || entry.ext.eq_ignore_ascii_case("app");
-                if per_path {
+                if platform_icon_is_per_path(entry) {
                     if self.known_paths.insert(entry.path.clone()) {
                         slots.push(MacIconSlot::Path(entry.path.clone()));
                         local_paths.push(local_path);
                     }
                     continue;
                 }
-                let ext_key = format!("mac-ext:{}", entry.ext.to_lowercase());
+                let ext_key = platform_extension_key(entry);
                 if self.known_mimes.insert(ext_key.clone()) {
                     slots.push(MacIconSlot::Ext(ext_key));
                     local_paths.push(local_path);
@@ -245,6 +248,35 @@ impl IconHandle {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+fn platform_icon_is_per_path(entry: &FileEntry) -> bool {
+    #[cfg(windows)]
+    let special = ["exe", "ico", "lnk", "cur"];
+    #[cfg(target_os = "macos")]
+    let special = ["app"];
+
+    entry.kind.is_dir_like()
+        || special
+            .iter()
+            .any(|ext| entry.ext.eq_ignore_ascii_case(ext))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn platform_extension_key(entry: &FileEntry) -> String {
+    #[cfg(windows)]
+    let prefix = "win-ext";
+    #[cfg(target_os = "macos")]
+    let prefix = "mac-ext";
+
+    format!("{prefix}:{}", entry.ext.to_lowercase())
+}
+
+#[derive(Debug, Clone)]
+struct CachedPathIcon {
+    handle: IconHandle,
+    last_used: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct IconSet {
     pub app_icon: IconHandle,
@@ -267,7 +299,8 @@ pub struct IconSet {
     mime_cache: HashMap<String, IconHandle>,
     icon_name_cache: HashMap<(usize, String), Option<IconHandle>>,
     #[allow(dead_code)]
-    path_cache: HashMap<PathBuf, IconHandle>,
+    path_cache: HashMap<PathBuf, CachedPathIcon>,
+    path_cache_clock: u64,
     offline: bool,
 }
 
@@ -301,6 +334,7 @@ impl IconSet {
             mime_cache: HashMap::new(),
             icon_name_cache: HashMap::new(),
             path_cache: HashMap::new(),
+            path_cache_clock: 0,
             offline: true,
         }
     }
@@ -424,6 +458,7 @@ impl IconSet {
             mime_cache: HashMap::new(),
             icon_name_cache,
             path_cache: HashMap::new(),
+            path_cache_clock: 0,
             offline: false,
         }
     }
@@ -471,14 +506,21 @@ impl IconSet {
         }
     }
 
-    /// Create a lightweight snapshot for resolving OS icons on a background thread.
+    /// Create a snapshot for resolving OS icons off the UI thread.
     pub fn resolver(&self) -> IconResolver {
+        let mut resolver = self.viewport_resolver();
+        resolver.known_paths = self.path_cache.keys().cloned().collect();
+        resolver
+    }
+
+    /// The caller already filtered per-path cache hits from viewport jobs.
+    pub(crate) fn viewport_resolver(&self) -> IconResolver {
         IconResolver {
             file_fallback: self.file.clone(),
             themes: self.themes.clone(),
             icon_size: self.icon_size,
             known_mimes: self.mime_cache.keys().cloned().collect(),
-            known_paths: self.path_cache.keys().cloned().collect(),
+            known_paths: HashSet::new(),
             icon_name_cache: self.icon_name_cache.clone(),
             offline: self.offline,
         }
@@ -489,22 +531,64 @@ impl IconSet {
         self.mime_cache.contains_key(mime)
     }
 
-    /// Merge icons resolved on a background thread into this cache (O(k) in-memory inserts).
-    pub fn apply_resolved(&mut self, resolved: ResolvedIcons) {
-        for (mime, handle) in resolved.mime_icons {
-            self.mime_cache.insert(mime, handle);
-        }
-        if !resolved.path_icons.is_empty()
-            && self.path_cache.len().saturating_add(resolved.path_icons.len())
-                > MAX_PATH_CACHE_ENTRIES
+    /// Check whether this entry still needs native extraction on a platform that supports it.
+    pub(crate) fn needs_platform_icon(&self, entry: &FileEntry) -> bool {
+        #[cfg(any(windows, target_os = "macos"))]
         {
-            self.path_cache.clear();
+            !self.offline
+                && entry.kind != EntryKind::Parent
+                && if platform_icon_is_per_path(entry) {
+                    !self.path_cache.contains_key(&entry.path)
+                } else {
+                    !self.mime_cache.contains_key(&platform_extension_key(entry))
+                }
         }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = entry;
+            false
+        }
+    }
+
+    /// Refresh the recency of cached native icons in either visible panel before merging a batch.
+    pub(crate) fn touch_path_icons<'a>(&mut self, paths: impl Iterator<Item = &'a Path>) {
+        self.path_cache_clock += 1;
+        for path in paths {
+            if let Some(icon) = self.path_cache.get_mut(path) {
+                icon.last_used = self.path_cache_clock;
+            }
+        }
+    }
+
+    /// Merge icons resolved on a background thread, evicting only the least recently used paths.
+    pub fn apply_resolved(&mut self, resolved: ResolvedIcons) {
+        self.mime_cache.extend(resolved.mime_icons);
+        self.icon_name_cache.extend(resolved.icon_names);
+
+        if resolved.path_icons.is_empty() {
+            return;
+        }
+
+        // A viewport chunk is small. A caller supplying a bulk batch still has a bounded cache.
         for (path, handle) in resolved.path_icons.into_iter().take(MAX_PATH_CACHE_ENTRIES) {
-            self.path_cache.insert(path, handle);
+            self.path_cache_clock += 1;
+            self.path_cache.insert(
+                path,
+                CachedPathIcon {
+                    handle,
+                    last_used: self.path_cache_clock,
+                },
+            );
         }
-        for (key, handle) in resolved.icon_names {
-            self.icon_name_cache.insert(key, handle);
+        let excess = self.path_cache.len().saturating_sub(MAX_PATH_CACHE_ENTRIES);
+        if excess > 0 {
+            let mut candidates: Vec<_> = self.path_cache.iter().collect();
+            let (oldest, _, _) =
+                candidates.select_nth_unstable_by_key(excess, |(_, icon)| icon.last_used);
+            let evicted: Vec<_> = oldest.iter().map(|(path, _)| (*path).clone()).collect();
+            for path in evicted {
+                self.path_cache.remove(&path);
+            }
         }
     }
 
@@ -516,8 +600,8 @@ impl IconSet {
         match entry.kind {
             EntryKind::Parent => self.parent.clone(),
             EntryKind::Dir | EntryKind::SymlinkDir => {
-                if let Some(handle) = self.path_cache.get(&entry.path) {
-                    return handle.clone();
+                if let Some(icon) = self.path_cache.get(&entry.path) {
+                    return icon.handle.clone();
                 }
                 if is_local
                     && let Some(handle) = self.special_dirs.get(&entry.path)
@@ -527,22 +611,12 @@ impl IconSet {
                 self.folder.clone()
             }
             EntryKind::File | EntryKind::SymlinkFile => {
-                if let Some(handle) = self.path_cache.get(&entry.path) {
+                if let Some(icon) = self.path_cache.get(&entry.path) {
+                    return icon.handle.clone();
+                }
+                #[cfg(any(windows, target_os = "macos"))]
+                if let Some(handle) = self.mime_cache.get(&platform_extension_key(entry)) {
                     return handle.clone();
-                }
-                #[cfg(windows)]
-                {
-                    let ext_key = format!("win-ext:{}", entry.ext.to_lowercase());
-                    if let Some(handle) = self.mime_cache.get(&ext_key) {
-                        return handle.clone();
-                    }
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    let ext_key = format!("mac-ext:{}", entry.ext.to_lowercase());
-                    if let Some(handle) = self.mime_cache.get(&ext_key) {
-                        return handle.clone();
-                    }
                 }
                 if let Some(mime) = &entry.mime_type
                     && let Some(handle) = self.mime_cache.get(mime) {
@@ -699,7 +773,7 @@ mod tests {
     }
 
     #[test]
-    fn path_cache_is_capped_at_max_entries() {
+    fn path_cache_keeps_recent_paths_and_evicts_only_the_overflow() {
         let mut icons = IconSet::embedded(true);
         let handle = icons.file.clone();
 
@@ -712,13 +786,27 @@ mod tests {
         });
         assert_eq!(icons.path_cache.len(), MAX_PATH_CACHE_ENTRIES);
 
-        // Adding one more entry resets the cache instead of growing without bound.
+        let hot = Path::new("/mock/file_0");
+        let cold = Path::new("/mock/file_1");
+        let new_path = Path::new("/mock/overflow");
+        icons.touch_path_icons(std::iter::once(hot));
         icons.apply_resolved(ResolvedIcons {
-            path_icons: vec![(PathBuf::from("/mock/overflow"), handle)],
+            path_icons: vec![(new_path.to_path_buf(), handle.clone())],
             ..Default::default()
         });
-        assert_eq!(icons.path_cache.len(), 1);
-        assert!(icons.path_cache.contains_key(std::path::Path::new("/mock/overflow")));
+        assert_eq!(icons.path_cache.len(), MAX_PATH_CACHE_ENTRIES);
+        assert!(icons.path_cache.contains_key(new_path));
+        assert!(icons.path_cache.contains_key(hot));
+        assert!(!icons.path_cache.contains_key(cold));
+
+        // Replacing an existing entry does not consume any capacity.
+        let other = Path::new("/mock/file_2");
+        icons.apply_resolved(ResolvedIcons {
+            path_icons: vec![(hot.to_path_buf(), handle)],
+            ..Default::default()
+        });
+        assert_eq!(icons.path_cache.len(), MAX_PATH_CACHE_ENTRIES);
+        assert!(icons.path_cache.contains_key(other));
     }
 
     #[test]

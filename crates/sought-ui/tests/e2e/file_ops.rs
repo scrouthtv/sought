@@ -133,6 +133,56 @@ fn file_operations_create_copy_move_delete_and_collision_guard() {
 }
 
 #[test]
+fn cancelling_a_copy_stops_the_pre_scan_before_descending() {
+    use sought_config::{MemoryConfigStore, MemorySessionStore};
+    use sought_fs::MockFs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    let (scan_started, started) = mpsc::channel();
+    let (resume, scan_resume) = mpsc::channel();
+    let scan_resume = Mutex::new(scan_resume);
+    let nested_reads = Arc::new(AtomicUsize::new(0));
+    let observed_reads = Arc::clone(&nested_reads);
+    let fs = Arc::new(MockFs::new(true).with_directory_read_hook(move |path| {
+        if path == Path::new("/source/tree") {
+            scan_started.send(()).unwrap();
+            scan_resume
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap();
+        } else if path == Path::new("/source/tree/nested") {
+            observed_reads.fetch_add(1, Ordering::Relaxed);
+        }
+    }));
+    fs.add_file("/source/tree/nested/item.txt", b"content");
+    fs.add_dir("/destination");
+
+    let mut h = TestHarness::with_fs_and_stores(
+        fs,
+        PathBuf::from("/source"),
+        PathBuf::from("/destination"),
+        MemoryConfigStore::new(),
+        MemorySessionStore::new(),
+    );
+    let row = h.cursor_index_of(Side::Left, "tree");
+    h.update(Message::RowClicked(Side::Left, row));
+    h.press_named(Named::F5);
+    h.update(Message::DialogConfirm);
+    started.recv_timeout(Duration::from_secs(3)).unwrap();
+
+    h.update(Message::CancelActiveOp);
+    resume.send(()).unwrap();
+    h.wait_for_active_op();
+
+    assert_eq!(nested_reads.load(Ordering::Relaxed), 0);
+    assert!(!h.fs_exists("/destination/tree"));
+    assert!(h.fs_exists("/source/tree/nested/item.txt"));
+}
+
+#[test]
 fn shift_f6_rename_and_shift_f5_copy_to_new_name_in_same_folder() {
     let mut h = TestHarness::new_with_fixture();
 

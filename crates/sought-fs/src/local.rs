@@ -106,49 +106,55 @@ impl FileSystem for LocalFs {
         Ok(entries)
     }
 
-    fn scan_totals(&self, path: &Path) -> Result<(usize, u64), String> {
-        fn walk_dir(dir: &Path, files: &mut usize, bytes: &mut u64) -> Result<(), String> {
-            let read_dir = fs::read_dir(dir)
+    fn scan_totals_cancellable(
+        &self,
+        path: &Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<(usize, u64)>, String> {
+        fn count_path(path: PathBuf, directories: &mut Vec<PathBuf>, totals: &mut (usize, u64)) {
+            match fs::metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => directories.push(path),
+                metadata => {
+                    totals.0 += 1;
+                    totals.1 += metadata.map_or(0, |metadata| metadata.len());
+                }
+            }
+        }
+
+        if cancelled() {
+            return Ok(None);
+        }
+        let mut directories = Vec::new();
+        let mut totals = (0, 0);
+        count_path(path.to_path_buf(), &mut directories, &mut totals);
+        while let Some(dir) = directories.pop() {
+            if cancelled() {
+                return Ok(None);
+            }
+            // Finish scanning this directory before opening a child so deep trees need one handle.
+            let mut entries = fs::read_dir(&dir)
                 .map_err(|err| format!("Cannot open '{}': {err}", dir.display()))?;
-            for dir_entry in read_dir {
-                let Ok(dir_entry) = dir_entry else {
+            loop {
+                if cancelled() {
+                    return Ok(None);
+                }
+                let Some(entry) = entries.next() else {
+                    break;
+                };
+                let Ok(entry) = entry else {
                     continue;
                 };
-                if let Ok(ft) = dir_entry.file_type() {
-                    if ft.is_dir() {
-                        walk_dir(&dir_entry.path(), files, bytes)?;
-                        continue;
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => directories.push(entry.path()),
+                    Ok(kind) if kind.is_file() => {
+                        totals.0 += 1;
+                        totals.1 += entry.metadata().map_or(0, |metadata| metadata.len());
                     }
-                    if ft.is_file() {
-                        *files += 1;
-                        *bytes += dir_entry.metadata().map(|m| m.len()).unwrap_or(0);
-                        continue;
-                    }
-                }
-                walk_path(&dir_entry.path(), files, bytes)?;
-            }
-            Ok(())
-        }
-
-        fn walk_path(path: &Path, files: &mut usize, bytes: &mut u64) -> Result<(), String> {
-            match fs::metadata(path) {
-                Ok(meta) if meta.is_dir() => walk_dir(path, files, bytes),
-                Ok(meta) => {
-                    *files += 1;
-                    *bytes += meta.len();
-                    Ok(())
-                }
-                Err(_) => {
-                    *files += 1;
-                    Ok(())
+                    _ => count_path(entry.path(), &mut directories, &mut totals),
                 }
             }
         }
-
-        let mut files = 0usize;
-        let mut bytes = 0u64;
-        walk_path(path, &mut files, &mut bytes)?;
-        Ok((files, bytes))
+        Ok((!cancelled()).then_some(totals))
     }
 
     fn exists(&self, path: &Path) -> bool {

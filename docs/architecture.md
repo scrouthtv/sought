@@ -52,10 +52,10 @@ GUI rendering crates (`iced`, `wgpu`, `tiny-skia`, `cosmic-text`, `resvg`) have 
 
 Every panel owns an `Arc<dyn FileSystem>` (`crates/sought-fs/src/lib.rs`). Implementing a new backend (for example, SFTP, S3, or archive browsing) requires implementing `FileSystem: Send + Sync`:
 
-- **Listing & metadata**: `read_directory`, `read_directory_unsorted`, `scan_totals`, `exists`, `is_dir`, `file_size`.
+- **Listing & metadata**: `read_directory`, `read_directory_unsorted`, `scan_totals`, `scan_totals_cancellable`, `exists`, `is_dir`, `file_size`.
 - **Mutations & streams**: `create_dir`, `create_file`, `open_read`, `create_write`, `remove_file`, `remove_dir_all`.
 - **Optional hooks**:
-  - `scan_totals(&self, path) -> Result<(usize, u64), String>`: recursively counts files and total bytes for transfer progress estimation. Defaults to walking `read_directory_unsorted`; `LocalFs` overrides it with a lightweight `read_dir` + `file_type()`/`metadata()` walk that skips `FileEntry` allocation and display-string formatting.
+  - `scan_totals` counts files and bytes for transfer progress. `scan_totals_cancellable` also accepts a cancellation callback and returns `None` if interrupted. The default walker uses `read_directory_unsorted`. `LocalFs` reads directory entries and metadata directly, with one open directory handle at a time.
   - `try_rename(&self, src, dest) -> Result<bool, String>`: fast intra-FS move (e.g. `std::fs::rename`). Return `Ok(true)` if handled, or `Ok(false)` to fall back to streaming copy + delete (used by `LocalFs` on cross-device `EXDEV` errors).
   - `canonicalize(&self, path) -> Option<PathBuf>`: resolves symlinks/relative paths for intra-FS self-descendant safety checks.
   - `local_path(&self, path) -> Option<PathBuf>`: returns `Some(path)` only for host-backed filesystems (`LocalFs`). Guards OS per-path icon extraction, XDG `special_dirs` matching, external app/terminal launching (`Enter`/`F4`/`F9`/`Open with...`), and outbound `file://` drag-and-drop.
@@ -81,7 +81,7 @@ Key design guarantees:
    - When moving within the same `FileSystem` instance, `ops` attempts `try_rename` first. If it returns `Ok(false)` (e.g. cross-device move), it falls back transparently to streaming copy + source removal.
    - Intra-FS single-file copies up to 64 MiB can use an optional `try_copy_file` fast path (`std::fs::copy` on `LocalFs`).
    - Otherwise, files are streamed in **1 MiB chunks** (`open_read` → `create_write`) with atomic byte-progress updates.
-2. **Pre-scan & live progress**: Before streaming, `ops` walks the streaming source items via `FileSystem::scan_totals` to compute `files_total` and `bytes_total` (using `LocalFs`'s lightweight stat walk on local paths instead of allocating/formatting full `FileEntry` lists). Items handled by a successful intra-FS `try_rename` are counted as completed moves rather than scanned for bytes. `FileOperation::progress()` returns a snapshot (`FileOpProgress`) with `current_item`, `files_done`, `files_total`, `bytes_done`, `bytes_total`, and `FileOpState`.
+2. **Pre-scan & live progress**: Before streaming, `ops` walks the streaming source items via `FileSystem::scan_totals_cancellable` to compute `files_total` and `bytes_total` (using `LocalFs`'s lightweight stat walk on local paths instead of allocating/formatting full `FileEntry` lists). Items handled by a successful intra-FS `try_rename` are counted as completed moves rather than scanned for bytes. `FileOperation::progress()` returns a snapshot (`FileOpProgress`) with `current_item`, `files_done`, `files_total`, `bytes_done`, `bytes_total`, and `FileOpState`.
 3. **Safety and conflict handling**:
    - The non-interactive `start_copy` / `start_move` functions return a failed operation if a destination exists; they do not silently overwrite it.
    - The UI uses `start_copy_interactive` / `start_move_interactive`, which pause on collisions and expose `Overwrite`, `OverwriteAll`, `Skip`, `SkipAll`, `AutoRename`, and `Cancel` choices. Interactive directory-vs-directory merges continue recursively when possible so nested conflicts are reported individually.

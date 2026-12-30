@@ -34,7 +34,7 @@ Traits injected via `AppDeps` (`FileSystem`, `ConfigStore`, `SessionStore`, `Lau
 
 ### B. Long-Running `FileOperation` Handles (`crates/sought-fs/src/ops.rs`)
 
-Recursive copies and moves (`start_copy_interactive`, `start_move_interactive`) run on a dedicated background thread and return a cloneable `FileOperation` handle. `Sought::subscription()` polls `Message::PollActiveOp` every `50 ms` **only** while `active_op` is running and **not** paused on a conflict prompt (`conflict.is_none()`), keeping conflict dialogs idle-free. Cancelling a conflict via `Escape` or `Cancel` clears `conflict` so polling resumes immediately to close the window.
+Recursive copies and moves (`start_copy_interactive`, `start_move_interactive`) run on a dedicated background thread and return a cloneable `FileOperation` handle. The source walk checks cancellation before each local directory entry and before descending into a child. Backends using the default walker check between entries from each listing. A cancelled walk exits before publishing totals or streaming files. `Sought::subscription()` polls `Message::PollActiveOp` every `50 ms` **only** while `active_op` is running and **not** paused on a conflict prompt (`conflict.is_none()`), keeping conflict dialogs idle-free. Cancelling a conflict via `Escape` or `Cancel` clears `conflict` so polling resumes immediately to close the window.
 
 ---
 
@@ -43,7 +43,7 @@ Recursive copies and moves (`start_copy_interactive`, `start_move_interactive`) 
 | Operation | Trigger | Helper / Mechanism | Completion `Message` | Guard / Ordering |
 | --- | --- | --- | --- | --- |
 | Directory load & reload | Startup, `Enter`, `Backspace`, breadcrumbs, `Ctrl+R`, new tab, post-op reload | `start_load_tab` (`spawn_blocking` calling `fs.read_directory_unsorted` + `sort_entries_by`) | `DirectoryLoaded` | `(side, tab_id, generation)` discards stale loads; `LoadMode::Reload { preserve_error }` keeps op errors visible |
-| Two-phase MIME & OS icons | After `DirectoryLoaded`, tab activation | `start_mime_and_icons_task` (`spawn_blocking_stream` + `IconResolver`) | `MimeAndIconsReady` | Per-tab `mime_cancel: Arc<AtomicBool>` + `generation` + `sniffed_paths` |
+| Two-phase MIME & OS icons | Directory load, tab activation, viewport or filter changes | `update_viewport_icons` (`spawn_blocking_stream` + `IconResolver`) | `MimeAndIconsReady`, `ViewportIconsFinished` | At most one viewport job per tab generation. Visible rows take priority over overscan. |
 | Properties MIME sniff | Context menu → `Properties` on unsniffed file | `spawn_blocking` calling `fs.detect_mime` | `PropertiesMimeReady` | Path check against currently open `properties_window` |
 | Conflict dialog icons | File conflict prompt in `app/dialogs.rs` | `spawn_blocking` + `IconResolver` | `ConflictIconsReady` | Merged into `IconSet` via `apply_resolved` |
 | Create folder / file | `F7`, `Shift+F4`, context menu → `New` | `spawn_blocking` calling `fs.create_dir` / `fs.create_file` | `CreateDirFinished` / `CreateFileFinished` | Reloads target tab and selects created entry |
@@ -73,14 +73,14 @@ Recursive copies and moves (`start_copy_interactive`, `start_move_interactive`) 
 - Refreshes continue while the window is unfocused. `Access` events are filtered out in `sought-fs::watch` so MIME content sniffing and preview reads never trigger reload loops.
 
 ### Two-Phase MIME Detection & Icon Resolution
-`LocalFs::read_directory` leaves `FileEntry::mime_type` as `None` so listing never blocks on MIME DB initialization, globbing, or file opens. Once a directory loads, `start_mime_and_icons_task` prioritizes currently visible rows (plus overscan) and streams two phases off the UI thread (skipping the task altogether on tab switches when all MIME types and platform icons are already cached):
+`LocalFs::read_directory` leaves MIME detection to the icon worker. The UI schedules the visible rows and a small overscan margin for each active tab. Scrolling, filtering, and sorting expose new rows to that scheduler. Hidden rows acquire MIME and native icons when they enter the viewport or overscan.
 
-1. **Phase 1 (fast)**: resolves filename/extension/executable MIME types via cached `detect_mime_from_bytes` and resolves platform/theme icons via an `IconResolver` snapshot. Sends `MimeAndIconsReady` immediately so icons appear without waiting for content sniffing.
-2. **Phase 2 (content sniffing)**: for remaining extensionless files, calls `fs.detect_mime(...)` (up to 512-byte magic sniffing on regular files; `LocalFs` checks `metadata.is_file()` before opening so FIFOs like `/tmp/mpd.fifo`, sockets, and device nodes never block). Flushes `MimeAndIconsReady` incrementally in batches (every 64 files or 50 ms) so visible rows update immediately in large directories.
+1. **Phase 1** resolves filename and executable MIME icons, then extracts missing native icons in small chunks. Windows and macOS use native extraction only for local entries with cache misses.
+2. **Phase 2** calls `FileSystem::detect_mime` for extensionless files that need content detection. `LocalFs` checks that the target is a regular file before reading up to 512 bytes. The worker sends results after up to 64 inspected files or approximately 50 ms.
 
-Both phases check `tab.mime_cancel` (`Arc<AtomicBool>`) on every item. `begin_load()` and `TabGroup::close()` flip `mime_cancel` to `true`, stopping in-flight sniffing immediately. Already-inspected paths are recorded in `tab.sniffed_paths` so switching tabs does not re-sniff them.
+A tab runs one viewport job per directory generation. A jump past its queued rows requests cancellation and checks the newest viewport as soon as the worker finishes. Navigation and tab closure also cancel pending work. The UI ignores results for stale generations and applies icon handles only for the current icon size. Paths already sniffed stay cached through reloads while their size and modification time match.
 
-Resolved icon handles (`ResolvedIcons`) are **always** merged into `self.icons` via `IconSet::apply_resolved` even if the tab moved on, because the icon cache is global and reusable (`path_cache` is capped at `MAX_PATH_CACHE_ENTRIES` to keep memory bounded across long sessions).
+The native path cache refreshes the recency of visible icons in both panels before merging a batch. When the cache reaches its 2,048-entry limit, it evicts only enough older entries to fit the new icons.
 
 ### Serialized & Coalesced Persistence
 Rapid config or session updates (for example, clicking several options or navigating quickly) could race if spawned freely. Both `persist_config` and `persist_session` pair a `Mutex<()>` with a monotonic `AtomicU64` sequence number:
@@ -89,13 +89,20 @@ Rapid config or session updates (for example, clicking several options or naviga
 3. If a newer save has already been queued, the stale write is skipped cleanly; otherwise the latest snapshot is written in order.
 
 ### Virtualized Rendering & Index-Based `PanelState`
-`PanelState` stores full `FileEntry` records once in `all_entries: Vec<FileEntry>` and maintains `visible_indices: Vec<usize>` for the active quick filter, so filtering, clearing filters, reloading, and applying async MIME updates avoid deep-cloning `FileEntry` strings and paths. `view_panel` (`crates/sought-ui/src/ui/panel.rs`) uses the fixed `ROW_HEIGHT` together with `panel.scroll_y` and `panel.viewport_height` to build only the visible slice of rows plus a 12-row overscan buffer, padded by top and bottom `Space` widgets. Frame build time stays proportional to viewport height even in directories with thousands of entries.
+`PanelState` stores full `FileEntry` records once in `all_entries: Vec<FileEntry>` and maintains `visible_indices: Vec<usize>` for the active quick filter, so filtering, clearing filters, reloading, and applying async MIME updates avoid deep-cloning `FileEntry` strings and paths. `view_panel` (`crates/sought-ui/src/ui/panel.rs`) uses the fixed `ROW_HEIGHT` together with `panel.scroll_y` and `panel.viewport_height` to build only the visible slice of rows plus a 12-row overscan buffer, padded by top and bottom `Space` widgets. Frame build time stays proportional to viewport height even in directories with thousands of entries. The load worker builds a path-to-entry index alongside the sorted entries. Each MIME batch uses that index to update just its own paths, even if the user sorted or filtered while the worker was running. Reloads capture the cursor path before installing a new listing and reuse the index to restore the cursor and surviving marks.
 
 ---
 
 ## 5. Testing Async Code
 
 In hermetic E2E tests (`crates/sought-ui/tests/common/mod.rs`), `TestHarness::run_task` converts each returned `Task<Message>` into a stream via `iced_runtime::task::into_stream`, drains every `iced_runtime::Action::Output(msg)` synchronously on `iced::futures::executor::block_on`, and feeds resulting messages back into `Sought::update`. This exercises the real async message paths deterministically without sleeps or flaky timing assumptions.
+
+The viewport tests hold messages from one job while changing the filter to check that the latest viewport gets serviced after completion. For transfer cancellation, the mock filesystem pauses a directory listing during the pre-scan so the test can cancel before allowing the worker to proceed. The test verifies that the worker never reads the nested directory or creates the destination.
+
+### Measuring Transfer Startup and Throughput
+
+- Measure startup from `start_copy` to the first nonzero `bytes_done` snapshot. This interval includes the source pre-scan, destination preparation, and the first progress update.
+- Measure throughput from that first snapshot to completion using the bytes copied during that interval. Record the source shape, file sizes, filesystem, and polling interval so measurements can be compared across changes.
 
 ---
 

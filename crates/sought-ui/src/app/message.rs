@@ -1,3 +1,4 @@
+use super::panel::LoadedDirectory;
 use super::watch::{WatchHandle, WatchKey};
 use crate::dnd::{ExternalDragOutcome, ExternalInboundEvent};
 use crate::icons::ResolvedIcons;
@@ -14,7 +15,7 @@ use sought_config::{
 };
 use sought_console::CommandOutput;
 use sought_drives::{DriveId, DriveInfo};
-use sought_fs::{ConflictResolution, DirWatchEvent, FileEntry, SortKey};
+use sought_fs::{ConflictResolution, DirWatchEvent, SortKey};
 use sought_preview::PreviewMessage;
 use std::fmt;
 use std::path::PathBuf;
@@ -271,7 +272,7 @@ pub enum Message {
         generation: u64,
         target: PathBuf,
         mode: LoadMode,
-        result: Result<Vec<FileEntry>, String>,
+        result: Result<LoadedDirectory, String>,
     },
     MimeAndIconsReady {
         side: Side,
@@ -279,7 +280,13 @@ pub enum Message {
         generation: u64,
         mimes: Vec<(PathBuf, String)>,
         sniffed: Vec<PathBuf>,
+        icon_size: u16,
         icons: ResolvedIcons,
+    },
+    ViewportIconsFinished {
+        side: Side,
+        tab_id: u64,
+        generation: u64,
     },
     PropertiesMimeReady {
         path: PathBuf,
