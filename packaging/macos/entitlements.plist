@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Production Hardened Runtime entitlements for sought.app and sought-helper.
+  Intentionally omits all runtime-weakening exceptions (no allow-jit, no
+  allow-unsigned-executable-memory, no disable-library-validation, no get-task-allow).
+  Sign both binaries with:
+    codesign --force --options runtime --timestamp \
+      --entitlements packaging/macos/entitlements.plist \
+      --sign "Developer ID Application: <Org> (<TEAM_ID>)" <binary>
+-->
+<plist version="1.0">
+<dict/>
+</plist>

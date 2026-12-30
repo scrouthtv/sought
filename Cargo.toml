@@ -5,6 +5,7 @@ members = [
     "crates/sought-config",
     "crates/sought-console",
     "crates/sought-drives",
+    "crates/sought-elevate",
     "crates/sought-fs",
     "crates/sought-preview",
     "crates/sought-theme",

@@ -1,0 +1,595 @@
+use crate::client::ByteStream;
+use crate::ElevationError;
+use std::fs::OpenOptions;
+use std::io::{self, Read, Write};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{AsRawHandle, IntoRawHandle};
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, LocalFree, SetHandleInformation, ERROR_CANCELLED, ERROR_IO_PENDING,
+    ERROR_PIPE_CONNECTED, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+};
+use windows_sys::Win32::Security::Cryptography::{
+    BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+};
+use windows_sys::Win32::Security::{
+    EqualSid, IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, SYNCHRONIZE,
+};
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::LibraryLoader::{
+    SetDefaultDllDirectories, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetProcessId, OpenProcess, WaitForMultipleObjects, WaitForSingleObject,
+};
+use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+const SDDL_REVISION_1: u32 = 1;
+const CONNECT_TIMEOUT_MS: u32 = 120_000;
+const INFINITE_MS: u32 = u32::MAX;
+
+fn to_wide(s: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// Harden DLL search order on helper startup so user-writable directories / CWD can never
+/// hijack DLL loading into the elevated process.
+pub(crate) fn harden_dll_search_order() {
+    let empty = [0u16; 1];
+    // SAFETY: standard Win32 process-wide DLL search hardening calls.
+    unsafe {
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        SetDllDirectoryW(empty.as_ptr());
+    }
+}
+
+/// Verify that `path` and every ancestor directory up to the volume root are owned by an
+/// administrator-level principal (`BUILTIN\Administrators` or `NT AUTHORITY\SYSTEM`).
+pub(crate) fn verify_admin_protected_binary(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err(format!(
+            "Helper binary path must be absolute: '{}'",
+            path.display()
+        ));
+    }
+
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        let wide = to_wide(&p.to_string_lossy());
+        let mut owner_sid: PSID = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: valid path and output pointers; `sd` freed via LocalFree below.
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner_sid,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if rc != 0 {
+            return Err(format!(
+                "GetNamedSecurityInfoW failed for '{}' (error {rc})",
+                p.display()
+            ));
+        }
+        let is_admin_owned = if owner_sid.is_null() {
+            false
+        } else {
+            unsafe {
+                IsWellKnownSid(owner_sid, WinBuiltinAdministratorsSid) != 0
+                    || IsWellKnownSid(owner_sid, WinLocalSystemSid) != 0
+                    || EqualSid(owner_sid, owner_sid) == 0 // fallback never triggers
+            }
+        };
+        unsafe {
+            if !sd.is_null() {
+                LocalFree(sd as _);
+            }
+        }
+        if !is_admin_owned {
+            return Err(format!(
+                "Helper path component '{}' is not owned by Administrators or SYSTEM",
+                p.display()
+            ));
+        }
+        cur = p.parent().filter(|parent| *parent != p);
+    }
+    Ok(())
+}
+
+/// Explicitly clear `HANDLE_FLAG_INHERIT` so handles can never leak into child processes.
+fn set_non_inheritable(handle: HANDLE) -> Result<(), String> {
+    // SAFETY: `handle` is a valid Win32 kernel handle.
+    let ok = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+    if ok == 0 {
+        return Err(format!(
+            "SetHandleInformation(HANDLE_FLAG_INHERIT=0) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Generate a cryptographically random 128-bit pipe name per session using `BCryptGenRandom`.
+fn generate_random_pipe_name() -> Result<String, ElevationError> {
+    let mut bytes = [0u8; 16];
+    // SAFETY: `BCRYPT_USE_SYSTEM_PREFERRED_RNG` requires a null algorithm handle and valid buffer.
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        return Err(ElevationError::IpcError(format!(
+            "BCryptGenRandom failed with NTSTATUS {status:#x}"
+        )));
+    }
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(format!(r"\\.\pipe\sought-elev-{}-{hex}", std::process::id()))
+}
+
+struct OwnedHandle(HANDLE);
+
+// SAFETY: Win32 pipe, event, and process handles are safe to transfer across threads.
+unsafe impl Send for OwnedHandle {}
+
+impl OwnedHandle {
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: handle is owned exclusively by this wrapper.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn create_manual_reset_event() -> Result<OwnedHandle, ElevationError> {
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: 0,
+    };
+    // SAFETY: valid SECURITY_ATTRIBUTES, manual-reset, initially non-signaled, unnamed event.
+    let h = unsafe { CreateEventW(&sa, 1, 0, std::ptr::null()) };
+    if h.is_null() || h == INVALID_HANDLE_VALUE {
+        return Err(ElevationError::IpcError(format!(
+            "CreateEventW failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let owned = OwnedHandle(h);
+    set_non_inheritable(owned.raw()).map_err(ElevationError::IpcError)?;
+    Ok(owned)
+}
+
+/// Overlapped Windows named pipe stream retaining a non-inheritable handle to the peer process
+/// so both sides detect peer termination immediately and enforce read timeouts for idle expiry.
+struct WindowsPipeStream {
+    pipe: OwnedHandle,
+    io_event: OwnedHandle,
+    peer_process: OwnedHandle,
+    read_timeout_ms: AtomicU32,
+}
+
+impl WindowsPipeStream {
+    fn new(pipe: OwnedHandle, io_event: OwnedHandle, peer_process: OwnedHandle) -> Self {
+        Self {
+            pipe,
+            io_event,
+            peer_process,
+            read_timeout_ms: AtomicU32::new(INFINITE_MS),
+        }
+    }
+
+    fn is_peer_running(&self) -> bool {
+        // SAFETY: `peer_process` is a valid process handle retained for the session lifetime.
+        unsafe { WaitForSingleObject(self.peer_process.raw(), 0) == WAIT_TIMEOUT }
+    }
+}
+
+impl Read for WindowsPipeStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        overlapped.hEvent = self.io_event.raw();
+        let to_read = buf.len().min(u32::MAX as usize) as u32;
+        let mut bytes_read: u32 = 0;
+
+        let ok = unsafe {
+            ReadFile(
+                self.pipe.raw(),
+                buf.as_mut_ptr(),
+                to_read,
+                &mut bytes_read,
+                &mut overlapped,
+            )
+        };
+        if ok != 0 {
+            return Ok(bytes_read as usize);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+            return Err(err);
+        }
+
+        let timeout_ms = self.read_timeout_ms.load(Ordering::Relaxed);
+        let wait_handles = [self.io_event.raw(), self.peer_process.raw()];
+        let wait = unsafe {
+            WaitForMultipleObjects(
+                wait_handles.len() as u32,
+                wait_handles.as_ptr(),
+                0,
+                timeout_ms,
+            )
+        };
+        if wait == WAIT_OBJECT_0 {
+            let ok =
+                unsafe { GetOverlappedResult(self.pipe.raw(), &overlapped, &mut bytes_read, 0) };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(bytes_read as usize);
+        }
+
+        // Either the peer process exited or the read timeout elapsed: cancel overlapped I/O
+        // and wait for cancellation completion before `overlapped` leaves the stack.
+        let mut dummy: u32 = 0;
+        unsafe {
+            CancelIoEx(self.pipe.raw(), &overlapped);
+            GetOverlappedResult(self.pipe.raw(), &overlapped, &mut dummy, 1);
+        }
+        if wait == WAIT_OBJECT_0 + 1 {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "IPC peer process exited",
+            ))
+        } else if wait == WAIT_TIMEOUT {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "IPC read timed out",
+            ))
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+impl Write for WindowsPipeStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        overlapped.hEvent = self.io_event.raw();
+        let to_write = buf.len().min(u32::MAX as usize) as u32;
+        let mut bytes_written: u32 = 0;
+
+        let ok = unsafe {
+            WriteFile(
+                self.pipe.raw(),
+                buf.as_ptr(),
+                to_write,
+                &mut bytes_written,
+                &mut overlapped,
+            )
+        };
+        if ok != 0 {
+            return Ok(bytes_written as usize);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+            return Err(err);
+        }
+        let ok =
+            unsafe { GetOverlappedResult(self.pipe.raw(), &overlapped, &mut bytes_written, 1) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(bytes_written as usize)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ByteStream for WindowsPipeStream {
+    fn is_peer_alive(&self) -> bool {
+        self.is_peer_running()
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        let ms = match timeout {
+            None => INFINITE_MS,
+            Some(d) => d.as_millis().clamp(1, (u32::MAX - 1) as u128) as u32,
+        };
+        self.read_timeout_ms.store(ms, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+pub fn connect_as_helper(endpoint: &str, parent_pid: u32) -> Result<Box<dyn ByteStream>, String> {
+    if parent_pid == 0 {
+        return Err("Refusing to connect without a valid parent PID".into());
+    }
+
+    // Open with FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION so the
+    // server cannot impersonate our elevated token and read timeouts / parent death work cleanly.
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+        .open(endpoint)
+        .map_err(|e| format!("Failed to open named pipe '{endpoint}': {e}"))?;
+
+    let raw_handle = file.as_raw_handle() as HANDLE;
+    set_non_inheritable(raw_handle)?;
+
+    // Pin the parent process handle (non-inheritable) before verifying server PID to prevent
+    // PID-reuse races and enable immediate termination if sought exits.
+    let parent_raw = unsafe { OpenProcess(SYNCHRONIZE, 0, parent_pid) };
+    if parent_raw.is_null() || parent_raw == INVALID_HANDLE_VALUE {
+        return Err(format!(
+            "OpenProcess({parent_pid}) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let parent_process = OwnedHandle(parent_raw);
+    set_non_inheritable(parent_process.raw())?;
+
+    let mut server_pid: u32 = 0;
+    let ok = unsafe { GetNamedPipeServerProcessId(raw_handle, &mut server_pid) };
+    if ok == 0 || server_pid == 0 {
+        return Err(format!(
+            "GetNamedPipeServerProcessId failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    if server_pid != parent_pid {
+        return Err(format!(
+            "Named pipe server PID mismatch (got {server_pid}, expected {parent_pid})"
+        ));
+    }
+
+    let io_event = create_manual_reset_event().map_err(|e| e.to_string())?;
+    let pipe = OwnedHandle(file.into_raw_handle() as HANDLE);
+
+    Ok(Box::new(WindowsPipeStream::new(
+        pipe,
+        io_event,
+        parent_process,
+    )))
+}
+
+pub fn spawn_and_connect(
+    helper_bin: &Path,
+    extra_args: &[&str],
+    idle_timeout: Duration,
+) -> Result<Box<dyn ByteStream>, ElevationError> {
+    let name = generate_random_pipe_name()?;
+    let name_w = to_wide(&name);
+
+    // Restrict pipe access strictly to BUILTIN\Administrators (BA) and LOCAL SYSTEM (SY).
+    let sddl_w = to_wide("D:(A;;GA;;;BA)(A;;GA;;;SY)");
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(ElevationError::IpcError(
+            "Failed to construct named pipe security descriptor".into(),
+        ));
+    }
+
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+
+    let pipe_raw = unsafe {
+        CreateNamedPipeW(
+            name_w.as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1, // nMaxInstances = 1
+            64 * 1024,
+            64 * 1024,
+            0,
+            &sa,
+        )
+    };
+
+    unsafe {
+        LocalFree(sd as _);
+    }
+
+    if pipe_raw == INVALID_HANDLE_VALUE || pipe_raw.is_null() {
+        return Err(ElevationError::IpcError(format!(
+            "CreateNamedPipeW failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let pipe = OwnedHandle(pipe_raw);
+    set_non_inheritable(pipe.raw()).map_err(ElevationError::IpcError)?;
+
+    let io_event = create_manual_reset_event()?;
+
+    let mut params = String::new();
+    for arg in extra_args {
+        params.push_str(arg);
+        params.push(' ');
+    }
+    params.push_str(&format!(
+        "--ipc \"{name}\" --parent-pid {} --idle-timeout {}",
+        std::process::id(),
+        idle_timeout.as_secs()
+    ));
+
+    let sys32 = std::env::var("SystemRoot")
+        .map(|r| format!("{r}\\System32"))
+        .unwrap_or_else(|_| r"C:\Windows\System32".to_string());
+    let verb_w = to_wide("runas");
+    let file_w = to_wide(&helper_bin.to_string_lossy());
+    let params_w = to_wide(&params);
+    let dir_w = to_wide(&sys32);
+
+    let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = verb_w.as_ptr();
+    sei.lpFile = file_w.as_ptr();
+    sei.lpParameters = params_w.as_ptr();
+    sei.lpDirectory = dir_w.as_ptr();
+    sei.nShow = SW_HIDE;
+
+    let launched = unsafe { ShellExecuteExW(&mut sei) };
+    if launched == 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+            return Err(ElevationError::Cancelled);
+        }
+        return Err(ElevationError::AuthFailed(format!(
+            "ShellExecuteExW(runas) failed: {err}"
+        )));
+    }
+
+    // Reject missing process handles — we require an explicit handle to verify PID and monitor lifetime.
+    if sei.hProcess.is_null() || sei.hProcess == INVALID_HANDLE_VALUE {
+        return Err(ElevationError::AuthFailed(
+            "ShellExecuteExW(runas) did not return a helper process handle".into(),
+        ));
+    }
+    let child_process = OwnedHandle(sei.hProcess);
+    set_non_inheritable(child_process.raw()).map_err(ElevationError::IpcError)?;
+
+    let child_pid = unsafe { GetProcessId(child_process.raw()) };
+    if child_pid == 0 {
+        return Err(ElevationError::AuthFailed(format!(
+            "GetProcessId failed for elevated helper: {}",
+            io::Error::last_os_error()
+        )));
+    }
+
+    // Wait for either the helper to connect OR the helper process to exit unexpectedly.
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    overlapped.hEvent = io_event.raw();
+    let connected = unsafe { ConnectNamedPipe(pipe.raw(), &mut overlapped) };
+    if connected == 0 {
+        let err = io::Error::last_os_error();
+        match err.raw_os_error().map(|c| c as u32) {
+            Some(ERROR_PIPE_CONNECTED) => {}
+            Some(ERROR_IO_PENDING) => {
+                let wait_handles = [io_event.raw(), child_process.raw()];
+                let wait = unsafe {
+                    WaitForMultipleObjects(
+                        wait_handles.len() as u32,
+                        wait_handles.as_ptr(),
+                        0,
+                        CONNECT_TIMEOUT_MS,
+                    )
+                };
+                if wait == WAIT_OBJECT_0 {
+                    let mut dummy: u32 = 0;
+                    let res = unsafe { GetOverlappedResult(pipe.raw(), &overlapped, &mut dummy, 0) };
+                    if res == 0 {
+                        return Err(ElevationError::IpcError(format!(
+                            "ConnectNamedPipe completion failed: {}",
+                            io::Error::last_os_error()
+                        )));
+                    }
+                } else if wait == WAIT_OBJECT_0 + 1 {
+                    let mut dummy: u32 = 0;
+                    unsafe {
+                        CancelIoEx(pipe.raw(), &overlapped);
+                        GetOverlappedResult(pipe.raw(), &overlapped, &mut dummy, 1);
+                    }
+                    return Err(ElevationError::AuthFailed(
+                        "Elevated helper exited before connecting to named pipe".into(),
+                    ));
+                } else {
+                    let mut dummy: u32 = 0;
+                    unsafe {
+                        CancelIoEx(pipe.raw(), &overlapped);
+                        GetOverlappedResult(pipe.raw(), &overlapped, &mut dummy, 1);
+                    }
+                    return Err(ElevationError::AuthFailed(
+                        "Timed out waiting for elevated helper to connect".into(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(ElevationError::IpcError(format!(
+                    "ConnectNamedPipe failed: {err}"
+                )));
+            }
+        }
+    }
+
+    // Verify connecting peer's kernel PID matches the exact launched helper process.
+    let mut client_pid: u32 = 0;
+    let got_pid = unsafe { GetNamedPipeClientProcessId(pipe.raw(), &mut client_pid) };
+    if got_pid == 0 || client_pid == 0 {
+        return Err(ElevationError::AuthFailed(format!(
+            "GetNamedPipeClientProcessId failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    if client_pid != child_pid {
+        return Err(ElevationError::AuthFailed(format!(
+            "Named pipe client PID mismatch (got {client_pid}, expected {child_pid})"
+        )));
+    }
+
+    Ok(Box::new(WindowsPipeStream::new(
+        pipe,
+        io_event,
+        child_process,
+    )))
+}

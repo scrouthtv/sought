@@ -1,0 +1,594 @@
+use sought_fs::{EntryKind, FileEntry, FsAction, FsError};
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Maximum allowed single IPC frame size (16 MiB).
+pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+
+/// Strictly allowlisted RPC request sent from un-elevated `sought` to the elevated helper.
+///
+/// The helper never executes arbitrary shell commands or spawns child processes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    ReadDir { path: PathBuf },
+    Stat { path: PathBuf },
+    Exists { path: PathBuf },
+    IsDir { path: PathBuf },
+    FileSize { path: PathBuf },
+    GetMode { path: PathBuf },
+    StatOwner { path: PathBuf },
+    CreateDir { path: PathBuf },
+    CreateFile { path: PathBuf },
+    RemoveFile { path: PathBuf },
+    RemoveDirAll { path: PathBuf },
+    TryRename { src: PathBuf, dest: PathBuf },
+    TryCopyFile { src: PathBuf, dest: PathBuf },
+    SetPermissions { path: PathBuf, mode: u32 },
+    SetReadonly { path: PathBuf, readonly: bool },
+    OpenRead { path: PathBuf },
+    OpenReadSeek { path: PathBuf },
+    ReadChunk { handle: u64, max_bytes: u32 },
+    SeekRead { handle: u64, pos: u64 },
+    CreateWrite { path: PathBuf },
+    WriteChunk { handle: u64, data: Vec<u8> },
+    FlushHandle { handle: u64 },
+    CloseHandle { handle: u64 },
+    Ping,
+    Shutdown,
+}
+
+/// Response returned from the elevated helper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Response {
+    Unit,
+    Bool(bool),
+    U64(u64),
+    OptU64(Option<u64>),
+    OptU32(Option<u32>),
+    OptOwner(Option<(String, String)>),
+    Entries(Vec<FileEntry>),
+    Entry(FileEntry),
+    Handle(u64),
+    OptHandle(Option<u64>),
+    Bytes(Vec<u8>),
+    Pong { idle_remaining_secs: u64 },
+    Bye,
+    Err(FsError),
+}
+
+// --- Zero-dependency deterministic binary codec ---
+
+struct Enc {
+    buf: Vec<u8>,
+}
+
+impl Enc {
+    fn new() -> Self {
+        Self { buf: Vec::with_capacity(64) }
+    }
+    fn u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+    fn bool(&mut self, v: bool) {
+        self.u8(u8::from(v));
+    }
+    fn u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.u32(b.len() as u32);
+        self.buf.extend_from_slice(b);
+    }
+    fn str(&mut self, s: &str) {
+        self.bytes(s.as_bytes());
+    }
+    fn opt_str(&mut self, s: &Option<String>) {
+        match s {
+            Some(v) => {
+                self.u8(1);
+                self.str(v);
+            }
+            None => self.u8(0),
+        }
+    }
+    fn path(&mut self, p: &std::path::Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            self.bytes(p.as_os_str().as_bytes());
+        }
+        #[cfg(not(unix))]
+        {
+            self.str(&p.to_string_lossy());
+        }
+    }
+    fn opt_path(&mut self, p: &Option<PathBuf>) {
+        match p {
+            Some(v) => {
+                self.u8(1);
+                self.path(v);
+            }
+            None => self.u8(0),
+        }
+    }
+    fn opt_u32(&mut self, v: Option<u32>) {
+        match v {
+            Some(x) => {
+                self.u8(1);
+                self.u32(x);
+            }
+            None => self.u8(0),
+        }
+    }
+    fn opt_u64(&mut self, v: Option<u64>) {
+        match v {
+            Some(x) => {
+                self.u8(1);
+                self.u64(x);
+            }
+            None => self.u8(0),
+        }
+    }
+    fn opt_time(&mut self, t: Option<SystemTime>) {
+        match t.and_then(|ts| ts.duration_since(UNIX_EPOCH).ok()) {
+            Some(d) => {
+                self.u8(1);
+                self.u64(d.as_secs());
+                self.u32(d.subsec_nanos());
+            }
+            None => self.u8(0),
+        }
+    }
+    fn entry(&mut self, e: &FileEntry) {
+        self.str(&e.name);
+        self.str(&e.ext);
+        self.path(&e.path);
+        let kind = match e.kind {
+            EntryKind::Parent => 0,
+            EntryKind::Dir => 1,
+            EntryKind::File => 2,
+            EntryKind::SymlinkDir => 3,
+            EntryKind::SymlinkFile => 4,
+        };
+        self.u8(kind);
+        self.opt_u64(e.size_bytes);
+        self.str(&e.size_text);
+        self.str(&e.date_text);
+        self.str(&e.attr_text);
+        self.opt_time(e.modified);
+        self.opt_str(&e.mime_type);
+        self.opt_u32(e.mode);
+        self.bool(e.readonly);
+        self.bool(e.accessible);
+    }
+    fn action(&mut self, a: FsAction) {
+        let tag = match a {
+            FsAction::ReadDir => 0,
+            FsAction::Stat => 1,
+            FsAction::OpenRead => 2,
+            FsAction::CreateDir => 3,
+            FsAction::CreateFile => 4,
+            FsAction::CreateWrite => 5,
+            FsAction::Overwrite => 6,
+            FsAction::RemoveFile => 7,
+            FsAction::RemoveDir => 8,
+            FsAction::Rename => 9,
+            FsAction::CopyFile => 10,
+            FsAction::SetPermissions => 11,
+        };
+        self.u8(tag);
+    }
+    fn fs_error(&mut self, err: &FsError) {
+        match err {
+            FsError::PermissionDenied {
+                path,
+                secondary_path,
+                action,
+                detail,
+                os_message,
+            } => {
+                self.u8(0);
+                self.path(path);
+                self.opt_path(secondary_path);
+                self.action(*action);
+                self.str(detail);
+                self.str(os_message);
+            }
+            FsError::NotFound { path, message } => {
+                self.u8(1);
+                self.path(path);
+                self.str(message);
+            }
+            FsError::AlreadyExists { path, message } => {
+                self.u8(2);
+                self.path(path);
+                self.str(message);
+            }
+            FsError::Other(msg) => {
+                self.u8(3);
+                self.str(msg);
+            }
+        }
+    }
+}
+
+struct Dec<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Dec<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
+        if self.pos + n > self.data.len() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated IPC frame"));
+        }
+        let slice = &self.data[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(slice)
+    }
+    fn u8(&mut self) -> io::Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn bool(&mut self) -> io::Result<bool> {
+        Ok(self.u8()? != 0)
+    }
+    fn u32(&mut self) -> io::Result<u32> {
+        let b: [u8; 4] = self.take(4)?.try_into().unwrap();
+        Ok(u32::from_le_bytes(b))
+    }
+    fn u64(&mut self) -> io::Result<u64> {
+        let b: [u8; 8] = self.take(8)?.try_into().unwrap();
+        Ok(u64::from_le_bytes(b))
+    }
+    fn bytes(&mut self) -> io::Result<Vec<u8>> {
+        let len = self.u32()? as usize;
+        if len > MAX_FRAME_LEN {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "IPC field too large"));
+        }
+        Ok(self.take(len)?.to_vec())
+    }
+    fn str(&mut self) -> io::Result<String> {
+        let b = self.bytes()?;
+        String::from_utf8(b)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+    fn opt_str(&mut self) -> io::Result<Option<String>> {
+        if self.u8()? == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(self.str()?))
+        }
+    }
+    fn path(&mut self) -> io::Result<PathBuf> {
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+            Ok(PathBuf::from(OsString::from_vec(self.bytes()?)))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(PathBuf::from(self.str()?))
+        }
+    }
+    fn opt_path(&mut self) -> io::Result<Option<PathBuf>> {
+        if self.u8()? == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(self.path()?))
+        }
+    }
+    fn opt_u32(&mut self) -> io::Result<Option<u32>> {
+        if self.u8()? == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(self.u32()?))
+        }
+    }
+    fn opt_u64(&mut self) -> io::Result<Option<u64>> {
+        if self.u8()? == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(self.u64()?))
+        }
+    }
+    fn opt_time(&mut self) -> io::Result<Option<SystemTime>> {
+        if self.u8()? == 0 {
+            Ok(None)
+        } else {
+            let secs = self.u64()?;
+            let nanos = self.u32()?;
+            Ok(Some(UNIX_EPOCH + Duration::new(secs, nanos)))
+        }
+    }
+    fn entry(&mut self) -> io::Result<FileEntry> {
+        let name = self.str()?;
+        let ext = self.str()?;
+        let path = self.path()?;
+        let kind = match self.u8()? {
+            0 => EntryKind::Parent,
+            1 => EntryKind::Dir,
+            2 => EntryKind::File,
+            3 => EntryKind::SymlinkDir,
+            4 => EntryKind::SymlinkFile,
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid EntryKind tag: {other}"),
+                ));
+            }
+        };
+        Ok(FileEntry {
+            name,
+            ext,
+            path,
+            kind,
+            size_bytes: self.opt_u64()?,
+            size_text: self.str()?,
+            date_text: self.str()?,
+            attr_text: self.str()?,
+            modified: self.opt_time()?,
+            mime_type: self.opt_str()?,
+            mode: self.opt_u32()?,
+            readonly: self.bool()?,
+            accessible: self.bool()?,
+        })
+    }
+    fn action(&mut self) -> io::Result<FsAction> {
+        Ok(match self.u8()? {
+            0 => FsAction::ReadDir,
+            1 => FsAction::Stat,
+            2 => FsAction::OpenRead,
+            3 => FsAction::CreateDir,
+            4 => FsAction::CreateFile,
+            5 => FsAction::CreateWrite,
+            6 => FsAction::Overwrite,
+            7 => FsAction::RemoveFile,
+            8 => FsAction::RemoveDir,
+            9 => FsAction::Rename,
+            10 => FsAction::CopyFile,
+            11 => FsAction::SetPermissions,
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid FsAction tag: {other}"),
+                ));
+            }
+        })
+    }
+    fn fs_error(&mut self) -> io::Result<FsError> {
+        Ok(match self.u8()? {
+            0 => FsError::PermissionDenied {
+                path: self.path()?,
+                secondary_path: self.opt_path()?,
+                action: self.action()?,
+                detail: self.str()?,
+                os_message: self.str()?,
+            },
+            1 => FsError::NotFound {
+                path: self.path()?,
+                message: self.str()?,
+            },
+            2 => FsError::AlreadyExists {
+                path: self.path()?,
+                message: self.str()?,
+            },
+            3 => FsError::Other(self.str()?),
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid FsError tag: {other}"),
+                ));
+            }
+        })
+    }
+}
+
+pub fn encode_request(req: &Request) -> Vec<u8> {
+    let mut e = Enc::new();
+    match req {
+        Request::ReadDir { path } => { e.u8(1); e.path(path); }
+        Request::Stat { path } => { e.u8(2); e.path(path); }
+        Request::Exists { path } => { e.u8(3); e.path(path); }
+        Request::IsDir { path } => { e.u8(4); e.path(path); }
+        Request::FileSize { path } => { e.u8(5); e.path(path); }
+        Request::GetMode { path } => { e.u8(6); e.path(path); }
+        Request::StatOwner { path } => { e.u8(7); e.path(path); }
+        Request::CreateDir { path } => { e.u8(8); e.path(path); }
+        Request::CreateFile { path } => { e.u8(9); e.path(path); }
+        Request::RemoveFile { path } => { e.u8(10); e.path(path); }
+        Request::RemoveDirAll { path } => { e.u8(11); e.path(path); }
+        Request::TryRename { src, dest } => { e.u8(12); e.path(src); e.path(dest); }
+        Request::TryCopyFile { src, dest } => { e.u8(13); e.path(src); e.path(dest); }
+        Request::SetPermissions { path, mode } => { e.u8(14); e.path(path); e.u32(*mode); }
+        Request::SetReadonly { path, readonly } => { e.u8(15); e.path(path); e.bool(*readonly); }
+        Request::OpenRead { path } => { e.u8(16); e.path(path); }
+        Request::OpenReadSeek { path } => { e.u8(17); e.path(path); }
+        Request::ReadChunk { handle, max_bytes } => { e.u8(18); e.u64(*handle); e.u32(*max_bytes); }
+        Request::SeekRead { handle, pos } => { e.u8(19); e.u64(*handle); e.u64(*pos); }
+        Request::CreateWrite { path } => { e.u8(20); e.path(path); }
+        Request::WriteChunk { handle, data } => { e.u8(21); e.u64(*handle); e.bytes(data); }
+        Request::FlushHandle { handle } => { e.u8(22); e.u64(*handle); }
+        Request::CloseHandle { handle } => { e.u8(23); e.u64(*handle); }
+        Request::Ping => { e.u8(24); }
+        Request::Shutdown => { e.u8(25); }
+    }
+    e.buf
+}
+
+pub fn decode_request(data: &[u8]) -> io::Result<Request> {
+    let mut d = Dec::new(data);
+    Ok(match d.u8()? {
+        1 => Request::ReadDir { path: d.path()? },
+        2 => Request::Stat { path: d.path()? },
+        3 => Request::Exists { path: d.path()? },
+        4 => Request::IsDir { path: d.path()? },
+        5 => Request::FileSize { path: d.path()? },
+        6 => Request::GetMode { path: d.path()? },
+        7 => Request::StatOwner { path: d.path()? },
+        8 => Request::CreateDir { path: d.path()? },
+        9 => Request::CreateFile { path: d.path()? },
+        10 => Request::RemoveFile { path: d.path()? },
+        11 => Request::RemoveDirAll { path: d.path()? },
+        12 => Request::TryRename { src: d.path()?, dest: d.path()? },
+        13 => Request::TryCopyFile { src: d.path()?, dest: d.path()? },
+        14 => Request::SetPermissions { path: d.path()?, mode: d.u32()? },
+        15 => Request::SetReadonly { path: d.path()?, readonly: d.bool()? },
+        16 => Request::OpenRead { path: d.path()? },
+        17 => Request::OpenReadSeek { path: d.path()? },
+        18 => Request::ReadChunk { handle: d.u64()?, max_bytes: d.u32()? },
+        19 => Request::SeekRead { handle: d.u64()?, pos: d.u64()? },
+        20 => Request::CreateWrite { path: d.path()? },
+        21 => Request::WriteChunk { handle: d.u64()?, data: d.bytes()? },
+        22 => Request::FlushHandle { handle: d.u64()? },
+        23 => Request::CloseHandle { handle: d.u64()? },
+        24 => Request::Ping,
+        25 => Request::Shutdown,
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown Request tag: {other}"),
+            ));
+        }
+    })
+}
+
+pub fn encode_response(resp: &Response) -> Vec<u8> {
+    let mut e = Enc::new();
+    match resp {
+        Response::Unit => { e.u8(1); }
+        Response::Bool(b) => { e.u8(2); e.bool(*b); }
+        Response::U64(v) => { e.u8(3); e.u64(*v); }
+        Response::OptU64(v) => { e.u8(4); e.opt_u64(*v); }
+        Response::OptU32(v) => { e.u8(5); e.opt_u32(*v); }
+        Response::OptOwner(o) => {
+            e.u8(6);
+            match o {
+                Some((u, g)) => { e.u8(1); e.str(u); e.str(g); }
+                None => e.u8(0),
+            }
+        }
+        Response::Entries(list) => {
+            e.u8(7);
+            e.u32(list.len() as u32);
+            for item in list {
+                e.entry(item);
+            }
+        }
+        Response::Entry(item) => { e.u8(8); e.entry(item); }
+        Response::Handle(h) => { e.u8(9); e.u64(*h); }
+        Response::OptHandle(h) => { e.u8(10); e.opt_u64(*h); }
+        Response::Bytes(b) => { e.u8(11); e.bytes(b); }
+        Response::Pong { idle_remaining_secs } => { e.u8(12); e.u64(*idle_remaining_secs); }
+        Response::Bye => { e.u8(13); }
+        Response::Err(err) => { e.u8(14); e.fs_error(err); }
+    }
+    e.buf
+}
+
+pub fn decode_response(data: &[u8]) -> io::Result<Response> {
+    let mut d = Dec::new(data);
+    Ok(match d.u8()? {
+        1 => Response::Unit,
+        2 => Response::Bool(d.bool()?),
+        3 => Response::U64(d.u64()?),
+        4 => Response::OptU64(d.opt_u64()?),
+        5 => Response::OptU32(d.opt_u32()?),
+        6 => {
+            if d.u8()? == 0 {
+                Response::OptOwner(None)
+            } else {
+                Response::OptOwner(Some((d.str()?, d.str()?)))
+            }
+        }
+        7 => {
+            let count = d.u32()? as usize;
+            let mut list = Vec::with_capacity(count.min(1024));
+            for _ in 0..count {
+                list.push(d.entry()?);
+            }
+            Response::Entries(list)
+        }
+        8 => Response::Entry(d.entry()?),
+        9 => Response::Handle(d.u64()?),
+        10 => Response::OptHandle(d.opt_u64()?),
+        11 => Response::Bytes(d.bytes()?),
+        12 => Response::Pong { idle_remaining_secs: d.u64()? },
+        13 => Response::Bye,
+        14 => Response::Err(d.fs_error()?),
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown Response tag: {other}"),
+            ));
+        }
+    })
+}
+
+pub fn write_frame<W: Write>(w: &mut W, payload: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame too large"))?;
+    w.write_all(&len.to_le_bytes())?;
+    w.write_all(payload)?;
+    w.flush()
+}
+
+pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    r.read_exact(&mut len_buf)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_FRAME_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("IPC frame exceeds max size ({len} bytes)"),
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+/// Read the next length-prefixed frame, returning `Ok(None)` if the read timed out
+/// cleanly *before* any byte of the frame arrived (so idle timeouts can be enforced
+/// without corrupting frame boundaries).
+pub fn read_frame_idle_aware<R: Read>(r: &mut R) -> io::Result<Option<Vec<u8>>> {
+    let mut len_buf = [0u8; 4];
+    match r.read(&mut len_buf[..1]) {
+        Ok(0) => {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "IPC peer disconnected",
+            ));
+        }
+        Ok(1) => {}
+        Ok(_) => unreachable!(),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    }
+
+    r.read_exact(&mut len_buf[1..])?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_FRAME_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("IPC frame exceeds max size ({len} bytes)"),
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    Ok(Some(buf))
+}

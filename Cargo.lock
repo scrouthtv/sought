@@ -4664,10 +4664,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "sought-elevate"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "sought-fs",
+ "unix_mode",
+ "windows-sys 0.59.0",
+ "zbus 5.19.1",
+]
+
+[[package]]
 name = "sought-fs"
 version = "0.1.0"
 dependencies = [
  "humansize",
+ "libc",
  "mime_guess",
  "notify",
  "timeago",
@@ -4718,6 +4730,7 @@ dependencies = [
  "sought-config",
  "sought-console",
  "sought-drives",
+ "sought-elevate",
  "sought-fs",
  "sought-preview",
  "sought-theme",

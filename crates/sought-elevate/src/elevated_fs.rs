@@ -1,0 +1,298 @@
+use crate::client::IpcClient;
+use crate::protocol::{Request, Response};
+use sought_fs::{FileEntry, FileSystem, FsError, ReadSeek};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const MAX_READ_CHUNK: usize = 512 * 1024;
+const MAX_WRITE_CHUNK: usize = 512 * 1024;
+
+/// `FileSystem` implementation that forwards allowlisted operations to the elevated helper
+/// over an authenticated IPC channel.
+#[derive(Clone)]
+pub struct ElevatedFs {
+    client: Arc<IpcClient>,
+}
+
+impl ElevatedFs {
+    pub fn new(client: Arc<IpcClient>) -> Self {
+        Self { client }
+    }
+
+    pub fn client(&self) -> &Arc<IpcClient> {
+        &self.client
+    }
+
+    fn unexpected(resp: Response) -> FsError {
+        match resp {
+            Response::Err(err) => err,
+            other => FsError::Other(format!("Unexpected elevated IPC response: {other:?}")),
+        }
+    }
+}
+
+struct RemoteReader {
+    client: Arc<IpcClient>,
+    handle: u64,
+    pos: u64,
+}
+
+impl Read for RemoteReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let max_bytes = buf.len().min(MAX_READ_CHUNK) as u32;
+        if max_bytes == 0 {
+            return Ok(0);
+        }
+        match self.client.call(&Request::ReadChunk {
+            handle: self.handle,
+            max_bytes,
+        }) {
+            Ok(Response::Bytes(data)) => {
+                let n = data.len().min(buf.len());
+                buf[..n].copy_from_slice(&data[..n]);
+                self.pos = self.pos.saturating_add(n as u64);
+                Ok(n)
+            }
+            Ok(Response::Err(err)) => Err(io::Error::other(err.to_string())),
+            Ok(other) => Err(io::Error::other(format!("Unexpected read response: {other:?}"))),
+            Err(err) => Err(io::Error::other(err.to_string())),
+        }
+    }
+}
+
+impl Seek for RemoteReader {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let target = match style {
+            SeekFrom::Start(n) => n,
+            SeekFrom::Current(delta) => {
+                if delta >= 0 {
+                    self.pos.saturating_add(delta as u64)
+                } else {
+                    self.pos.saturating_sub(delta.unsigned_abs())
+                }
+            }
+            SeekFrom::End(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "SeekFrom::End not supported over elevated IPC",
+                ));
+            }
+        };
+        match self.client.call(&Request::SeekRead {
+            handle: self.handle,
+            pos: target,
+        }) {
+            Ok(Response::U64(new_pos)) => {
+                self.pos = new_pos;
+                Ok(new_pos)
+            }
+            Ok(Response::Err(err)) => Err(io::Error::other(err.to_string())),
+            Ok(other) => Err(io::Error::other(format!("Unexpected seek response: {other:?}"))),
+            Err(err) => Err(io::Error::other(err.to_string())),
+        }
+    }
+}
+
+impl Drop for RemoteReader {
+    fn drop(&mut self) {
+        let _ = self.client.call(&Request::CloseHandle { handle: self.handle });
+    }
+}
+
+struct RemoteWriter {
+    client: Arc<IpcClient>,
+    handle: u64,
+}
+
+impl Write for RemoteWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let chunk = &buf[..buf.len().min(MAX_WRITE_CHUNK)];
+        match self.client.call(&Request::WriteChunk {
+            handle: self.handle,
+            data: chunk.to_vec(),
+        }) {
+            Ok(Response::U64(n)) => Ok(n as usize),
+            Ok(Response::Err(err)) => Err(io::Error::other(err.to_string())),
+            Ok(other) => Err(io::Error::other(format!("Unexpected write response: {other:?}"))),
+            Err(err) => Err(io::Error::other(err.to_string())),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self.client.call(&Request::FlushHandle { handle: self.handle }) {
+            Ok(Response::Unit) => Ok(()),
+            Ok(Response::Err(err)) => Err(io::Error::other(err.to_string())),
+            Ok(other) => Err(io::Error::other(format!("Unexpected flush response: {other:?}"))),
+            Err(err) => Err(io::Error::other(err.to_string())),
+        }
+    }
+}
+
+impl Drop for RemoteWriter {
+    fn drop(&mut self) {
+        let _ = self.client.call(&Request::CloseHandle { handle: self.handle });
+    }
+}
+
+impl FileSystem for ElevatedFs {
+    fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
+        let mut entries = self.read_directory_unsorted(path)?;
+        sought_fs::sort_entries(&mut entries);
+        Ok(entries)
+    }
+
+    fn read_directory_unsorted(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
+        match self.client.call(&Request::ReadDir { path: path.to_path_buf() })? {
+            Response::Entries(list) => Ok(list),
+            other => Err(Self::unexpected(other)),
+        }
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        matches!(
+            self.client.call(&Request::Exists { path: path.to_path_buf() }),
+            Ok(Response::Bool(true))
+        )
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        matches!(
+            self.client.call(&Request::IsDir { path: path.to_path_buf() }),
+            Ok(Response::Bool(true))
+        )
+    }
+
+    fn file_size(&self, path: &Path) -> Result<u64, FsError> {
+        match self.client.call(&Request::FileSize { path: path.to_path_buf() })? {
+            Response::U64(n) => Ok(n),
+            other => Err(Self::unexpected(other)),
+        }
+    }
+
+    fn create_dir(&self, path: &Path) -> Result<(), FsError> {
+        match self.client.call(&Request::CreateDir { path: path.to_path_buf() })? {
+            Response::Unit => Ok(()),
+            other => Err(Self::unexpected(other)),
+        }
+    }
+
+    fn create_file(&self, path: &Path) -> Result<(), FsError> {
+        match self.client.call(&Request::CreateFile { path: path.to_path_buf() })? {
+            Response::Unit => Ok(()),
+            other => Err(Self::unexpected(other)),
+        }
+    }
+
+    fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, FsError> {
+        match self.client.call(&Request::OpenRead { path: path.to_path_buf() })? {
+            Response::Handle(handle) => Ok(Box::new(RemoteReader {
+                client: Arc::clone(&self.client),
+                handle,
+                pos: 0,
+            })),
+            other => Err(Self::unexpected(other)),
+        }
+    }
+
+    fn open_read_seek(&self, path: &Path) -> Result<Option<Box<dyn ReadSeek>>, FsError> {
+        match self.client.call(&Request::OpenReadSeek { path: path.to_path_buf() })? {
+            Response::OptHandle(Some(handle)) => Ok(Some(Box::new(RemoteReader {
+                client: Arc::clone(&self.client),
+                handle,
+                pos: 0,
+            }))),
+            Response::OptHandle(None) => Ok(None),
+            other => Err(Self::unexpected(other)),
+        }
+    }
+
+    fn create_write(&self, path: &Path) -> Result<Box<dyn Write + Send>, FsError> {
+        match self.client.call(&Request::CreateWrite { path: path.to_path_buf() })? {
+            Response::Handle(handle) => Ok(Box::new(RemoteWriter {
+                client: Arc::clone(&self.client),
+                handle,
+            })),
+            other => Err(Self::unexpected(other)),
+        }
+    }
+
+    fn remove_file(&self, path: &Path) -> Result<(), FsError> {
+        match self.client.call(&Request::RemoveFile { path: path.to_path_buf() })? {
+            Response::Unit => Ok(()),
+            other => Err(Self::unexpected(other)),
+        }
+    }
+
+    fn remove_dir_all(&self, path: &Path) -> Result<(), FsError> {
+        match self.client.call(&Request::RemoveDirAll { path: path.to_path_buf() })? {
+            Response::Unit => Ok(()),
+            other => Err(Self::unexpected(other)),
+        }
+    }
+
+    fn try_rename(&self, src: &Path, dest: &Path) -> Result<bool, FsError> {
+        match self.client.call(&Request::TryRename {
+            src: src.to_path_buf(),
+            dest: dest.to_path_buf(),
+        })? {
+            Response::Bool(ok) => Ok(ok),
+            other => Err(Self::unexpected(other)),
+        }
+    }
+
+    fn try_copy_file(&self, src: &Path, dest: &Path) -> Result<Option<u64>, FsError> {
+        match self.client.call(&Request::TryCopyFile {
+            src: src.to_path_buf(),
+            dest: dest.to_path_buf(),
+        })? {
+            Response::OptU64(n) => Ok(n),
+            other => Err(Self::unexpected(other)),
+        }
+    }
+
+    fn set_permissions(&self, path: &Path, mode: u32) -> Result<(), FsError> {
+        match self.client.call(&Request::SetPermissions {
+            path: path.to_path_buf(),
+            mode,
+        })? {
+            Response::Unit => Ok(()),
+            other => Err(Self::unexpected(other)),
+        }
+    }
+
+    fn set_readonly(&self, path: &Path, readonly: bool) -> Result<(), FsError> {
+        match self.client.call(&Request::SetReadonly {
+            path: path.to_path_buf(),
+            readonly,
+        })? {
+            Response::Unit => Ok(()),
+            other => Err(Self::unexpected(other)),
+        }
+    }
+
+    fn get_mode(&self, path: &Path) -> Option<u32> {
+        match self.client.call(&Request::GetMode { path: path.to_path_buf() }) {
+            Ok(Response::OptU32(m)) => m,
+            _ => None,
+        }
+    }
+
+    fn stat_owner(&self, path: &Path) -> Option<(String, String)> {
+        match self.client.call(&Request::StatOwner { path: path.to_path_buf() }) {
+            Ok(Response::OptOwner(o)) => o,
+            _ => None,
+        }
+    }
+
+    fn stat_entry(&self, path: &Path) -> Result<FileEntry, FsError> {
+        match self.client.call(&Request::Stat { path: path.to_path_buf() })? {
+            Response::Entry(e) => Ok(e),
+            other => Err(Self::unexpected(other)),
+        }
+    }
+
+    fn local_path(&self, path: &Path) -> Option<PathBuf> {
+        Some(path.to_path_buf())
+    }
+}
