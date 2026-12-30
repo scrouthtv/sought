@@ -271,7 +271,10 @@ impl PreviewInstance for HexInstance {
         }
     }
 
-    fn view(&self, palette: AppPalette) -> Element<'_, PreviewEvent> {
+    fn view(&self, palette: AppPalette, font_spec: &sought_config::FontSpec) -> Element<'_, PreviewEvent> {
+        let font = crate::resolve_font(font_spec, Font::MONOSPACE);
+        let font_size = font_spec.clamped_size() as f32;
+        let row_h = crate::line_height_for_font_size(font_spec.clamped_size());
         let mut root = column![].width(Length::Fill).height(Length::Fill);
 
         if self.seekable {
@@ -327,12 +330,12 @@ impl PreviewInstance for HexInstance {
         } else {
             600.0
         };
-        let first = ((self.scroll_y / ROW_HEIGHT).floor() as usize).saturating_sub(OVERSCAN_ROWS);
-        let visible = ((vp_h / ROW_HEIGHT).ceil() as usize) + OVERSCAN_ROWS * 2;
+        let first = ((self.scroll_y / row_h).floor() as usize).saturating_sub(OVERSCAN_ROWS);
+        let visible = ((vp_h / row_h).ceil() as usize) + OVERSCAN_ROWS * 2;
         let last = (first + visible).min(total_rows);
 
-        let top_space = first as f32 * ROW_HEIGHT;
-        let bottom_space = (total_rows.saturating_sub(last)) as f32 * ROW_HEIGHT;
+        let top_space = first as f32 * row_h;
+        let bottom_space = (total_rows.saturating_sub(last)) as f32 * row_h;
 
         let mut list = column![].width(Length::Fill).padding(Padding::from([6, 10]));
         if top_space > 0.0 {
@@ -343,12 +346,12 @@ impl PreviewInstance for HexInstance {
             list = list.push(
                 container(
                     text(self.format_row(idx))
-                        .font(Font::MONOSPACE)
-                        .size(13)
+                        .font(font)
+                        .size(font_size)
                         .color(to_color(palette.view_fg))
                         .wrapping(text::Wrapping::None),
                 )
-                .height(ROW_HEIGHT)
+                .height(row_h)
                 .align_y(Vertical::Center),
             );
         }

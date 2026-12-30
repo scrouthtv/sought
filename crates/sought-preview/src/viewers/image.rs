@@ -187,7 +187,7 @@ impl PreviewInstance for ImageInstance {
         (false, Task::none())
     }
 
-    fn view(&self, palette: AppPalette) -> Element<'_, PreviewEvent> {
+    fn view(&self, palette: AppPalette, _font: &sought_config::FontSpec) -> Element<'_, PreviewEvent> {
         match &self.state {
             ImageState::Loading => centered_message("Loading image...", palette),
             ImageState::Progress { loaded, total } => {

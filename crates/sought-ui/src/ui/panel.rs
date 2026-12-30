@@ -11,15 +11,23 @@ use iced::widget::{
     Space,
 };
 use iced::{font, mouse, Element, Font, Length, Padding};
-use sought_config::{BreadcrumbSeparator, FileBrowsingConfig, ResizableColumn};
+use sought_config::{
+    BreadcrumbSeparator, FileBrowsingConfig, FontSpec, ResizableColumn, MAX_FONT_SIZE,
+    MIN_FONT_SIZE,
+};
 use sought_drives::format_drive_tooltip;
 use sought_fs::{EntryKind, SortKey, SortOrder, SortSpec};
 use sought_theme::AppPalette;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// Fixed height (in logical pixels) of each file row, used for exact keyboard scroll offsets.
+/// Fixed height (in logical pixels) of each file row at default font size.
 pub const ROW_HEIGHT: f32 = 24.0;
+
+/// Compute file row height for a configured font size (24 px at default 13 px).
+pub fn row_height_for_font_size(size: u16) -> f32 {
+    (size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE) as f32 + 11.0).max(20.0)
+}
 const SEP_W: f32 = 7.0;
 const FONT_SIZE: f32 = 13.0;
 const TAB_MAX_WIDTH: f32 = 160.0;
@@ -263,7 +271,12 @@ pub fn view_panel<'a>(
     drag_view: DragViewState,
     history_open: bool,
     cut_paths: Option<&'a HashSet<PathBuf>>,
+    file_list_font: &FontSpec,
 ) -> Element<'a, Message> {
+    let list_font = sought_preview::resolve_font(file_list_font, Font::DEFAULT);
+    let attr_font = sought_preview::resolve_font(file_list_font, Font::MONOSPACE);
+    let list_font_size = file_list_font.clamped_size() as f32;
+    let row_h = row_height_for_font_size(file_list_font.clamped_size());
     let panel = tab_group.active_tab();
     let is_local_panel = panel.fs.local_path(&panel.cwd).is_some();
     let drive_bar = if show_drive_bar && !drives.drives().is_empty() {
@@ -423,13 +436,13 @@ pub fn view_panel<'a>(
     } else {
         1080.0
     };
-    let first_visible = (panel.scroll_y / ROW_HEIGHT).floor().max(0.0) as usize;
-    let visible_rows = (view_h / ROW_HEIGHT).ceil().max(1.0) as usize;
+    let first_visible = (panel.scroll_y / row_h).floor().max(0.0) as usize;
+    let visible_rows = (view_h / row_h).ceil().max(1.0) as usize;
     let start = first_visible.saturating_sub(OVERSCAN_ROWS).min(total_rows);
     let end = (first_visible + visible_rows + OVERSCAN_ROWS).min(total_rows);
 
     if start > 0 {
-        rows = rows.push(Space::new().width(Length::Fill).height(start as f32 * ROW_HEIGHT));
+        rows = rows.push(Space::new().width(Length::Fill).height(start as f32 * row_h));
     }
 
     for (idx, entry) in panel
@@ -472,7 +485,8 @@ pub fn view_panel<'a>(
 
         let name_text = {
             let t = text(entry.name.as_str())
-                .size(FONT_SIZE)
+                .font(list_font)
+                .size(list_font_size)
                 .width(Length::Fill)
                 .align_x(Horizontal::Left)
                 .wrapping(text::Wrapping::None);
@@ -480,7 +494,8 @@ pub fn view_panel<'a>(
         };
         let ext_text = {
             let t = text(entry.ext.as_str())
-                .size(FONT_SIZE)
+                .font(list_font)
+                .size(list_font_size)
                 .width(ext_w)
                 .align_x(Horizontal::Left)
                 .wrapping(text::Wrapping::None);
@@ -488,7 +503,8 @@ pub fn view_panel<'a>(
         };
         let size_text = {
             let t = text(entry.size_text.as_str())
-                .size(FONT_SIZE)
+                .font(list_font)
+                .size(list_font_size)
                 .width(size_w)
                 .align_x(Horizontal::Right)
                 .wrapping(text::Wrapping::None);
@@ -496,7 +512,8 @@ pub fn view_panel<'a>(
         };
         let date_text = {
             let t = text(entry.date_text.as_str())
-                .size(FONT_SIZE)
+                .font(list_font)
+                .size(list_font_size)
                 .width(date_w)
                 .align_x(Horizontal::Right)
                 .wrapping(text::Wrapping::None);
@@ -504,8 +521,8 @@ pub fn view_panel<'a>(
         };
         let attr_text = {
             let t = text(entry.attr_text.as_str())
-                .font(iced::Font::MONOSPACE)
-                .size(FONT_SIZE)
+                .font(attr_font)
+                .size(list_font_size)
                 .width(attr_w)
                 .align_x(Horizontal::Left)
                 .wrapping(text::Wrapping::None);
@@ -536,7 +553,7 @@ pub fn view_panel<'a>(
         let is_drop_target = drag_view.hovered_row_target == Some(idx);
         let row_box = container(line)
             .width(Length::Fill)
-            .height(ROW_HEIGHT)
+            .height(row_h)
             .padding(Padding::from([0, 6]))
             .style(row_container_style(
                 palette,
@@ -565,7 +582,7 @@ pub fn view_panel<'a>(
         rows = rows.push(
             Space::new()
                 .width(Length::Fill)
-                .height((total_rows - end) as f32 * ROW_HEIGHT),
+                .height((total_rows - end) as f32 * row_h),
         );
     }
 

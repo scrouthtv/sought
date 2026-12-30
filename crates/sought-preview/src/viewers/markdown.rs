@@ -188,7 +188,7 @@ impl PreviewInstance for MarkdownInstance {
         }
     }
 
-    fn view(&self, palette: AppPalette) -> Element<'_, PreviewEvent> {
+    fn view(&self, palette: AppPalette, _font: &sought_config::FontSpec) -> Element<'_, PreviewEvent> {
         match &self.state {
             MarkdownState::Loading => container(
                 text("Loading markdown...")

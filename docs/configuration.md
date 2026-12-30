@@ -73,6 +73,18 @@ date = 74
 attr = 94
 
 [file_operations]
+
+[fonts.file_list]
+size = 13
+# family = "Inter"
+
+[fonts.toolbar]
+size = 13
+# family = "Inter"
+
+[fonts.previewer]
+size = 13
+# family = "JetBrains Mono"
 ```
 
 #### `[drives]`
@@ -102,9 +114,24 @@ See [Drives & Drive Bar](drives.md) for backend and interaction details.
 | `selection_bg` | `Option<String>` (`#RRGGBB`) | unset | Optional hex override for cursor/selection highlight background. |
 | `selection_fg` | `Option<String>` (`#RRGGBB`) | unset | Optional hex override for cursor/selection highlight text. |
 
-All `[color]` settings can be changed live under **Configuration → Options → Color** (including per-slot **Reset** and **Reset all** controls).
+All `[color]` settings can be changed live under **Configuration → Options → Appearance** (including per-slot **Reset** and **Reset all** controls).
 
 ![Color configuration options (dark and light)](screenshots/color-options-split.png)
+
+#### `[fonts]`
+
+Independent typeface and size settings for three UI areas, configured under **Configuration → Options → Appearance**:
+
+- `[fonts.file_list]` — file panel rows (row height scales automatically with font size)
+- `[fonts.toolbar]` — menu bar, icon bar, and toolbar tooltips
+- `[fonts.previewer]` — preview header and text/code/hex viewer contents (line height scales automatically with font size)
+
+Each subtable accepts:
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `family` | `Option<String>` | unset | Optional typeface/family name (e.g. `"Inter"`, `"JetBrains Mono"`). Omit or leave blank to use the area's built-in default font. |
+| `size` | `u16` | `13` | Font size in logical pixels (`8..=32`). |
 
 #### `[command_line]`
 | Key | Type | Default | Description |

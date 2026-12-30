@@ -8,7 +8,7 @@ use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::{button, column, container, row, text, Space};
 use iced::{Element, Length, Padding, Task};
-use sought_config::PreviewConfig;
+use sought_config::{FontSpec, PreviewConfig};
 use sought_fs::{format_size, FileEntry, FileSystem};
 use sought_theme::AppPalette;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -346,10 +346,14 @@ impl Previewer {
         &self,
         palette: AppPalette,
         mode: PreviewHostMode,
+        font: &FontSpec,
     ) -> Element<'_, PreviewMessage> {
+        let font_size = font.clamped_size() as f32;
+        let ui_font = crate::resolve_font(font, iced::Font::DEFAULT);
         let mut header_row = row![
             text(self.entry.display_file_name())
-                .size(13)
+                .font(ui_font)
+                .size(font_size)
                 .color(to_color(palette.window_fg)),
         ]
         .spacing(8)
@@ -358,7 +362,8 @@ impl Previewer {
         if let Some(size) = self.entry.size_bytes {
             header_row = header_row.push(
                 text(format_size(size))
-                    .size(12)
+                    .font(ui_font)
+                    .size((font_size - 1.0).max(8.0))
                     .color(to_color(palette.muted_fg)),
             );
         }
@@ -366,7 +371,8 @@ impl Previewer {
         if let Some(mime) = &self.entry.mime_type {
             header_row = header_row.push(
                 text(mime)
-                    .size(12)
+                    .font(ui_font)
+                    .size((font_size - 1.0).max(8.0))
                     .color(to_color(palette.muted_fg)),
             );
         }
@@ -380,7 +386,7 @@ impl Previewer {
             } else {
                 module.label().to_string()
             };
-            let btn = button(text(label).size(12))
+            let btn = button(text(label).font(ui_font).size((font_size - 1.0).max(8.0)))
                 .padding(Padding::from([2, 8]))
                 .style(tab_button_style(palette, active))
                 .on_press(PreviewMessage::SelectModule(idx));
@@ -409,7 +415,7 @@ impl Previewer {
             .center_y(Length::Fill)
             .into()
         } else if let Some(instance) = &self.instance {
-            instance.view(palette).map(PreviewMessage::Event)
+            instance.view(palette, font).map(PreviewMessage::Event)
         } else {
             container(
                 text("Loading preview...")

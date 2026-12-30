@@ -1129,7 +1129,7 @@ impl PreviewInstance for PdfInstance {
         (false, Task::none())
     }
 
-    fn view(&self, palette: AppPalette) -> Element<'_, PreviewEvent> {
+    fn view(&self, palette: AppPalette, _font: &sought_config::FontSpec) -> Element<'_, PreviewEvent> {
         match &self.state {
             PdfState::Loading => centered("Loading PDF...", palette),
             PdfState::Parsing => centered("Parsing PDF...", palette),

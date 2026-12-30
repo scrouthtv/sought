@@ -1110,6 +1110,39 @@ impl Sought {
                 }
                 Task::none()
             }
+            Message::SetFontFamily(area, value) => {
+                let normalized = {
+                    let trimmed = value.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                };
+                let spec = self.config.fonts.get_mut(area);
+                if spec.family != normalized {
+                    spec.family = normalized;
+                    return self.persist_config();
+                }
+                Task::none()
+            }
+            Message::SetFontSize(area, size) => {
+                let clamped =
+                    size.clamp(sought_config::MIN_FONT_SIZE, sought_config::MAX_FONT_SIZE);
+                let spec = self.config.fonts.get_mut(area);
+                if spec.size != clamped {
+                    spec.size = clamped;
+                    return self.persist_config();
+                }
+                Task::none()
+            }
+            Message::ResetFont(area) => {
+                if self.config.fonts.get(area).is_custom_for(area) {
+                    self.config.fonts.reset(area);
+                    return self.persist_config();
+                }
+                Task::none()
+            }
             Message::SetOpenFolderOnSingleClick(enabled) => {
                 self.config.file_browsing.open_folder_on_single_click = enabled;
                 self.persist_config()

@@ -66,15 +66,24 @@ impl Sought {
         }
         if let Some(previewer) = self.preview.windows.get(&window) {
             return previewer
-                .view(self.appearance.palette, PreviewHostMode::Standalone)
+                .view(
+                    self.appearance.palette,
+                    PreviewHostMode::Standalone,
+                    &self.config.fonts.previewer,
+                )
                 .map(move |m| Message::PreviewWindow(window, m));
         }
 
-        let menu_bar = view_menu_bar(self.appearance.palette, self.menus.open);
+        let menu_bar = view_menu_bar(
+            self.appearance.palette,
+            self.menus.open,
+            &self.config.fonts.toolbar,
+        );
         let icon_bar = view_icon_bar(
             self.appearance.palette,
             &self.appearance.icons,
             self.preview.is_quick_view_active(),
+            &self.config.fonts.toolbar,
         );
 
         let browsing = &self.config.file_browsing;
@@ -117,7 +126,11 @@ impl Sought {
         {
             mouse_area(
                 qv.previewer
-                    .view(self.appearance.palette, PreviewHostMode::Inline { focused: qv.focused })
+                    .view(
+                        self.appearance.palette,
+                        PreviewHostMode::Inline { focused: qv.focused },
+                        &self.config.fonts.previewer,
+                    )
                     .map(Message::QuickView),
             )
             .on_press(Message::QuickViewFocused)
@@ -135,6 +148,7 @@ impl Sought {
                 drag_view_for(Side::Left),
                 self.history_dropdown.map(|(s, _)| s) == Some(Side::Left),
                 self.clipboard.cut_paths_for(&self.left.active_tab().fs),
+                &self.config.fonts.file_list,
             )
         };
         let right_slot: Element<'_, Message> = if let Some(qv) = &self.preview.quick_view
@@ -142,7 +156,11 @@ impl Sought {
         {
             mouse_area(
                 qv.previewer
-                    .view(self.appearance.palette, PreviewHostMode::Inline { focused: qv.focused })
+                    .view(
+                        self.appearance.palette,
+                        PreviewHostMode::Inline { focused: qv.focused },
+                        &self.config.fonts.previewer,
+                    )
                     .map(Message::QuickView),
             )
             .on_press(Message::QuickViewFocused)
@@ -160,6 +178,7 @@ impl Sought {
                 drag_view_for(Side::Right),
                 self.history_dropdown.map(|(s, _)| s) == Some(Side::Right),
                 self.clipboard.cut_paths_for(&self.right.active_tab().fs),
+                &self.config.fonts.file_list,
             )
         };
 

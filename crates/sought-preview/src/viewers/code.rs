@@ -623,7 +623,11 @@ impl PreviewInstance for CodeInstance {
         }
     }
 
-    fn view(&self, palette: AppPalette) -> Element<'_, PreviewEvent> {
+    fn view(&self, palette: AppPalette, font_spec: &sought_config::FontSpec) -> Element<'_, PreviewEvent> {
+        let base_font = crate::resolve_font(font_spec, Font::MONOSPACE);
+        let font_size = font_spec.clamped_size() as f32;
+        let gutter_size = (font_size - 1.0).max(8.0);
+        let line_h = crate::line_height_for_font_size(font_spec.clamped_size());
         if let Some(err) = &self.error {
             return container(
                 text(err)
@@ -644,12 +648,12 @@ impl PreviewInstance for CodeInstance {
             600.0
         };
 
-        let first = ((self.scroll_y / LINE_HEIGHT).floor() as usize).saturating_sub(OVERSCAN_LINES);
-        let visible_count = ((vp_h / LINE_HEIGHT).ceil() as usize) + OVERSCAN_LINES * 2;
+        let first = ((self.scroll_y / line_h).floor() as usize).saturating_sub(OVERSCAN_LINES);
+        let visible_count = ((vp_h / line_h).ceil() as usize) + OVERSCAN_LINES * 2;
         let last = (first + visible_count).min(total_lines);
 
-        let top_space = first as f32 * LINE_HEIGHT;
-        let bottom_space = (total_lines.saturating_sub(last)) as f32 * LINE_HEIGHT;
+        let top_space = first as f32 * line_h;
+        let bottom_space = (total_lines.saturating_sub(last)) as f32 * line_h;
         let gutter_w = self.line_number_width();
 
         let mut list = column![].width(Length::Fill).padding(Padding::from([6, 10]));
@@ -660,8 +664,8 @@ impl PreviewInstance for CodeInstance {
         for (idx, line_spans) in self.lines.iter().enumerate().take(last).skip(first) {
             let gutter = container(
                 text(format!("{}", idx + 1))
-                    .font(Font::MONOSPACE)
-                    .size(12)
+                    .font(base_font)
+                    .size(gutter_size)
                     .color(to_color(palette.muted_fg))
                     .wrapping(text::Wrapping::None),
             )
@@ -671,14 +675,14 @@ impl PreviewInstance for CodeInstance {
 
             let code_el: Element<'_, PreviewEvent> = if line_spans.is_empty() {
                 text(" ")
-                    .font(Font::MONOSPACE)
-                    .size(13)
+                    .font(base_font)
+                    .size(font_size)
                     .wrapping(text::Wrapping::None)
                     .into()
             } else {
                 let mut rich_spans: Vec<Span<'_, (), Font>> = Vec::with_capacity(line_spans.len());
                 for s in line_spans {
-                    let mut font = Font::MONOSPACE;
+                    let mut font = base_font;
                     if s.bold {
                         font.weight = iced::font::Weight::Bold;
                     }
@@ -688,7 +692,7 @@ impl PreviewInstance for CodeInstance {
                     rich_spans.push(
                         Span::new(s.text.as_str())
                             .font(font)
-                            .size(13)
+                            .size(font_size)
                             .color(to_color(s.role.color(syntax_palette))),
                     );
                 }
@@ -699,7 +703,7 @@ impl PreviewInstance for CodeInstance {
 
             list = list.push(
                 container(row![gutter, code_el].align_y(Vertical::Center).spacing(6))
-                    .height(LINE_HEIGHT)
+                    .height(line_h)
                     .align_y(Vertical::Center),
             );
         }
