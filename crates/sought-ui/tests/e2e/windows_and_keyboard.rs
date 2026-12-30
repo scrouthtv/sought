@@ -538,7 +538,9 @@ fn sample_recommended_apps() -> Vec<sought_apps::AppInfo> {
             id: "org.kde.kate.desktop".to_string(),
             name: "Kate".to_string(),
             command_hint: Some("kate".to_string()),
-            icon: None,
+            icon: Some(sought_apps::AppIconSource::NameOrPath(
+                "org.kde.kate".to_string(),
+            )),
             is_default: true,
             is_recommended: true,
         },
@@ -546,7 +548,7 @@ fn sample_recommended_apps() -> Vec<sought_apps::AppInfo> {
             id: "code.desktop".to_string(),
             name: "VS Code".to_string(),
             command_hint: Some("code".to_string()),
-            icon: None,
+            icon: Some(sought_apps::AppIconSource::NameOrPath("code".to_string())),
             is_default: false,
             is_recommended: true,
         },
@@ -559,7 +561,7 @@ fn sample_all_apps() -> Vec<sought_apps::AppInfo> {
         id: "org.gimp.GIMP.desktop".to_string(),
         name: "GIMP".to_string(),
         command_hint: Some("gimp".to_string()),
-        icon: None,
+        icon: Some(sought_apps::AppIconSource::NameOrPath("gimp".to_string())),
         is_default: false,
         is_recommended: false,
     });

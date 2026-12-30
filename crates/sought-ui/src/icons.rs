@@ -157,7 +157,15 @@ impl IconResolver {
         let mut out = HashMap::new();
         if self.offline {
             for app in apps {
-                out.insert(app.id.clone(), self.file_fallback.clone());
+                let handle = match &app.icon {
+                    Some(sought_apps::AppIconSource::NameOrPath(spec)) => {
+                        let candidates = vec![spec.to_lowercase()];
+                        resolve_embedded_candidates(&candidates)
+                    }
+                    _ => None,
+                }
+                .unwrap_or_else(|| self.file_fallback.clone());
+                out.insert(app.id.clone(), handle);
             }
             return out;
         }

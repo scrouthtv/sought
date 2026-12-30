@@ -8,7 +8,7 @@ use iced::{
     Vector,
 };
 use iced_test::simulator::Simulator;
-use sought_apps::{AppInfo, DefaultAppSupport, MockAppRegistry};
+use sought_apps::{AppIconSource, AppInfo, DefaultAppSupport, MockAppRegistry};
 use sought_clipboard::MockClipboard;
 use sought_config::{MemoryConfigStore, MemorySessionStore, PanelSession, SessionState};
 use sought_console::{CommandOutput, ConsoleOutput};
@@ -653,7 +653,7 @@ fn capture_open_with_submenu(palette: AppPalette, output_path: &Path) {
                 id: "org.kde.kate.desktop".to_string(),
                 name: "Kate".to_string(),
                 command_hint: Some("kate".to_string()),
-                icon: None,
+                icon: Some(AppIconSource::NameOrPath("org.kde.kate".to_string())),
                 is_default: true,
                 is_recommended: true,
             },
@@ -661,7 +661,7 @@ fn capture_open_with_submenu(palette: AppPalette, output_path: &Path) {
                 id: "code.desktop".to_string(),
                 name: "Visual Studio Code".to_string(),
                 command_hint: Some("code".to_string()),
-                icon: None,
+                icon: Some(AppIconSource::NameOrPath("code".to_string())),
                 is_default: false,
                 is_recommended: true,
             },
@@ -669,7 +669,9 @@ fn capture_open_with_submenu(palette: AppPalette, output_path: &Path) {
                 id: "org.gnome.TextEditor.desktop".to_string(),
                 name: "Text Editor".to_string(),
                 command_hint: Some("gnome-text-editor".to_string()),
-                icon: None,
+                icon: Some(AppIconSource::NameOrPath(
+                    "org.gnome.TextEditor".to_string(),
+                )),
                 is_default: false,
                 is_recommended: true,
             },
@@ -677,7 +679,9 @@ fn capture_open_with_submenu(palette: AppPalette, output_path: &Path) {
                 id: "libreoffice-writer.desktop".to_string(),
                 name: "LibreOffice Writer".to_string(),
                 command_hint: Some("libreoffice".to_string()),
-                icon: None,
+                icon: Some(AppIconSource::NameOrPath(
+                    "libreoffice-writer".to_string(),
+                )),
                 is_default: false,
                 is_recommended: true,
             },

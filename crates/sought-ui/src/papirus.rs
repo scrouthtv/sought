@@ -53,6 +53,7 @@ pub fn lookup(candidates: &[String]) -> Option<&'static [u8]> {
             || n.contains("source")
             || n.contains("csrc")
             || n.contains("code")
+            || n.contains("vscode")
         {
             return Some(CODE_SVG);
         }
@@ -74,8 +75,23 @@ pub fn lookup(candidates: &[String]) -> Option<&'static [u8]> {
         if n == "user-home" || n == "user-desktop" {
             return Some(FOLDER_HOME_SVG);
         }
-        if n.starts_with("text-") {
+        if n.starts_with("text-")
+            || n.contains("texteditor")
+            || n.contains("text-editor")
+            || n.contains("kate")
+            || n.contains("writer")
+            || n.contains("office")
+        {
             return Some(TEXT_SVG);
+        }
+        if n.contains("gimp") || n.contains("inkscape") || n.contains("image") {
+            return Some(IMAGE_SVG);
+        }
+        if n.contains("pdf") || n.contains("evince") || n.contains("okular") {
+            return Some(PDF_SVG);
+        }
+        if n.contains("terminal") || n.contains("konsole") || n.contains("alacritty") {
+            return Some(SCRIPT_SVG);
         }
     }
     None
