@@ -1,9 +1,9 @@
 use crate::app::{DriveState, Message, Side, TabGroup, FILTER_INPUT_ID};
 use crate::icons::IconSet;
 use crate::theme::{
-    col_header_style, console_input_style, divider_style, drive_bar_style, drive_button_style,
-    flat_button_style, menu_dropdown_style, panel_frame_style, panel_header_style,
-    row_container_style, tab_bar_style, tab_item_style, to_color,
+    col_header_style, compact_overlay_style, console_input_style, divider_style, drive_bar_style,
+    drive_button_style, flat_button_style, floating_bar_style, panel_frame_style,
+    panel_header_style, row_container_style, tab_bar_style, tab_item_style, to_color,
 };
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
@@ -112,7 +112,7 @@ fn view_drive_bar<'a>(
         let tip_text = format_drive_tooltip(drive);
         let tip = container(text(tip_text).size(FONT_SIZE - 1.5))
             .padding(Padding::from([4, 8]))
-            .style(menu_dropdown_style(palette));
+            .style(compact_overlay_style(palette));
 
         let with_tip = tooltip(interactive, tip, tooltip::Position::Bottom).gap(4.0);
         items = items.push(with_tip);
@@ -652,13 +652,18 @@ pub fn view_panel<'a>(
         )
         .width(Length::Fill)
         .padding(Padding::from([4, 6]))
-        .style(menu_dropdown_style(palette));
+        .style(floating_bar_style(palette));
 
         let overlay = container(filter_bar)
             .width(Length::Fill)
             .height(Length::Fill)
             .align_y(Vertical::Bottom)
-            .padding(Padding::from([0, 6]));
+            .padding(Padding {
+                top: 0.0,
+                right: 6.0,
+                bottom: 6.0,
+                left: 6.0,
+            });
 
         stack![list, overlay].into()
     } else {

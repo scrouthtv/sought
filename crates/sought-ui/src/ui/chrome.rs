@@ -1,8 +1,9 @@
 use crate::app::{Dialog, Message, TopMenu, CONSOLE_INPUT_ID, DIALOG_INPUT_ID};
 use crate::icons::IconSet;
 use crate::theme::{
-    console_input_style, dialog_button_style, dialog_primary_button_style, divider_style,
-    flat_button_style, menu_bar_button_style, menu_dropdown_style, to_color, toolbar_style,
+    compact_overlay_style, console_input_style, dialog_button_style, dialog_primary_button_style,
+    divider_style, flat_button_style, menu_bar_button_style, menu_dropdown_style, to_color,
+    toolbar_style,
 };
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
@@ -143,7 +144,7 @@ pub fn view_icon_bar<'a>(
         reload_btn,
         container(apply_font(text(RELOAD_TOOLTIP).size(item_size)))
             .padding(Padding::from([4, 8]))
-            .style(menu_dropdown_style(palette)),
+            .style(compact_overlay_style(palette)),
         tooltip::Position::Bottom,
     );
 
@@ -171,7 +172,7 @@ pub fn view_icon_bar<'a>(
             .size(item_size),
         ))
         .padding(Padding::from([4, 8]))
-        .style(menu_dropdown_style(palette)),
+        .style(compact_overlay_style(palette)),
         tooltip::Position::Bottom,
     );
 
@@ -833,7 +834,7 @@ fn conflict_entry_card<'a>(
     )
     .width(Length::Fill)
     .padding(Padding::from([10, 12]))
-    .style(menu_dropdown_style(palette))
+    .style(compact_overlay_style(palette))
     .into()
 }
 
