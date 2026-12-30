@@ -455,6 +455,39 @@ impl PreviewConfig {
     }
 }
 
+/// Default mode for the quick search/filter bar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickFilterMode {
+    /// Jump cursor to matching entries without hiding non-matches (Total Commander style, default).
+    #[default]
+    Search,
+    /// Hide non-matching entries in the active panel.
+    Filter,
+}
+
+impl QuickFilterMode {
+    /// All selectable modes in display order.
+    pub const ALL: &'static [Self] = &[Self::Search, Self::Filter];
+
+    /// Toggle between `Search` and `Filter`.
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Search => Self::Filter,
+            Self::Filter => Self::Search,
+        }
+    }
+}
+
+impl fmt::Display for QuickFilterMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Search => f.write_str("Quick Search"),
+            Self::Filter => f.write_str("Quick Filter"),
+        }
+    }
+}
+
 /// Case-sensitivity mode for live quick filtering.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -471,6 +504,15 @@ pub enum QuickFilterCase {
 impl QuickFilterCase {
     /// All selectable modes in display order.
     pub const ALL: &'static [Self] = &[Self::Insensitive, Self::Sensitive, Self::Smart];
+
+    /// Cycle through `Insensitive -> Smart -> Sensitive -> Insensitive`.
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Insensitive => Self::Smart,
+            Self::Smart => Self::Sensitive,
+            Self::Sensitive => Self::Insensitive,
+        }
+    }
 
     /// Resolve whether `pattern` should be matched case-sensitively under this mode.
     pub fn is_case_sensitive(self, pattern: &str) -> bool {
@@ -701,6 +743,7 @@ pub struct FileBrowsingConfig {
     pub advance_cursor_on_select: bool,
     pub auto_refresh: bool,
     pub direct_typing_action: DirectTypingAction,
+    pub quick_filter_default_mode: QuickFilterMode,
     pub quick_filter_case_sensitivity: QuickFilterCase,
     pub quick_filter_shortcut: QuickFilterShortcut,
     pub sort_ignore_leading_dot: bool,
@@ -726,6 +769,7 @@ impl Default for FileBrowsingConfig {
             advance_cursor_on_select: false,
             auto_refresh: true,
             direct_typing_action: DirectTypingAction::default(),
+            quick_filter_default_mode: QuickFilterMode::default(),
             quick_filter_case_sensitivity: QuickFilterCase::default(),
             quick_filter_shortcut: QuickFilterShortcut::default(),
             sort_ignore_leading_dot: false,
@@ -1035,6 +1079,7 @@ fn collect_unknown_keys(root: &toml::Table) -> Vec<String> {
                         "advance_cursor_on_select",
                         "auto_refresh",
                         "direct_typing_action",
+                        "quick_filter_default_mode",
                         "quick_filter_case_sensitivity",
                         "quick_filter_shortcut",
                         "sort_ignore_leading_dot",
@@ -1176,6 +1221,7 @@ mod tests {
         config.file_browsing.open_folder_on_single_click = true;
         config.file_browsing.advance_cursor_on_select = true;
         config.file_browsing.direct_typing_action = DirectTypingAction::QuickSearchFilter;
+        config.file_browsing.quick_filter_default_mode = QuickFilterMode::Filter;
         config.file_browsing.quick_filter_case_sensitivity = QuickFilterCase::Smart;
         config.file_browsing.quick_filter_shortcut = QuickFilterShortcut::Alt;
         config.file_browsing.sort_ignore_leading_dot = true;
@@ -1195,6 +1241,7 @@ mod tests {
         assert!(toml_text.contains("open_folder_on_single_click = true"));
         assert!(toml_text.contains("advance_cursor_on_select = true"));
         assert!(toml_text.contains("direct_typing_action = \"quick_search_filter\""));
+        assert!(toml_text.contains("quick_filter_default_mode = \"filter\""));
         assert!(toml_text.contains("quick_filter_case_sensitivity = \"smart\""));
         assert!(toml_text.contains("quick_filter_shortcut = \"alt\""));
         assert!(toml_text.contains("sort_ignore_leading_dot = true"));
@@ -1225,6 +1272,10 @@ mod tests {
         assert_eq!(
             loaded.config.file_browsing.direct_typing_action,
             DirectTypingAction::None
+        );
+        assert_eq!(
+            loaded.config.file_browsing.quick_filter_default_mode,
+            QuickFilterMode::Search
         );
         assert_eq!(
             loaded.config.file_browsing.quick_filter_case_sensitivity,
