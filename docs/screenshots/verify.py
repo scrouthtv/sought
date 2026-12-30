@@ -94,6 +94,7 @@ def main() -> int:
                 "run",
                 "-p",
                 "sought-ui",
+                "--quiet",
                 "--example",
                 "screenshots",
                 "--features",

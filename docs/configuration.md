@@ -210,7 +210,7 @@ In `crates/sought-config/src/lib.rs`, update or add tests covering:
 
 Run:
 ```bash
-cargo test -p sought-config
+cargo test -p sought-config --quiet
 ```
 
 ---

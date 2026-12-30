@@ -113,5 +113,5 @@ Only a space followed by digits in parentheses (`" (N)"`) at the end of the stem
 - **Automated screenshots** (`crates/sought-ui/examples/screenshots.rs`):
   - `capture_conflict_dialog` generates `docs/screenshots/conflict-dark.png` and `docs/screenshots/conflict-light.png` via:
     ```bash
-    cargo run -p sought-ui --example screenshots --features papirus-icons
+    cargo run -p sought-ui --example screenshots --features papirus-icons --quiet
     ```

@@ -25,14 +25,14 @@ When introducing new features that don't match an existing crate, consider creat
 
 ```bash
 # Required before finishing any task (run only on our workspace crates via --workspace)
-cargo test --workspace
-cargo clippy --workspace --all-targets --no-deps
+cargo test --workspace --quiet --message-format=short
+cargo clippy --workspace --quiet --all-targets --no-deps
 
 # Regenerate main-screen screenshots (dark + light) after UI changes
-cargo run -p sought-ui --example screenshots --features papirus-icons
+cargo run -p sought-ui --quiet --example screenshots --features papirus-icons
 
 # Run the desktop app (use release mode for smooth UI performance)
-cargo run -r -p sought-ui
+cargo run -r -p sought-ui --quiet
 ```
 
 ---
@@ -54,13 +54,13 @@ cargo run -r -p sought-ui
 ## Hard Rules & Gotchas
 
 ### 1. Hermetic Tests — Never Touch Host Files or Spawn OS Processes
-- `cargo test --workspace` must **never** read/write the user's local filesystem (`~/.config/sought`, real directories, disk MIME sniffing, OS icon lookups) or spawn external processes.
+- `cargo test` must **never** read/write the user's local filesystem (`~/.config/sought`, real directories, disk MIME sniffing, OS icon lookups) or spawn external processes.
 - Any new OS/IO integration must live behind a trait injected via `AppDeps` (`crates/sought-ui/src/app/mod.rs`) with a matching in-memory mock/noop implementation (`MockFs`, `MemoryConfigStore`, `MemorySessionStore`, `MockLauncher`, `NoopDndPlatform`, `IconSet::embedded`).
 - In non-local/mock code paths, call `fs.detect_mime(...)` (via `FileSystem::detect_mime`) or `sought_fs::detect_mime_from_bytes` — never perform direct `std::fs` MIME sniffing outside `LocalFs`.
 
 ### 2. Docs and Screenshots
 - For all new or changed behavior add or update unit tests and hermetic E2E in `crates/sought-ui/tests/e2e/`.
-- Always run `cargo test --workspace` and `cargo clippy --workspace --all-targets --no-deps` before finishing (limiting tests and clippy to our workspace crates).
+- Always run `cargo test --workspace --quiet` and `cargo clippy --workspace --quiet --all-targets --no-deps` before finishing (limiting tests and clippy to our workspace crates).
 - Always update the relevant `docs/*.md` file when architecture, config, or behavior changes
 - Regenerate screenshots as required.
 

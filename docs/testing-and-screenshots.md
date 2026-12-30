@@ -22,20 +22,20 @@ This makes `iced_test::simulator::Simulator` render on CPU via `tiny-skia`, so b
 
 ```bash
 # Run all unit tests + hermetic E2E tests
-cargo test --workspace
+cargo test --workspace --quiet
 
 # Run only the E2E integration test suite
-cargo test -p sought-ui --test e2e
+cargo test -p sought-ui --test e2e --quiet
 
 # Run with the bundled Papirus-style SVG icon fallback enabled
-cargo test --workspace --features sought-ui/papirus-icons
+cargo test --workspace --features sought-ui/papirus-icons --quiet
 
 # Regenerate all screenshots (dark + light) into docs/screenshots/
-cargo run -p sought-ui --example screenshots --features papirus-icons
+cargo run -p sought-ui --example screenshots --features papirus-icons --quiet
 ```
 
 > [!IMPORTANT]
-> **`cargo test` never writes to disk.**
+> **`cargo test` shall never write to disk.**
 > E2E tests call `Simulator::snapshot(&theme)` purely in memory to verify layout and rasterization. PNG files are written to `docs/screenshots/` **only** when explicitly running the `screenshots` example binary.
 
 ---
@@ -69,7 +69,7 @@ cargo run -p sought-ui --example screenshots --features papirus-icons
 
 The E2E suite lives in:
 - `crates/sought-ui/tests/common/mod.rs` — reusable `TestHarness` and `build_fixture_fs()`.
-- `crates/sought-ui/tests/e2e/` — 45 integration tests split by concern into a single `e2e` test binary (`main.rs` + 10 submodules: `async_fs.rs`, `clipboard.rs`, `console.rs`, `dnd.rs`, `file_ops.rs`, `navigation.rs`, `preview.rs`, `sorting_and_filtering.rs`, `tabs.rs`, `windows_and_keyboard.rs`). Filter by module with e.g. `cargo test -p sought-ui --test e2e clipboard::`.
+- `crates/sought-ui/tests/e2e/` — 45 integration tests split by concern into a single `e2e` test binary (`main.rs` + 10 submodules: `async_fs.rs`, `clipboard.rs`, `console.rs`, `dnd.rs`, `file_ops.rs`, `navigation.rs`, `preview.rs`, `sorting_and_filtering.rs`, `tabs.rs`, `windows_and_keyboard.rs`). Filter by module with e.g. `cargo test --quiet -p sought-ui --test e2e clipboard::`.
 
 ### How `TestHarness` Works
 
@@ -137,7 +137,7 @@ fn my_new_workflow() {
 The screenshot generator lives in `crates/sought-ui/examples/screenshots.rs`. Running:
 
 ```bash
-cargo run -p sought-ui --example screenshots --features papirus-icons
+cargo run -p sought-ui --quiet --example screenshots --features papirus-icons
 ```
 
 renders screenshots headlessly using `MockFs`, `MemoryConfigStore`, `MemorySessionStore`, `MockLauncher`, `NoopDndPlatform`, and `IconSet::embedded` into `docs/screenshots/`:
@@ -253,7 +253,7 @@ Follow these steps in `crates/sought-ui/examples/screenshots.rs` to capture a ne
 
 4. **Run and visually inspect**:
    ```bash
-   cargo run -p sought-ui --example screenshots --features papirus-icons
+   cargo run -p sought-ui --quiet --example screenshots --features papirus-icons
    ```
    Commit the generated PNGs under `docs/screenshots/` and reference them from `README.md` or the relevant `docs/*.md` guide.
 
@@ -273,8 +273,8 @@ You can also pass `--dark`, `--light`, and optionally `--output` to combine a si
 
 GitHub Actions runs on every push to `main` and every pull request:
 
-- **Cross-platform Test & Clippy (`ubuntu-latest`, `macos-latest`, `windows-latest`)**: runs `cargo test --workspace` and `cargo clippy --workspace --all-targets --no-deps -- -D warnings`.
+- **Cross-platform Test & Clippy (`ubuntu-latest`, `macos-latest`, `windows-latest`)**: runs `cargo test --workspace --quiet` and `cargo clippy --workspace --quiet --all-targets --no-deps -- -D warnings`.
   - E2E tests use `primary_mod()` (`tests/common/mod.rs`) so primary shortcuts send `Command` on macOS and `Ctrl` on Linux/Windows.
   - `MockFs` overrides `FileSystem::path_separator()` to `"/"` so POSIX-style virtual test paths behave identically on Windows.
-- **Screenshot freshness (Linux)**: runs `python3 docs/screenshots/verify.py`, which regenerates screenshots via `cargo run -p sought-ui --example screenshots --features papirus-icons` and `docs/screenshots/combine.py`, then compares generated PNGs against the committed ones using Pillow (allowing minor cross-distro font-hinting drift while failing on real UI/dimension/missing-file changes and uploading generated PNGs as an artifact on failure).
+- **Screenshot freshness (Linux)**: runs `python3 docs/screenshots/verify.py`, which regenerates screenshots via `cargo run -p sought-ui --quiet --example screenshots --features papirus-icons` and `docs/screenshots/combine.py`, then compares generated PNGs against the committed ones using Pillow (allowing minor cross-distro font-hinting drift while failing on real UI/dimension/missing-file changes and uploading generated PNGs as an artifact on failure).
 - **Documentation metric (PRs)**: verifies that at least 2% of changed non-lockfile text lines touch documentation (`docs/` or `*.md`).
