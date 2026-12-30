@@ -44,13 +44,13 @@ pub enum IconHandle {
 ### Two-Phase Caching
 
 To avoid disk I/O or OS shell calls during rendering, `IconSet` separates background resolution from lookup:
-1. **Background resolution**: `app/tasks.rs` and `app/dialogs.rs` create an `IconResolver` snapshot and run MIME plus platform icon resolution off the UI thread (`spawn_blocking` / `spawn_blocking_stream`), merging `ResolvedIcons` back into `IconSet` with `apply_resolved`. On macOS, AppKit `NSWorkspace`/`NSGraphicsContext` drawing is batched onto the main queue via `dispatch_async_f` while alpha unpremultiplication stays on the worker thread.
+1. **Background resolution**: `app/tasks.rs` and `app/dialogs.rs` create an `IconResolver` snapshot and run MIME plus platform icon resolution off the UI thread (`spawn_blocking` / `spawn_blocking_stream`), merging `ResolvedIcons` back into `IconSet` with `apply_resolved`. On tab switches, `start_mime_and_icons_task` checks `IconSet::has_mime` and skips spawning a background task entirely when all MIME types and platform entries are already cached. On macOS, AppKit `NSWorkspace`/`NSGraphicsContext` drawing is batched onto the main queue via `dispatch_async_f` while alpha unpremultiplication stays on the worker thread.
 2. **`IconSet::icon_for(&self, entry: &FileEntry, is_local: bool) -> IconHandle`**: pure `O(1)` `HashMap` lookup during `view()`. `is_local` prevents host XDG `special_dirs` from being applied to remote or mock entries whose paths happen to collide with host paths.
 
 | Cache Field | Key | Used For |
 | --- | --- | --- |
 | `special_dirs` | `PathBuf` | Linux XDG user directories (`Desktop`, `Documents`, `Downloads`, `Music`, `Pictures`, `Videos`, `Home`), populated once in `IconSet::load`. |
-| `path_cache` | `PathBuf` | Per-path icons on Windows (folders, `.exe`, `.ico`, `.lnk`, `.cur`) and macOS (directories, `.app`); also receives resolved per-path entries from the background task. |
+| `path_cache` | `PathBuf` | Per-path icons on Windows (folders, `.exe`, `.ico`, `.lnk`, `.cur`) and macOS (directories, `.app`); also receives resolved per-path entries from the background task. Capped at `MAX_PATH_CACHE_ENTRIES` (`2048`) to bound memory over long sessions. |
 | `mime_cache` | `String` | Linux MIME strings (e.g. `application/pdf`), Windows extensions (`win-ext:<ext>`), macOS extensions (`mac-ext:<ext>`). |
 
 > **Note:** `IconResolver` caches resolved handles (and negative lookups in `icon_name_cache` on Linux) so repeated directory reloads avoid redundant OS icon queries during the same session.
