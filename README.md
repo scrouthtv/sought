@@ -35,12 +35,11 @@ cargo run -p sought-ui --features papirus-icons
 
 ### Installing the Desktop Entry & Icon (Linux / Wayland)
 
-On Wayland (including KDE Plasma), the taskbar matches windows by their `application_id` (`sought`) rather than the embedded window icon. When installing the app, copy the `.desktop` entry and icon into your user XDG directories:
+On Wayland (including KDE Plasma), the taskbar matches windows by their `application_id` (`sought`) rather than the embedded window icon. `sought` automatically installs a user-local `.desktop` entry and `sought.svg` (and refreshes `kbuildsycoca6` on KDE) on first launch when no system-wide entry is present. For manual or packaged installs, copy the `.desktop` entry and icon into your XDG directories:
 
 ```bash
 install -Dm644 crates/sought-ui/assets/sought.desktop ~/.local/share/applications/sought.desktop
 install -Dm644 docs/sought.svg ~/.local/share/icons/hicolor/scalable/apps/sought.svg
-install -Dm644 crates/sought-ui/assets/sought.png ~/.local/share/icons/hicolor/256x256/apps/sought.png
 gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor
 ```
 

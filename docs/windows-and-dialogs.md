@@ -8,7 +8,7 @@ This document defines how secondary windows and dialogs are implemented in `soug
 
 All secondary windows are managed by `Sought` in `crates/sought-ui/src/app/dialogs.rs` and routed by `window::Id` in `view()`, `title()`, and `handle_window_closed()`.
 
-- **Shared window settings**: Always construct `window::Settings` from `base_window_settings()`, which sets the app icon and Linux `application_id` (`"sought"`).
+- **Shared window settings**: Always construct `window::Settings` from `base_window_settings()`, which sets `app_icon::window_icon()` and Linux `application_id` (`"sought"`). See [`docs/icons.md`](icons.md#6-application-icon-integration-app_iconrs--buildrs) for OS-specific taskbar, Dock, and Alt+Tab icon integration.
 - **Centered placement**: Secondary windows open with `position: window::Position::Centered`.
 - **Resizing fixed-size windows**: Some window managers (e.g. KWin on Wayland) ignore `window::resize` on `resizable: false` windows. When a window needs to change size (such as progress `440×160` ↔ conflict `560×290`), open a new window at the target size, store the new `window::Id` in state **first**, and then emit `window::close(old_id)`.
 - **Closing safely**: `handle_window_closed(id)` must match against the currently stored `window::Id`. Because the new ID is stored before closing the old window, a late `WindowClosed(old_id)` event will not clear active state or cancel an ongoing operation.

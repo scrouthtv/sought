@@ -8,7 +8,14 @@ name = "sought"
 path = "src/main.rs"
 
 [features]
-default = ["preview-code", "preview-image", "preview-markdown", "preview-pdf"]
+default = [
+    "desktop-integration",
+    "preview-code",
+    "preview-image",
+    "preview-markdown",
+    "preview-pdf",
+]
+desktop-integration = []
 papirus-icons = []
 preview-code = ["sought-preview/code"]
 preview-image = ["sought-preview/image"]
@@ -27,6 +34,9 @@ iced = { version = "0.14", features = ["svg", "image", "smol"] }
 raw-window-handle = "0.6"
 dirs = "6"
 open = "5"
+
+[build-dependencies]
+resvg = { version = "0.45", default-features = false }
 
 [dev-dependencies]
 iced_runtime = "0.14"
@@ -58,6 +68,7 @@ windows-sys = { version = "0.59", features = [
 block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = [
+    "NSData",
     "NSString",
     "NSGeometry",
     "NSArray",

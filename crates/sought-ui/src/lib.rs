@@ -1,4 +1,5 @@
 pub mod app;
+pub mod app_icon;
 pub mod dnd;
 pub mod gestures;
 pub mod icons;
