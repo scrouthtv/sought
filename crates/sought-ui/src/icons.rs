@@ -11,6 +11,8 @@ const FALLBACK_PARENT_DARK_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/
 const FALLBACK_FILE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#9ca3af" stroke-width="1.8" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>"##;
 const FALLBACK_SYMLINK_BADGE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="1" y="1" width="14" height="14" rx="3" fill="#232629" stroke="#3daee9" stroke-width="1.5"/><path d="M5 11L11 5M6.5 5H11v4.5" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 const FALLBACK_RELOAD_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#7f8c8d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>"##;
+const FALLBACK_QUICK_VIEW_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#7f8c8d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>"##;
+const FALLBACK_SETTINGS_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#7f8c8d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>"##;
 const FALLBACK_DRIVE_HOME_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#3daee9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20h5v-6h4v6h5V9.5"/></svg>"##;
 const FALLBACK_DRIVE_INTERNAL_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#7f8c8d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><line x1="3" y1="14" x2="21" y2="14"/><circle cx="7" cy="16.5" r="0.8" fill="#7f8c8d"/></svg>"##;
 const FALLBACK_DRIVE_REMOVABLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#2ecc71" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="9" width="10" height="12" rx="2"/><path d="M9 9V4h6v5"/><line x1="11" y1="6.5" x2="11" y2="6.6"/><line x1="13" y1="6.5" x2="13" y2="6.6"/></svg>"##;
@@ -250,6 +252,8 @@ pub struct IconSet {
     pub file: IconHandle,
     pub symlink_badge: IconHandle,
     pub reload: IconHandle,
+    pub quick_view: IconHandle,
+    pub settings: IconHandle,
     drive_home: IconHandle,
     drive_internal: IconHandle,
     drive_removable: IconHandle,
@@ -285,6 +289,8 @@ impl IconSet {
             file: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_FILE_SVG)),
             symlink_badge: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_SYMLINK_BADGE_SVG)),
             reload: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_RELOAD_SVG)),
+            quick_view: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_QUICK_VIEW_SVG)),
+            settings: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_SETTINGS_SVG)),
             drive_home: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_DRIVE_HOME_SVG)),
             drive_internal: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_DRIVE_INTERNAL_SVG)),
             drive_removable: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_DRIVE_REMOVABLE_SVG)),
@@ -363,6 +369,30 @@ impl IconSet {
             &mut icon_name_cache,
             FALLBACK_RELOAD_SVG,
         );
+        let quick_view = load_named_icon(
+            &[
+                "document-preview",
+                "view-preview",
+                "quickopen-file",
+                "view-list-details",
+            ],
+            &themes,
+            icon_size,
+            &mut icon_name_cache,
+            FALLBACK_QUICK_VIEW_SVG,
+        );
+        let settings = load_named_icon(
+            &[
+                "configure",
+                "preferences-system",
+                "settings-configure",
+                "emblem-system",
+            ],
+            &themes,
+            icon_size,
+            &mut icon_name_cache,
+            FALLBACK_SETTINGS_SVG,
+        );
         let drive_home = load_named_icon(
             &["user-home", "go-home"],
             &themes,
@@ -408,6 +438,8 @@ impl IconSet {
             file,
             symlink_badge,
             reload,
+            quick_view,
+            settings,
             drive_home,
             drive_internal,
             drive_removable,

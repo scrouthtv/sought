@@ -364,8 +364,36 @@ pub fn dialog_primary_button_style(
     }
 }
 
-pub fn menu_dropdown_style(palette: AppPalette) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
+fn shadow_color(palette: AppPalette) -> Color {
+    Color::from_rgba(0.0, 0.0, 0.0, if palette.is_dark { 0.45 } else { 0.22 })
+}
+
+fn popup_shadow(palette: AppPalette) -> Shadow {
+    Shadow {
+        color: shadow_color(palette),
+        offset: Vector::new(0.0, 4.0),
+        blur_radius: 12.0,
+    }
+}
+
+fn floating_bar_shadow(palette: AppPalette) -> Shadow {
+    Shadow {
+        color: shadow_color(palette),
+        offset: Vector::new(0.0, -2.0),
+        blur_radius: 12.0,
+    }
+}
+
+fn compact_shadow(palette: AppPalette) -> Shadow {
+    Shadow {
+        color: shadow_color(palette),
+        offset: Vector::new(0.0, 2.0),
+        blur_radius: 6.0,
+    }
+}
+
+fn overlay_container_style(palette: AppPalette, shadow: Shadow) -> container::Style {
+    container::Style {
         background: Some(Background::Color(to_color(palette.window_bg))),
         border: Border {
             color: to_color(palette.border),
@@ -373,8 +401,21 @@ pub fn menu_dropdown_style(palette: AppPalette) -> impl Fn(&Theme) -> container:
             radius: 3.0.into(),
         },
         text_color: Some(to_color(palette.window_fg)),
-        ..Default::default()
+        shadow,
+        snap: true,
     }
+}
+
+pub fn menu_dropdown_style(palette: AppPalette) -> impl Fn(&Theme) -> container::Style {
+    move |_| overlay_container_style(palette, popup_shadow(palette))
+}
+
+pub fn floating_bar_style(palette: AppPalette) -> impl Fn(&Theme) -> container::Style {
+    move |_| overlay_container_style(palette, floating_bar_shadow(palette))
+}
+
+pub fn compact_overlay_style(palette: AppPalette) -> impl Fn(&Theme) -> container::Style {
+    move |_| overlay_container_style(palette, compact_shadow(palette))
 }
 
 pub fn pick_list_menu_style(
@@ -382,11 +423,7 @@ pub fn pick_list_menu_style(
 ) -> impl Fn(&Theme) -> overlay::menu::Style {
     move |theme| {
         let mut style = overlay::menu::default(theme);
-        style.shadow = Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, if palette.is_dark { 0.45 } else { 0.22 }),
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 12.0,
-        };
+        style.shadow = popup_shadow(palette);
         style
     }
 }
@@ -477,13 +514,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pick_list_menu_style_adds_shadow_for_dark_and_light_palettes() {
+    fn overlay_styles_apply_tiered_shadows_for_dark_and_light_palettes() {
         for palette in [AppPalette::default_dark(), AppPalette::default_light()] {
             let theme = build_iced_theme(palette);
-            let style = pick_list_menu_style(palette)(&theme);
-            assert!(style.shadow.color.a > 0.0);
-            assert!(style.shadow.blur_radius > 0.0);
-            assert!(style.shadow.offset.y > 0.0);
+            let menu = menu_dropdown_style(palette)(&theme);
+            let pick = pick_list_menu_style(palette)(&theme);
+            let bar = floating_bar_style(palette)(&theme);
+            let compact = compact_overlay_style(palette)(&theme);
+
+            assert!(menu.shadow.color.a > 0.0);
+            assert_eq!(menu.shadow, pick.shadow);
+            assert!(menu.shadow.offset.y > 0.0);
+            assert!(bar.shadow.color.a > 0.0);
+            assert!(bar.shadow.offset.y < 0.0);
+            assert!(compact.shadow.color.a > 0.0);
+            assert!(compact.shadow.blur_radius < menu.shadow.blur_radius);
         }
     }
 }

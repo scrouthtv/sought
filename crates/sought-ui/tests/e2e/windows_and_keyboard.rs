@@ -108,6 +108,16 @@ fn extra_modifiers_do_not_trigger_shortcuts() {
     h.press_char_with_mods("a", Modifiers::CTRL | Modifiers::ALT);
     assert!(h.app.active_panel().marked.is_empty());
 
+    // Ctrl+Alt+. must not open the Options window.
+    h.press_char_with_mods(".", Modifiers::CTRL | Modifiers::ALT);
+    assert!(h.app.windows.options_window().is_none());
+
+    // Ctrl+. opens the Options window.
+    h.press_char_with_mods(".", Modifiers::CTRL);
+    assert!(h.app.windows.options_window().is_some());
+    h.update(Message::CloseOptions);
+    assert!(h.app.windows.options_window().is_none());
+
     // Ctrl+Shift+T must not open a new tab; Ctrl+Shift+R must not reload external changes.
     h.press_char_with_mods("t", Modifiers::CTRL | Modifiers::SHIFT);
     assert_eq!(h.app.left_tabs().tabs.len(), 1);

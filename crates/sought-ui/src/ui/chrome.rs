@@ -1,8 +1,9 @@
 use crate::app::{Dialog, Message, TopMenu, CONSOLE_INPUT_ID, DIALOG_INPUT_ID};
 use crate::icons::IconSet;
 use crate::theme::{
-    console_input_style, dialog_button_style, dialog_primary_button_style, divider_style,
-    flat_button_style, menu_bar_button_style, menu_dropdown_style, to_color, toolbar_style,
+    compact_overlay_style, console_input_style, dialog_button_style, dialog_primary_button_style,
+    divider_style, flat_button_style, menu_bar_button_style, menu_dropdown_style, to_color,
+    toolbar_style,
 };
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
@@ -21,6 +22,21 @@ use sought_theme::AppPalette;
 const RELOAD_TOOLTIP: &str = "Reload (⌘R)";
 #[cfg(not(target_os = "macos"))]
 const RELOAD_TOOLTIP: &str = "Reload (Ctrl+R)";
+
+#[cfg(target_os = "macos")]
+const QUICK_VIEW_TOOLTIP: &str = "Quick View (⌘Q)";
+#[cfg(not(target_os = "macos"))]
+const QUICK_VIEW_TOOLTIP: &str = "Quick View (Ctrl+Q)";
+
+#[cfg(target_os = "macos")]
+const SETTINGS_TOOLTIP: &str = "Settings (⌘.)";
+#[cfg(not(target_os = "macos"))]
+const SETTINGS_TOOLTIP: &str = "Settings (Ctrl+.)";
+
+#[cfg(target_os = "macos")]
+const SHORTCUT_OPTIONS: &str = "⌘.";
+#[cfg(not(target_os = "macos"))]
+const SHORTCUT_OPTIONS: &str = "Ctrl+.";
 
 #[cfg(target_os = "macos")]
 const SHORTCUT_SELECT_ALL: &str = "⌘A";
@@ -143,42 +159,45 @@ pub fn view_icon_bar<'a>(
         reload_btn,
         container(apply_font(text(RELOAD_TOOLTIP).size(item_size)))
             .padding(Padding::from([4, 8]))
-            .style(menu_dropdown_style(palette)),
+            .style(compact_overlay_style(palette)),
         tooltip::Position::Bottom,
     );
 
-    let qv_btn = button(apply_font(
-        text("Quick View")
-            .size(item_size)
-            .color(to_color(if quick_view_active {
-                palette.accent
-            } else {
-                palette.window_fg
-            })),
-    ))
-    .padding(Padding::from([5, 8]))
-    .style(flat_button_style(palette))
-    .on_press(Message::ToggleQuickView);
+    let qv_btn = button(icons.quick_view.view(18.0))
+        .padding(Padding::from([5, 7]))
+        .style(menu_bar_button_style(palette, quick_view_active))
+        .on_press(Message::ToggleQuickView);
 
     let qv_with_tip = tooltip(
         qv_btn,
-        container(apply_font(
-            text(if cfg!(target_os = "macos") {
-                "Quick View (⌘Q)"
-            } else {
-                "Quick View (Ctrl+Q)"
-            })
-            .size(item_size),
-        ))
-        .padding(Padding::from([4, 8]))
-        .style(menu_dropdown_style(palette)),
+        container(apply_font(text(QUICK_VIEW_TOOLTIP).size(item_size)))
+            .padding(Padding::from([4, 8]))
+            .style(compact_overlay_style(palette)),
+        tooltip::Position::Bottom,
+    );
+
+    let settings_btn = button(icons.settings.view(18.0))
+        .padding(Padding::from([5, 7]))
+        .style(flat_button_style(palette))
+        .on_press(Message::OpenOptions);
+
+    let settings_with_tip = tooltip(
+        settings_btn,
+        container(apply_font(text(SETTINGS_TOOLTIP).size(item_size)))
+            .padding(Padding::from([4, 8]))
+            .style(compact_overlay_style(palette)),
         tooltip::Position::Bottom,
     );
 
     let bar = container(
-        row![reload_with_tip, qv_with_tip, Space::new().width(Length::Fill)]
-            .spacing(4)
-            .align_y(Vertical::Center),
+        row![
+            reload_with_tip,
+            qv_with_tip,
+            settings_with_tip,
+            Space::new().width(Length::Fill)
+        ]
+        .spacing(4)
+        .align_y(Vertical::Center),
     )
     .width(Length::Fill)
     .padding(Padding::from([3, 6]))
@@ -491,7 +510,13 @@ pub fn view_mark_dropdown<'a>(palette: AppPalette) -> Element<'a, Message> {
 }
 
 pub fn view_configuration_dropdown<'a>(palette: AppPalette) -> Element<'a, Message> {
-    let options_item = menu_item_row("Options", "", 160.0, palette, Message::OpenOptions);
+    let options_item = menu_item_row(
+        "Options",
+        SHORTCUT_OPTIONS,
+        180.0,
+        palette,
+        Message::OpenOptions,
+    );
 
     let menu = container(column![options_item])
         .padding(2)
@@ -833,7 +858,7 @@ fn conflict_entry_card<'a>(
     )
     .width(Length::Fill)
     .padding(Padding::from([10, 12]))
-    .style(menu_dropdown_style(palette))
+    .style(compact_overlay_style(palette))
     .into()
 }
 

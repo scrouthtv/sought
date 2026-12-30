@@ -2,8 +2,8 @@ use crate::app::{
     ContextMenuState, DirHistory, DriveContextMenuState, Message, Side, TabContextMenuState,
 };
 use crate::theme::{
-    dialog_button_style, divider_style, flat_button_style, menu_dropdown_style, to_color,
-    toolbar_style,
+    compact_overlay_style, dialog_button_style, divider_style, flat_button_style,
+    menu_dropdown_style, to_color, toolbar_style,
 };
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
@@ -253,7 +253,7 @@ pub fn view_hold_indicator<'a>(
     )
     .width(indicator_w)
     .padding(Padding::from([5, 6]))
-    .style(menu_dropdown_style(palette));
+    .style(compact_overlay_style(palette));
 
     container(pill)
         .width(Length::Fill)
@@ -306,7 +306,7 @@ pub fn view_drag_badge<'a>(
     .max_width(badge_w)
     .clip(true)
     .padding(Padding::from([5, 8]))
-    .style(menu_dropdown_style(palette));
+    .style(compact_overlay_style(palette));
 
     container(pill)
         .width(Length::Fill)
