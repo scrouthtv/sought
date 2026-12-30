@@ -123,13 +123,20 @@ fn extra_modifiers_do_not_trigger_shortcuts() {
     h.press_named(Named::Escape);
     assert_eq!(h.app.menus.open_menu(), None);
 
-    // Quick filter active: Shift+Home must not move the list cursor.
+    // Quick search/filter active: Shift+Home must not move the list cursor.
     h.update(Message::SetQuickFilterShortcut(QuickFilterShortcut::CtrlAlt));
     h.press_char_with_mods("r", Modifiers::CTRL | Modifiers::ALT);
     assert!(h.app.active_panel().filter_active);
     h.press_named(Named::ArrowDown);
     let filtered_cursor = h.app.active_panel().cursor;
-    assert_eq!(filtered_cursor, 1);
+    assert_eq!(
+        h.app
+            .active_panel()
+            .cursor_entry()
+            .unwrap()
+            .display_file_name(),
+        "README.md"
+    );
     h.press_named_with_mods(Named::Home, Modifiers::SHIFT);
     assert_eq!(h.app.active_panel().cursor, filtered_cursor);
 }

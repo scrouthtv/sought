@@ -25,7 +25,7 @@ See also:
 | Crate | Path | Responsibility |
 | --- | --- | --- |
 | `sought-clipboard` | `crates/sought-clipboard` | Toolkit-agnostic `Clipboard` trait, `MockClipboard`, `SystemClipboard` (Linux Wayland `wl_data_device` + `ext-data-control-v1`/`zwlr-data-control-v1`, X11 `x11rb`, macOS `NSPasteboard`, Windows Win32), URI list & GNOME/KDE cut codecs, DIB/BMP/TIFF → PNG conversion. Zero GUI dependencies. |
-| `sought-fs` | `crates/sought-fs` | `FileSystem` trait, `LocalFs`, `FileEntry`, sorting, wildcard filtering, MIME sniffing, formatting (`humansize`, `timeago`, `unix_mode`), shared `sought-worker-*` pool (`worker.rs`), and background copy/move (`ops`). Zero GUI dependencies. |
+| `sought-fs` | `crates/sought-fs` | `FileSystem` trait, `LocalFs`, `FileEntry`, sorting, wildcard (`*`, `?`) & regex filtering, MIME sniffing, formatting (`humansize`, `timeago`, `unix_mode`), shared `sought-worker-*` pool (`worker.rs`), and background copy/move (`ops`). Zero GUI dependencies. |
 | `sought-preview` | `crates/sought-preview` | Modular, streaming file previewer (`struct Previewer`, `PreviewRegistry`, Text, Hex, feature-gated Image/SVG, Markdown, and pure-Rust `hayro` PDF viewers). |
 | `sought-config` | `crates/sought-config` | TOML configuration schema, `ConfigStore` & `SessionStore` persistence traits (`config.toml` and `session.toml`), unknown-key validation. |
 | `sought-console` | `crates/sought-console` | GUI-free command line state (`Console`), quote-aware tokenizer, built-in parser & help metadata, `cd` path resolution, and shell/terminal invocation builders. |
@@ -123,6 +123,14 @@ Spawned `Command` tools are detached with `stdin`/`stdout`/`stderr` redirected t
 ### Background Tasks & UI Responsiveness
 
 `crates/sought-ui/src/app/` splits state and handlers across focused modules (`mod.rs`, `state.rs`, `command.rs`, `tasks.rs`, `dialogs.rs`, `panel.rs`, `keyboard.rs`, `pointer.rs`, `dnd.rs`, `message.rs`, `view.rs`). Related state is grouped onto dedicated structs on `Sought` (`windows: WindowState`, `dnd: DndState`, `menus: MenuState`, `pointer: PointerState`, `appearance: Appearance`, and `CoalescedWriter<S>`) with public accessors placed directly on those structs (e.g. `sought.windows.options_window()`, `sought.menus.open_menu()`, `sought.dnd.active_drag()`). Future features should extend the matching struct — or introduce a new cohesive struct — instead of adding flat fields directly to `struct Sought`. All blocking work — directory reads, two-phase MIME sniffing and OS icon resolution, file creation/deletion/renaming, config/session persistence, command execution, and external process launching — is dispatched off the UI thread via `spawn_blocking` (bounded worker pool) / `spawn_blocking_stream` (dedicated thread) in `app/tasks.rs` with generation and cancellation guards. Panel file lists are also virtualized in `ui/panel.rs` so only visible rows are built per frame. See [Async Operations & UI Threading](async-operations.md) for the full design and MVU / UI-threading guidelines.
+
+### Quick Search & Quick Filter (`sought-fs::filter`, `app/panel.rs`, `ui/panel.rs`)
+
+A single inline bar at the bottom of the active panel supports both **Quick Search** (Total Commander style, default: keeps all entries visible, dims non-matches, jumps the cursor to matching entries, and cycles matches with wrap-around via `Up`/`Down`) and **Quick Filter** (hides non-matching entries).
+
+- **Shortcuts & Menu**: `Ctrl+S` (`⌘S` on macOS) opens the bar in `[file_browsing].quick_filter_default_mode` (`"search"` by default) and toggles between Search and Filter while already open. `Ctrl+Shift+S` (`⌘⇧S`) opens the alternate mode directly. `/` opens the bar in the default mode when the panel is focused. Both actions are also available under **Mark → Quick Search / Quick Filter** with dynamic shortcut labels.
+- **Matching**: By default, patterns without `*` perform prefix matching with `?` matching any single character; patterns containing `*` perform full-string wildcard matching (`*` = 0+ chars, `?` = 1 char). Toggling `.*` switches to unanchored `regex` matching; invalid in-progress regexes keep the last valid results and highlight the input border with an error tooltip without losing focus.
+- **Inline Toggles**: `[Search]`/`[Filter]`, `[.*]` (regex), and `[aa]`/`[Aa]`/`[AA]` (3-state `Insensitive` / `Smart` / `Sensitive` case sensitivity) are ephemeral per bar session and reset to `config.toml` defaults when closed (`Escape` or `×`).
 
 ### Command Line & Built-ins (`crates/sought-console`, `app/command.rs`)
 
