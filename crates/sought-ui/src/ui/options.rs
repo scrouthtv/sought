@@ -12,8 +12,7 @@ use sought_config::{
     BreadcrumbSeparator, CommandExecutionMode, Config, CustomColorSlot, DirectTypingAction,
     DriveClickBehavior, FontArea, QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior,
     ResizableColumn, ThemeMode, MAX_CHUNK_SIZE_KB, MAX_COLUMN_WIDTH, MAX_FONT_SIZE,
-    MAX_MAX_AUTO_LOAD_MB, MIN_CHUNK_SIZE_KB, MIN_COLUMN_WIDTH, MIN_FONT_SIZE,
-    MIN_MAX_AUTO_LOAD_MB,
+    MAX_MAX_AUTO_LOAD_MB, MIN_CHUNK_SIZE_KB, MIN_FONT_SIZE, MIN_MAX_AUTO_LOAD_MB,
 };
 use sought_theme::{AppPalette, Rgb};
 use std::collections::{HashMap, HashSet};
@@ -293,7 +292,7 @@ pub fn view_options_window<'a>(state: OptionsViewState<'a>) -> Element<'a, Messa
                     row![
                         text(format!("{}:", col.label())).size(13).width(80),
                         slider(
-                            MIN_COLUMN_WIDTH..=MAX_COLUMN_WIDTH,
+                            col.min_width()..=MAX_COLUMN_WIDTH,
                             val,
                             move |v| Message::SetColumnWidth(col, v),
                         )

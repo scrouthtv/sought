@@ -22,13 +22,21 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Fixed height (in logical pixels) of each file row at default font size.
-pub const ROW_HEIGHT: f32 = 24.0;
+pub const ROW_HEIGHT: f32 = 22.0;
 
-/// Compute file row height for a configured font size (24 px at default 13 px).
+/// Compute file row height for a configured font size (22 px at default 13 px).
 pub fn row_height_for_font_size(size: u16) -> f32 {
-    (size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE) as f32 + 11.0).max(20.0)
+    (size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE) as f32 + 9.0).max(18.0)
 }
+
+/// Compute file-list icon size for a configured font size (matches row height, 22 px at default 13 px).
+pub fn icon_size_for_font_size(size: u16) -> f32 {
+    row_height_for_font_size(size)
+}
+
 const SEP_W: f32 = 7.0;
+const ROW_PAD_LEFT: f32 = 0.0;
+const ROW_PAD_RIGHT: f32 = 4.0;
 const FONT_SIZE: f32 = 13.0;
 const TAB_MAX_WIDTH: f32 = 160.0;
 const TAB_TITLE_MAX_CHARS: usize = 18;
@@ -277,6 +285,7 @@ pub fn view_panel<'a>(
     let attr_font = sought_preview::resolve_font(file_list_font, Font::MONOSPACE);
     let list_font_size = file_list_font.clamped_size() as f32;
     let row_h = row_height_for_font_size(file_list_font.clamped_size());
+    let icon_size = icon_size_for_font_size(file_list_font.clamped_size());
     let panel = tab_group.active_tab();
     let is_local_panel = panel.fs.local_path(&panel.cwd).is_some();
     let drive_bar = if show_drive_bar && !drives.drives().is_empty() {
@@ -293,7 +302,7 @@ pub fn view_panel<'a>(
     };
     let tab_bar = view_tab_bar(side, tab_group, active, palette, drag_view.hovered_tab);
     let widths = &browsing.column_widths;
-    let icon_w = widths.icon as f32;
+    let icon_w = (widths.icon as f32).max(icon_size);
     let ext_w = widths.ext as f32;
     let size_w = widths.size as f32;
     let date_w = widths.date as f32;
@@ -409,7 +418,12 @@ pub fn view_panel<'a>(
         .align_y(Vertical::Center),
     )
     .width(Length::Fill)
-    .padding(Padding::from([2, 6]))
+    .padding(Padding {
+        top: 2.0,
+        right: ROW_PAD_RIGHT,
+        bottom: 2.0,
+        left: ROW_PAD_LEFT,
+    })
     .style(col_header_style(palette));
 
     let divider =
@@ -452,18 +466,20 @@ pub fn view_panel<'a>(
         .skip(start)
         .take(end.saturating_sub(start))
     {
-        let base_icon = icons.icon_for(entry, is_local_panel).view(16.0);
+        let base_icon = icons.icon_for(entry, is_local_panel).view(icon_size);
         let icon_widget: Element<'_, Message> =
             if matches!(entry.kind, EntryKind::SymlinkDir | EntryKind::SymlinkFile) {
-                let badge = container(icons.symlink_badge.view(9.0))
-                    .width(18)
-                    .height(18)
+                let badge_box = icon_size;
+                let badge_size = (icon_size * 0.45).round().clamp(8.0, 18.0);
+                let badge = container(icons.symlink_badge.view(badge_size))
+                    .width(badge_box)
+                    .height(badge_box)
                     .align_x(Horizontal::Right)
                     .align_y(Vertical::Bottom);
                 stack![
                     container(base_icon)
-                        .width(18)
-                        .height(18)
+                        .width(badge_box)
+                        .height(badge_box)
                         .align_x(Horizontal::Center)
                         .align_y(Vertical::Center),
                     badge,
@@ -529,13 +545,14 @@ pub fn view_panel<'a>(
             if let Some(fg) = row_fg { t.color(fg) } else { t }
         };
 
+        let icon_cell_w = icon_w + SEP_W * 0.5;
         let line = row![
             container(icon_widget)
-                .width(icon_w)
+                .width(icon_cell_w)
                 .height(Length::Fill)
                 .align_x(Horizontal::Center)
                 .align_y(Vertical::Center),
-            Space::new().width(SEP_W),
+            Space::new().width(SEP_W * 0.5),
             name_text,
             Space::new().width(SEP_W),
             ext_text,
@@ -554,7 +571,12 @@ pub fn view_panel<'a>(
         let row_box = container(line)
             .width(Length::Fill)
             .height(row_h)
-            .padding(Padding::from([0, 6]))
+            .padding(Padding {
+                top: 0.0,
+                right: ROW_PAD_RIGHT,
+                bottom: 0.0,
+                left: ROW_PAD_LEFT,
+            })
             .style(row_container_style(
                 palette,
                 is_selected,
@@ -716,5 +738,16 @@ mod tests {
             tab_title(Path::new("/tmp/äöüäöüäöüäöüäöüäöüä"), 18),
             "äöüäöüäöüäöüäöü..."
         );
+    }
+
+    #[test]
+    fn row_height_and_icon_size_scale_with_font_size() {
+        assert_eq!(row_height_for_font_size(8), 18.0);
+        assert_eq!(row_height_for_font_size(13), ROW_HEIGHT);
+        assert_eq!(row_height_for_font_size(32), 41.0);
+
+        assert_eq!(icon_size_for_font_size(8), 18.0);
+        assert_eq!(icon_size_for_font_size(13), 22.0);
+        assert_eq!(icon_size_for_font_size(32), 41.0);
     }
 }

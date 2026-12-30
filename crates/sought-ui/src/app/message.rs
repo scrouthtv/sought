@@ -222,6 +222,7 @@ pub enum Message {
     SetFontFamily(FontArea, String),
     SetFontSize(FontArea, u16),
     ResetFont(FontArea),
+    BaseIconsReloaded(Box<crate::icons::IconSet>),
     SetOpenFolderOnSingleClick(bool),
     SetAdvanceCursorOnSelect(bool),
     SetAutoRefresh(bool),

@@ -455,4 +455,13 @@ fn font_options_configure_file_list_toolbar_and_previewer_independently() {
     // Blank family clears the override back to default.
     h.update(Message::SetFontFamily(FontArea::Toolbar, "   ".into()));
     assert_eq!(h.app.config().fonts.toolbar.family, None);
+
+    // Changing File List font size updates dynamic row height and renders cleanly
+    // at minimum, default, and maximum sizes.
+    for size in [MIN_FONT_SIZE, 13, MAX_FONT_SIZE] {
+        h.update(Message::SetFontSize(FontArea::FileList, size));
+        let expected_row_h = sought_ui::ui::panel::row_height_for_font_size(size);
+        assert_eq!(h.app.left_tabs().active_tab().row_height, expected_row_h);
+        h.assert_window_renders(main_id, TEST_WINDOW_SIZE);
+    }
 }

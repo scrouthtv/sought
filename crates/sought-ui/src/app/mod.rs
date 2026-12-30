@@ -192,6 +192,7 @@ impl Sought {
         };
 
         let initial_loads = app.load_all_initial_tabs();
+        app.sync_panel_row_heights();
         let initial_drives = app.refresh_drives();
         app.sync_watches();
         (app, Task::batch([initial_loads, initial_drives]))
@@ -200,12 +201,20 @@ impl Sought {
     pub fn new() -> (Self, Task<Message>) {
         let theme_info = detect_theme();
         let palette = theme_info.palette;
-        let icons = IconSet::load(theme_info.icon_theme.as_deref(), palette.is_dark);
-
         let config_store: Arc<dyn ConfigStore> = match TomlFileStore::default_path() {
             Some(path) => Arc::new(TomlFileStore::new(path)),
             None => Arc::new(NullConfigStore),
         };
+        let (startup_config, _, _) = sought_config::load_or_init(config_store.as_ref());
+        let startup_icon_px =
+            crate::ui::panel::icon_size_for_font_size(startup_config.fonts.file_list.clamped_size())
+                as u16;
+        let icon_bucket = crate::icons::platform_icon_bucket(startup_icon_px);
+        let icons = IconSet::load(
+            theme_info.icon_theme.as_deref(),
+            palette.is_dark,
+            icon_bucket,
+        );
 
         let session_store: Arc<dyn SessionStore> = match TomlSessionStore::default_path() {
             Some(path) => Arc::new(TomlSessionStore::new(path)),
@@ -1132,16 +1141,38 @@ impl Sought {
                 let spec = self.config.fonts.get_mut(area);
                 if spec.size != clamped {
                     spec.size = clamped;
-                    return self.persist_config();
+                    let save_task = self.persist_config();
+                    if area == sought_config::FontArea::FileList {
+                        let reload_task = self.sync_file_list_font_metrics(clamped);
+                        return Task::batch([save_task, reload_task]);
+                    }
+                    return save_task;
                 }
                 Task::none()
             }
             Message::ResetFont(area) => {
                 if self.config.fonts.get(area).is_custom_for(area) {
                     self.config.fonts.reset(area);
-                    return self.persist_config();
+                    let save_task = self.persist_config();
+                    if area == sought_config::FontArea::FileList {
+                        let clamped = self.config.fonts.file_list.clamped_size();
+                        let reload_task = self.sync_file_list_font_metrics(clamped);
+                        return Task::batch([save_task, reload_task]);
+                    }
+                    return save_task;
                 }
                 Task::none()
+            }
+            Message::BaseIconsReloaded(new_icons) => {
+                // Ignore stale reloads if the user already moved to another bucket.
+                if new_icons.icon_size() != self.appearance.icons.icon_size() {
+                    return Task::none();
+                }
+                self.appearance.icons = *new_icons;
+                let left_task = self.start_mime_and_icons_task(Side::Left, self.left.active_tab().id);
+                let right_task =
+                    self.start_mime_and_icons_task(Side::Right, self.right.active_tab().id);
+                Task::batch([left_task, right_task])
             }
             Message::SetOpenFolderOnSingleClick(enabled) => {
                 self.config.file_browsing.open_folder_on_single_click = enabled;
@@ -1386,6 +1417,37 @@ impl Sought {
             } => self.handle_fs_watch_started(watch_id, key, result),
             Message::FsWatchEvent { watch_id, event } => self.handle_fs_watch_event(watch_id, event),
         }
+    }
+
+    fn sync_panel_row_heights(&mut self) {
+        let row_h = crate::ui::panel::row_height_for_font_size(
+            self.config.fonts.file_list.clamped_size(),
+        );
+        for tab in &mut self.left.tabs {
+            tab.row_height = row_h;
+        }
+        for tab in &mut self.right.tabs {
+            tab.row_height = row_h;
+        }
+    }
+
+    fn sync_file_list_font_metrics(&mut self, font_size: u16) -> Task<Message> {
+        self.sync_panel_row_heights();
+        let icon_px = crate::ui::panel::icon_size_for_font_size(font_size) as u16;
+        let new_bucket = crate::icons::platform_icon_bucket(icon_px);
+        if new_bucket == self.appearance.icons.icon_size() {
+            return Task::none();
+        }
+        self.appearance.icons.reset_for_size(new_bucket);
+        if self.appearance.icons.is_offline() {
+            return Task::none();
+        }
+        let preferred = self.appearance.icons.preferred_theme().map(str::to_string);
+        let is_dark = self.appearance.icons.is_dark();
+        tasks::spawn_blocking(move || {
+            let reloaded = IconSet::load(preferred.as_deref(), is_dark, new_bucket);
+            Message::BaseIconsReloaded(Box::new(reloaded))
+        })
     }
 }
 

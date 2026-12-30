@@ -522,6 +522,8 @@ impl fmt::Display for QuickFilterShortcut {
 
 /// Minimum allowed width (in logical pixels) for a fixed-width file list column.
 pub const MIN_COLUMN_WIDTH: u32 = 24;
+/// Minimum allowed width (in logical pixels) for the icon column.
+pub const MIN_ICON_COLUMN_WIDTH: u32 = 16;
 /// Maximum allowed width (in logical pixels) for a fixed-width file list column.
 pub const MAX_COLUMN_WIDTH: u32 = 400;
 
@@ -549,6 +551,14 @@ impl ResizableColumn {
             Self::Attr => "Attr",
         }
     }
+
+    /// Minimum allowed width (in logical pixels) for this column.
+    pub fn min_width(self) -> u32 {
+        match self {
+            Self::Icon => MIN_ICON_COLUMN_WIDTH,
+            Self::Ext | Self::Size | Self::Date | Self::Attr => MIN_COLUMN_WIDTH,
+        }
+    }
 }
 
 /// Persisted widths (in logical pixels) for each non-expanding file panel column.
@@ -565,7 +575,7 @@ pub struct ColumnWidthsConfig {
 impl Default for ColumnWidthsConfig {
     fn default() -> Self {
         Self {
-            icon: 26,
+            icon: 20,
             ext: 72,
             size: 76,
             date: 74,
@@ -586,7 +596,7 @@ impl ColumnWidthsConfig {
     }
 
     pub fn set(&mut self, col: ResizableColumn, width: u32) {
-        let clamped = width.clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
+        let clamped = width.clamp(col.min_width(), MAX_COLUMN_WIDTH);
         match col {
             ResizableColumn::Icon => self.icon = clamped,
             ResizableColumn::Ext => self.ext = clamped,
@@ -1195,6 +1205,8 @@ mod tests {
         let mut widths = ColumnWidthsConfig::default();
         widths.set(ResizableColumn::Ext, 5);
         assert_eq!(widths.get(ResizableColumn::Ext), MIN_COLUMN_WIDTH);
+        widths.set(ResizableColumn::Icon, 4);
+        assert_eq!(widths.get(ResizableColumn::Icon), MIN_ICON_COLUMN_WIDTH);
         widths.set(ResizableColumn::Ext, 999);
         assert_eq!(widths.get(ResizableColumn::Ext), MAX_COLUMN_WIDTH);
 

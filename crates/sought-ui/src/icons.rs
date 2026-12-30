@@ -35,6 +35,49 @@ impl fmt::Debug for IconHandle {
     }
 }
 
+/// Standard Freedesktop SVG icon size buckets available in common Linux themes (Breeze, Adwaita, Papirus).
+pub const LINUX_ICON_BUCKETS: &[u16] = &[16, 22, 24, 32, 48, 64];
+/// Windows Shell icon size buckets (`SHGFI_LARGEICON`, `SHIL_EXTRALARGE`, `SHIL_JUMBO`).
+#[allow(dead_code)]
+pub const WINDOWS_ICON_BUCKETS: &[u16] = &[32, 48, 256];
+/// macOS `NSWorkspace` raster supersampling buckets (multi-rep `.icns`).
+#[allow(dead_code)]
+pub const MACOS_ICON_BUCKETS: &[u16] = &[32, 64, 128, 256];
+
+/// Choose the smallest size in `available` that is `>= desired_px`,
+/// falling back to the largest available bucket if `desired_px` exceeds all of them.
+pub fn next_icon_bucket(desired_px: u16, available: &[u16]) -> u16 {
+    available
+        .iter()
+        .copied()
+        .find(|&s| s >= desired_px)
+        .or_else(|| available.last().copied())
+        .unwrap_or(desired_px)
+}
+
+/// Platform-specific lookup bucket for a rendered logical icon size.
+///
+/// - **Linux**: selects the next larger SVG theme bucket for the logical size.
+/// - **Windows / macOS**: targets `2×` HiDPI supersampling from the highest available raster buckets.
+pub fn platform_icon_bucket(logical_px: u16) -> u16 {
+    #[cfg(target_os = "linux")]
+    {
+        next_icon_bucket(logical_px, LINUX_ICON_BUCKETS)
+    }
+    #[cfg(windows)]
+    {
+        next_icon_bucket(logical_px.saturating_mul(2), WINDOWS_ICON_BUCKETS)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        next_icon_bucket(logical_px.saturating_mul(2), MACOS_ICON_BUCKETS)
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    {
+        next_icon_bucket(logical_px, LINUX_ICON_BUCKETS)
+    }
+}
+
 /// Newly resolved icon handles produced by [`IconResolver`] on a background thread
 /// and merged into [`IconSet`] on the UI thread.
 #[derive(Debug, Clone, Default)]
@@ -49,6 +92,7 @@ pub struct ResolvedIcons {
 pub struct IconResolver {
     file_fallback: IconHandle,
     themes: Vec<String>,
+    icon_size: u16,
     known_mimes: HashSet<String>,
     #[allow(dead_code)]
     known_paths: HashSet<PathBuf>,
@@ -72,8 +116,13 @@ impl IconResolver {
                 resolve_embedded_candidates(&candidates)
                     .unwrap_or_else(|| self.file_fallback.clone())
             } else {
-                resolve_candidates(&candidates, &self.themes, &mut self.icon_name_cache)
-                    .unwrap_or_else(|| self.file_fallback.clone())
+                resolve_candidates(
+                    &candidates,
+                    &self.themes,
+                    self.icon_size,
+                    &mut self.icon_name_cache,
+                )
+                .unwrap_or_else(|| self.file_fallback.clone())
             };
             self.known_mimes.insert(mime.clone());
             out.mime_icons.push((mime.clone(), handle));
@@ -115,7 +164,8 @@ impl IconResolver {
                 );
             if per_path {
                 if self.known_paths.insert(entry.path.clone())
-                    && let Some(handle) = crate::icons_win::extract_shell_icon(&local_path)
+                    && let Some(handle) =
+                        crate::icons_win::extract_shell_icon(&local_path, self.icon_size)
                 {
                     out.path_icons
                         .push((entry.path.clone(), IconHandle::Rgba(handle)));
@@ -124,7 +174,8 @@ impl IconResolver {
             }
             let ext_key = format!("win-ext:{}", entry.ext.to_lowercase());
             if self.known_mimes.insert(ext_key.clone())
-                && let Some(handle) = crate::icons_win::extract_shell_icon(&local_path)
+                && let Some(handle) =
+                    crate::icons_win::extract_shell_icon(&local_path, self.icon_size)
             {
                 out.mime_icons.push((ext_key, IconHandle::Rgba(handle)));
             }
@@ -159,10 +210,9 @@ impl IconResolver {
                     local_paths.push(local_path);
                 }
             }
-            for (slot, handle_opt) in slots
-                .into_iter()
-                .zip(crate::icons_mac::extract_nsworkspace_icons_batch(local_paths))
-            {
+            for (slot, handle_opt) in slots.into_iter().zip(
+                crate::icons_mac::extract_nsworkspace_icons_batch(local_paths, self.icon_size),
+            ) {
                 if let Some(handle) = handle_opt {
                     match slot {
                         MacIconSlot::Path(path) => {
@@ -192,7 +242,7 @@ impl IconHandle {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct IconSet {
     pub app_icon: IconHandle,
     pub folder: IconHandle,
@@ -207,6 +257,9 @@ pub struct IconSet {
     drive_network: IconHandle,
     #[allow(dead_code)]
     themes: Vec<String>,
+    preferred_theme: Option<String>,
+    is_dark: bool,
+    icon_size: u16,
     special_dirs: HashMap<PathBuf, IconHandle>,
     mime_cache: HashMap<String, IconHandle>,
     icon_name_cache: HashMap<(usize, String), Option<IconHandle>>,
@@ -238,6 +291,9 @@ impl IconSet {
             drive_optical: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_DRIVE_OPTICAL_SVG)),
             drive_network: IconHandle::Svg(svg::Handle::from_memory(FALLBACK_DRIVE_NETWORK_SVG)),
             themes: Vec::new(),
+            preferred_theme: None,
+            is_dark,
+            icon_size: platform_icon_bucket(18),
             special_dirs: HashMap::new(),
             mime_cache: HashMap::new(),
             icon_name_cache: HashMap::new(),
@@ -246,7 +302,7 @@ impl IconSet {
         }
     }
 
-    pub fn load(preferred_theme: Option<&str>, is_dark: bool) -> Self {
+    pub fn load(preferred_theme: Option<&str>, is_dark: bool, icon_size: u16) -> Self {
         let mut themes: Vec<String> = Vec::new();
         if let Some(t) = preferred_theme {
             themes.push(t.to_string());
@@ -267,43 +323,83 @@ impl IconSet {
 
         let mut icon_name_cache = HashMap::new();
         let app_icon = IconHandle::Svg(svg::Handle::from_memory(APP_ICON_SVG));
-        let folder = load_named_icon(&["folder"], &themes, &mut icon_name_cache, FALLBACK_FOLDER_SVG);
+        let folder = load_named_icon(
+            &["folder"],
+            &themes,
+            icon_size,
+            &mut icon_name_cache,
+            FALLBACK_FOLDER_SVG,
+        );
         let parent_fallback = if is_dark {
             FALLBACK_PARENT_DARK_SVG
         } else {
             FALLBACK_PARENT_LIGHT_SVG
         };
-        let parent = load_named_icon(&["go-up", "folder-up"], &themes, &mut icon_name_cache, parent_fallback);
+        let parent = load_named_icon(
+            &["go-up", "folder-up"],
+            &themes,
+            icon_size,
+            &mut icon_name_cache,
+            parent_fallback,
+        );
         let file = load_named_icon(
             &["text-x-generic", "application-octet-stream"],
             &themes,
+            icon_size,
             &mut icon_name_cache,
             FALLBACK_FILE_SVG,
         );
         let symlink_badge = load_named_icon(
             &["emblem-symbolic-link"],
             &themes,
+            icon_size,
             &mut icon_name_cache,
             FALLBACK_SYMLINK_BADGE_SVG,
         );
-        let reload = load_named_icon(&["view-refresh", "reload"], &themes, &mut icon_name_cache, FALLBACK_RELOAD_SVG);
-        let drive_home = load_named_icon(&["user-home", "go-home"], &themes, &mut icon_name_cache, FALLBACK_DRIVE_HOME_SVG);
-        let drive_internal = load_named_icon(&["drive-harddisk"], &themes, &mut icon_name_cache, FALLBACK_DRIVE_INTERNAL_SVG);
+        let reload = load_named_icon(
+            &["view-refresh", "reload"],
+            &themes,
+            icon_size,
+            &mut icon_name_cache,
+            FALLBACK_RELOAD_SVG,
+        );
+        let drive_home = load_named_icon(
+            &["user-home", "go-home"],
+            &themes,
+            icon_size,
+            &mut icon_name_cache,
+            FALLBACK_DRIVE_HOME_SVG,
+        );
+        let drive_internal = load_named_icon(
+            &["drive-harddisk"],
+            &themes,
+            icon_size,
+            &mut icon_name_cache,
+            FALLBACK_DRIVE_INTERNAL_SVG,
+        );
         let drive_removable = load_named_icon(
             &["drive-removable-media-usb", "drive-removable-media"],
             &themes,
+            icon_size,
             &mut icon_name_cache,
             FALLBACK_DRIVE_REMOVABLE_SVG,
         );
-        let drive_optical = load_named_icon(&["media-optical", "drive-optical"], &themes, &mut icon_name_cache, FALLBACK_DRIVE_OPTICAL_SVG);
+        let drive_optical = load_named_icon(
+            &["media-optical", "drive-optical"],
+            &themes,
+            icon_size,
+            &mut icon_name_cache,
+            FALLBACK_DRIVE_OPTICAL_SVG,
+        );
         let drive_network = load_named_icon(
             &["folder-remote", "network-server", "network-workgroup"],
             &themes,
+            icon_size,
             &mut icon_name_cache,
             FALLBACK_DRIVE_NETWORK_SVG,
         );
 
-        let special_dirs = build_special_dirs(&themes, &mut icon_name_cache);
+        let special_dirs = build_special_dirs(&themes, icon_size, &mut icon_name_cache);
 
         Self {
             app_icon,
@@ -318,12 +414,43 @@ impl IconSet {
             drive_optical,
             drive_network,
             themes,
+            preferred_theme: preferred_theme.map(str::to_string),
+            is_dark,
+            icon_size,
             special_dirs,
             mime_cache: HashMap::new(),
             icon_name_cache,
             path_cache: HashMap::new(),
             offline: false,
         }
+    }
+
+    /// Active platform lookup icon size bucket.
+    pub fn icon_size(&self) -> u16 {
+        self.icon_size
+    }
+
+    /// Theme name preferred at startup (for background reloads).
+    pub fn preferred_theme(&self) -> Option<&str> {
+        self.preferred_theme.as_deref()
+    }
+
+    /// Whether this icon set was created for dark mode.
+    pub fn is_dark(&self) -> bool {
+        self.is_dark
+    }
+
+    /// Whether this icon set is offline (embedded-only, zero OS lookups).
+    pub fn is_offline(&self) -> bool {
+        self.offline
+    }
+
+    /// Update the active icon size bucket and clear cached icon lookups.
+    pub fn reset_for_size(&mut self, new_size: u16) {
+        self.icon_size = new_size;
+        self.mime_cache.clear();
+        self.path_cache.clear();
+        self.icon_name_cache.clear();
     }
 
     /// Return the pre-loaded icon handle for a drive classification (O(1), zero disk I/O).
@@ -346,6 +473,7 @@ impl IconSet {
         IconResolver {
             file_fallback: self.file.clone(),
             themes: self.themes.clone(),
+            icon_size: self.icon_size,
             known_mimes: self.mime_cache.keys().cloned().collect(),
             known_paths: self.path_cache.keys().cloned().collect(),
             icon_name_cache: self.icon_name_cache.clone(),
@@ -439,6 +567,7 @@ fn filter_existing_themes(themes: Vec<String>) -> Vec<String> {
 
 fn build_special_dirs(
     themes: &[String],
+    icon_size: u16,
     icon_name_cache: &mut HashMap<(usize, String), Option<IconHandle>>,
 ) -> HashMap<PathBuf, IconHandle> {
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
@@ -459,7 +588,9 @@ fn build_special_dirs(
         for (dir_opt, names) in pairs {
             if let Some(dir) = dir_opt {
                 let candidates: Vec<String> = names.iter().map(|s| s.to_string()).collect();
-                if let Some(handle) = resolve_candidates(&candidates, themes, icon_name_cache) {
+                if let Some(handle) =
+                    resolve_candidates(&candidates, themes, icon_size, icon_name_cache)
+                {
                     map.insert(dir, handle);
                 }
             }
@@ -467,7 +598,7 @@ fn build_special_dirs(
     }
 
     #[cfg(not(target_os = "linux"))]
-    let _ = (themes, icon_name_cache);
+    let _ = (themes, icon_size, icon_name_cache);
 
     map
 }
@@ -475,17 +606,19 @@ fn build_special_dirs(
 fn load_named_icon(
     names: &[&str],
     themes: &[String],
+    icon_size: u16,
     icon_name_cache: &mut HashMap<(usize, String), Option<IconHandle>>,
     fallback: &'static [u8],
 ) -> IconHandle {
     let candidates: Vec<String> = names.iter().map(|s| s.to_string()).collect();
-    resolve_candidates(&candidates, themes, icon_name_cache)
+    resolve_candidates(&candidates, themes, icon_size, icon_name_cache)
         .unwrap_or_else(|| IconHandle::Svg(svg::Handle::from_memory(fallback)))
 }
 
 fn resolve_candidates(
     candidates: &[String],
     themes: &[String],
+    icon_size: u16,
     icon_name_cache: &mut HashMap<(usize, String), Option<IconHandle>>,
 ) -> Option<IconHandle> {
     #[cfg(target_os = "linux")]
@@ -502,7 +635,7 @@ fn resolve_candidates(
 
                 let found = freedesktop_icons::lookup(name)
                     .with_theme(theme)
-                    .with_size(22)
+                    .with_size(icon_size)
                     .with_cache()
                     .force_svg()
                     .find()
@@ -518,7 +651,7 @@ fn resolve_candidates(
     }
 
     #[cfg(not(target_os = "linux"))]
-    let _ = (themes, icon_name_cache);
+    let _ = (themes, icon_size, icon_name_cache);
 
     resolve_embedded_candidates(candidates)
 }
@@ -548,5 +681,26 @@ mod tests {
 
         icons.apply_resolved(resolved);
         assert!(icons.mime_cache.contains_key("application/pdf"));
+    }
+
+    #[test]
+    fn next_icon_bucket_selects_next_larger_or_max() {
+        assert_eq!(next_icon_bucket(12, LINUX_ICON_BUCKETS), 16);
+        assert_eq!(next_icon_bucket(16, LINUX_ICON_BUCKETS), 16);
+        assert_eq!(next_icon_bucket(18, LINUX_ICON_BUCKETS), 22);
+        assert_eq!(next_icon_bucket(22, LINUX_ICON_BUCKETS), 22);
+        assert_eq!(next_icon_bucket(23, LINUX_ICON_BUCKETS), 24);
+        assert_eq!(next_icon_bucket(30, LINUX_ICON_BUCKETS), 32);
+        assert_eq!(next_icon_bucket(36, LINUX_ICON_BUCKETS), 48);
+        assert_eq!(next_icon_bucket(96, LINUX_ICON_BUCKETS), 64);
+
+        assert_eq!(next_icon_bucket(24, WINDOWS_ICON_BUCKETS), 32);
+        assert_eq!(next_icon_bucket(40, WINDOWS_ICON_BUCKETS), 48);
+        assert_eq!(next_icon_bucket(64, WINDOWS_ICON_BUCKETS), 256);
+
+        assert_eq!(next_icon_bucket(32, MACOS_ICON_BUCKETS), 32);
+        assert_eq!(next_icon_bucket(40, MACOS_ICON_BUCKETS), 64);
+        assert_eq!(next_icon_bucket(72, MACOS_ICON_BUCKETS), 128);
+        assert_eq!(next_icon_bucket(200, MACOS_ICON_BUCKETS), 256);
     }
 }
