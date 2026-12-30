@@ -62,10 +62,14 @@ fn menu_bar_button<'a>(
     menu: TopMenu,
     open_menu: Option<TopMenu>,
     palette: AppPalette,
-    font: Font,
+    font: Option<Font>,
     font_size: f32,
 ) -> Element<'a, Message> {
-    let btn = button(text(label).font(font).size(font_size))
+    let label_text = match font {
+        Some(f) => text(label).font(f).size(font_size),
+        None => text(label).size(font_size),
+    };
+    let btn = button(label_text)
         .padding(Padding::from([4, 10]))
         .style(menu_bar_button_style(palette, open_menu == Some(menu)))
         .on_press(Message::ToggleMenu(menu));
@@ -80,7 +84,7 @@ pub fn view_menu_bar<'a>(
     open_menu: Option<TopMenu>,
     toolbar_font: &FontSpec,
 ) -> Element<'a, Message> {
-    let font = sought_preview::resolve_font(toolbar_font, Font::DEFAULT);
+    let font = sought_preview::resolve_optional_font(toolbar_font);
     let font_size = toolbar_font.clamped_size() as f32;
     let edit_btn = menu_bar_button("Edit", TopMenu::Edit, open_menu, palette, font, font_size);
     let mark_btn = menu_bar_button("Mark", TopMenu::Mark, open_menu, palette, font, font_size);
@@ -124,8 +128,12 @@ pub fn view_icon_bar<'a>(
     quick_view_active: bool,
     toolbar_font: &FontSpec,
 ) -> Element<'a, Message> {
-    let font = sought_preview::resolve_font(toolbar_font, Font::DEFAULT);
+    let font = sought_preview::resolve_optional_font(toolbar_font);
     let item_size = (toolbar_font.clamped_size() as f32 - 1.0).max(MIN_FONT_SIZE as f32);
+    let apply_font = |t: iced::widget::Text<'a>| match font {
+        Some(f) => t.font(f),
+        None => t,
+    };
     let reload_btn = button(icons.reload.view(18.0))
         .padding(Padding::from([5, 7]))
         .style(flat_button_style(palette))
@@ -133,37 +141,35 @@ pub fn view_icon_bar<'a>(
 
     let reload_with_tip = tooltip(
         reload_btn,
-        container(text(RELOAD_TOOLTIP).font(font).size(item_size))
+        container(apply_font(text(RELOAD_TOOLTIP).size(item_size)))
             .padding(Padding::from([4, 8]))
             .style(menu_dropdown_style(palette)),
         tooltip::Position::Bottom,
     );
 
-    let qv_btn = button(
+    let qv_btn = button(apply_font(
         text("Quick View")
-            .font(font)
             .size(item_size)
             .color(to_color(if quick_view_active {
                 palette.accent
             } else {
                 palette.window_fg
             })),
-    )
+    ))
     .padding(Padding::from([5, 8]))
     .style(flat_button_style(palette))
     .on_press(Message::ToggleQuickView);
 
     let qv_with_tip = tooltip(
         qv_btn,
-        container(
+        container(apply_font(
             text(if cfg!(target_os = "macos") {
                 "Quick View (⌘Q)"
             } else {
                 "Quick View (Ctrl+Q)"
             })
-            .font(font)
             .size(item_size),
-        )
+        ))
         .padding(Padding::from([4, 8]))
         .style(menu_dropdown_style(palette)),
         tooltip::Position::Bottom,

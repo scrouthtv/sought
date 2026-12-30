@@ -281,7 +281,7 @@ pub fn view_panel<'a>(
     cut_paths: Option<&'a HashSet<PathBuf>>,
     file_list_font: &FontSpec,
 ) -> Element<'a, Message> {
-    let list_font = sought_preview::resolve_font(file_list_font, Font::DEFAULT);
+    let list_font = sought_preview::resolve_optional_font(file_list_font);
     let attr_font = sought_preview::resolve_font(file_list_font, Font::MONOSPACE);
     let list_font_size = file_list_font.clamped_size() as f32;
     let row_h = row_height_for_font_size(file_list_font.clamped_size());
@@ -500,39 +500,47 @@ pub fn view_panel<'a>(
         };
 
         let name_text = {
-            let t = text(entry.name.as_str())
-                .font(list_font)
+            let mut t = text(entry.name.as_str())
                 .size(list_font_size)
                 .width(Length::Fill)
                 .align_x(Horizontal::Left)
                 .wrapping(text::Wrapping::None);
+            if let Some(f) = list_font {
+                t = t.font(f);
+            }
             if let Some(fg) = row_fg { t.color(fg) } else { t }
         };
         let ext_text = {
-            let t = text(entry.ext.as_str())
-                .font(list_font)
+            let mut t = text(entry.ext.as_str())
                 .size(list_font_size)
                 .width(ext_w)
                 .align_x(Horizontal::Left)
                 .wrapping(text::Wrapping::None);
+            if let Some(f) = list_font {
+                t = t.font(f);
+            }
             if let Some(fg) = row_fg { t.color(fg) } else { t }
         };
         let size_text = {
-            let t = text(entry.size_text.as_str())
-                .font(list_font)
+            let mut t = text(entry.size_text.as_str())
                 .size(list_font_size)
                 .width(size_w)
                 .align_x(Horizontal::Right)
                 .wrapping(text::Wrapping::None);
+            if let Some(f) = list_font {
+                t = t.font(f);
+            }
             if let Some(fg) = row_fg { t.color(fg) } else { t }
         };
         let date_text = {
-            let t = text(entry.date_text.as_str())
-                .font(list_font)
+            let mut t = text(entry.date_text.as_str())
                 .size(list_font_size)
                 .width(date_w)
                 .align_x(Horizontal::Right)
                 .wrapping(text::Wrapping::None);
+            if let Some(f) = list_font {
+                t = t.font(f);
+            }
             if let Some(fg) = row_fg { t.color(fg) } else { t }
         };
         let attr_text = {
