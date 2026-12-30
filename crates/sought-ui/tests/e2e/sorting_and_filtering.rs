@@ -2,8 +2,8 @@ use crate::common::{primary_mod, TestHarness};
 use iced::keyboard::key::Named;
 use iced::keyboard::Modifiers;
 use sought_config::{
-    MemoryConfigStore, MemorySessionStore, QuickFilterCase,
-    QuickFilterShortcut, ResizableColumn,
+    MemoryConfigStore, MemorySessionStore, QuickFilterCase, QuickFilterMode, QuickFilterShortcut,
+    ResizableColumn,
 };
 use sought_fs::{MockFs, SortKey, SortOrder};
 use sought_ui::app::{Message, Side, TopMenu};
@@ -179,9 +179,13 @@ fn marking_selection_menus_and_right_drag() {
 fn quick_filter_and_case_sensitivity_modes() {
     let mut h = TestHarness::new_with_fixture();
 
+    // Switch default mode to Filter to verify classic filtering behavior.
+    h.update(Message::SetQuickFilterDefaultMode(QuickFilterMode::Filter));
+
     // Trigger quick filter via Ctrl+Alt+r.
     h.press_char_with_mods("r", Modifiers::CTRL | Modifiers::ALT);
     assert!(h.app.active_panel().filter_active);
+    assert_eq!(h.app.active_panel().filter_mode, QuickFilterMode::Filter);
     assert_eq!(h.app.active_panel().filter, "r");
     // Should keep `..`, match `README.md` (case-insensitive by default), and move cursor off `..`.
     let names = h.active_entry_names();
@@ -243,6 +247,163 @@ fn quick_filter_and_case_sensitivity_modes() {
     h.update(Message::SetQuickFilterShortcut(QuickFilterShortcut::None));
     h.press_char_with_mods("c", Modifiers::ALT);
     assert!(!h.app.active_panel().filter_active);
+}
+
+#[test]
+fn quick_search_mode_shortcuts_navigation_and_mark_menu() {
+    let mut h = TestHarness::new_with_fixture();
+    let primary = if cfg!(target_os = "macos") {
+        Modifiers::COMMAND
+    } else {
+        Modifiers::CTRL
+    };
+
+    // Default mode is Quick Search.
+    assert_eq!(
+        h.app.config().file_browsing.quick_filter_default_mode,
+        QuickFilterMode::Search
+    );
+
+    // Ctrl+S opens the bar immediately before typing, in Search mode.
+    h.press_char_with_mods("s", primary);
+    assert!(h.app.active_panel().filter_active);
+    assert_eq!(h.app.active_panel().filter_mode, QuickFilterMode::Search);
+    assert!(h.app.active_panel().filter.is_empty());
+
+    // Typing a query matching multiple entries (`*.*` or `c` / `*.toml` / `*e*`):
+    // Fixture has Cargo.toml, README.md, assets, crates, docs, notes.txt, photo.png, script.sh.
+    let total_entries = h.app.active_panel().entry_count();
+    h.update(Message::FilterChanged("*e*".to_string()));
+    // Search mode keeps all entries visible.
+    assert_eq!(h.app.active_panel().entry_count(), total_entries);
+    let (cur_pos, match_total) = h.app.active_panel().search_match_position();
+    assert_eq!(cur_pos, 1);
+    assert!(match_total >= 3);
+    let first_match = h.app.active_panel().cursor;
+
+    // ArrowDown cycles to the next match; ArrowUp wraps back around.
+    h.press_named(Named::ArrowDown);
+    let second_match = h.app.active_panel().cursor;
+    assert_ne!(second_match, first_match);
+    assert_eq!(h.app.active_panel().search_match_position().0, 2);
+
+    h.press_named(Named::ArrowUp);
+    assert_eq!(h.app.active_panel().cursor, first_match);
+    h.press_named(Named::ArrowUp);
+    assert_eq!(h.app.active_panel().search_match_position().0, match_total);
+    h.press_named(Named::ArrowDown);
+    assert_eq!(h.app.active_panel().cursor, first_match);
+
+    // Pressing Ctrl+S while open toggles to Filter mode, preserving the query.
+    h.press_char_with_mods("s", primary);
+    assert_eq!(h.app.active_panel().filter_mode, QuickFilterMode::Filter);
+    assert_eq!(h.app.active_panel().filter, "*e*");
+    assert!(h.app.active_panel().entry_count() < total_entries);
+
+    // Pressing Ctrl+S again toggles back to Search mode, restoring all entries.
+    h.press_char_with_mods("s", primary);
+    assert_eq!(h.app.active_panel().filter_mode, QuickFilterMode::Search);
+    assert_eq!(h.app.active_panel().entry_count(), total_entries);
+
+    // Escape closes the bar.
+    h.press_named(Named::Escape);
+    assert!(!h.app.active_panel().filter_active);
+
+    // Ctrl+Shift+S opens the non-default mode (Filter) directly.
+    h.press_char_with_mods("s", primary | Modifiers::SHIFT);
+    assert!(h.app.active_panel().filter_active);
+    assert_eq!(h.app.active_panel().filter_mode, QuickFilterMode::Filter);
+    h.press_named(Named::Escape);
+
+    // `/` opens the bar in the default mode (Search).
+    h.press_char("/");
+    assert!(h.app.active_panel().filter_active);
+    assert_eq!(h.app.active_panel().filter_mode, QuickFilterMode::Search);
+    h.press_named(Named::Escape);
+
+    // Mark menu exposes Quick Search and Quick Filter actions.
+    h.click_main("Mark");
+    h.click_main("Quick Filter");
+    assert!(h.app.active_panel().filter_active);
+    assert_eq!(h.app.active_panel().filter_mode, QuickFilterMode::Filter);
+    h.press_named(Named::Escape);
+}
+
+#[test]
+fn quick_filter_wildcard_question_regex_and_inline_case_toggle() {
+    let mut h = TestHarness::new_with_fixture();
+
+    // Open Filter mode directly via Message::OpenQuickFilter.
+    h.update(Message::OpenQuickFilter(QuickFilterMode::Filter));
+    assert!(h.app.active_panel().filter_active);
+    assert_eq!(h.app.active_panel().filter_mode, QuickFilterMode::Filter);
+
+    // `?` without `*` is prefix-anchored: `c?rgo` matches `Cargo.toml`, not `README.md`.
+    h.update(Message::FilterChanged("c?rgo".to_string()));
+    assert_eq!(h.active_entry_names(), vec!["..", "Cargo.toml"]);
+
+    // `?` with `*` performs full-string wildcard matching: `*.?d` matches `README.md`.
+    h.update(Message::FilterChanged("*.?d".to_string()));
+    assert_eq!(h.active_entry_names(), vec!["..", "README.md"]);
+
+    // Toggle regex mode on (`.*`): unanchored substring match.
+    h.update(Message::FilterToggleRegex);
+    assert!(h.app.active_panel().filter_regex);
+    h.update(Message::FilterChanged(r"\.(toml|md)$".to_string()));
+    let valid_names = h.active_entry_names();
+    assert!(valid_names.contains(&"Cargo.toml".to_string()));
+    assert!(valid_names.contains(&"README.md".to_string()));
+    assert!(!valid_names.contains(&"notes.txt".to_string()));
+    assert!(h.app.active_panel().filter_regex_error.is_none());
+
+    // Invalid in-progress regex keeps previous valid entries and sets error without closing.
+    h.update(Message::FilterChanged(r"[unclosed".to_string()));
+    assert!(h.app.active_panel().filter_active);
+    assert!(h.app.active_panel().filter_regex_error.is_some());
+    assert_eq!(h.active_entry_names(), valid_names);
+
+    // Fixing the regex clears the error and updates matches.
+    h.update(Message::FilterChanged(r"^README".to_string()));
+    assert!(h.app.active_panel().filter_regex_error.is_none());
+    assert_eq!(h.active_entry_names(), vec!["..", "README.md"]);
+
+    // Inline 3-state case toggle cycles Insensitive -> Smart -> Sensitive -> Insensitive
+    // ephemerally without mutating config.toml.
+    assert_eq!(
+        h.app.active_panel().filter_case_mode,
+        QuickFilterCase::Insensitive
+    );
+    h.update(Message::FilterChanged(r"^readme".to_string()));
+    assert_eq!(h.active_entry_names(), vec!["..", "README.md"]);
+
+    h.update(Message::FilterCycleCase);
+    assert_eq!(h.app.active_panel().filter_case_mode, QuickFilterCase::Smart);
+    // All lowercase in Smart mode is still case-insensitive.
+    assert_eq!(h.active_entry_names(), vec!["..", "README.md"]);
+
+    h.update(Message::FilterCycleCase);
+    assert_eq!(
+        h.app.active_panel().filter_case_mode,
+        QuickFilterCase::Sensitive
+    );
+    // Sensitive mode rejects lowercase `^readme` against `README.md`.
+    assert_eq!(h.active_entry_names(), vec![".."]);
+
+    // Config default remains unchanged.
+    assert_eq!(
+        h.app.config().file_browsing.quick_filter_case_sensitivity,
+        QuickFilterCase::Insensitive
+    );
+
+    // Closing resets ephemeral regex and case overrides on next open.
+    h.press_named(Named::Escape);
+    assert!(!h.app.active_panel().filter_active);
+    h.update(Message::OpenQuickFilter(QuickFilterMode::Filter));
+    assert!(!h.app.active_panel().filter_regex);
+    assert_eq!(
+        h.app.active_panel().filter_case_mode,
+        QuickFilterCase::Insensitive
+    );
 }
 
 #[test]
