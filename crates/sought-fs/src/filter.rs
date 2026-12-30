@@ -27,9 +27,10 @@ enum CompiledMatcher {
 impl CompiledFilter {
     /// Compile a wildcard/prefix `pattern` for repeated matching with configurable case sensitivity.
     ///
+    /// Every wildcard pattern has an implicit trailing `*` (Total Commander style):
     /// - If `pattern` is empty, matches everything.
-    /// - If `pattern` contains `*`, performs a full-string wildcard match (`*` = 0+ chars, `?` = any 1 char).
-    /// - Otherwise, performs a prefix match (`?` = any 1 char).
+    /// - `*` matches 0+ characters and `?` matches any single character.
+    /// - E.g. `do` matches `Downloads`, `a?c` matches `abcd.txt`, and `*test` matches `a_test_b`.
     pub fn new(pattern: &str, case_sensitive: bool) -> Self {
         let chars: Vec<char> = if case_sensitive {
             pattern.chars().collect()
@@ -123,9 +124,10 @@ impl CompiledFilter {
 
 /// Case-insensitive text filter supporting `*` (0+ chars) and `?` (any 1 char) wildcards (no regex).
 ///
-/// - If `pattern` is empty, matches everything.
-/// - If `pattern` contains no `*`, performs a prefix match (with `?` matching any single character).
-/// - If `pattern` contains `*`, performs a full-string wildcard match (`*` = 0+ chars, `?` = 1 char).
+/// Every non-empty pattern has an implicit trailing `*`:
+/// - `do` matches `Downloads` (prefix)
+/// - `a?c` matches `abcd.txt` (prefix with single-char wildcard)
+/// - `*test` matches `a_test_b` (contains `test`)
 pub fn matches_filter(pattern: &str, name: &str) -> bool {
     matches_filter_with_case(pattern, name, false)
 }
@@ -155,10 +157,16 @@ fn wildcard_match_iter(pattern: &[char], text: impl Iterator<Item = char> + Clon
         if pi < pattern.len() && (pattern[pi] == '?' || pattern[pi] == tc) {
             pi += 1;
             ti.next();
+            if pi == pattern.len() {
+                return true;
+            }
         } else if pi < pattern.len() && pattern[pi] == '*' {
             star_idx = Some(pi);
             match_iter = ti.clone();
             pi += 1;
+            if pi == pattern.len() {
+                return true;
+            }
         } else if let Some(s) = star_idx {
             pi = s + 1;
             match_iter.next();
@@ -200,20 +208,26 @@ mod tests {
         assert!(matches_filter("***", "anything"));
         assert!(matches_filter("*.rs", "main.rs"));
         assert!(matches_filter("*.RS", "app.rs"));
-        assert!(!matches_filter("*.rs", "main.rs.bak"));
+        // Implicit trailing `*`: `*test` matches anywhere (`a_test_b`), `*.rs` matches `main.rs.bak`.
+        assert!(matches_filter("*test", "a_test_b"));
+        assert!(matches_filter("*test", "test.txt"));
+        assert!(!matches_filter("*test", "a_tes_b"));
+        assert!(matches_filter("*.rs", "main.rs.bak"));
         assert!(matches_filter("*doc*", "Documents"));
         assert!(matches_filter("*doc*", "my_doc.txt"));
         assert!(matches_filter("d*s", "Downloads"));
         assert!(matches_filter("d*s", "Documents"));
-        assert!(!matches_filter("d*s", "Desktop"));
+        assert!(matches_filter("d*s", "Desktop"));
+        assert!(!matches_filter("d*z", "Desktop"));
         assert!(matches_filter("foo*bar*baz", "foobarbaz"));
         assert!(matches_filter("foo*bar*baz", "foo123bar456baz"));
+        assert!(matches_filter("foo*bar*baz", "foo123bar456baz_extra"));
         assert!(!matches_filter("foo*bar*baz", "foo123bar456ba"));
     }
 
     #[test]
     fn wildcard_question_mark_matching() {
-        // Without `*`, `?` remains prefix-anchored.
+        // Without `*`, `?` remains prefix-anchored (implicit trailing `*`).
         assert!(matches_filter("a?c", "abc"));
         assert!(matches_filter("a?c", "abcd.txt"));
         assert!(matches_filter("a?c", "A1C_extra"));
@@ -224,12 +238,13 @@ mod tests {
         assert!(!matches_filter("???", "ab"));
         assert!(matches_filter("ü?er", "über.txt"));
 
-        // Combined with `*`, performs full-string wildcard matching.
+        // Combined with `*`, still has implicit trailing `*`.
         assert!(matches_filter("*.?s", "main.rs"));
         assert!(matches_filter("*.?s", "app.ts"));
-        assert!(!matches_filter("*.?s", "app.tsx"));
+        assert!(matches_filter("*.?s", "app.tsx"));
         assert!(!matches_filter("*.?s", "app.s"));
         assert!(matches_filter("f?o*bar", "f1o999bar"));
+        assert!(matches_filter("f?o*bar", "f1o999bar_baz"));
         assert!(!matches_filter("f?o*bar", "fo999bar"));
         assert!(matches_filter_with_case("A?c*", "Abc.txt", true));
         assert!(!matches_filter_with_case("A?c*", "abc.txt", true));
