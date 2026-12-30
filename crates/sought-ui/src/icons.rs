@@ -149,6 +149,71 @@ impl IconResolver {
         out
     }
 
+    /// Resolve 16 px native icons for discovered applications off the UI thread.
+    pub fn resolve_app_icons(
+        &mut self,
+        apps: &[sought_apps::AppInfo],
+    ) -> HashMap<String, IconHandle> {
+        let mut out = HashMap::new();
+        if self.offline {
+            for app in apps {
+                out.insert(app.id.clone(), self.file_fallback.clone());
+            }
+            return out;
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            for app in apps {
+                let handle = match &app.icon {
+                    Some(sought_apps::AppIconSource::NameOrPath(spec)) => {
+                        resolve_linux_app_icon(spec, &self.themes, 24)
+                    }
+                    _ => None,
+                };
+                if let Some(h) = handle {
+                    out.insert(app.id.clone(), h);
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            for app in apps {
+                if let Some(sought_apps::AppIconSource::WindowsResource { path, .. }) = &app.icon
+                    && let Some(h) = crate::icons_win::extract_shell_icon(path, 32)
+                {
+                    out.insert(app.id.clone(), IconHandle::Rgba(h));
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let mut ids = Vec::new();
+            let mut paths = Vec::new();
+            for app in apps {
+                if let Some(sought_apps::AppIconSource::BundlePath(path)) = &app.icon {
+                    ids.push(app.id.clone());
+                    paths.push(path.clone());
+                }
+            }
+            for (id, handle_opt) in
+                ids.into_iter()
+                    .zip(crate::icons_mac::extract_nsworkspace_icons_batch(paths, 32))
+            {
+                if let Some(h) = handle_opt {
+                    out.insert(id, IconHandle::Rgba(h));
+                }
+            }
+        }
+
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+        let _ = apps;
+
+        out
+    }
+
     /// Resolve per-path / extension platform icons (Windows/macOS) off the UI thread.
     pub fn resolve_platform_entries(
         &mut self,
@@ -742,6 +807,66 @@ fn resolve_candidates(
     let _ = (themes, icon_size, icon_name_cache);
 
     resolve_embedded_candidates(candidates)
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_linux_app_icon(spec: &str, themes: &[String], size: u16) -> Option<IconHandle> {
+    let load_path = |path: &std::path::Path| -> Option<IconHandle> {
+        let bytes = std::fs::read(path).ok()?;
+        let is_svg = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
+        if is_svg {
+            Some(IconHandle::Svg(svg::Handle::from_memory(bytes)))
+        } else {
+            Some(IconHandle::Rgba(image::Handle::from_bytes(bytes)))
+        }
+    };
+
+    let spec_path = std::path::Path::new(spec);
+    if spec_path.is_absolute() && spec_path.is_file() {
+        return load_path(spec_path);
+    }
+
+    // Prefer SVG across themes for crispness.
+    for theme in themes {
+        if let Some(path) = freedesktop_icons::lookup(spec)
+            .with_theme(theme)
+            .with_size(size)
+            .with_cache()
+            .force_svg()
+            .find()
+            && let Some(handle) = load_path(&path)
+        {
+            return Some(handle);
+        }
+    }
+
+    // Fallback to raster (PNG/XPM) icons in themes and hicolor.
+    for theme in themes {
+        if let Some(path) = freedesktop_icons::lookup(spec)
+            .with_theme(theme)
+            .with_size(size)
+            .with_cache()
+            .find()
+            && let Some(handle) = load_path(&path)
+        {
+            return Some(handle);
+        }
+    }
+
+    // Final fallback: /usr/share/pixmaps/<spec>.{svg,png}
+    for ext in ["svg", "png"] {
+        let pixmap = std::path::PathBuf::from(format!("/usr/share/pixmaps/{spec}.{ext}"));
+        if pixmap.is_file()
+            && let Some(handle) = load_path(&pixmap)
+        {
+            return Some(handle);
+        }
+    }
+
+    None
 }
 
 fn resolve_embedded_candidates(candidates: &[String]) -> Option<IconHandle> {

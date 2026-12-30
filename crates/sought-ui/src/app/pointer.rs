@@ -37,12 +37,33 @@ pub(super) struct RightDragState {
     pub(super) instant_menu: bool,
 }
 
+use std::collections::HashMap;
+use std::sync::Arc;
+use crate::icons::IconHandle;
+use sought_apps::{AppInfo, DefaultAppSupport};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextSubmenu {
+    New,
+    OpenWith,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenWithMenuState {
+    pub generation: u64,
+    pub loading: bool,
+    pub apps: Vec<AppInfo>,
+    pub icons: HashMap<String, IconHandle>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ContextMenuState {
     pub side: Side,
     pub position: Point,
     pub target_entry: Option<FileEntry>,
-    pub new_submenu_open: bool,
+    pub open_submenu: Option<ContextSubmenu>,
+    /// `Some` only when `target_entry` is a local non-directory file.
+    pub open_with: Option<OpenWithMenuState>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -195,12 +216,7 @@ impl Sought {
                 .active_tab()
                 .entry(drag.last_idx)
                 .cloned();
-            self.menus.context = Some(ContextMenuState {
-                side: drag.side,
-                position: self.pointer.last_cursor_pos,
-                target_entry,
-                new_submenu_open: false,
-            });
+            return self.open_context_menu(drag.side, self.pointer.last_cursor_pos, target_entry);
         }
         Task::none()
     }
@@ -326,12 +342,7 @@ impl Sought {
                 panel.set_mark(drag.last_idx, !drag.mark);
             }
             self.pointer.right_drag = None;
-            self.menus.context = Some(ContextMenuState {
-                side: drag.side,
-                position: self.pointer.last_cursor_pos,
-                target_entry,
-                new_submenu_open: false,
-            });
+            return self.open_context_menu(drag.side, self.pointer.last_cursor_pos, target_entry);
         } else {
             drag.hold_progress = progress;
             self.pointer.right_drag = Some(drag);
@@ -424,18 +435,168 @@ impl Sought {
         Task::none()
     }
 
+    fn open_context_menu(
+        &mut self,
+        side: Side,
+        position: Point,
+        target_entry: Option<FileEntry>,
+    ) -> Task<Message> {
+        let fs = Arc::clone(&self.panel_tabs(side).active_tab().fs);
+        let eligible_local = target_entry.as_ref().and_then(|entry| {
+            if entry.kind.is_dir_like() || entry.kind == EntryKind::Parent {
+                return None;
+            }
+            let local_path = fs.local_path(&entry.path)?;
+            Some((
+                local_path,
+                entry.path.clone(),
+                entry.display_file_name(),
+                entry.mime_type.clone(),
+                entry.attr_text.contains('x'),
+            ))
+        });
+
+        let (open_with, task) = if let Some((local_path, path, raw_name, mime_opt, is_exec)) =
+            eligible_local
+        {
+            self.menus.open_with_gen = self.menus.open_with_gen.wrapping_add(1);
+            let generation = self.menus.open_with_gen;
+            let registry = Arc::clone(&self.app_registry);
+            let mut icon_resolver = self.appearance.icons.resolver();
+            let task = super::tasks::spawn_blocking(move || {
+                let mime = mime_opt
+                    .or_else(|| fs.detect_mime(&path, &raw_name, false, is_exec));
+                let apps = registry.apps_for_file(&local_path, mime.as_deref());
+                let icons = icon_resolver.resolve_app_icons(&apps);
+                Message::ContextOpenWithAppsLoaded {
+                    generation,
+                    apps,
+                    icons,
+                }
+            });
+            (
+                Some(OpenWithMenuState {
+                    generation,
+                    loading: true,
+                    apps: Vec::new(),
+                    icons: HashMap::new(),
+                }),
+                task,
+            )
+        } else {
+            (None, Task::none())
+        };
+
+        self.menus.context = Some(ContextMenuState {
+            side,
+            position,
+            target_entry,
+            open_submenu: None,
+            open_with,
+        });
+        task
+    }
+
+    pub(super) fn handle_context_open_with_app(&mut self, app_id: String) -> Task<Message> {
+        let Some(menu) = self.menus.context.take() else {
+            return Task::none();
+        };
+        let Some(entry) = menu.target_entry else {
+            return Task::none();
+        };
+        if entry.kind.is_dir_like() || entry.kind == EntryKind::Parent {
+            return Task::none();
+        }
+        let fs = Arc::clone(&self.panel_tabs(menu.side).active_tab().fs);
+        let Some(local_path) = fs.local_path(&entry.path) else {
+            return Task::none();
+        };
+        let always_open = self.modifiers.shift()
+            && self.app_registry.default_app_support() == DefaultAppSupport::Direct;
+        let registry = Arc::clone(&self.app_registry);
+        let path = entry.path.clone();
+        let raw_name = entry.display_file_name();
+        let mime_opt = entry.mime_type;
+        let is_exec = entry.attr_text.contains('x');
+        super::tasks::spawn_blocking(move || {
+            if always_open {
+                let mime =
+                    mime_opt.or_else(|| fs.detect_mime(&path, &raw_name, false, is_exec));
+                if let Err(err) =
+                    registry.set_default_app(&app_id, &local_path, mime.as_deref())
+                {
+                    return Message::LaunchFinished(Err(err));
+                }
+            }
+            Message::LaunchFinished(registry.launch_app(&app_id, &local_path))
+        })
+    }
+
     pub(super) fn handle_context_open_with(&mut self) -> Task<Message> {
         let Some(menu) = self.menus.context.take() else {
             return Task::none();
         };
-        if let Some(entry) = menu.target_entry
-            && entry.kind != EntryKind::Parent {
-                return self.open_dialog(Dialog::OpenWith {
-                    path: entry.path,
-                    app: String::new(),
-                });
+        let Some(entry) = menu.target_entry else {
+            return Task::none();
+        };
+        if entry.kind == EntryKind::Parent || entry.kind.is_dir_like() {
+            return Task::none();
+        }
+        let fs = Arc::clone(&self.panel_tabs(menu.side).active_tab().fs);
+        let Some(local_path) = fs.local_path(&entry.path) else {
+            return Task::none();
+        };
+        let default_support = self.app_registry.default_app_support();
+        let always_use =
+            self.modifiers.shift() && default_support == DefaultAppSupport::Direct;
+
+        let (seeded_recommended, seeded_icons) = match menu.open_with {
+            Some(ow) if !ow.loading => (ow.apps, ow.icons),
+            _ => (Vec::new(), HashMap::new()),
+        };
+        let selected_id = seeded_recommended.first().map(|a| a.id.clone());
+
+        self.menus.open_with_gen = self.menus.open_with_gen.wrapping_add(1);
+        let generation = self.menus.open_with_gen;
+
+        let registry = Arc::clone(&self.app_registry);
+        let mut icon_resolver = self.appearance.icons.resolver();
+        let path_clone = entry.path.clone();
+        let raw_name = entry.display_file_name();
+        let mime_opt = entry.mime_type.clone();
+        let is_exec = entry.attr_text.contains('x');
+        let load_task = super::tasks::spawn_blocking(move || {
+            let mime = mime_opt.or_else(|| fs.detect_mime(&path_clone, &raw_name, false, is_exec));
+            let recommended = registry.apps_for_file(&local_path, mime.as_deref());
+            let all_apps = registry.all_apps();
+            let mut icons = icon_resolver.resolve_app_icons(&recommended);
+            for (k, v) in icon_resolver.resolve_app_icons(&all_apps) {
+                icons.entry(k).or_insert(v);
             }
-        Task::none()
+            Message::OpenWithAllAppsLoaded {
+                generation,
+                recommended,
+                all_apps,
+                icons,
+            }
+        });
+
+        let open_task = self.open_dialog(Dialog::OpenWith(super::dialogs::OpenWithDialogState {
+            path: entry.path,
+            mime_type: entry.mime_type,
+            query: String::new(),
+            recommended: seeded_recommended,
+            all_apps: Vec::new(),
+            all_apps_loading: true,
+            icons: seeded_icons,
+            selected_id,
+            always_use,
+            default_support,
+            generation,
+            last_click: None,
+        }));
+
+        Task::batch([open_task, load_task])
     }
 
     pub(super) fn handle_context_delete(&mut self) -> Task<Message> {

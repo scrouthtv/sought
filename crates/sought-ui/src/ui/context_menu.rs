@@ -1,5 +1,6 @@
 use crate::app::{
-    ContextMenuState, DirHistory, DriveContextMenuState, Message, Side, TabContextMenuState,
+    ContextMenuState, ContextSubmenu, DirHistory, DriveContextMenuState, Message, Side,
+    TabContextMenuState,
 };
 use crate::theme::{
     dialog_button_style, divider_style, flat_button_style, menu_dropdown_style, to_color,
@@ -338,9 +339,10 @@ fn context_item<'a>(
     .into()
 }
 
-/// Floating context menu opened by holding right-click for 1 second.
+/// Floating context menu opened by holding right-click or instant right-click.
 pub fn view_context_menu<'a>(
     menu: &'a ContextMenuState,
+    always_open: bool,
     window_size: Size,
     palette: AppPalette,
 ) -> Element<'a, Message> {
@@ -349,18 +351,36 @@ pub fn view_context_menu<'a>(
         .target_entry
         .as_ref()
         .is_some_and(|e| e.kind.is_dir_like());
+    let has_open_with = menu.open_with.is_some();
 
-    let open_with_btn: Element<'a, Message> = if has_target {
-        context_item("Open with...", palette, Message::ContextOpenWith)
+    let open_with_label = if always_open {
+        "Always open with"
     } else {
-        container(
-            text("Open with...")
-                .size(13)
-                .color(to_color(palette.muted_fg)),
+        "Open with"
+    };
+    let open_with_item: Option<Element<'a, Message>> = if has_open_with {
+        Some(
+            mouse_area(
+                button(
+                    row![
+                        text(open_with_label)
+                            .size(13)
+                            .width(Length::Fill)
+                            .wrapping(text::Wrapping::None),
+                        text("▸").size(12).color(to_color(palette.muted_fg)),
+                    ]
+                    .align_y(Vertical::Center),
+                )
+                .width(Length::Fill)
+                .padding(Padding::from([6, 12]))
+                .style(flat_button_style(palette))
+                .on_press(Message::ContextToggleOpenWithSubmenu),
+            )
+            .on_enter(Message::ContextShowOpenWithSubmenu)
+            .into(),
         )
-        .width(Length::Fill)
-        .padding(Padding::from([6, 12]))
-        .into()
+    } else {
+        None
     };
 
     let delete_btn: Element<'a, Message> = if has_target {
@@ -447,8 +467,10 @@ pub fn view_context_menu<'a>(
             Message::ContextPreview,
         ));
     }
+    if let Some(ow_item) = open_with_item {
+        menu_items = menu_items.push(ow_item);
+    }
     menu_items = menu_items
-        .push(open_with_btn)
         .push(container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)))
         .push(copy_btn)
         .push(cut_btn)
@@ -466,13 +488,11 @@ pub fn view_context_menu<'a>(
         .padding(2)
         .style(menu_dropdown_style(palette));
 
-    let extra_top = has_target;
-    let menu_height = if extra_top {
-        MENU_HEIGHT_ESTIMATE + 28.0
-    } else {
-        MENU_HEIGHT_ESTIMATE
-    };
-    let submenu_top = if extra_top { 244 } else { 216 };
+    let base_top_offset = if has_target { 28.0 } else { 0.0 };
+    let ow_offset = if has_open_with { 0.0 } else { -28.0 };
+    let menu_height = MENU_HEIGHT_ESTIMATE + base_top_offset + ow_offset;
+    let open_with_submenu_top = if has_target { 28.0 } else { 0.0 };
+    let new_submenu_top = (216.0 + base_top_offset + ow_offset).max(0.0);
 
     let left = menu
         .position
@@ -483,31 +503,114 @@ pub fn view_context_menu<'a>(
         .y
         .clamp(4.0, (window_size.height - menu_height - 4.0).max(4.0));
 
-    let menu_widget: Element<'a, Message> = if menu.new_submenu_open {
-        let submenu = container(
-            column![
-                context_item("Folder...", palette, Message::ContextNewFolder),
-                context_item("File...", palette, Message::ContextNewFile),
-                context_item(
-                    "From Clipboard...",
+    let active_submenu: Option<(f32, f32, Element<'a, Message>)> = match menu.open_submenu {
+        Some(ContextSubmenu::New) => {
+            let submenu = container(
+                column![
+                    context_item("Folder...", palette, Message::ContextNewFolder),
+                    context_item("File...", palette, Message::ContextNewFile),
+                    context_item(
+                        "From Clipboard...",
+                        palette,
+                        Message::ContextNewFromClipboard,
+                    ),
+                ]
+                .spacing(1),
+            )
+            .width(SUBMENU_WIDTH)
+            .padding(2)
+            .style(menu_dropdown_style(palette));
+            Some((SUBMENU_WIDTH, new_submenu_top, submenu.into()))
+        }
+        Some(ContextSubmenu::OpenWith) => menu.open_with.as_ref().map(|ow| {
+            let ow_width = 230.0;
+            let mut items = column![].spacing(1);
+            if ow.loading {
+                items = items.push(
+                    container(
+                        text("Loading...")
+                            .size(13)
+                            .color(to_color(palette.muted_fg)),
+                    )
+                    .width(Length::Fill)
+                    .padding(Padding::from([6, 12])),
+                );
+            } else if ow.apps.is_empty() {
+                items = items.push(
+                    container(
+                        text("No registered apps")
+                            .size(13)
+                            .color(to_color(palette.muted_fg)),
+                    )
+                    .width(Length::Fill)
+                    .padding(Padding::from([6, 12])),
+                );
+            } else {
+                for app in &ow.apps {
+                    let mut r = row![].spacing(8).align_y(Vertical::Center);
+                    if let Some(icon) = ow.icons.get(&app.id) {
+                        r = r.push(icon.view(16.0));
+                    } else {
+                        r = r.push(Space::new().width(16).height(16));
+                    }
+                    r = r.push(
+                        text(&app.name)
+                            .size(13)
+                            .width(Length::Fill)
+                            .wrapping(text::Wrapping::None),
+                    );
+                    if app.is_default {
+                        r = r.push(
+                            text("(default)")
+                                .size(11)
+                                .color(to_color(palette.muted_fg)),
+                        );
+                    }
+                    items = items.push(
+                        button(r)
+                            .width(Length::Fill)
+                            .padding(Padding::from([6, 12]))
+                            .style(flat_button_style(palette))
+                            .on_press(Message::ContextOpenWithApp(app.id.clone())),
+                    );
+                }
+            }
+            items = items
+                .push(
+                    container(Space::new().width(Length::Fill).height(1))
+                        .style(divider_style(palette)),
+                )
+                .push(context_item(
+                    "More options...",
                     palette,
-                    Message::ContextNewFromClipboard,
-                ),
-            ]
-            .spacing(1),
-        )
-        .width(SUBMENU_WIDTH)
-        .padding(2)
-        .style(menu_dropdown_style(palette));
+                    Message::ContextOpenWith,
+                ));
 
-        let open_left = left + MENU_WIDTH + SUBMENU_WIDTH + 6.0 > window_size.width;
+            let body: Element<'a, Message> = if ow.apps.len() > 10 {
+                scrollable(items).height(300.0).into()
+            } else {
+                items.into()
+            };
+
+            let submenu = container(body)
+                .width(ow_width)
+                .padding(2)
+                .style(menu_dropdown_style(palette));
+            (ow_width, open_with_submenu_top, submenu.into())
+        }),
+        None => None,
+    };
+
+    let menu_widget: Element<'a, Message> = if let Some((sub_w, submenu_top, submenu)) =
+        active_submenu
+    {
+        let open_left = left + MENU_WIDTH + sub_w + 6.0 > window_size.width;
         if open_left {
-            let sub_left = (left - SUBMENU_WIDTH - 2.0).max(4.0);
+            let sub_left = (left - sub_w - 2.0).max(4.0);
             return mouse_area(
                 container(
                     row![
-                        container(column![Space::new().height(submenu_top), submenu])
-                            .width(SUBMENU_WIDTH),
+                        container(column![Space::new().height(submenu_top), submenu]).width(sub_w),
                         Space::new().width(2),
                         main_menu,
                     ]

@@ -14,14 +14,14 @@ mod view;
 mod watch;
 
 pub use clipboard::ClipboardState;
-pub use dialogs::{ActiveOp, Dialog};
+pub use dialogs::{ActiveOp, Dialog, OpenWithDialogState};
 pub use dnd::{ActiveDrag, DndState, DragCandidate, DropTarget, ExternalHoverState};
 pub use drives::{DriveContextMenuState, DriveState};
 pub use message::{
     CONSOLE_INPUT_ID, DIALOG_INPUT_ID, FILTER_INPUT_ID, LoadMode, Message, Side, TopMenu,
 };
 pub use panel::{DirHistory, LoadedDirectory, MAX_TAB_HISTORY, PanelState, TabGroup};
-pub use pointer::{ContextMenuState, TabContextMenuState};
+pub use pointer::{ContextMenuState, ContextSubmenu, OpenWithMenuState, TabContextMenuState};
 pub use preview::{PreviewState, QuickViewState};
 pub use state::{Appearance, MenuState, OptionsState, WindowState};
 pub use watch::{
@@ -39,6 +39,7 @@ use iced::keyboard::Modifiers;
 use iced::widget::{operation, Id};
 use iced::{event, mouse, time, window, Event, Point, Size, Subscription, Task, Theme};
 use pointer::{PointerState, RIGHT_HOLD_TICK};
+use sought_apps::{AppRegistry, SystemAppRegistry};
 use sought_clipboard::{Clipboard, SystemClipboard};
 use sought_config::{
     load_or_init, Config, ConfigStore, NullConfigStore, NullSessionStore, SessionStore,
@@ -89,6 +90,7 @@ pub struct Sought {
     config_writer: CoalescedWriter<dyn ConfigStore>,
     session_writer: CoalescedWriter<dyn SessionStore>,
     launcher: Arc<dyn Launcher>,
+    app_registry: Arc<dyn AppRegistry>,
     config: Config,
     config_warnings: Vec<String>,
     config_error: Option<String>,
@@ -113,6 +115,7 @@ pub struct AppDeps {
     pub config_store: Arc<dyn ConfigStore>,
     pub session_store: Arc<dyn SessionStore>,
     pub launcher: Arc<dyn Launcher>,
+    pub app_registry: Arc<dyn AppRegistry>,
     pub dnd: Arc<dyn DndPlatform>,
     pub gestures: Arc<dyn GesturePlatform>,
     pub clipboard: Arc<dyn Clipboard>,
@@ -179,6 +182,7 @@ impl Sought {
             config_writer: CoalescedWriter::new(deps.config_store),
             session_writer: CoalescedWriter::new(deps.session_store),
             launcher: deps.launcher,
+            app_registry: deps.app_registry,
             config,
             config_warnings,
             config_error,
@@ -252,6 +256,7 @@ impl Sought {
                 config_store,
                 session_store,
                 launcher: Arc::new(SystemLauncher),
+                app_registry: Arc::new(SystemAppRegistry),
                 dnd,
                 gestures,
                 clipboard,
@@ -698,16 +703,56 @@ impl Sought {
             }
             Message::ContextToggleNewSubmenu => {
                 if let Some(menu) = &mut self.menus.context {
-                    menu.new_submenu_open = !menu.new_submenu_open;
+                    menu.open_submenu = if menu.open_submenu == Some(ContextSubmenu::New) {
+                        None
+                    } else {
+                        Some(ContextSubmenu::New)
+                    };
                 }
                 Task::none()
             }
             Message::ContextShowNewSubmenu => {
                 if let Some(menu) = &mut self.menus.context {
-                    menu.new_submenu_open = true;
+                    menu.open_submenu = Some(ContextSubmenu::New);
                 }
                 Task::none()
             }
+            Message::ContextToggleOpenWithSubmenu => {
+                if let Some(menu) = &mut self.menus.context
+                    && menu.open_with.is_some()
+                {
+                    menu.open_submenu = if menu.open_submenu == Some(ContextSubmenu::OpenWith) {
+                        None
+                    } else {
+                        Some(ContextSubmenu::OpenWith)
+                    };
+                }
+                Task::none()
+            }
+            Message::ContextShowOpenWithSubmenu => {
+                if let Some(menu) = &mut self.menus.context
+                    && menu.open_with.is_some()
+                {
+                    menu.open_submenu = Some(ContextSubmenu::OpenWith);
+                }
+                Task::none()
+            }
+            Message::ContextOpenWithAppsLoaded {
+                generation,
+                apps,
+                icons,
+            } => {
+                if let Some(menu) = &mut self.menus.context
+                    && let Some(ow) = &mut menu.open_with
+                    && ow.generation == generation
+                {
+                    ow.apps = apps;
+                    ow.icons = icons;
+                    ow.loading = false;
+                }
+                Task::none()
+            }
+            Message::ContextOpenWithApp(app_id) => self.handle_context_open_with_app(app_id),
             Message::ContextOpenInNewTab => self.handle_context_open_in_new_tab(),
             Message::ContextOpenWith => self.handle_context_open_with(),
             Message::ContextPreview => {
@@ -1331,6 +1376,67 @@ impl Sought {
             Message::DialogInputChanged(value) => self.handle_dialog_input_changed(value),
             Message::DialogConfirm => self.confirm_dialog(),
             Message::DialogCancel => self.close_dialog(),
+            Message::OpenWithAllAppsLoaded {
+                generation,
+                recommended,
+                all_apps,
+                icons,
+            } => {
+                if let Some((_, Dialog::OpenWith(state))) = &mut self.dialog
+                    && state.generation == generation
+                {
+                    state.recommended = recommended;
+                    state.all_apps = all_apps;
+                    state.all_apps_loading = false;
+                    for (k, v) in icons {
+                        state.icons.entry(k).or_insert(v);
+                    }
+                    if state.selected_id.is_none() && state.query.trim().is_empty() {
+                        state.selected_id = state.recommended.first().map(|a| a.id.clone());
+                    }
+                }
+                Task::none()
+            }
+            Message::OpenWithAppSelected(app_id) => {
+                if let Some((_, Dialog::OpenWith(state))) = &mut self.dialog {
+                    let now = std::time::Instant::now();
+                    let is_double_click = state
+                        .last_click
+                        .as_ref()
+                        .is_some_and(|(id, t)| {
+                            id == &app_id && now.duration_since(*t).as_millis() <= 400
+                        });
+                    if is_double_click {
+                        state.selected_id = Some(app_id);
+                        return self.confirm_dialog();
+                    }
+                    state.selected_id = Some(app_id.clone());
+                    state.last_click = Some((app_id, now));
+                }
+                Task::none()
+            }
+            Message::OpenWithToggleAlwaysUse(checked) => {
+                if let Some((_, Dialog::OpenWith(state))) = &mut self.dialog {
+                    state.always_use = checked;
+                }
+                Task::none()
+            }
+            Message::OpenWithSystemChooser => {
+                if let Some((win_id, Dialog::OpenWith(state))) = self.dialog.take() {
+                    let close_task = window::close(win_id);
+                    if let Some(local_path) = self.active_panel().fs.local_path(&state.path) {
+                        let registry = Arc::clone(&self.app_registry);
+                        let task = tasks::spawn_blocking(move || {
+                            Message::LaunchFinished(
+                                registry.open_system_default_chooser(&local_path),
+                            )
+                        });
+                        return Task::batch([close_task, task]);
+                    }
+                    return close_task;
+                }
+                Task::none()
+            }
             Message::PollActiveOp => self.handle_poll_active_op(),
             Message::ResolveConflict(resolution) => self.handle_resolve_conflict(resolution),
             Message::CancelActiveOp => self.cancel_active_op(),

@@ -10,8 +10,12 @@ use sought_fs::{
     start_move_to_interactive, ConflictResolution, FileEntry, FileOpKind, FileOpProgress,
     FileOpState, FileOperation, FileSystem,
 };
+use crate::icons::IconHandle;
+use sought_apps::{AppInfo, DefaultAppSupport};
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 pub const CONFLICT_OPTIONS: [ConflictResolution; 7] = [
     ConflictResolution::Overwrite,
@@ -35,6 +39,59 @@ pub struct ActiveOp {
 }
 
 #[derive(Debug, Clone)]
+pub struct OpenWithDialogState {
+    pub path: PathBuf,
+    pub mime_type: Option<String>,
+    pub query: String,
+    pub recommended: Vec<AppInfo>,
+    pub all_apps: Vec<AppInfo>,
+    pub all_apps_loading: bool,
+    pub icons: HashMap<String, IconHandle>,
+    pub selected_id: Option<String>,
+    pub always_use: bool,
+    pub default_support: DefaultAppSupport,
+    pub generation: u64,
+    pub last_click: Option<(String, Instant)>,
+}
+
+impl OpenWithDialogState {
+    /// Returns visible (recommended, non-duplicate all_apps) matching `self.query`.
+    pub fn filtered_sections(&self) -> (Vec<&AppInfo>, Vec<&AppInfo>) {
+        let needle = self.query.trim().to_lowercase();
+        let matches = |app: &AppInfo| -> bool {
+            if needle.is_empty() {
+                return true;
+            }
+            app.name.to_lowercase().contains(&needle)
+                || app.id.to_lowercase().contains(&needle)
+                || app
+                    .command_hint
+                    .as_deref()
+                    .is_some_and(|h| h.to_lowercase().contains(&needle))
+        };
+
+        let recommended: Vec<&AppInfo> = self.recommended.iter().filter(|a| matches(a)).collect();
+        let mut seen_ids: std::collections::HashSet<&str> =
+            recommended.iter().map(|a| a.id.as_str()).collect();
+        let all_apps: Vec<&AppInfo> = self
+            .all_apps
+            .iter()
+            .filter(|a| matches(a) && seen_ids.insert(a.id.as_str()))
+            .collect();
+        (recommended, all_apps)
+    }
+
+    /// Flat ordered list of visible app IDs for keyboard navigation.
+    pub fn filtered_ids(&self) -> Vec<String> {
+        let (rec, all) = self.filtered_sections();
+        rec.into_iter()
+            .chain(all)
+            .map(|a| a.id.clone())
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum Dialog {
     CreateDir { input: String },
     CreateFile { input: String },
@@ -43,7 +100,7 @@ pub enum Dialog {
     Rename { source: PathBuf, input: String },
     CopyToName { source: PathBuf, input: String },
     CreateFromClipboard { filename: String, data: ClipboardData },
-    OpenWith { path: PathBuf, app: String },
+    OpenWith(OpenWithDialogState),
     Delete { targets: Vec<PathBuf> },
     LockedTabNotice,
 }
@@ -138,16 +195,21 @@ impl Sought {
             }
             _ => DialogSelection::All,
         };
-        let height = if matches!(dialog, Dialog::CreateFromClipboard { .. }) {
-            175.0
-        } else {
-            150.0
+        let (width, height, resizable) = match &dialog {
+            Dialog::OpenWith(_) => (460.0, 480.0, true),
+            Dialog::CreateFromClipboard { .. } => (460.0, 175.0, false),
+            _ => (460.0, 150.0, false),
         };
         let old_id = self.dialog.take().map(|(id, _)| id);
 
         let (id, open_task) = window::open(window::Settings {
-            size: Size::new(460.0, height),
-            resizable: false,
+            size: Size::new(width, height),
+            min_size: if resizable {
+                Some(Size::new(380.0, 340.0))
+            } else {
+                None
+            },
+            resizable,
             position: window::Position::Centered,
             ..base_window_settings()
         });
@@ -201,8 +263,16 @@ impl Sought {
                 Dialog::Copy { dest, .. } | Dialog::Move { dest, .. } => {
                     *dest = value;
                 }
-                Dialog::OpenWith { app, .. } => {
-                    *app = value;
+                Dialog::OpenWith(state) => {
+                    state.query = value;
+                    let visible = state.filtered_ids();
+                    if let Some(sel) = &state.selected_id {
+                        if !visible.iter().any(|id| id == sel) {
+                            state.selected_id = visible.into_iter().next();
+                        }
+                    } else if !state.query.trim().is_empty() {
+                        state.selected_id = visible.into_iter().next();
+                    }
                 }
                 Dialog::Delete { .. } | Dialog::LockedTabNotice => {}
             }
@@ -321,18 +391,38 @@ impl Sought {
                 let write_task = self.confirm_create_from_clipboard(filename, data);
                 Task::batch([close_task, write_task])
             }
-            Dialog::OpenWith { path, app } => {
-                let cmd = app.trim().to_string();
-                if !cmd.is_empty() {
-                    if let Some(local_path) = self.active_panel().fs.local_path(&path) {
-                        let launcher = Arc::clone(&self.launcher);
-                        let launch_task = spawn_blocking(move || {
-                            Message::LaunchFinished(launcher.open_with(&cmd, &local_path))
-                        });
-                        return Task::batch([close_task, launch_task]);
-                    }
+            Dialog::OpenWith(state) => {
+                let Some(local_path) = self.active_panel().fs.local_path(&state.path) else {
                     self.active_panel_mut().error =
                         Some("Opening files on a non-local filesystem is not supported yet".into());
+                    return close_task;
+                };
+                if let Some(app_id) = state.selected_id {
+                    let registry = Arc::clone(&self.app_registry);
+                    let set_default = state.always_use
+                        && state.default_support == DefaultAppSupport::Direct;
+                    let mime_type = state.mime_type;
+                    let launch_task = spawn_blocking(move || {
+                        if set_default
+                            && let Err(err) = registry.set_default_app(
+                                &app_id,
+                                &local_path,
+                                mime_type.as_deref(),
+                            )
+                        {
+                            return Message::LaunchFinished(Err(err));
+                        }
+                        Message::LaunchFinished(registry.launch_app(&app_id, &local_path))
+                    });
+                    return Task::batch([close_task, launch_task]);
+                }
+                let cmd = state.query.trim().to_string();
+                if !cmd.is_empty() {
+                    let launcher = Arc::clone(&self.launcher);
+                    let launch_task = spawn_blocking(move || {
+                        Message::LaunchFinished(launcher.open_with(&cmd, &local_path))
+                    });
+                    return Task::batch([close_task, launch_task]);
                 }
                 close_task
             }

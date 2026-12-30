@@ -11,6 +11,7 @@ See also:
 - [Drag and Drop](drag-and-drop.md) — in-app and cross-platform (Wayland, X11, Windows, macOS) DnD architecture
 - [Drives & Drive Bar](drives.md) — `sought-drives`, UDisks2/Win32/macOS backends, UUID labeling, and `[drives]` config
 - [OS Icon Retrieval](icons.md) — cross-platform icon lookup, MIME detection, and caching
+- [Open With & OS Default Applications](open-with.md) — `sought-apps`, per-platform opener discovery, launching, and persistent OS defaults
 - [File Previewer](previewer.md) — modular streaming `sought-preview` crate (`F3` windows & `Ctrl+Q` Quick View)
 - [Tabs & Session Persistence](tabs.md) — per-panel tab bars, `TabGroup`, shortcuts, and `session.toml` persistence
 - [Testing & Screenshots](testing-and-screenshots.md) — hermetic `MockFs` E2E tests and automated headless screenshot generation
@@ -24,6 +25,7 @@ See also:
 
 | Crate | Path | Responsibility |
 | --- | --- | --- |
+| `sought-apps` | `crates/sought-apps` | GUI-free `AppRegistry` trait, `MockAppRegistry`, and OS backends (`SystemAppRegistry`) for discovering recommended/all applications, launching files by app ID, and setting OS-wide default file associations (Linux XDG `mimeapps.list` + `mimeinfo.cache`, Windows Registry/`AssocQueryStringW`/`SHOpenWithDialog`, macOS `NSWorkspace`/`UTType`). Zero GUI dependencies. |
 | `sought-clipboard` | `crates/sought-clipboard` | Toolkit-agnostic `Clipboard` trait, `MockClipboard`, `SystemClipboard` (Linux Wayland `wl_data_device` + `ext-data-control-v1`/`zwlr-data-control-v1`, X11 `x11rb`, macOS `NSPasteboard`, Windows Win32), URI list & GNOME/KDE cut codecs, DIB/BMP/TIFF → PNG conversion. Zero GUI dependencies. |
 | `sought-fs` | `crates/sought-fs` | `FileSystem` trait, `LocalFs`, `FileEntry`, sorting, wildcard filtering, MIME sniffing, formatting (`humansize`, `timeago`, `unix_mode`), shared `sought-worker-*` pool (`worker.rs`), and background copy/move (`ops`). Zero GUI dependencies. |
 | `sought-preview` | `crates/sought-preview` | Modular, streaming file previewer (`struct Previewer`, `PreviewRegistry`, Text, Hex, feature-gated Image/SVG, Markdown, and pure-Rust `hayro` PDF viewers). |

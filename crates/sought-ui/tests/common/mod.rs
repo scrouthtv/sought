@@ -3,6 +3,7 @@ use iced::keyboard::key::{Code, Named, Physical};
 use iced::keyboard::{Key, Location, Modifiers};
 use iced::{window, Point, Settings, Size, Task};
 use iced_test::simulator::Simulator;
+use sought_apps::MockAppRegistry;
 use sought_clipboard::MockClipboard;
 use sought_config::{Config, MemoryConfigStore, MemorySessionStore};
 use sought_drives::{DriveId, DriveInfo, DriveKind, DriveState, DriveTarget, MockDriveManager};
@@ -35,6 +36,7 @@ pub struct TestHarness {
     pub config_store: MemoryConfigStore,
     pub session_store: MemorySessionStore,
     pub launcher: MockLauncher,
+    pub app_registry: MockAppRegistry,
     pub clipboard: MockClipboard,
     pub drives: Arc<MockDriveManager>,
     pub window_size: Size,
@@ -73,6 +75,7 @@ impl TestHarness {
         session_store: MemorySessionStore,
     ) -> Self {
         let launcher = MockLauncher::new();
+        let app_registry = MockAppRegistry::new();
         let clipboard = MockClipboard::new();
         let drives = Arc::new(MockDriveManager::new(build_fixture_drives()));
         let fs_dyn: Arc<dyn FileSystem> = Arc::clone(&fs) as Arc<dyn FileSystem>;
@@ -84,6 +87,7 @@ impl TestHarness {
             config_store: Arc::new(config_store.clone()),
             session_store: Arc::new(session_store.clone()),
             launcher: Arc::new(launcher.clone()),
+            app_registry: Arc::new(app_registry.clone()),
             dnd: Arc::new(NoopDndPlatform),
             gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
             clipboard: Arc::new(clipboard.clone()),
@@ -99,6 +103,7 @@ impl TestHarness {
             config_store,
             session_store,
             launcher,
+            app_registry,
             clipboard,
             drives,
             window_size: TEST_WINDOW_SIZE,
