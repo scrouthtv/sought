@@ -1,9 +1,40 @@
 use crate::common::{TestHarness, TEST_WINDOW_SIZE};
+use iced::futures::channel::{mpsc, oneshot};
 use iced::keyboard::key::Named;
 use iced::keyboard::Modifiers;
-use sought_ui::app::{Message, Side};
-use sought_ui::dnd::ExternalDragOutcome;
+use iced::{Point, Rectangle};
+use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
+use sought_ui::app::{DropTarget, DropZones, Message, Side};
+use sought_ui::dnd::{DndPlatform, ExternalDragOutcome, ExternalInboundEvent};
 use std::path::PathBuf;
+use std::sync::Arc;
+
+struct MockNativeDndPlatform;
+
+impl DndPlatform for MockNativeDndPlatform {
+    fn supports_native_drag(&self) -> bool {
+        true
+    }
+
+    fn attach_window(
+        &self,
+        _display: RawDisplayHandle,
+        _window: RawWindowHandle,
+    ) -> Option<mpsc::UnboundedReceiver<ExternalInboundEvent>> {
+        None
+    }
+
+    fn start_outbound_drag(
+        &self,
+        _display: RawDisplayHandle,
+        _window: RawWindowHandle,
+        _paths: Vec<PathBuf>,
+        _prefer_move: bool,
+    ) -> oneshot::Receiver<ExternalDragOutcome> {
+        let (_tx, rx) = oneshot::channel();
+        rx
+    }
+}
 
 #[test]
 fn drag_and_drop_copy_default_and_shift_move_in_app() {
@@ -154,15 +185,176 @@ fn drag_hover_tab_switches_focus_and_external_move_reloads() {
     h.update(Message::ExternalDragFinished(ExternalDragOutcome::Moved));
     assert!(h.active_entry_names().contains(&"after_move.txt".to_string()));
 
-    // Moving cursor outside the window bounds during an active drag hands off to OS DnD
-    // (clearing the in-app drag badge immediately, essential under Wayland implicit grabs).
+    // Focus loss during a non-native in-app drag cancels it so it never lingers as a zombie.
     let notes_idx = h.cursor_index_of(Side::Left, "notes.txt");
     h.update(Message::CursorMoved(iced::Point::new(100.0, 200.0)));
     h.update(Message::RowLeftPressed(Side::Left, notes_idx));
     h.update(Message::CursorMoved(iced::Point::new(120.0, 200.0)));
     assert!(h.app.dnd.active_drag().is_some());
-    h.update(Message::CursorMoved(iced::Point::new(-4.0, 200.0)));
+    let main_win = h.main_window();
+    h.update(Message::WindowUnfocused(main_win));
     assert!(h.app.dnd.active_drag().is_none());
+}
+
+#[test]
+fn native_first_drag_survives_alt_tab_and_supports_self_drop_with_drop_zones() {
+    let mut h = TestHarness::new_with_local_mock_and_dnd(Arc::new(MockNativeDndPlatform));
+    let main_win = h.main_window();
+
+    // Open a second tab on the right panel so we can test coordinate-based tab hover switching.
+    h.update(Message::TabNew(Side::Right));
+    assert_eq!(h.app.right_tabs().active, 1);
+
+    let row_h = h.app.left_tabs().active_tab().row_height;
+    let zones = DropZones {
+        left_list: Some(Rectangle::new(Point::new(10.0, 120.0), iced::Size::new(600.0, 500.0))),
+        right_list: Some(Rectangle::new(Point::new(660.0, 120.0), iced::Size::new(600.0, 500.0))),
+        tabs: vec![
+            (Side::Right, 0, Rectangle::new(Point::new(660.0, 60.0), iced::Size::new(100.0, 24.0))),
+            (Side::Right, 1, Rectangle::new(Point::new(766.0, 60.0), iced::Size::new(100.0, 24.0))),
+        ],
+    };
+    h.update(Message::DropZonesMeasured(zones));
+
+    let notes_idx = h.cursor_index_of(Side::Left, "notes.txt");
+    let docs_idx = h.cursor_index_of(Side::Left, "docs");
+    let archive_idx = h.cursor_index_of(Side::Right, "Archive");
+
+    // Crossing the 6 px threshold immediately starts a native-first drag.
+    h.update(Message::CursorMoved(Point::new(100.0, 200.0)));
+    h.update(Message::RowLeftPressed(Side::Left, notes_idx));
+    h.update(Message::CursorMoved(Point::new(120.0, 200.0)));
+    let drag = h.app.dnd.active_drag().expect("native drag should be active");
+    assert!(drag.native_started);
+    assert!(drag.over_self);
+
+    // Coordinate-based motion over `docs` highlights that exact folder row.
+    let docs_y = 120.0 + (docs_idx as f32 + 0.5) * row_h;
+    h.update(Message::ExternalInbound(ExternalInboundEvent::Motion {
+        pos: Point::new(100.0, docs_y),
+    }));
+    assert_eq!(
+        h.app.dnd.active_drag().and_then(|d| d.hover_target.clone()),
+        Some(DropTarget::Row {
+            side: Side::Left,
+            idx: docs_idx,
+            dest_dir: PathBuf::from("/home/alex/projects/sought/docs"),
+        })
+    );
+    h.assert_window_renders(main_win, TEST_WINDOW_SIZE);
+
+    // Hovering inactive right tab 0 via coordinates switches to it after dwell.
+    h.update(Message::ExternalInbound(ExternalInboundEvent::Motion {
+        pos: Point::new(700.0, 72.0),
+    }));
+    std::thread::sleep(std::time::Duration::from_millis(380));
+    h.update(Message::DragTabHoverTick);
+    assert_eq!(h.app.right_tabs().active, 0);
+
+    // Simulate Alt+Tab to another window (Leave + WindowUnfocused):
+    // native drag MUST remain alive while the in-app floating badge hides (`over_self == false`).
+    h.update(Message::ExternalInbound(ExternalInboundEvent::Left));
+    h.update(Message::WindowUnfocused(main_win));
+    let drag = h
+        .app
+        .dnd
+        .active_drag()
+        .expect("native drag must survive Alt+Tab / focus loss");
+    assert!(drag.native_started);
+    assert!(!drag.over_self);
+    assert!(drag.hover_target.is_none());
+    h.assert_window_renders(main_win, TEST_WINDOW_SIZE);
+
+    // Dragging back into sought restores `over_self` and Move action from platform.
+    let archive_y = 120.0 + (archive_idx as f32 + 0.5) * row_h;
+    h.update(Message::ExternalInbound(ExternalInboundEvent::Hovered {
+        paths: Vec::new(),
+        pos: Some(Point::new(700.0, archive_y)),
+    }));
+    h.update(Message::ExternalInbound(
+        ExternalInboundEvent::ActionChanged { is_move: true },
+    ));
+    let drag = h.app.dnd.active_drag().expect("drag still active");
+    assert!(drag.over_self);
+    assert_eq!(drag.native_is_move, Some(true));
+
+    // Self-drop onto `Archive` executes the Move via sought's in-app file op.
+    h.update(Message::ExternalInbound(ExternalInboundEvent::Dropped {
+        paths: Vec::new(),
+        pos: Some(Point::new(700.0, archive_y)),
+    }));
+    h.wait_for_active_op();
+    assert!(!h.fs_exists("/home/alex/projects/sought/notes.txt"));
+    assert!(h.fs_exists("/home/alex/Documents/Archive/notes.txt"));
+
+    // Subsequent ExternalDragFinished cleans up cleanly.
+    h.update(Message::ExternalDragFinished(ExternalDragOutcome::Moved));
+    assert!(h.app.dnd.active_drag().is_none());
+
+    // Unsupported native backend falls back cleanly to in-app drag instead of cancelling.
+    let alpha_idx = h.cursor_index_of(Side::Left, "alpha.rs");
+    h.update(Message::CursorMoved(Point::new(100.0, 200.0)));
+    h.update(Message::RowLeftPressed(Side::Left, alpha_idx));
+    h.update(Message::CursorMoved(Point::new(120.0, 200.0)));
+    assert!(h.app.dnd.active_drag().is_some_and(|d| d.native_started));
+    h.update(Message::ExternalDragFinished(
+        ExternalDragOutcome::Unsupported("no serial".to_string()),
+    ));
+    let drag = h
+        .app
+        .dnd
+        .active_drag()
+        .expect("drag should fall back to in-app on Unsupported");
+    assert!(!drag.native_started);
+    assert!(drag.over_self);
+    h.press_named(Named::Escape);
+    assert!(h.app.dnd.active_drag().is_none());
+}
+
+#[test]
+fn external_inbound_drop_targets_specific_folder_and_tab_with_drop_zones() {
+    let mut h = TestHarness::new_with_fixture();
+    h.update(Message::TabNew(Side::Right));
+    assert_eq!(h.app.right_tabs().active, 1);
+
+    let row_h = h.app.left_tabs().active_tab().row_height;
+    let docs_idx = h.cursor_index_of(Side::Left, "docs");
+    let zones = DropZones {
+        left_list: Some(Rectangle::new(Point::new(10.0, 120.0), iced::Size::new(600.0, 500.0))),
+        right_list: Some(Rectangle::new(Point::new(660.0, 120.0), iced::Size::new(600.0, 500.0))),
+        tabs: vec![(
+            Side::Right,
+            0,
+            Rectangle::new(Point::new(660.0, 60.0), iced::Size::new(100.0, 24.0)),
+        )],
+    };
+    h.update(Message::DropZonesMeasured(zones));
+
+    // External drag hovering the `docs` folder row highlights `docs`.
+    let docs_y = 120.0 + (docs_idx as f32 + 0.5) * row_h;
+    h.update(Message::ExternalInbound(ExternalInboundEvent::Hovered {
+        paths: vec![PathBuf::from("/tmp/ext.txt")],
+        pos: Some(Point::new(100.0, docs_y)),
+    }));
+    assert_eq!(
+        h.app
+            .dnd
+            .external_hover()
+            .and_then(|eh| eh.hover_target.clone()),
+        Some(DropTarget::Row {
+            side: Side::Left,
+            idx: docs_idx,
+            dest_dir: PathBuf::from("/home/alex/projects/sought/docs"),
+        })
+    );
+
+    // External drag hovering inactive right tab 0 switches to tab 0 after dwell.
+    h.update(Message::ExternalInbound(ExternalInboundEvent::Motion {
+        pos: Point::new(700.0, 72.0),
+    }));
+    std::thread::sleep(std::time::Duration::from_millis(380));
+    h.update(Message::DragTabHoverTick);
+    assert_eq!(h.app.right_tabs().active, 0);
 }
 
 #[test]

@@ -1,11 +1,12 @@
-use super::{encode_uri_list, ExternalDragOutcome};
-use iced::futures::channel::oneshot;
+use super::{encode_uri_list, ExternalDragOutcome, ExternalInboundEvent};
+use iced::futures::channel::{mpsc, oneshot};
+use iced::Point;
 use std::path::PathBuf;
 use std::thread;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     self, Atom, AtomEnum, ClientMessageData, ClientMessageEvent, ConnectionExt, CreateWindowAux,
-    EventMask, GrabMode, GrabStatus, PropMode, WindowClass,
+    EventMask, GrabMode, GrabStatus, KeyButMask, PropMode, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -58,16 +59,19 @@ impl XdndAtoms {
 
 /// Run an outbound XDnD v5 source drag loop on a dedicated background thread
 /// using its own `x11rb::RustConnection` so `winit`'s X11 event loop is never blocked.
+/// When the pointer is over `source_window`, window-local coordinates are forwarded via
+/// `inbound_tx` so in-app folder/tab/panel targeting works seamlessly during native-first drags.
 pub fn start_outbound_drag(
-    _source_window: u32,
+    source_window: u32,
     paths: Vec<PathBuf>,
     prefer_move: bool,
     outcome_tx: oneshot::Sender<ExternalDragOutcome>,
+    inbound_tx: Option<mpsc::UnboundedSender<ExternalInboundEvent>>,
 ) {
     let _ = thread::Builder::new()
         .name("sought-x11-xdnd".to_string())
         .spawn(move || {
-            let outcome = match run_xdnd_source(paths, prefer_move) {
+            let outcome = match run_xdnd_source(source_window, paths, prefer_move, inbound_tx) {
                 Ok(o) => o,
                 Err(err) => ExternalDragOutcome::Unsupported(err),
             };
@@ -75,7 +79,12 @@ pub fn start_outbound_drag(
         });
 }
 
-fn run_xdnd_source(paths: Vec<PathBuf>, prefer_move: bool) -> Result<ExternalDragOutcome, String> {
+fn run_xdnd_source(
+    source_window: u32,
+    paths: Vec<PathBuf>,
+    prefer_move: bool,
+    inbound_tx: Option<mpsc::UnboundedSender<ExternalInboundEvent>>,
+) -> Result<ExternalDragOutcome, String> {
     let (conn, screen_num) = RustConnection::connect(None).map_err(|e| e.to_string())?;
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
@@ -127,16 +136,16 @@ fn run_xdnd_source(paths: Vec<PathBuf>, prefer_move: bool) -> Result<ExternalDra
         return Err("Failed to grab X11 pointer for XDnD".to_string());
     }
 
-    let action_atom = if prefer_move {
+    let mut current_target: Option<u32> = None;
+    let mut target_accepts = false;
+    let mut accepted_action = if prefer_move {
         atoms.xdnd_action_move
     } else {
         atoms.xdnd_action_copy
     };
-
-    let mut current_target: Option<u32> = None;
-    let mut target_accepts = false;
-    let mut accepted_action = action_atom;
     let mut waiting_for_finish = false;
+    let mut over_self = false;
+    let mut last_is_move: Option<bool> = None;
     let mut outcome = ExternalDragOutcome::Cancelled;
 
     let types = [atoms.text_uri_list, atoms.text_plain];
@@ -146,7 +155,48 @@ fn run_xdnd_source(paths: Vec<PathBuf>, prefer_move: bool) -> Result<ExternalDra
     while let Ok(event) = conn.wait_for_event() {
         match event {
             Event::MotionNotify(ev) => {
+                let is_move = ev.state.contains(KeyButMask::SHIFT);
+                let action_atom = if is_move {
+                    atoms.xdnd_action_move
+                } else {
+                    atoms.xdnd_action_copy
+                };
                 let target = find_xdnd_target(&conn, root, ev.root_x, ev.root_y, &atoms);
+                if target == Some(source_window) {
+                    if let Some(prev) = current_target.take() {
+                        send_xdnd_leave(&conn, helper_win, prev, &atoms);
+                        target_accepts = false;
+                    }
+                    if let Some(tx) = &inbound_tx {
+                        let pos = translate_to_window(&conn, root, source_window, ev.root_x, ev.root_y);
+                        if let Some(pos) = pos {
+                            if !over_self {
+                                let _ = tx.unbounded_send(ExternalInboundEvent::Hovered {
+                                    paths: Vec::new(),
+                                    pos: Some(pos),
+                                });
+                            } else {
+                                let _ = tx.unbounded_send(ExternalInboundEvent::Motion { pos });
+                            }
+                        }
+                        if last_is_move != Some(is_move) {
+                            let _ = tx.unbounded_send(ExternalInboundEvent::ActionChanged { is_move });
+                            last_is_move = Some(is_move);
+                        }
+                    }
+                    over_self = true;
+                    let _ = conn.flush();
+                    continue;
+                }
+
+                if over_self {
+                    over_self = false;
+                    last_is_move = None;
+                    if let Some(tx) = &inbound_tx {
+                        let _ = tx.unbounded_send(ExternalInboundEvent::Left);
+                    }
+                }
+
                 if target != current_target {
                     if let Some(prev) = current_target.take() {
                         send_xdnd_leave(&conn, helper_win, prev, &atoms);
@@ -173,6 +223,18 @@ fn run_xdnd_source(paths: Vec<PathBuf>, prefer_move: bool) -> Result<ExternalDra
             }
             Event::ButtonRelease(ev) => {
                 let _ = conn.ungrab_pointer(x11rb::CURRENT_TIME);
+                if over_self {
+                    if let Some(tx) = &inbound_tx {
+                        let pos =
+                            translate_to_window(&conn, root, source_window, ev.root_x, ev.root_y);
+                        let _ = tx.unbounded_send(ExternalInboundEvent::Dropped {
+                            paths: Vec::new(),
+                            pos,
+                        });
+                    }
+                    outcome = ExternalDragOutcome::Copied;
+                    break;
+                }
                 if let Some(t) = current_target {
                     if target_accepts {
                         send_xdnd_drop(&conn, helper_win, t, ev.time, &atoms);
@@ -251,6 +313,21 @@ fn run_xdnd_source(paths: Vec<PathBuf>, prefer_move: bool) -> Result<ExternalDra
     let _ = conn.destroy_window(helper_win);
     let _ = conn.flush();
     Ok(outcome)
+}
+
+fn translate_to_window(
+    conn: &RustConnection,
+    root: u32,
+    window: u32,
+    root_x: i16,
+    root_y: i16,
+) -> Option<Point> {
+    let reply = conn
+        .translate_coordinates(root, window, root_x, root_y)
+        .ok()?
+        .reply()
+        .ok()?;
+    Some(Point::new(reply.dst_x as f32, reply.dst_y as f32))
 }
 
 fn find_xdnd_target(

@@ -1,3 +1,4 @@
+use super::dnd::DropZones;
 use super::panel::LoadedDirectory;
 use super::watch::{WatchHandle, WatchKey};
 use crate::dnd::{ExternalDragOutcome, ExternalInboundEvent};
@@ -89,6 +90,7 @@ pub enum Message {
     TabDragLeave(Side, usize),
     DragTabHoverTick,
     DragCursorLeftWindow,
+    DropZonesMeasured(DropZones),
     ExternalDragFinished(ExternalDragOutcome),
     ExternalInbound(ExternalInboundEvent),
     ModifiersChanged(Modifiers),

@@ -10,7 +10,7 @@ use sought_drives::{DriveId, DriveInfo, DriveKind, DriveState, DriveTarget, Mock
 use sought_fs::{FileSystem, MockFs, MockMeta};
 use sought_theme::AppPalette;
 use sought_ui::app::{AppDeps, Message, Side, Sought};
-use sought_ui::dnd::NoopDndPlatform;
+use sought_ui::dnd::{DndPlatform, NoopDndPlatform};
 use sought_ui::icons::IconSet;
 use sought_ui::launcher::{LaunchEvent, MockLauncher};
 use std::path::{Path, PathBuf};
@@ -67,12 +67,44 @@ impl TestHarness {
         )
     }
 
+    /// Fixture with `local_path() == Some(path)` and a custom `DndPlatform` for testing
+    /// native-first drag-and-drop lifecycles hermetically.
+    pub fn new_with_local_mock_and_dnd(dnd: Arc<dyn DndPlatform>) -> Self {
+        let fs = Arc::new(build_fixture_fs().with_local_paths(true));
+        Self::with_fs_stores_and_dnd(
+            fs,
+            PathBuf::from("/home/alex/projects/sought"),
+            PathBuf::from("/home/alex/Documents"),
+            MemoryConfigStore::new(),
+            MemorySessionStore::new(),
+            dnd,
+        )
+    }
+
     pub fn with_fs_and_stores(
         fs: Arc<MockFs>,
         left_start: PathBuf,
         right_start: PathBuf,
         config_store: MemoryConfigStore,
         session_store: MemorySessionStore,
+    ) -> Self {
+        Self::with_fs_stores_and_dnd(
+            fs,
+            left_start,
+            right_start,
+            config_store,
+            session_store,
+            Arc::new(NoopDndPlatform),
+        )
+    }
+
+    pub fn with_fs_stores_and_dnd(
+        fs: Arc<MockFs>,
+        left_start: PathBuf,
+        right_start: PathBuf,
+        config_store: MemoryConfigStore,
+        session_store: MemorySessionStore,
+        dnd: Arc<dyn DndPlatform>,
     ) -> Self {
         let launcher = MockLauncher::new();
         let app_registry = MockAppRegistry::new();
@@ -88,7 +120,7 @@ impl TestHarness {
             session_store: Arc::new(session_store.clone()),
             launcher: Arc::new(launcher.clone()),
             app_registry: Arc::new(app_registry.clone()),
-            dnd: Arc::new(NoopDndPlatform),
+            dnd,
             gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
             clipboard: Arc::new(clipboard.clone()),
             drive_manager: Arc::clone(&drives) as Arc<dyn sought_drives::DriveManager>,

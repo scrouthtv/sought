@@ -15,7 +15,7 @@ mod watch;
 
 pub use clipboard::ClipboardState;
 pub use dialogs::{ActiveOp, Dialog, OpenWithDialogState};
-pub use dnd::{ActiveDrag, DndState, DragCandidate, DropTarget, ExternalHoverState};
+pub use dnd::{ActiveDrag, DndState, DragCandidate, DropTarget, DropZones, ExternalHoverState};
 pub use drives::{DriveContextMenuState, DriveState};
 pub use message::{
     CONSOLE_INPUT_ID, DIALOG_INPUT_ID, FILTER_INPUT_ID, LoadMode, Message, Side, TopMenu,
@@ -665,6 +665,9 @@ impl Sought {
             }
             Message::WindowUnfocused(id) => {
                 self.windows.on_unfocused(id);
+                if id == self.windows.main {
+                    self.dnd.on_main_window_unfocused();
+                }
                 Task::none()
             }
             Message::WindowClosed(id) => self.handle_window_closed(id),
@@ -677,7 +680,8 @@ impl Sought {
             Message::TabDragHover(side, idx) => self.handle_tab_drag_hover(side, idx),
             Message::TabDragLeave(side, idx) => self.handle_tab_drag_leave(side, idx),
             Message::DragTabHoverTick => self.handle_drag_tab_hover_tick(),
-            Message::DragCursorLeftWindow => self.handoff_outbound_drag(),
+            Message::DragCursorLeftWindow => self.handle_drag_cursor_left_window(),
+            Message::DropZonesMeasured(zones) => self.handle_drop_zones_measured(zones),
             Message::ExternalDragFinished(outcome) => self.handle_external_drag_finished(outcome),
             Message::ExternalInbound(evt) => self.handle_external_inbound(evt),
             Message::ModifiersChanged(mods) => {
