@@ -1,3 +1,6 @@
+#[path = "../tests/common/papirus.rs"]
+mod papirus;
+
 use iced::alignment::{Horizontal, Vertical};
 use iced::futures::StreamExt;
 use iced::keyboard::key::{Named, Physical};
@@ -267,7 +270,7 @@ fn capture_main_screen(palette: AppPalette, output_path: &Path) {
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
         palette,
-        icons: IconSet::embedded(palette.is_dark),
+        icons: IconSet::embedded_with_lookup(palette.is_dark, papirus::lookup),
         window_size: SCREENSHOT_SIZE,
     });
     drain_task(&mut app, init_task);
@@ -332,7 +335,7 @@ fn capture_console_screenshot(
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
         palette,
-        icons: IconSet::embedded(palette.is_dark),
+        icons: IconSet::embedded_with_lookup(palette.is_dark, papirus::lookup),
         window_size: SCREENSHOT_SIZE,
     });
     drain_task(&mut app, init_task);
@@ -397,7 +400,7 @@ fn capture_quick_view_code(palette: AppPalette, output_path: &Path) {
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
         palette,
-        icons: IconSet::embedded(palette.is_dark),
+        icons: IconSet::embedded_with_lookup(palette.is_dark, papirus::lookup),
         window_size: SCREENSHOT_SIZE,
     });
     drain_task(&mut app, init_task);
@@ -461,7 +464,7 @@ fn capture_preview_image_window(palette: AppPalette, image_bytes: Vec<u8>, outpu
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
         palette,
-        icons: IconSet::embedded(palette.is_dark),
+        icons: IconSet::embedded_with_lookup(palette.is_dark, papirus::lookup),
         window_size: SCREENSHOT_SIZE,
     });
     drain_task(&mut app, init_task);
@@ -540,7 +543,7 @@ fn capture_conflict_dialog(palette: AppPalette, output_path: &Path) {
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
         palette,
-        icons: IconSet::embedded(palette.is_dark),
+        icons: IconSet::embedded_with_lookup(palette.is_dark, papirus::lookup),
         window_size: SCREENSHOT_SIZE,
     });
     drain_task(&mut app, init_task);
@@ -611,7 +614,7 @@ fn capture_options_color_window(palette: AppPalette, output_path: &Path) {
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
         palette,
-        icons: IconSet::embedded(palette.is_dark),
+        icons: IconSet::embedded_with_lookup(palette.is_dark, papirus::lookup),
         window_size: SCREENSHOT_SIZE,
     });
     drain_task(&mut app, init_task);
@@ -701,7 +704,7 @@ fn capture_open_with_submenu(palette: AppPalette, output_path: &Path) {
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
         palette,
-        icons: IconSet::embedded(palette.is_dark),
+        icons: IconSet::embedded_with_lookup(palette.is_dark, papirus::lookup),
         window_size: SCREENSHOT_SIZE,
     });
     drain_task(&mut app, init_task);

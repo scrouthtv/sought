@@ -97,8 +97,6 @@ def main() -> int:
                 "--quiet",
                 "--example",
                 "screenshots",
-                "--features",
-                "papirus-icons",
             ],
             cwd=repo_root,
             check=True,
@@ -112,7 +110,7 @@ def main() -> int:
         if not compare_directories(committed_dir, screenshots_dir, args.max_mean_diff):
             log_error(
                 "Screenshots in docs/screenshots/ are out of date. Regenerate them with:\n"
-                "  cargo run -p sought-ui --example screenshots --features papirus-icons && python3 docs/screenshots/combine.py"
+                "  cargo run -p sought-ui --example screenshots && python3 docs/screenshots/combine.py"
             )
             return 1
 

@@ -16,7 +16,6 @@ default = [
     "preview-pdf",
 ]
 desktop-integration = []
-papirus-icons = []
 preview-code = ["sought-preview/code"]
 preview-image = ["sought-preview/image"]
 preview-markdown = ["sought-preview/markdown"]

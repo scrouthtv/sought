@@ -26,12 +26,7 @@
 cargo run -p sought-ui
 ```
 
-The app tries to retrieve file icons from the OS first.
-If that fails, it may use bundled icons from [papirus-icon-theme](https://github.com/PapirusDevelopmentTeam/papirus-icon-theme).
-To reduce executable size, bundling the icon pack is optional:
-```bash
-cargo run -p sought-ui --features papirus-icons
-```
+The app retrieves file icons from the host OS and falls back to minimal inline SVGs if no OS icon matches.
 
 ### Installing the Desktop Entry & Icon (Linux / Wayland)
 
@@ -62,7 +57,7 @@ cargo test --workspace
 Regenerate the main-screen screenshots (`docs/screenshots/main-dark.png` and `docs/screenshots/main-light.png`):
 
 ```bash
-cargo run -p sought-ui --example screenshots --features papirus-icons
+cargo run -p sought-ui --example screenshots
 ```
 
 ## Documentation

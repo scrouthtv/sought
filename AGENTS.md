@@ -29,7 +29,7 @@ cargo test --workspace --quiet --message-format=short
 cargo clippy --workspace --quiet --all-targets --no-deps
 
 # Regenerate main-screen screenshots (dark + light) after UI changes
-cargo run -p sought-ui --quiet --example screenshots --features papirus-icons
+cargo run -p sought-ui --quiet --example screenshots
 
 # Run the desktop app (use release mode for smooth UI performance)
 cargo run -r -p sought-ui --quiet
@@ -82,7 +82,7 @@ cargo run -r -p sought-ui --quiet
 
 ### 6. Cross-Platform, Dependencies & Feature Flags
 - Gate OS-specific code cleanly with `#[cfg(...)]` so Linux (Wayland + X11), Windows, and macOS all stay healthy.
-- Minimize new dependencies and keep optional bundled assets behind feature flags (e.g. `papirus-icons`).
+- Minimize new dependencies and keep optional bundled assets behind feature flags.
 
 ### 7. Never Assume a Local Filesystem (`FileSystem` Abstraction)
 - Never assume `FileEntry::path` or `panel.cwd` lives on the host OS disk. Route filesystem operations, MIME detection, path separators, and breadcrumbs through `FileSystem` (`fs.detect_mime`, `fs.path_separator`, `fs.breadcrumbs`) — never call `std::fs::*` or use `std::path::MAIN_SEPARATOR` outside `LocalFs`.
@@ -112,5 +112,5 @@ cargo run -r -p sought-ui --quiet
 | `config.toml` schema, persistence, adding options/categories | [`docs/configuration.md`](docs/configuration.md) |
 | Right-click hold trigger, floating overlay, adding context menu items | [`docs/context-menu.md`](docs/context-menu.md) |
 | In-app & cross-app DnD (Wayland, X11, Windows, macOS) | [`docs/drag-and-drop.md`](docs/drag-and-drop.md) |
-| Cross-platform OS icon lookup, MIME detection, `papirus-icons` | [`docs/icons.md`](docs/icons.md) |
+| Cross-platform OS icon lookup, MIME detection | [`docs/icons.md`](docs/icons.md) |
 | Secondary window lifecycle, focus/select-all, dialog button styles, Enter/Escape | [`docs/windows-and-dialogs.md`](docs/windows-and-dialogs.md) |

@@ -4,7 +4,7 @@ This guide explains how `sought`'s hermetic end-to-end (E2E) test suite works an
 
 See also:
 - [Architecture & Developer Guide](architecture.md) — workspace layout, `FileSystem` trait, `ops`, and `iced::daemon` multi-window model
-- [OS Icon Retrieval](icons.md) — `IconSet::embedded` and optional `papirus-icons` fallback
+- [OS Icon Retrieval](icons.md) — `IconSet::embedded` and test-only mock icon pack
 - [Conflict Resolution](conflict-resolution.md) — interactive copy/move conflict dialog covered by both E2E tests and screenshots
 
 ---
@@ -28,10 +28,10 @@ cargo test --workspace --quiet
 cargo test -p sought-ui --test e2e --quiet
 
 # Run with the bundled Papirus-style SVG icon fallback enabled
-cargo test --workspace --features sought-ui/papirus-icons --quiet
+cargo test --workspace --quiet
 
 # Regenerate all screenshots (dark + light) into docs/screenshots/
-cargo run -p sought-ui --example screenshots --features papirus-icons --quiet
+cargo run -p sought-ui --example screenshots --quiet
 ```
 
 > [!IMPORTANT]
@@ -52,7 +52,7 @@ cargo run -p sought-ui --example screenshots --features papirus-icons --quiet
 | External launchers (`launcher`) | `Arc<SystemLauncher>` | `Arc<MockLauncher>` (`crates/sought-ui/src/launcher.rs`) — records `View`, `OpenWith`, `Edit`, `Terminal` |
 | Platform drag-and-drop (`dnd`) | Platform backend | `Arc<NoopDndPlatform>` (`crates/sought-ui/src/dnd.rs`) |
 | Theme palette (`palette`) | `detect_theme()` | `AppPalette::default_dark()` / `AppPalette::default_light()` |
-| Icons (`icons`) | `IconSet::load(...)` | `IconSet::embedded(is_dark)` — compiled-in SVGs (+ `papirus-icons` when enabled), zero OS icon lookups |
+| Icons (`icons`) | `IconSet::load(...)` | `IconSet::embedded_with_lookup(is_dark, papirus::lookup)` — compiled-in SVGs + test-only mock Papirus pack, zero OS icon lookups |
 
 ### `MockFs` Details
 
@@ -137,7 +137,7 @@ fn my_new_workflow() {
 The screenshot generator lives in `crates/sought-ui/examples/screenshots.rs`. Running:
 
 ```bash
-cargo run -p sought-ui --quiet --example screenshots --features papirus-icons
+cargo run -p sought-ui --quiet --example screenshots
 ```
 
 renders screenshots headlessly using `MockFs`, `MemoryConfigStore`, `MemorySessionStore`, `MockLauncher`, `NoopDndPlatform`, and `IconSet::embedded` into `docs/screenshots/`:
@@ -255,7 +255,7 @@ Follow these steps in `crates/sought-ui/examples/screenshots.rs` to capture a ne
 
 4. **Run and visually inspect**:
    ```bash
-   cargo run -p sought-ui --quiet --example screenshots --features papirus-icons
+   cargo run -p sought-ui --quiet --example screenshots
    ```
    Commit the generated PNGs under `docs/screenshots/` and reference them from `README.md` or the relevant `docs/*.md` guide.
 
@@ -278,5 +278,5 @@ GitHub Actions runs on every push to `main` and every pull request:
 - **Cross-platform Test & Clippy (`ubuntu-latest`, `macos-latest`, `windows-latest`)**: runs `cargo test --workspace --quiet` and `cargo clippy --workspace --quiet --all-targets --no-deps -- -D warnings`.
   - E2E tests use `primary_mod()` (`tests/common/mod.rs`) so primary shortcuts send `Command` on macOS and `Ctrl` on Linux/Windows.
   - `MockFs` overrides `FileSystem::path_separator()` to `"/"` so POSIX-style virtual test paths behave identically on Windows.
-- **Screenshot freshness (Linux)**: runs `python3 docs/screenshots/verify.py`, which regenerates screenshots via `cargo run -p sought-ui --quiet --example screenshots --features papirus-icons` and `docs/screenshots/combine.py`, then compares generated PNGs against the committed ones using Pillow (allowing minor cross-distro font-hinting drift while failing on real UI/dimension/missing-file changes and uploading generated PNGs as an artifact on failure).
+- **Screenshot freshness (Linux)**: runs `python3 docs/screenshots/verify.py`, which regenerates screenshots via `cargo run -p sought-ui --quiet --example screenshots` and `docs/screenshots/combine.py`, then compares generated PNGs against the committed ones using Pillow (allowing minor cross-distro font-hinting drift while failing on real UI/dimension/missing-file changes and uploading generated PNGs as an artifact on failure).
 - **Documentation metric (PRs)**: verifies that at least 2% of changed non-lockfile, non-test/example text lines touch documentation (`docs/`, `*.md`, or Rust `//` comments). Can be bypassed for pure internal refactors or trivial bug fixes via the `skip-docs-metric` PR label.

@@ -1,3 +1,5 @@
+pub mod papirus;
+
 use iced::futures::StreamExt;
 use iced::keyboard::key::{Code, Named, Physical};
 use iced::keyboard::{Key, Location, Modifiers};
@@ -125,7 +127,7 @@ impl TestHarness {
             clipboard: Arc::new(clipboard.clone()),
             drive_manager: Arc::clone(&drives) as Arc<dyn sought_drives::DriveManager>,
             palette: AppPalette::default_dark(),
-            icons: IconSet::embedded(true),
+            icons: IconSet::embedded_with_lookup(true, papirus::lookup),
             window_size: TEST_WINDOW_SIZE,
         });
 

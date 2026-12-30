@@ -96,6 +96,9 @@ impl ResolvedIcons {
     }
 }
 
+/// Optional icon lookup callback used by offline/mock [`IconSet`] instances (tests & screenshots).
+pub type IconFallbackFn = fn(&[String]) -> Option<&'static [u8]>;
+
 /// Thread-safe snapshot of [`IconSet`] lookup state used to resolve OS icons off the UI thread.
 #[derive(Clone)]
 pub struct IconResolver {
@@ -107,6 +110,7 @@ pub struct IconResolver {
     known_paths: HashSet<PathBuf>,
     icon_name_cache: HashMap<(usize, String), Option<IconHandle>>,
     offline: bool,
+    offline_lookup: Option<IconFallbackFn>,
 }
 
 impl IconResolver {
@@ -125,7 +129,7 @@ impl IconResolver {
             }
             let candidates = icon_candidates_for_mime(mime);
             let handle = if self.offline {
-                resolve_embedded_candidates(&candidates)
+                resolve_offline_candidates(&candidates, self.offline_lookup)
                     .unwrap_or_else(|| self.file_fallback.clone())
             } else {
                 resolve_candidates(
@@ -160,7 +164,7 @@ impl IconResolver {
                 let handle = match &app.icon {
                     Some(sought_apps::AppIconSource::NameOrPath(spec)) => {
                         let candidates = vec![spec.to_lowercase()];
-                        resolve_embedded_candidates(&candidates)
+                        resolve_offline_candidates(&candidates, self.offline_lookup)
                     }
                     _ => None,
                 }
@@ -375,13 +379,23 @@ pub struct IconSet {
     path_cache: HashMap<PathBuf, CachedPathIcon>,
     path_cache_clock: u64,
     offline: bool,
+    offline_lookup: Option<IconFallbackFn>,
 }
 
 impl IconSet {
-    /// Load icons exclusively from compiled-in embedded SVG/PNG assets (and bundled
-    /// `papirus-icons` SVGs when enabled), never reading from the local OS filesystem
-    /// or invoking platform shell icon APIs.
+    /// Load icons exclusively from compiled-in inline SVG fallbacks, never reading from
+    /// the local OS filesystem or invoking platform shell icon APIs.
     pub fn embedded(is_dark: bool) -> Self {
+        Self::embedded_internal(is_dark, None)
+    }
+
+    /// Load icons exclusively from compiled-in inline SVG fallbacks plus an optional
+    /// mock lookup callback (used by E2E tests and the screenshot generator).
+    pub fn embedded_with_lookup(is_dark: bool, lookup: IconFallbackFn) -> Self {
+        Self::embedded_internal(is_dark, Some(lookup))
+    }
+
+    fn embedded_internal(is_dark: bool, offline_lookup: Option<IconFallbackFn>) -> Self {
         let parent_svg = if is_dark {
             FALLBACK_PARENT_DARK_SVG
         } else {
@@ -409,6 +423,7 @@ impl IconSet {
             path_cache: HashMap::new(),
             path_cache_clock: 0,
             offline: true,
+            offline_lookup,
         }
     }
 
@@ -533,6 +548,7 @@ impl IconSet {
             path_cache: HashMap::new(),
             path_cache_clock: 0,
             offline: false,
+            offline_lookup: None,
         }
     }
 
@@ -596,6 +612,7 @@ impl IconSet {
             known_paths: HashSet::new(),
             icon_name_cache: self.icon_name_cache.clone(),
             offline: self.offline,
+            offline_lookup: self.offline_lookup,
         }
     }
 
@@ -814,7 +831,10 @@ fn resolve_candidates(
     #[cfg(not(target_os = "linux"))]
     let _ = (themes, icon_size, icon_name_cache);
 
-    resolve_embedded_candidates(candidates)
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    let _ = (themes, icon_size, icon_name_cache);
+
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -877,15 +897,15 @@ fn resolve_linux_app_icon(spec: &str, themes: &[String], size: u16) -> Option<Ic
     None
 }
 
-fn resolve_embedded_candidates(candidates: &[String]) -> Option<IconHandle> {
-    #[cfg(feature = "papirus-icons")]
-    if let Some(bytes) = crate::papirus::lookup(candidates) {
+fn resolve_offline_candidates(
+    candidates: &[String],
+    offline_lookup: Option<IconFallbackFn>,
+) -> Option<IconHandle> {
+    if let Some(lookup) = offline_lookup
+        && let Some(bytes) = lookup(candidates)
+    {
         return Some(IconHandle::Svg(svg::Handle::from_memory(bytes)));
     }
-
-    #[cfg(not(feature = "papirus-icons"))]
-    let _ = candidates;
-
     None
 }
 

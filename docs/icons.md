@@ -8,7 +8,7 @@
 
 Icon retrieval is split between two crates:
 - **`crates/sought-fs`** (`src/mime.rs`, `src/lib.rs`, `src/local.rs`, `src/mock.rs`): MIME type detection (`FileSystem::detect_mime` / `detect_mime_from_bytes`) and Freedesktop icon candidate generation (`icon_candidates_for_mime`).
-- **`crates/sought-ui`** (`src/icons.rs`, `src/icons_win.rs`, `src/icons_mac.rs`, `src/papirus.rs`): platform-specific icon extraction, caching, and rendering.
+- **`crates/sought-ui`** (`src/icons.rs`, `src/icons_win.rs`, `src/icons_mac.rs`): platform-specific icon extraction, caching, and rendering.
 
 ```mermaid
 flowchart LR
@@ -17,7 +17,7 @@ flowchart LR
     Tasks --> Linux["Linux: freedesktop-icons (SVG)"]
     Tasks --> Win["Windows: SHGetFileInfoW (RGBA)"]
     Tasks --> Mac["macOS: NSWorkspace iconForFile (RGBA)"]
-    Tasks --> Fallback["Fallback: papirus-icons (optional) / inline SVG"]
+    Tasks --> Fallback["Fallback: inline SVG"]
     Dialogs["app/dialogs.rs: async IconResolver for conflicts"] --> Linux
     Dialogs --> Win
     Dialogs --> Mac
@@ -191,19 +191,11 @@ On macOS, `extract_nsworkspace_icon(path)` uses AppKit via `objc2`, `objc2-found
 
 ---
 
-## 5. Fallbacks, Symlinks & Optional `papirus-icons` Feature
+## 5. Fallbacks & Symlinks
 
-### Optional `papirus-icons` Feature
+### Mock Icon Pack for Tests & Screenshots
 
-`crates/sought-ui/Cargo.toml` defines a disabled-by-default feature flag:
-
-```toml
-[features]
-default = []
-papirus-icons = []
-```
-
-When enabled (`cargo build -p sought-ui --features papirus-icons`), `resolve_candidates` falls back to curated Papirus-style category SVGs in `crates/sought-ui/src/papirus.rs` (PDF, image, audio, video, archive, executable, script, code, text, and special folders) whenever no OS theme icon matches. When disabled, it falls back directly to the minimal inline SVG constants in `icons.rs`.
+For hermetic E2E tests and headless screenshot generation, `crates/sought-ui/tests/common/papirus.rs` provides a curated Papirus-style mock SVG icon pack injected via `IconSet::embedded_with_lookup(is_dark, papirus::lookup)`. Production builds do not compile this mock pack and fall back directly to the minimal inline SVG constants in `icons.rs`.
 
 ### Symlink Overlay Badge
 
@@ -234,7 +226,7 @@ In `crates/sought-ui/src/ui/panel.rs`, `EntryKind::SymlinkDir` and `EntryKind::S
 | [`crates/sought-ui/src/icons.rs`](../crates/sought-ui/src/icons.rs) | `IconHandle`, `IconSet`, `IconResolver`, caching (`warm_cache` / `icon_for`), Linux theme lookup, special XDG folders, inline SVG fallbacks |
 | [`crates/sought-ui/src/icons_win.rs`](../crates/sought-ui/src/icons_win.rs) | Windows `SHGetFileInfoW` → RGBA extraction |
 | [`crates/sought-ui/src/icons_mac.rs`](../crates/sought-ui/src/icons_mac.rs) | macOS `NSWorkspace::iconForFile` → RGBA extraction |
-| [`crates/sought-ui/src/papirus.rs`](../crates/sought-ui/src/papirus.rs) | Optional bundled Papirus-style category SVGs (`--features papirus-icons`) |
+| [`crates/sought-ui/tests/common/papirus.rs`](../crates/sought-ui/tests/common/papirus.rs) | Mock Papirus-style SVGs used only by E2E tests and the screenshot generator |
 | [`crates/sought-ui/src/ui/panel.rs`](../crates/sought-ui/src/ui/panel.rs) | Dynamic icon/row sizing (`row_height_for_font_size`, `icon_size_for_font_size`), zero-padding icon cell centering, header alignment, and symlink badge overlay (`stack!`) |
 | [`crates/sought-ui/src/app/tasks.rs`](../crates/sought-ui/src/app/tasks.rs) | Runs background MIME & platform icon resolution for startup and directory updates, then sends `ResolvedIcons` back to the UI |
 | [`crates/sought-ui/src/app/dialogs.rs`](../crates/sought-ui/src/app/dialogs.rs) | Resolves file conflict dialog icons asynchronously via `IconResolver` and `Message::ConflictIconsReady` |
