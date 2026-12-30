@@ -234,9 +234,14 @@ impl Sought {
             Some(TopMenu::Edit) => {
                 stack![content, view_edit_dropdown(self.appearance.palette)].into()
             }
-            Some(TopMenu::Mark) => {
-                stack![content, view_mark_dropdown(self.appearance.palette)].into()
-            }
+            Some(TopMenu::Mark) => stack![
+                content,
+                view_mark_dropdown(
+                    self.appearance.palette,
+                    self.config.file_browsing.quick_filter_default_mode
+                )
+            ]
+            .into(),
             Some(TopMenu::Configuration) => {
                 stack![content, view_configuration_dropdown(self.appearance.palette)].into()
             }

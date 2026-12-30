@@ -977,12 +977,47 @@ impl Sought {
                 in_terminal,
             ),
             Message::CloseCommandHelp => self.close_command_help(),
+            Message::OpenQuickFilter(mode) => {
+                self.menus.open = None;
+                self.open_quick_filter(mode)
+            }
             Message::FilterChanged(value) => {
                 self.filter_focused = true;
                 let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
+                let fallback_h = self.fallback_viewport_height();
                 let panel = self.active_panel_mut();
                 panel.set_filter(value, case_mode);
-                panel.scroll_to_top()
+                let scroll = match panel.filter_mode {
+                    sought_config::QuickFilterMode::Filter => panel.scroll_to_top(),
+                    sought_config::QuickFilterMode::Search => {
+                        panel.scroll_cursor_into_view(fallback_h)
+                    }
+                };
+                let qv = self.sync_quick_view();
+                Task::batch([scroll, qv])
+            }
+            Message::FilterToggleMode => self.toggle_quick_filter_mode(),
+            Message::FilterToggleRegex => {
+                self.filter_focused = true;
+                let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
+                let fallback_h = self.fallback_viewport_height();
+                let panel = self.active_panel_mut();
+                panel.filter_regex = !panel.filter_regex;
+                panel.apply_filter(case_mode);
+                let scroll = panel.scroll_cursor_into_view(fallback_h);
+                let qv = self.sync_quick_view();
+                Task::batch([scroll, qv, operation::focus(Id::new(FILTER_INPUT_ID))])
+            }
+            Message::FilterCycleCase => {
+                self.filter_focused = true;
+                let default_case = self.config.file_browsing.quick_filter_case_sensitivity;
+                let fallback_h = self.fallback_viewport_height();
+                let panel = self.active_panel_mut();
+                panel.filter_case_mode = panel.filter_case_mode.cycle();
+                panel.apply_filter(default_case);
+                let scroll = panel.scroll_cursor_into_view(fallback_h);
+                let qv = self.sync_quick_view();
+                Task::batch([scroll, qv, operation::focus(Id::new(FILTER_INPUT_ID))])
             }
             Message::FilterClose => {
                 self.filter_focused = false;
@@ -1222,6 +1257,11 @@ impl Sought {
             Message::SetAutoRefresh(enabled) => {
                 self.config.file_browsing.auto_refresh = enabled;
                 self.sync_watches();
+                self.persist_config()
+            }
+            Message::SetQuickFilterDefaultMode(mode) => {
+                self.windows.options.open_dropdown_count = 0;
+                self.config.file_browsing.quick_filter_default_mode = mode;
                 self.persist_config()
             }
             Message::SetQuickFilterCase(mode) => {

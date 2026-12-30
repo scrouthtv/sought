@@ -1,9 +1,9 @@
 use crate::app::{DriveState, Message, Side, TabGroup, FILTER_INPUT_ID};
 use crate::icons::IconSet;
 use crate::theme::{
-    col_header_style, console_input_style, divider_style, drive_bar_style, drive_button_style,
-    flat_button_style, menu_dropdown_style, panel_frame_style, panel_header_style,
-    row_container_style, tab_bar_style, tab_item_style, to_color,
+    col_header_style, divider_style, drive_bar_style, drive_button_style, filter_input_style,
+    filter_toggle_button_style, flat_button_style, menu_dropdown_style, panel_frame_style,
+    panel_header_style, row_container_style, tab_bar_style, tab_item_style, to_color,
 };
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
@@ -12,8 +12,8 @@ use iced::widget::{
 };
 use iced::{font, mouse, Element, Font, Length, Padding};
 use sought_config::{
-    BreadcrumbSeparator, FileBrowsingConfig, FontSpec, ResizableColumn, MAX_FONT_SIZE,
-    MIN_FONT_SIZE,
+    BreadcrumbSeparator, FileBrowsingConfig, FontSpec, QuickFilterCase, QuickFilterMode,
+    ResizableColumn, MAX_FONT_SIZE, MIN_FONT_SIZE,
 };
 use sought_drives::format_drive_tooltip;
 use sought_fs::{EntryKind, SortKey, SortOrder, SortSpec};
@@ -494,8 +494,14 @@ pub fn view_panel<'a>(
         let is_selected = idx == panel.cursor;
         let is_marked = panel.marked.contains(&entry.path);
         let is_cut = cut_paths.is_some_and(|set| set.contains(&entry.path));
+        let is_search_dimmed = active
+            && panel.filter_active
+            && panel.filter_mode == QuickFilterMode::Search
+            && !panel.filter.is_empty()
+            && entry.kind != EntryKind::Parent
+            && !panel.is_search_match(idx);
         let is_alt = idx % 2 == 1;
-        let row_fg = if is_cut {
+        let row_fg = if is_cut || is_search_dimmed {
             Some(to_color(palette.muted_fg))
         } else {
             None
@@ -641,27 +647,133 @@ pub fn view_panel<'a>(
     .on_exit(Message::PanelBodyHoverLeft(side));
 
     let list_area: Element<'a, Message> = if active && panel.filter_active {
-        let count_label = format!("{}/{}", panel.filtered_count(), panel.total_count());
+        let is_search = panel.filter_mode == QuickFilterMode::Search;
+        let placeholder = if panel.filter_regex {
+            if is_search {
+                "Search regex..."
+            } else {
+                "Filter regex..."
+            }
+        } else if is_search {
+            "Type to search (*, ?)..."
+        } else {
+            "Type to filter (*, ?)..."
+        };
+
+        let raw_input = text_input(placeholder, &panel.filter)
+            .id(FILTER_INPUT_ID)
+            .on_input(Message::FilterChanged)
+            .size(FONT_SIZE)
+            .padding(Padding::from([3, 6]))
+            .style(filter_input_style(palette, panel.filter_regex_error.is_some()));
+
+        let input_widget: Element<'a, Message> = if let Some(err) = &panel.filter_regex_error {
+            tooltip(
+                raw_input,
+                container(
+                    text(format!("Invalid regex: {err}"))
+                        .size(FONT_SIZE - 1.5)
+                        .color(to_color(palette.danger_fg)),
+                )
+                .padding(Padding::from([4, 8]))
+                .style(menu_dropdown_style(palette)),
+                tooltip::Position::Top,
+            )
+            .into()
+        } else {
+            raw_input.into()
+        };
+
+        let shortcut_label = if cfg!(target_os = "macos") {
+            "⌘S"
+        } else {
+            "Ctrl+S"
+        };
+        let (mode_label, mode_tip) = if is_search {
+            ("Search", format!("Switch to Filter ({shortcut_label})"))
+        } else {
+            ("Filter", format!("Switch to Search ({shortcut_label})"))
+        };
+        let mode_btn = tooltip(
+            button(text(mode_label).size(FONT_SIZE - 1.5))
+                .padding(Padding::from([2, 6]))
+                .style(filter_toggle_button_style(palette, !is_search))
+                .on_press(Message::FilterToggleMode),
+            container(text(mode_tip).size(FONT_SIZE - 1.5))
+                .padding(Padding::from([4, 8]))
+                .style(menu_dropdown_style(palette)),
+            tooltip::Position::Top,
+        );
+
+        let regex_btn = tooltip(
+            button(text(".*").size(FONT_SIZE - 1.5))
+                .padding(Padding::from([2, 6]))
+                .style(filter_toggle_button_style(palette, panel.filter_regex))
+                .on_press(Message::FilterToggleRegex),
+            container(
+                text(if panel.filter_regex {
+                    "Regular expression: On"
+                } else {
+                    "Regular expression: Off"
+                })
+                .size(FONT_SIZE - 1.5),
+            )
+            .padding(Padding::from([4, 8]))
+            .style(menu_dropdown_style(palette)),
+            tooltip::Position::Top,
+        );
+
+        let (case_label, case_tip, case_active) = match panel.filter_case_mode {
+            QuickFilterCase::Insensitive => ("aa", "Case: Insensitive (click to cycle)", false),
+            QuickFilterCase::Smart => ("Aa", "Case: Smart (click to cycle)", true),
+            QuickFilterCase::Sensitive => ("AA", "Case: Sensitive (click to cycle)", true),
+        };
+        let case_btn = tooltip(
+            button(text(case_label).size(FONT_SIZE - 1.5))
+                .padding(Padding::from([2, 6]))
+                .style(filter_toggle_button_style(palette, case_active))
+                .on_press(Message::FilterCycleCase),
+            container(text(case_tip).size(FONT_SIZE - 1.5))
+                .padding(Padding::from([4, 8]))
+                .style(menu_dropdown_style(palette)),
+            tooltip::Position::Top,
+        );
+
+        let (count_label, no_matches) = if is_search {
+            if panel.filter.is_empty() {
+                (format!("{}", panel.total_count()), false)
+            } else {
+                let (cur, total) = panel.search_match_position();
+                (format!("{cur}/{total}"), total == 0)
+            }
+        } else {
+            let count = panel.filtered_count();
+            (
+                format!("{count}/{}", panel.total_count()),
+                !panel.filter.is_empty() && count == 0,
+            )
+        };
+        let count_color = if no_matches {
+            to_color(palette.danger_fg)
+        } else {
+            to_color(palette.muted_fg)
+        };
+
         let filter_bar = container(
             row![
-                text("Filter:")
-                    .size(FONT_SIZE - 1.0)
-                    .color(to_color(palette.muted_fg)),
-                text_input("Type to filter (* wildcard)...", &panel.filter)
-                    .id(FILTER_INPUT_ID)
-                    .on_input(Message::FilterChanged)
-                    .size(FONT_SIZE)
-                    .padding(Padding::from([3, 6]))
-                    .style(console_input_style(palette)),
+                input_widget,
+                mode_btn,
+                regex_btn,
+                case_btn,
                 text(count_label)
                     .size(FONT_SIZE - 1.5)
-                    .color(to_color(palette.muted_fg)),
+                    .color(count_color),
                 button(text("×").size(FONT_SIZE))
                     .padding(Padding::from([2, 6]))
                     .style(flat_button_style(palette))
                     .on_press(Message::FilterClose),
             ]
-            .spacing(6)
+            .spacing(5)
             .align_y(Vertical::Center),
         )
         .width(Length::Fill)

@@ -10,7 +10,7 @@ use iced::widget::{
     tooltip, Space,
 };
 use iced::{Element, Font, Length, Padding};
-use sought_config::{CommandExecutionMode, FontSpec, MIN_FONT_SIZE};
+use sought_config::{CommandExecutionMode, FontSpec, QuickFilterMode, MIN_FONT_SIZE};
 use sought_console::{Console, ConsoleOutput, BUILTIN_HELP};
 use sought_fs::{
     format_size, ConflictResolution, FileConflict, FileEntry, FileOpKind, FileOpProgress,
@@ -56,6 +56,16 @@ const SHORTCUT_PASTE: &str = "Ctrl+V";
 const SHORTCUT_COPY_PATHS: &str = "⌘⇧C";
 #[cfg(not(target_os = "macos"))]
 const SHORTCUT_COPY_PATHS: &str = "Ctrl+Shift+C";
+
+#[cfg(target_os = "macos")]
+const SHORTCUT_QUICK_DEFAULT: &str = "⌘S";
+#[cfg(not(target_os = "macos"))]
+const SHORTCUT_QUICK_DEFAULT: &str = "Ctrl+S";
+
+#[cfg(target_os = "macos")]
+const SHORTCUT_QUICK_ALT: &str = "⌘⇧S";
+#[cfg(not(target_os = "macos"))]
+const SHORTCUT_QUICK_ALT: &str = "Ctrl+Shift+S";
 
 fn menu_bar_button<'a>(
     label: &'a str,
@@ -450,7 +460,14 @@ pub fn view_edit_dropdown<'a>(palette: AppPalette) -> Element<'a, Message> {
     mouse_area(overlay).on_press(Message::CloseMenus).into()
 }
 
-pub fn view_mark_dropdown<'a>(palette: AppPalette) -> Element<'a, Message> {
+pub fn view_mark_dropdown<'a>(
+    palette: AppPalette,
+    default_mode: QuickFilterMode,
+) -> Element<'a, Message> {
+    let (search_shortcut, filter_shortcut) = match default_mode {
+        QuickFilterMode::Search => (SHORTCUT_QUICK_DEFAULT, SHORTCUT_QUICK_ALT),
+        QuickFilterMode::Filter => (SHORTCUT_QUICK_ALT, SHORTCUT_QUICK_DEFAULT),
+    };
     let items = column![
         menu_item_row(
             "Select All",
@@ -472,6 +489,21 @@ pub fn view_mark_dropdown<'a>(palette: AppPalette) -> Element<'a, Message> {
             280.0,
             palette,
             Message::SelectSameExtension
+        ),
+        container(Space::new().width(280.0).height(1)).style(divider_style(palette)),
+        menu_item_row(
+            "Quick Search",
+            search_shortcut,
+            280.0,
+            palette,
+            Message::OpenQuickFilter(QuickFilterMode::Search)
+        ),
+        menu_item_row(
+            "Quick Filter",
+            filter_shortcut,
+            280.0,
+            palette,
+            Message::OpenQuickFilter(QuickFilterMode::Filter)
         ),
     ];
 

@@ -451,8 +451,17 @@ pub fn drive_button_style(
 pub fn console_input_style(
     palette: AppPalette,
 ) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+    filter_input_style(palette, false)
+}
+
+pub fn filter_input_style(
+    palette: AppPalette,
+    has_error: bool,
+) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
     move |_, status| {
-        let border_color = if matches!(status, text_input::Status::Focused { .. }) {
+        let border_color = if has_error {
+            to_color(palette.danger_fg)
+        } else if matches!(status, text_input::Status::Focused { .. }) {
             to_color(palette.accent)
         } else {
             to_color(palette.border)
@@ -461,13 +470,52 @@ pub fn console_input_style(
             background: Background::Color(to_color(palette.view_bg)),
             border: Border {
                 color: border_color,
-                width: 1.0,
+                width: if has_error { 1.5 } else { 1.0 },
                 radius: 2.0.into(),
             },
             icon: to_color(palette.muted_fg),
             placeholder: to_color(palette.muted_fg),
             value: to_color(palette.view_fg),
             selection: to_color(palette.selection_bg),
+        }
+    }
+}
+
+pub fn filter_toggle_button_style(
+    palette: AppPalette,
+    active: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered);
+        let pressed = matches!(status, button::Status::Pressed);
+        let bg = if pressed {
+            to_color_alpha(palette.accent, if palette.is_dark { 0.42 } else { 0.30 })
+        } else if active {
+            to_color_alpha(palette.accent, if palette.is_dark { 0.28 } else { 0.20 })
+        } else if hovered {
+            to_color_alpha(palette.accent, if palette.is_dark { 0.16 } else { 0.12 })
+        } else {
+            to_color(palette.button_bg)
+        };
+        let border_color = if active || hovered || pressed {
+            to_color(palette.accent)
+        } else {
+            to_color(palette.border)
+        };
+        let text_color = if active {
+            to_color(palette.window_fg)
+        } else {
+            to_color(palette.muted_fg)
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color,
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: 3.0.into(),
+            },
+            ..Default::default()
         }
     }
 }
