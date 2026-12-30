@@ -39,6 +39,7 @@ impl Sought {
                 selected: self.windows.options.category,
                 expanded: &self.windows.options.expanded_categories,
                 color_inputs: &self.windows.options.color_inputs,
+                dropdown_reset_gen: self.windows.options.dropdown_reset_gen,
                 config: &self.config,
                 config_warnings: &self.config_warnings,
                 config_error: self.config_error.as_deref(),

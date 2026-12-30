@@ -197,7 +197,7 @@ Follow these steps in `crates/sought-ui/examples/screenshots.rs` to capture a ne
 
 1. **Define a window size constant** matching the window's logical dimensions in `app`:
    ```rust
-   const OPTIONS_WINDOW_SIZE: Size = Size::new(680.0, 460.0);
+   const OPTIONS_WINDOW_SIZE: Size = Size::new(820.0, 520.0);
    ```
 
 2. **Write a `capture_<name>(palette: AppPalette, output_path: &Path)` function**:

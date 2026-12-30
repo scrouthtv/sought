@@ -5,7 +5,7 @@ use iced::Size;
 use sought_config::QuickFilterShortcut;
 use sought_ui::app::{Message, Side, TopMenu};
 use sought_ui::launcher::LaunchEvent;
-use sought_ui::ui::options::CategoryId;
+use sought_ui::ui::options::{CategoryId, OPTIONS_WINDOW_SIZE};
 use std::path::PathBuf;
 
 #[test]
@@ -464,4 +464,69 @@ fn font_options_configure_file_list_toolbar_and_previewer_independently() {
         assert_eq!(h.app.left_tabs().active_tab().row_height, expected_row_h);
         h.assert_window_renders(main_id, TEST_WINDOW_SIZE);
     }
+}
+
+#[test]
+fn options_dropdown_escape_closes_only_dropdown_and_longest_option_does_not_wrap() {
+    let mut h = TestHarness::new_with_fixture();
+    h.update(Message::OpenOptions);
+    let opt_id = h.app.windows.options_window().expect("options window open");
+
+    // Verify the Options window leaves ample horizontal room next to "Right-click behavior:"
+    // so "Hold for menu (right-drag selects)" fits on a single line without wrapping, and
+    // click the pick_list trigger directly to open the dropdown.
+    let mut pick_list_click_pt = iced::Point::ORIGIN;
+    h.interact_window(opt_id, OPTIONS_WINDOW_SIZE, |ui| {
+        let label = ui
+            .find("Right-click behavior:")
+            .expect("right-click behavior label should be visible");
+        let label_bounds = label.visible_bounds().expect("label bounds");
+        let available_dropdown_width =
+            OPTIONS_WINDOW_SIZE.width - (label_bounds.x + label_bounds.width + 8.0) - 16.0;
+        assert!(
+            available_dropdown_width >= 320.0,
+            "expected >= 320px for right-click dropdown so longest option does not wrap, got {available_dropdown_width}"
+        );
+        pick_list_click_pt =
+            iced::Point::new(label_bounds.x + label_bounds.width + 40.0, label_bounds.center_y());
+        ui.point_at(pick_list_click_pt);
+        let _ = ui.simulate([
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+                iced::mouse::Button::Left,
+            )),
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                iced::mouse::Button::Left,
+            )),
+        ]);
+    });
+    assert!(
+        h.app.windows.options_dropdown_open(),
+        "clicking pick_list at {pick_list_click_pt:?} should open the dropdown"
+    );
+    assert!(h.app.windows.options_window().is_some());
+
+    // First Escape closes only the dropdown, keeping the Options window open.
+    h.press_named(Named::Escape);
+    assert!(!h.app.windows.options_dropdown_open());
+    assert!(
+        h.app.windows.options_window().is_some(),
+        "first Escape must not close Options window while a dropdown is open"
+    );
+
+    // Switching directly from one open dropdown to another (B opens while A closes in
+    // either message order) must still keep dropdown state open so Escape closes only B.
+    h.update(Message::OptionsDropdownOpened);
+    h.update(Message::OptionsDropdownOpened);
+    h.update(Message::OptionsDropdownClosed);
+    assert!(h.app.windows.options_dropdown_open());
+    h.press_named(Named::Escape);
+    assert!(!h.app.windows.options_dropdown_open());
+    assert!(
+        h.app.windows.options_window().is_some(),
+        "Escape after switching dropdowns must close only the second dropdown"
+    );
+
+    // Second Escape closes the Options window itself.
+    h.press_named(Named::Escape);
+    assert!(h.app.windows.options_window().is_none());
 }

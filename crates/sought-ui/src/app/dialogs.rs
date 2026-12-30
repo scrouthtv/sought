@@ -102,6 +102,7 @@ impl Sought {
             Task::none()
         } else if Some(id) == self.windows.options.window {
             self.windows.options.window = None;
+            self.windows.options.open_dropdown_count = 0;
             Task::none()
         } else if let Some(previewer) = self.preview.windows.remove(&id) {
             previewer.cancel();
@@ -373,17 +374,19 @@ impl Sought {
             Task::batch([window::gain_focus(id), refresh])
         } else {
             let (id, task) = window::open(window::Settings {
-                size: Size::new(680.0, 460.0),
+                size: crate::ui::options::OPTIONS_WINDOW_SIZE,
                 position: window::Position::Centered,
                 ..base_window_settings()
             });
             self.windows.options.window = Some(id);
+            self.windows.options.open_dropdown_count = 0;
             self.windows.focused = Some(id);
             Task::batch([task.then(window::gain_focus), refresh])
         }
     }
 
     pub(super) fn close_options(&mut self) -> Task<Message> {
+        self.windows.options.open_dropdown_count = 0;
         if let Some(id) = self.windows.options.window.take() {
             if self.windows.focused == Some(id) {
                 self.windows.focused = Some(self.windows.main);

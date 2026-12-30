@@ -18,6 +18,8 @@ pub struct OptionsState {
     pub(super) category: CategoryId,
     pub(super) expanded_categories: HashSet<CategoryId>,
     pub(super) color_inputs: HashMap<CustomColorSlot, String>,
+    pub(super) open_dropdown_count: usize,
+    pub(super) dropdown_reset_gen: u64,
 }
 
 impl OptionsState {
@@ -27,6 +29,8 @@ impl OptionsState {
             category: CategoryId::FileBrowsing,
             expanded_categories: HashSet::new(),
             color_inputs: HashMap::new(),
+            open_dropdown_count: 0,
+            dropdown_reset_gen: 0,
         }
     }
 
@@ -75,6 +79,10 @@ impl WindowState {
 
     pub fn options_window(&self) -> Option<window::Id> {
         self.options.window
+    }
+
+    pub fn options_dropdown_open(&self) -> bool {
+        self.options.open_dropdown_count > 0
     }
 
     pub fn about_window(&self) -> Option<window::Id> {

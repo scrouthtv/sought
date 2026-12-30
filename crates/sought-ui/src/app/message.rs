@@ -214,6 +214,8 @@ pub enum Message {
     },
     OpenOptions,
     CloseOptions,
+    OptionsDropdownOpened,
+    OptionsDropdownClosed,
     SelectOptionsCategory(CategoryId),
     SetThemeMode(ThemeMode),
     SetCustomColorInput(CustomColorSlot, String),

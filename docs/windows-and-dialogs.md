@@ -92,7 +92,7 @@ All keyboard shortcuts are handled in `Sought::handle_key` (`crates/sought-ui/sr
 | Progress | `view_progress_window` (`ui/chrome.rs`) | `440×160` (fixed) | Cancel (`dialog_button_style`) | No-op | No-op (close window or click Cancel) |
 | About | `view_about_window` (`ui/chrome.rs`) | `400×190` (fixed) | Close (`dialog_button_style`) | Closes | Closes |
 | Properties | `view_properties_window` (`ui/context_menu.rs`) | `460×260` (fixed) | Close (`dialog_button_style`) | Closes | Closes |
-| Options | `view_options_window` (`ui/options.rs`) | `680×460` (resizable) | Close (`dialog_button_style`) | No-op | Closes |
+| Options | `view_options_window` (`ui/options.rs`) | `820×520` (resizable) | Close (`dialog_button_style`) | No-op | Closes open dropdown, else closes |
 | Preview (`F3`) | `Previewer::view` (`sought-preview`) | `900×680` (resizable) | Viewer tabs (`1`–`9`), viewer controls | Viewer-defined | Closes |
 
 ---

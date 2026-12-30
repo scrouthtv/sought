@@ -1,5 +1,5 @@
-use iced::widget::{button, container, text_input};
-use iced::{Background, Border, Color, Theme};
+use iced::widget::{button, container, overlay, text_input};
+use iced::{Background, Border, Color, Shadow, Theme, Vector};
 use sought_theme::{AppPalette, Rgb};
 
 pub fn to_color(rgb: Rgb) -> Color {
@@ -377,6 +377,20 @@ pub fn menu_dropdown_style(palette: AppPalette) -> impl Fn(&Theme) -> container:
     }
 }
 
+pub fn pick_list_menu_style(
+    palette: AppPalette,
+) -> impl Fn(&Theme) -> overlay::menu::Style {
+    move |theme| {
+        let mut style = overlay::menu::default(theme);
+        style.shadow = Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, if palette.is_dark { 0.45 } else { 0.22 }),
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 12.0,
+        };
+        style
+    }
+}
+
 pub fn drive_bar_style(palette: AppPalette) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(to_color(palette.window_bg))),
@@ -454,6 +468,22 @@ pub fn console_input_style(
             placeholder: to_color(palette.muted_fg),
             value: to_color(palette.view_fg),
             selection: to_color(palette.selection_bg),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_list_menu_style_adds_shadow_for_dark_and_light_palettes() {
+        for palette in [AppPalette::default_dark(), AppPalette::default_light()] {
+            let theme = build_iced_theme(palette);
+            let style = pick_list_menu_style(palette)(&theme);
+            assert!(style.shadow.color.a > 0.0);
+            assert!(style.shadow.blur_radius > 0.0);
+            assert!(style.shadow.offset.y > 0.0);
         }
     }
 }
