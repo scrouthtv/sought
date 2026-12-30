@@ -199,9 +199,9 @@ pub fn view_icon_bar<'a>(
         palette_btn,
         container(apply_font(
             text(if cfg!(target_os = "macos") {
-                "Command Palette (⌘⇧P Actions • Ctrl+Space Folders)"
+                "Command Palette (⌘P Files • ⌘⇧P Actions • Ctrl+Space Folders)"
             } else {
-                "Command Palette (Ctrl+Shift+P Actions • Ctrl+Space Folders)"
+                "Command Palette (Ctrl+P Files • Ctrl+Shift+P Actions • Ctrl+Space Folders)"
             })
             .size(item_size),
         ))

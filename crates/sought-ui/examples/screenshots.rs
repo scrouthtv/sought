@@ -17,7 +17,7 @@ use sought_drives::{
     DriveId, DriveInfo, DriveKind, DriveManager, DriveState, DriveTarget, MockDriveManager,
 };
 use sought_fs::{FileSystem, MockFs, MockMeta};
-use sought_palette::{NoopFolderIndexer, PaletteCategory};
+use sought_palette::{NoopPathIndexer, PaletteCategory};
 use sought_theme::{AppPalette, Rgb};
 use sought_ui::app::{AppDeps, Message, Side, Sought};
 use sought_ui::dnd::NoopDndPlatform;
@@ -268,7 +268,7 @@ fn capture_main_screen(palette: AppPalette, output_path: &Path) {
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
-        folder_indexer: Arc::new(NoopFolderIndexer),
+        path_indexer: Arc::new(NoopPathIndexer),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,
@@ -362,6 +362,7 @@ fn capture_command_palette(palette: AppPalette, output_path: &Path) {
                 last_accessed: now.saturating_sub(1800),
             },
         ],
+        file_frecency: Vec::new(),
         action_frecency: vec![
             FrecencyRecord {
                 key: "view.toggle_quick_view".into(),
@@ -398,7 +399,7 @@ fn capture_command_palette(palette: AppPalette, output_path: &Path) {
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
-        folder_indexer: Arc::new(NoopFolderIndexer),
+        path_indexer: Arc::new(NoopPathIndexer),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,
@@ -452,7 +453,7 @@ fn capture_console_screenshot(
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
-        folder_indexer: Arc::new(NoopFolderIndexer),
+        path_indexer: Arc::new(NoopPathIndexer),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,
@@ -518,7 +519,7 @@ fn capture_quick_view_code(palette: AppPalette, output_path: &Path) {
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
-        folder_indexer: Arc::new(NoopFolderIndexer),
+        path_indexer: Arc::new(NoopPathIndexer),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,
@@ -582,7 +583,7 @@ fn capture_preview_image_window(palette: AppPalette, image_bytes: Vec<u8>, outpu
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
-        folder_indexer: Arc::new(NoopFolderIndexer),
+        path_indexer: Arc::new(NoopPathIndexer),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,
@@ -661,7 +662,7 @@ fn capture_conflict_dialog(palette: AppPalette, output_path: &Path) {
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
-        folder_indexer: Arc::new(NoopFolderIndexer),
+        path_indexer: Arc::new(NoopPathIndexer),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,
@@ -732,7 +733,7 @@ fn capture_options_color_window(palette: AppPalette, output_path: &Path) {
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
-        folder_indexer: Arc::new(NoopFolderIndexer),
+        path_indexer: Arc::new(NoopPathIndexer),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,

@@ -252,6 +252,11 @@ impl Sought {
             {
                 return self.handle_palette_select_category(PaletteCategory::Actions);
             }
+            if modifiers == primary
+                && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("p"))
+            {
+                return self.handle_palette_select_category(PaletteCategory::Files);
+            }
             if modifiers == Modifiers::CTRL && matches!(key, Key::Named(Named::Space)) {
                 return self.handle_palette_select_category(PaletteCategory::Folders);
             }
@@ -264,6 +269,7 @@ impl Sought {
                     Key::Named(Named::Home) => return self.handle_palette_move_home(),
                     Key::Named(Named::End) => return self.handle_palette_move_end(),
                     Key::Named(Named::Enter) => return self.handle_palette_submit(false),
+                    Key::Named(Named::F3) => return self.handle_palette_preview_selected(),
                     _ => {}
                 }
             }
@@ -290,6 +296,11 @@ impl Sought {
             && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("p"))
         {
             return self.open_palette(PaletteCategory::Actions);
+        }
+        if modifiers == primary
+            && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("p"))
+        {
+            return self.open_palette(PaletteCategory::Files);
         }
         if modifiers == Modifiers::CTRL && matches!(key, Key::Named(Named::Space)) {
             return self.open_palette(PaletteCategory::Folders);
@@ -804,10 +815,13 @@ impl Sought {
                     && !entry.kind.is_dir_like()
                 {
                     if let Some(local_path) = fs.local_path(&entry.path) {
+                        self.palette.record_file_open(&entry.path);
+                        let save_task = self.persist_session();
                         let launcher = Arc::clone(&self.launcher);
-                        return spawn_blocking(move || {
+                        let launch_task = spawn_blocking(move || {
                             Message::LaunchFinished(launcher.edit_file(&local_path))
                         });
+                        return Task::batch([save_task, launch_task]);
                     }
                     self.active_panel_mut().error =
                         Some("Editing files on a non-local filesystem is not supported yet".into());

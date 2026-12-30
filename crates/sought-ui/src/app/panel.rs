@@ -181,7 +181,7 @@ struct LastPageMove {
 /// A sorted directory listing and its lookup table, prepared together on the load worker.
 #[derive(Debug, Clone)]
 pub struct LoadedDirectory {
-    entries: Vec<FileEntry>,
+    pub(super) entries: Vec<FileEntry>,
     indices_by_path: HashMap<PathBuf, usize>,
 }
 

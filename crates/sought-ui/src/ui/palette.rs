@@ -9,7 +9,7 @@ use iced::widget::{
     button, column, container, mouse_area, row, scrollable, text, text_input, Space,
 };
 use iced::{font, Background, Border, Color, Element, Font, Length, Padding, Shadow, Size, Vector};
-use sought_palette::{FolderSource, PaletteCategory};
+use sought_palette::{FileSource, FolderSource, PaletteCategory};
 use sought_theme::AppPalette;
 
 const PALETTE_MAX_WIDTH: f32 = 640.0;
@@ -80,8 +80,9 @@ pub fn view_command_palette<'a>(
     .width(Length::Fill);
 
     let placeholder = match category {
-        PaletteCategory::All => "Search folders and actions...",
+        PaletteCategory::All => "Search folders, files, and actions...",
         PaletteCategory::Folders => "Search folders...",
+        PaletteCategory::Files => "Search files...",
         PaletteCategory::Actions => "Search actions...",
     };
 
@@ -133,16 +134,20 @@ pub fn view_command_palette<'a>(
             .into()
     };
 
-    let selected_is_folder = items
-        .get(cursor)
-        .is_some_and(|e| e.is_folder() && e.is_enabled());
+    let selected_item = items.get(cursor).filter(|e| e.is_enabled());
     let footer_hint = if palette_state.is_indexer_loading() {
-        "Searching OS folder index..."
-    } else if selected_is_folder {
+        "Searching OS path index..."
+    } else if selected_item.is_some_and(PaletteEntry::is_folder) {
         if cfg!(target_os = "macos") {
             "Enter / Click open  •  ⌘Enter / Middle-click new tab"
         } else {
             "Enter / Click open  •  Ctrl+Enter / Middle-click new tab"
+        }
+    } else if selected_item.is_some_and(PaletteEntry::is_file) {
+        if cfg!(target_os = "macos") {
+            "Enter open  •  F3 preview  •  ⌘Enter / Middle-click reveal in new tab"
+        } else {
+            "Enter open  •  F3 preview  •  Ctrl+Enter / Middle-click reveal in new tab"
         }
     } else {
         "Enter / Click run  •  ↑/↓ navigate"
@@ -304,6 +309,65 @@ fn view_palette_row<'a>(
             }
             full_row.into()
         }
+        PaletteEntry::File {
+            display_name,
+            parent_text,
+            name_match_indices,
+            parent_match_indices,
+            source,
+            ..
+        } => {
+            let file_icon = container(icons.file.view(16.0))
+                .padding(Padding::from([2, 3]))
+                .style(move |_| container::Style {
+                    background: if selected {
+                        Some(Background::Color(Color {
+                            a: 0.9,
+                            ..to_color(palette.selection_fg)
+                        }))
+                    } else {
+                        None
+                    },
+                    border: Border {
+                        radius: 4.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            let key_cell = container(file_icon)
+                .width(Length::Fixed(PALETTE_KEY_COL_WIDTH))
+                .align_x(Horizontal::Left)
+                .align_y(Vertical::Center);
+
+            let mut value_row =
+                row![view_highlighted_text(display_name, name_match_indices, 13.0, fg, fg)]
+                    .spacing(8)
+                    .align_y(Vertical::Center);
+
+            if !parent_text.is_empty() {
+                value_row = value_row.push(view_highlighted_text(
+                    parent_text,
+                    parent_match_indices,
+                    12.0,
+                    sub_fg,
+                    fg,
+                ));
+            }
+
+            let left = row![key_cell, value_row]
+                .spacing(PALETTE_COL_SPACING)
+                .align_y(Vertical::Center);
+
+            let mut full_row = row![container(left).width(Length::Fill).clip(true)]
+                .spacing(8)
+                .align_y(Vertical::Center)
+                .width(Length::Fill);
+
+            if *source == FileSource::Indexer {
+                full_row = full_row.push(view_badge("indexed", selected, palette));
+            }
+            full_row.into()
+        }
         PaletteEntry::Action {
             action,
             enabled,
@@ -402,7 +466,7 @@ fn view_palette_row<'a>(
             new_tab: false,
         });
 
-    if entry.is_folder() {
+    if entry.is_folder() || entry.is_file() {
         area.on_middle_press(Message::PaletteActivate {
             index,
             new_tab: true,

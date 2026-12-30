@@ -136,6 +136,8 @@ pub struct SessionState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folder_frecency: Vec<FrecencyRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_frecency: Vec<FrecencyRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub action_frecency: Vec<FrecencyRecord>,
 }
 
@@ -308,6 +310,11 @@ mod tests {
                 rank: 4.5,
                 last_accessed: 1_700_000_000,
             }],
+            file_frecency: vec![FrecencyRecord {
+                key: "/home/user/work/README.md".into(),
+                rank: 3.0,
+                last_accessed: 1_700_000_050,
+            }],
             action_frecency: vec![FrecencyRecord {
                 key: "view.toggle_quick_view".into(),
                 rank: 2.0,
@@ -323,6 +330,7 @@ mod tests {
         assert!(raw.contains("[[left.sort]]"));
         assert!(raw.contains("command_history = ["));
         assert!(raw.contains("[[folder_frecency]]"));
+        assert!(raw.contains("[[file_frecency]]"));
         assert!(raw.contains("[[action_frecency]]"));
         let parsed: SessionState = toml::from_str(&raw).expect("parse session");
         assert_eq!(parsed, session);

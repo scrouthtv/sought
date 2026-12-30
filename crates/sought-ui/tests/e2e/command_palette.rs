@@ -3,10 +3,12 @@ use iced::keyboard::key::Named;
 use iced::keyboard::Modifiers;
 use sought_config::{MemoryConfigStore, MemorySessionStore};
 use sought_fs::FileSystem;
-use sought_palette::{FolderSource, MockFolderIndexer, PaletteCategory};
+use sought_palette::{
+    FileSource, FolderSource, IndexScope, IndexedPath, MockPathIndexer, PaletteCategory,
+};
 use sought_ui::app::{Message, PaletteAction, PaletteEntry};
 use sought_ui::dnd::NoopDndPlatform;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -25,12 +27,19 @@ fn shortcuts_category_cycling_toolbar_and_single_escape() {
     h.press_named(Named::Escape);
     assert!(!h.app.palette.is_open());
 
+    // Ctrl+P (Cmd+P on macOS) opens Files.
+    h.press_char_with_mods("p", primary_mod());
+    assert!(h.app.palette.is_open());
+    assert_eq!(h.app.palette.category(), PaletteCategory::Files);
+
     // Ctrl+Space opens Folders.
     h.press_named_with_mods(Named::Space, Modifiers::CTRL);
     assert!(h.app.palette.is_open());
     assert_eq!(h.app.palette.category(), PaletteCategory::Folders);
 
-    // Tab cycles Folders -> Actions -> All -> Folders; Shift+Tab reverses.
+    // Tab cycles Folders -> Files -> Actions -> All -> Folders; Shift+Tab reverses.
+    h.press_named(Named::Tab);
+    assert_eq!(h.app.palette.category(), PaletteCategory::Files);
     h.press_named(Named::Tab);
     assert_eq!(h.app.palette.category(), PaletteCategory::Actions);
     h.press_named(Named::Tab);
@@ -204,15 +213,78 @@ fn folder_activation_active_panel_and_new_tab() {
 }
 
 #[test]
-fn mock_os_indexer_merges_and_ranks_below_visited_folders() {
-    let fs = Arc::new(build_fixture_fs().with_local_paths(true));
-    let _ = fs.create_dir(std::path::Path::new("/opt"));
-    let _ = fs.create_dir(std::path::Path::new("/opt/archive"));
-    let _ = fs.create_dir(std::path::Path::new("/opt/archive/sought-backup"));
+fn file_search_seen_opened_live_highlight_and_activation() {
+    let mut h = TestHarness::new_with_local_mock_fixture();
+    let readme = PathBuf::from("/home/alex/projects/sought/README.md");
 
-    let indexer = Arc::new(MockFolderIndexer::new([
-        PathBuf::from("/opt/archive/sought-backup"),
-        PathBuf::from("/home/alex/projects/sought"),
+    // Seen files from initial directory loads should be present in memory immediately.
+    assert!(h.app.palette.seen_files_count() > 0);
+
+    // Open Files palette and search for README.md (which is in the active left tab).
+    h.press_char_with_mods("p", primary_mod());
+    h.update(Message::PaletteQueryChanged("README.md".into()));
+
+    // Live tab highlight: before pressing Enter, active left panel cursor should move to README.md.
+    let highlighted = h
+        .app
+        .left_tabs()
+        .active_tab()
+        .cursor_entry()
+        .map(|e| e.path.clone());
+    assert_eq!(highlighted.as_ref(), Some(&readme));
+    assert!(h.app.palette.is_open());
+
+    // Enter opens the file with default viewer and records file_frecency.
+    h.press_named(Named::Enter);
+    assert!(!h.app.palette.is_open());
+    assert!(
+        h.launch_events()
+            .iter()
+            .any(|ev| format!("{ev:?}").contains("README.md")),
+        "expected Enter on file to launch default viewer"
+    );
+    let saved = h.session_store.current().expect("session saved");
+    assert!(saved
+        .file_frecency
+        .iter()
+        .any(|r| r.key == readme.to_string_lossy() && r.rank >= 1.0));
+
+    // Ctrl+Enter reveals file in a new tab on the active panel with the file selected.
+    h.press_char_with_mods("p", primary_mod());
+    h.update(Message::PaletteQueryChanged("README.md".into()));
+    let tabs_before = h.app.left_tabs().tabs.len();
+    h.press_named_with_mods(Named::Enter, primary_mod());
+    assert_eq!(h.app.left_tabs().tabs.len(), tabs_before + 1);
+    assert_eq!(
+        h.app
+            .left_tabs()
+            .active_tab()
+            .cursor_entry()
+            .map(|e| e.path.clone()),
+        Some(readme)
+    );
+}
+
+#[test]
+fn mock_os_indexer_single_pass_both_and_tier_ordering() {
+    let fs = Arc::new(build_fixture_fs().with_local_paths(true));
+    let _ = fs.create_dir(Path::new("/opt"));
+    let _ = fs.create_dir(Path::new("/opt/archive"));
+    let _ = fs.create_dir(Path::new("/opt/archive/sought-backup"));
+
+    let indexer = Arc::new(MockPathIndexer::new([
+        IndexedPath {
+            path: PathBuf::from("/opt/archive/sought-backup"),
+            is_dir: true,
+        },
+        IndexedPath {
+            path: PathBuf::from("/opt/archive/sought-notes.txt"),
+            is_dir: false,
+        },
+        IndexedPath {
+            path: PathBuf::from("/home/alex/projects/sought"),
+            is_dir: true,
+        },
     ]));
 
     let mut h = TestHarness::with_fs_stores_dnd_and_indexer(
@@ -222,23 +294,27 @@ fn mock_os_indexer_merges_and_ranks_below_visited_folders() {
         MemoryConfigStore::new(),
         MemorySessionStore::new(),
         Arc::new(NoopDndPlatform),
-        Arc::clone(&indexer) as Arc<dyn sought_palette::FolderIndexer>,
+        Arc::clone(&indexer) as Arc<dyn sought_palette::PathIndexer>,
     );
 
     // Visit /home/alex/projects/sought so it is in the Visited tier.
     h.app
         .palette
-        .record_folder_visit(std::path::Path::new("/home/alex/projects/sought"));
+        .record_folder_visit(Path::new("/home/alex/projects/sought"));
 
-    h.press_named_with_mods(Named::Space, Modifiers::CTRL);
+    // Open All mode -> should dispatch a single IndexScope::Both query.
+    h.update(Message::PaletteOpen(PaletteCategory::All));
     h.update(Message::PaletteQueryChanged("sought".into()));
     assert!(h.app.palette.has_pending_indexer_query());
 
-    // Wait past the 140ms debounce and fire the indexer tick.
     thread::sleep(Duration::from_millis(160));
     h.update(Message::PaletteIndexerTick);
 
-    assert_eq!(indexer.recorded_queries(), vec!["sought".to_string()]);
+    assert_eq!(
+        indexer.recorded_queries(),
+        vec![("sought".to_string(), IndexScope::Both)]
+    );
+
     let items = h.app.palette.items();
     let visited_pos = items
         .iter()
@@ -249,11 +325,11 @@ fn mock_os_indexer_merges_and_ranks_below_visited_folders() {
                     path,
                     source: FolderSource::Visited,
                     ..
-                } if path == std::path::Path::new("/home/alex/projects/sought")
+                } if path == Path::new("/home/alex/projects/sought")
             )
         })
         .expect("visited folder should appear");
-    let indexed_pos = items
+    let indexed_dir_pos = items
         .iter()
         .position(|e| {
             matches!(
@@ -262,14 +338,21 @@ fn mock_os_indexer_merges_and_ranks_below_visited_folders() {
                     path,
                     source: FolderSource::Indexer,
                     ..
-                } if path == std::path::Path::new("/opt/archive/sought-backup")
+                } if path == Path::new("/opt/archive/sought-backup")
             )
         })
         .expect("indexed folder should appear after debounce");
-
+    assert!(items.iter().any(|e| matches!(
+        e,
+        PaletteEntry::File {
+            path,
+            source: FileSource::Indexer,
+            ..
+        } if path == Path::new("/opt/archive/sought-notes.txt")
+    )));
     assert!(
-        visited_pos < indexed_pos,
-        "visited folder (pos {visited_pos}) must rank above OS indexer hit (pos {indexed_pos})"
+        visited_pos < indexed_dir_pos,
+        "visited folder (pos {visited_pos}) must rank above OS indexer hit (pos {indexed_dir_pos})"
     );
 }
 
@@ -278,11 +361,14 @@ fn headless_render_command_palette_overlay() {
     let mut h = TestHarness::new_with_fixture();
     let main_win = h.main_window();
 
-    // Render All, Folders, and Actions views headlessly.
+    // Render All, Folders, Files, and Actions views headlessly.
     h.update(Message::PaletteOpen(PaletteCategory::All));
     h.assert_window_renders(main_win, TEST_WINDOW_SIZE);
 
     h.update(Message::PaletteSelectCategory(PaletteCategory::Folders));
+    h.assert_window_renders(main_win, TEST_WINDOW_SIZE);
+
+    h.update(Message::PaletteSelectCategory(PaletteCategory::Files));
     h.assert_window_renders(main_win, TEST_WINDOW_SIZE);
 
     h.update(Message::PaletteSelectCategory(PaletteCategory::Actions));

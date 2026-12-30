@@ -3,6 +3,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Default maximum number of folder entries retained after pruning.
 pub const DEFAULT_MAX_FOLDERS: usize = 500;
+/// Default maximum number of file entries retained after pruning.
+pub const DEFAULT_MAX_FILES: usize = 500;
 /// Default maximum number of action entries retained after pruning.
 pub const DEFAULT_MAX_ACTIONS: usize = 128;
 /// Default total rank threshold before fasd-style aging (`* 0.9`) triggers.

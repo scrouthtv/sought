@@ -54,7 +54,7 @@ use sought_config::{
 use sought_console::Console;
 use sought_drives::{DriveManager, SystemDriveManager};
 use sought_fs::{FileOpKind, FileSystem, LocalFs};
-use sought_palette::{FolderIndexer, SystemFolderIndexer};
+use sought_palette::{PathIndexer, SystemPathIndexer};
 use sought_theme::{detect_theme, AppPalette, Rgb};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -126,7 +126,7 @@ pub struct AppDeps {
     pub gestures: Arc<dyn GesturePlatform>,
     pub clipboard: Arc<dyn Clipboard>,
     pub drive_manager: Arc<dyn DriveManager>,
-    pub folder_indexer: Arc<dyn FolderIndexer>,
+    pub path_indexer: Arc<dyn PathIndexer>,
     pub palette: AppPalette,
     pub icons: IconSet,
     pub window_size: Size,
@@ -173,10 +173,14 @@ impl Sought {
             .map(|s| s.command_history.clone())
             .unwrap_or_default();
         let palette_state = PaletteState::new(
-            deps.folder_indexer,
+            deps.path_indexer,
             saved_session
                 .as_ref()
                 .map(|s| s.folder_frecency.as_slice())
+                .unwrap_or(&[]),
+            saved_session
+                .as_ref()
+                .map(|s| s.file_frecency.as_slice())
                 .unwrap_or(&[]),
             saved_session
                 .as_ref()
@@ -278,7 +282,7 @@ impl Sought {
                 gestures,
                 clipboard,
                 drive_manager: Arc::new(SystemDriveManager::new()),
-                folder_indexer: Arc::new(SystemFolderIndexer::new()),
+                path_indexer: Arc::new(SystemPathIndexer::new()),
                 palette,
                 icons,
                 window_size: Size::new(1280.0, 768.0),
@@ -1472,11 +1476,25 @@ impl Sought {
                         .is_some_and(|t| t.fs.local_path(&target).is_some());
                 let should_record_visit =
                     result.is_ok() && !matches!(mode, LoadMode::Reload { .. });
+                let seen_files: Vec<PathBuf> = result
+                    .as_ref()
+                    .ok()
+                    .map(|dir| {
+                        dir.entries
+                            .iter()
+                            .filter(|e| !e.kind.is_dir_like())
+                            .map(|e| e.path.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let target_for_visit = target.clone();
                 let load_task =
                     self.handle_directory_loaded(side, tab_id, generation, target, mode, result);
                 if is_local {
                     self.drives.record_visited(side, &target_for_visit, true);
+                }
+                if !seen_files.is_empty() {
+                    self.palette.record_seen_files(seen_files);
                 }
                 let mut tasks = vec![load_task];
                 if should_record_visit {
@@ -1619,6 +1637,7 @@ impl Sought {
             Message::PaletteActivate { index, new_tab } => {
                 self.handle_palette_activate(index, new_tab)
             }
+            Message::PalettePreviewSelected => self.handle_palette_preview_selected(),
             Message::PaletteIndexerTick => self.handle_palette_indexer_tick(),
             Message::PaletteIndexerResults { generation, paths } => {
                 self.handle_palette_indexer_results(generation, paths)

@@ -18,7 +18,7 @@ use sought_config::{
 use sought_console::CommandOutput;
 use sought_drives::{DriveId, DriveInfo};
 use sought_fs::{ConflictResolution, DirWatchEvent, SortKey};
-use sought_palette::PaletteCategory;
+use sought_palette::{IndexedPath, PaletteCategory};
 use sought_preview::PreviewMessage;
 use std::fmt;
 use std::path::PathBuf;
@@ -360,9 +360,10 @@ pub enum Message {
         index: usize,
         new_tab: bool,
     },
+    PalettePreviewSelected,
     PaletteIndexerTick,
     PaletteIndexerResults {
         generation: u64,
-        paths: Vec<PathBuf>,
+        paths: Vec<IndexedPath>,
     },
 }

@@ -10,10 +10,11 @@ use sought_config::FrecencyRecord;
 use sought_drives::DriveTarget;
 use sought_fs::{EntryKind, SortKey};
 use sought_palette::{
-    combined_score, folder_rank_key, fuzzy_match, now_epoch_secs, FolderIndexer, FolderSource,
-    FrecencyEntry, FrecencyTable, PaletteCategory, DEFAULT_MAX_ACTIONS, DEFAULT_MAX_FOLDERS,
+    combined_score, file_rank_key, folder_rank_key, fuzzy_match, now_epoch_secs, FileSource,
+    FolderSource, FrecencyEntry, FrecencyTable, IndexScope, IndexedPath, PaletteCategory,
+    PathIndexer, DEFAULT_MAX_ACTIONS, DEFAULT_MAX_FILES, DEFAULT_MAX_FOLDERS,
 };
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -27,8 +28,10 @@ pub const PALETTE_LIST_HEIGHT: f32 = 360.0;
 const INDEXER_DEBOUNCE: Duration = Duration::from_millis(140);
 /// Minimum query length before querying the OS folder indexer.
 const INDEXER_MIN_QUERY_LEN: usize = 2;
-/// Maximum number of paths requested from the OS folder indexer per query.
+/// Maximum number of paths requested from the OS path indexer per query.
 const INDEXER_LIMIT: usize = 40;
+/// Maximum number of seen files kept in the in-memory LRU cache (never persisted).
+const MAX_SEEN_FILES: usize = 5_000;
 /// Maximum number of rendered results in the Command Palette list.
 const MAX_DISPLAY_RESULTS: usize = 100;
 
@@ -328,6 +331,15 @@ pub enum PaletteEntry {
         source: FolderSource,
         score: f64,
     },
+    File {
+        path: PathBuf,
+        display_name: String,
+        parent_text: String,
+        name_match_indices: Vec<usize>,
+        parent_match_indices: Vec<usize>,
+        source: FileSource,
+        score: f64,
+    },
     Action {
         action: PaletteAction,
         enabled: bool,
@@ -340,13 +352,17 @@ pub enum PaletteEntry {
 impl PaletteEntry {
     pub fn is_enabled(&self) -> bool {
         match self {
-            Self::Folder { .. } => true,
+            Self::Folder { .. } | Self::File { .. } => true,
             Self::Action { enabled, .. } => *enabled,
         }
     }
 
     pub fn is_folder(&self) -> bool {
         matches!(self, Self::Folder { .. })
+    }
+
+    pub fn is_file(&self) -> bool {
+        matches!(self, Self::File { .. })
     }
 }
 
@@ -358,46 +374,45 @@ pub struct PaletteState {
     cursor: usize,
     items: Vec<PaletteEntry>,
     folder_frecency: FrecencyTable,
+    file_frecency: FrecencyTable,
     action_frecency: FrecencyTable,
-    indexer: Arc<dyn FolderIndexer>,
-    indexer_results: Vec<PathBuf>,
+    seen_files: VecDeque<PathBuf>,
+    seen_files_set: HashSet<PathBuf>,
+    indexer: Arc<dyn PathIndexer>,
+    indexer_folders: Vec<PathBuf>,
+    indexer_files: Vec<PathBuf>,
     indexer_gen: u64,
     indexer_cancel: Arc<AtomicBool>,
     indexer_loading: bool,
     indexer_pending_since: Option<Instant>,
     indexer_last_query: String,
+    indexer_last_scope: Option<IndexScope>,
 }
 
 impl PaletteState {
     pub(super) fn new(
-        indexer: Arc<dyn FolderIndexer>,
+        indexer: Arc<dyn PathIndexer>,
         folder_records: &[FrecencyRecord],
+        file_records: &[FrecencyRecord],
         action_records: &[FrecencyRecord],
     ) -> Self {
-        let folder_frecency = FrecencyTable::from_entries(
-            DEFAULT_MAX_FOLDERS,
-            folder_records.iter().map(|r| {
-                (
-                    r.key.clone(),
-                    FrecencyEntry {
-                        rank: r.rank,
-                        last_accessed: r.last_accessed,
-                    },
-                )
-            }),
-        );
-        let action_frecency = FrecencyTable::from_entries(
-            DEFAULT_MAX_ACTIONS,
-            action_records.iter().map(|r| {
-                (
-                    r.key.clone(),
-                    FrecencyEntry {
-                        rank: r.rank,
-                        last_accessed: r.last_accessed,
-                    },
-                )
-            }),
-        );
+        let to_table = |max: usize, records: &[FrecencyRecord]| {
+            FrecencyTable::from_entries(
+                max,
+                records.iter().map(|r| {
+                    (
+                        r.key.clone(),
+                        FrecencyEntry {
+                            rank: r.rank,
+                            last_accessed: r.last_accessed,
+                        },
+                    )
+                }),
+            )
+        };
+        let folder_frecency = to_table(DEFAULT_MAX_FOLDERS, folder_records);
+        let file_frecency = to_table(DEFAULT_MAX_FILES, file_records);
+        let action_frecency = to_table(DEFAULT_MAX_ACTIONS, action_records);
         Self {
             open: false,
             category: PaletteCategory::All,
@@ -405,14 +420,19 @@ impl PaletteState {
             cursor: 0,
             items: Vec::new(),
             folder_frecency,
+            file_frecency,
             action_frecency,
+            seen_files: VecDeque::new(),
+            seen_files_set: HashSet::new(),
             indexer,
-            indexer_results: Vec::new(),
+            indexer_folders: Vec::new(),
+            indexer_files: Vec::new(),
             indexer_gen: 0,
             indexer_cancel: Arc::new(AtomicBool::new(false)),
             indexer_loading: false,
             indexer_pending_since: None,
             indexer_last_query: String::new(),
+            indexer_last_scope: None,
         }
     }
 
@@ -448,12 +468,32 @@ impl PaletteState {
         self.folder_frecency.len()
     }
 
+    pub fn file_frecency_count(&self) -> usize {
+        self.file_frecency.len()
+    }
+
+    pub fn seen_files_count(&self) -> usize {
+        self.seen_files.len()
+    }
+
     pub fn action_frecency_count(&self) -> usize {
         self.action_frecency.len()
     }
 
     pub fn folder_frecency_records(&self) -> Vec<FrecencyRecord> {
         self.folder_frecency
+            .to_sorted_vec()
+            .into_iter()
+            .map(|(key, entry)| FrecencyRecord {
+                key,
+                rank: entry.rank,
+                last_accessed: entry.last_accessed,
+            })
+            .collect()
+    }
+
+    pub fn file_frecency_records(&self) -> Vec<FrecencyRecord> {
+        self.file_frecency
             .to_sorted_vec()
             .into_iter()
             .map(|(key, entry)| FrecencyRecord {
@@ -480,6 +520,36 @@ impl PaletteState {
         let key = path.to_string_lossy().into_owned();
         if !key.is_empty() {
             self.folder_frecency.record(key, now_epoch_secs());
+        }
+    }
+
+    pub fn record_file_open(&mut self, path: &Path) {
+        let key = path.to_string_lossy().into_owned();
+        if !key.is_empty() {
+            self.file_frecency.record(key, now_epoch_secs());
+        }
+    }
+
+    /// Record files seen while browsing into the bounded in-memory LRU cache (never persisted).
+    pub fn record_seen_files(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        for path in paths {
+            if path.as_os_str().is_empty() {
+                continue;
+            }
+            if self.seen_files_set.contains(&path) {
+                if let Some(pos) = self.seen_files.iter().position(|p| p == &path) {
+                    self.seen_files.remove(pos);
+                }
+                self.seen_files.push_front(path);
+            } else {
+                self.seen_files_set.insert(path.clone());
+                self.seen_files.push_front(path);
+                while self.seen_files.len() > MAX_SEEN_FILES {
+                    if let Some(evicted) = self.seen_files.pop_back() {
+                        self.seen_files_set.remove(&evicted);
+                    }
+                }
+            }
         }
     }
 
@@ -577,6 +647,26 @@ impl PaletteState {
     }
 }
 
+fn placeholder_file_entry(path: &Path) -> sought_fs::FileEntry {
+    let raw_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (name, ext) = sought_fs::split_name_ext(&raw_name, false);
+    sought_fs::FileEntry {
+        name,
+        ext,
+        path: path.to_path_buf(),
+        kind: EntryKind::File,
+        size_bytes: None,
+        size_text: String::new(),
+        date_text: String::new(),
+        attr_text: String::new(),
+        modified: None,
+        mime_type: None,
+    }
+}
+
 fn split_folder_display(path: &Path) -> (String, String) {
     let full = path.to_string_lossy().into_owned();
     let name = path
@@ -602,16 +692,20 @@ impl Sought {
         self.palette.category = category;
         if !already_open {
             self.palette.query.clear();
-            self.palette.indexer_results.clear();
+            self.palette.indexer_folders.clear();
+            self.palette.indexer_files.clear();
             self.palette.indexer_last_query.clear();
+            self.palette.indexer_last_scope = None;
             self.palette.cancel_indexer();
         }
         self.rebuild_palette_items();
         self.schedule_indexer_if_needed();
+        let highlight_task = self.sync_palette_file_highlight();
 
         Task::batch([
             operation::focus(Id::new(PALETTE_INPUT_ID)),
             self.palette.scroll_to_top(),
+            highlight_task,
         ])
     }
 
@@ -622,8 +716,10 @@ impl Sought {
         self.palette.open = false;
         self.palette.query.clear();
         self.palette.items.clear();
-        self.palette.indexer_results.clear();
+        self.palette.indexer_folders.clear();
+        self.palette.indexer_files.clear();
         self.palette.indexer_last_query.clear();
+        self.palette.indexer_last_scope = None;
         self.palette.cancel_indexer();
         unfocus_all()
     }
@@ -634,14 +730,17 @@ impl Sought {
         }
         self.palette.query = value;
         if self.palette.query.trim().len() < INDEXER_MIN_QUERY_LEN {
-            self.palette.indexer_results.clear();
+            self.palette.indexer_folders.clear();
+            self.palette.indexer_files.clear();
             self.palette.indexer_last_query.clear();
+            self.palette.indexer_last_scope = None;
             self.palette.cancel_indexer();
         } else {
             self.schedule_indexer_if_needed();
         }
         self.rebuild_palette_items();
-        self.palette.scroll_to_top()
+        let highlight_task = self.sync_palette_file_highlight();
+        Task::batch([self.palette.scroll_to_top(), highlight_task])
     }
 
     pub(super) fn handle_palette_select_category(
@@ -654,9 +753,11 @@ impl Sought {
         self.palette.category = category;
         self.rebuild_palette_items();
         self.schedule_indexer_if_needed();
+        let highlight_task = self.sync_palette_file_highlight();
         Task::batch([
             operation::focus(Id::new(PALETTE_INPUT_ID)),
             self.palette.scroll_to_top(),
+            highlight_task,
         ])
     }
 
@@ -674,23 +775,86 @@ impl Sought {
             return Task::none();
         }
         if self.palette.move_cursor(delta) {
-            return self.palette.scroll_cursor_into_view();
+            let highlight_task = self.sync_palette_file_highlight();
+            return Task::batch([self.palette.scroll_cursor_into_view(), highlight_task]);
         }
         Task::none()
     }
 
     pub(super) fn handle_palette_move_home(&mut self) -> Task<Message> {
         if self.palette.open && self.palette.move_cursor_home() {
-            return self.palette.scroll_to_top();
+            let highlight_task = self.sync_palette_file_highlight();
+            return Task::batch([self.palette.scroll_to_top(), highlight_task]);
         }
         Task::none()
     }
 
     pub(super) fn handle_palette_move_end(&mut self) -> Task<Message> {
         if self.palette.open && self.palette.move_cursor_end() {
-            return self.palette.scroll_cursor_into_view();
+            let highlight_task = self.sync_palette_file_highlight();
+            return Task::batch([self.palette.scroll_cursor_into_view(), highlight_task]);
         }
         Task::none()
+    }
+
+    /// When the palette cursor lands on a File, search open tabs (preferring the active tab on
+    /// the active panel, then active tab on the inactive panel, then background tabs) and bring
+    /// that tab forward with the file highlighted without closing the palette.
+    pub(super) fn sync_palette_file_highlight(&mut self) -> Task<Message> {
+        let Some(PaletteEntry::File { path, .. }) = self.palette.items.get(self.palette.cursor)
+        else {
+            return Task::none();
+        };
+        let target = path.clone();
+        let active_side = self.active;
+        let other_side = active_side.toggle();
+
+        let order = [
+            (active_side, true),
+            (other_side, true),
+            (active_side, false),
+            (other_side, false),
+        ];
+
+        let mut found: Option<(Side, usize, usize)> = None;
+        for (side, only_active) in order {
+            let tabs = self.panel_tabs(side);
+            let active_idx = tabs.active;
+            for (tab_idx, tab) in tabs.tabs.iter().enumerate() {
+                if only_active && tab_idx != active_idx {
+                    continue;
+                }
+                if !only_active && tab_idx == active_idx {
+                    continue;
+                }
+                if let Some(row_idx) = tab
+                    .visible_entries()
+                    .position(|e| !e.kind.is_dir_like() && e.path == target)
+                {
+                    found = Some((side, tab_idx, row_idx));
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+
+        let Some((side, tab_idx, row_idx)) = found else {
+            return Task::none();
+        };
+
+        let fallback_h = self.fallback_viewport_height();
+        let mut tasks = Vec::new();
+        if self.panel_tabs(side).active != tab_idx {
+            self.panel_tabs_mut(side).select(tab_idx);
+            tasks.push(self.on_tab_activated(side));
+            tasks.push(self.restore_tab_scroll(side));
+        }
+        let panel = self.panel_tabs_mut(side).active_tab_mut();
+        panel.cursor = row_idx;
+        tasks.push(panel.scroll_cursor_into_view(fallback_h));
+        Task::batch(tasks)
     }
 
     pub(super) fn handle_palette_submit(&mut self, new_tab: bool) -> Task<Message> {
@@ -699,6 +863,24 @@ impl Sought {
         }
         let idx = self.palette.cursor;
         self.handle_palette_activate(idx, new_tab)
+    }
+
+    pub(super) fn handle_palette_preview_selected(&mut self) -> Task<Message> {
+        if !self.palette.open {
+            return Task::none();
+        }
+        let Some(PaletteEntry::File { path, .. }) =
+            self.palette.items.get(self.palette.cursor).cloned()
+        else {
+            return Task::none();
+        };
+        let close_task = self.close_palette();
+        let fs = Arc::clone(&self.active_panel().fs);
+        let entry = fs
+            .stat_entry(&path)
+            .unwrap_or_else(|_| placeholder_file_entry(&path));
+        let preview_task = self.open_preview_entry(entry, fs);
+        Task::batch([close_task, preview_task])
     }
 
     pub(super) fn handle_palette_activate(&mut self, index: usize, new_tab: bool) -> Task<Message> {
@@ -730,6 +912,50 @@ impl Sought {
                     Task::batch([load, save])
                 }
             }
+            PaletteEntry::File { path, .. } => {
+                self.palette.record_file_open(&path);
+                let side = self.active;
+                if new_tab {
+                    // Ctrl+Enter / Middle-click: reveal file in a new tab on the active panel.
+                    let parent = path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| self.active_panel().cwd.clone());
+                    let file_name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned());
+                    let scroll_id = Self::scroll_id_for(side);
+                    let tab_id = self.panel_tabs_mut(side).open_path(parent.clone(), scroll_id);
+                    let load = self.start_load_tab(
+                        side,
+                        tab_id,
+                        parent,
+                        LoadMode::Reload {
+                            select_name: file_name,
+                            scroll_into_view: true,
+                            preserve_error: false,
+                        },
+                    );
+                    let save = self.persist_session();
+                    Task::batch([load, save])
+                } else {
+                    let fs = Arc::clone(&self.active_panel().fs);
+                    let save = self.persist_session();
+                    if let Some(local_path) = fs.local_path(&path) {
+                        let launcher = Arc::clone(&self.launcher);
+                        let launch = spawn_blocking(move || {
+                            Message::LaunchFinished(launcher.view_file(&local_path))
+                        });
+                        Task::batch([save, launch])
+                    } else {
+                        let file_entry = fs
+                            .stat_entry(&path)
+                            .unwrap_or_else(|_| placeholder_file_entry(&path));
+                        let preview = self.open_preview_entry(file_entry, fs);
+                        Task::batch([save, preview])
+                    }
+                }
+            }
             PaletteEntry::Action { action, .. } => {
                 self.palette.record_action_use(action);
                 let save = self.persist_session();
@@ -741,22 +967,33 @@ impl Sought {
         Task::batch([close_task, action_task])
     }
 
+    fn desired_index_scope(&self) -> Option<IndexScope> {
+        match self.palette.category {
+            PaletteCategory::All => Some(IndexScope::Both),
+            PaletteCategory::Folders => Some(IndexScope::Folders),
+            PaletteCategory::Files => Some(IndexScope::Files),
+            PaletteCategory::Actions => None,
+        }
+    }
+
     fn schedule_indexer_if_needed(&mut self) {
-        let wants_folders = matches!(
-            self.palette.category,
-            PaletteCategory::All | PaletteCategory::Folders
-        );
+        let Some(scope) = self.desired_index_scope() else {
+            self.palette.indexer_pending_since = None;
+            return;
+        };
         let trimmed = self.palette.query.trim();
         let active_is_local = {
             let panel = self.active_panel();
             panel.fs.local_path(&panel.cwd).is_some()
         };
 
-        if !wants_folders || !active_is_local || trimmed.len() < INDEXER_MIN_QUERY_LEN {
+        if !active_is_local || trimmed.len() < INDEXER_MIN_QUERY_LEN {
             self.palette.indexer_pending_since = None;
             return;
         }
-        if trimmed == self.palette.indexer_last_query {
+        if trimmed == self.palette.indexer_last_query
+            && self.palette.indexer_last_scope == Some(scope)
+        {
             return;
         }
         self.palette.indexer_pending_since = Some(Instant::now());
@@ -772,9 +1009,12 @@ impl Sought {
         self.dispatch_palette_indexer_now()
     }
 
-    /// Immediately dispatch any pending OS folder indexer query (also usable in tests).
+    /// Immediately dispatch any pending OS path indexer query (also usable in tests).
     pub(super) fn dispatch_palette_indexer_now(&mut self) -> Task<Message> {
         self.palette.indexer_pending_since = None;
+        let Some(scope) = self.desired_index_scope() else {
+            return Task::none();
+        };
         let query = self.palette.query.trim().to_string();
         if !self.palette.open || query.len() < INDEXER_MIN_QUERY_LEN {
             return Task::none();
@@ -790,13 +1030,14 @@ impl Sought {
         self.palette.cancel_indexer();
         self.palette.indexer_loading = true;
         self.palette.indexer_last_query = query.clone();
+        self.palette.indexer_last_scope = Some(scope);
 
         let generation = self.palette.indexer_gen;
         let cancel = Arc::clone(&self.palette.indexer_cancel);
         let indexer = Arc::clone(&self.palette.indexer);
 
         spawn_blocking(move || {
-            let paths = indexer.search_folders(&query, INDEXER_LIMIT, &cancel);
+            let paths = indexer.search(&query, scope, INDEXER_LIMIT, &cancel);
             Message::PaletteIndexerResults { generation, paths }
         })
     }
@@ -804,15 +1045,23 @@ impl Sought {
     pub(super) fn handle_palette_indexer_results(
         &mut self,
         generation: u64,
-        paths: Vec<PathBuf>,
+        paths: Vec<IndexedPath>,
     ) -> Task<Message> {
         if !self.palette.open || generation != self.palette.indexer_gen {
             return Task::none();
         }
         self.palette.indexer_loading = false;
-        self.palette.indexer_results = paths;
+        self.palette.indexer_folders.clear();
+        self.palette.indexer_files.clear();
+        for item in paths {
+            if item.is_dir {
+                self.palette.indexer_folders.push(item.path);
+            } else {
+                self.palette.indexer_files.push(item.path);
+            }
+        }
         self.rebuild_palette_items();
-        Task::none()
+        self.sync_palette_file_highlight()
     }
 
     fn is_action_enabled(&self, action: PaletteAction) -> bool {
@@ -1158,9 +1407,46 @@ impl Sought {
         }
 
         // 3. Async OS indexer results (lowest tier, never duplicates visited/seeded).
-        for path in &self.palette.indexer_results {
+        for path in &self.palette.indexer_folders {
             if seen.insert(path.clone()) {
                 out.push((path.clone(), FolderSource::Indexer, 0.0));
+            }
+        }
+
+        out
+    }
+
+    fn collect_file_candidates(&self) -> Vec<(PathBuf, FileSource, f64)> {
+        let now = now_epoch_secs();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let mut out = Vec::new();
+
+        // 1. Opened files from the fasd frecency database (highest tier).
+        for (key, entry) in self.palette.file_frecency.iter() {
+            let path = PathBuf::from(key);
+            if seen.insert(path.clone()) {
+                out.push((path, FileSource::Opened, entry.score(now)));
+            }
+        }
+
+        // 2. Seen files: currently open tabs across both panels + in-memory LRU cache.
+        for tab in self.left.tabs.iter().chain(&self.right.tabs) {
+            for entry in tab.visible_entries() {
+                if !entry.kind.is_dir_like() && seen.insert(entry.path.clone()) {
+                    out.push((entry.path.clone(), FileSource::Seen, 0.0));
+                }
+            }
+        }
+        for path in &self.palette.seen_files {
+            if seen.insert(path.clone()) {
+                out.push((path.clone(), FileSource::Seen, 0.0));
+            }
+        }
+
+        // 3. Async OS indexer file results (lowest tier).
+        for path in &self.palette.indexer_files {
+            if seen.insert(path.clone()) {
+                out.push((path.clone(), FileSource::Indexer, 0.0));
             }
         }
 
@@ -1176,12 +1462,37 @@ impl Sought {
             self.palette.category,
             PaletteCategory::All | PaletteCategory::Folders
         );
+        let include_files = matches!(
+            self.palette.category,
+            PaletteCategory::All | PaletteCategory::Files
+        );
         let include_actions = matches!(
             self.palette.category,
             PaletteCategory::All | PaletteCategory::Actions
         );
 
         let mut ranked: Vec<((u8, f64), usize, PaletteEntry)> = Vec::new();
+
+        let split_match_indices = |parent_text: &str, indices: Vec<usize>| {
+            let parent_len = parent_text.chars().count();
+            let name_start = if parent_len == 0 {
+                0
+            } else if parent_text.ends_with(['/', '\\']) {
+                parent_len
+            } else {
+                parent_len + 1
+            };
+            let mut parent_match_indices = Vec::new();
+            let mut name_match_indices = Vec::new();
+            for idx in indices {
+                if idx < parent_len {
+                    parent_match_indices.push(idx);
+                } else if idx >= name_start {
+                    name_match_indices.push(idx - name_start);
+                }
+            }
+            (name_match_indices, parent_match_indices)
+        };
 
         if include_folders {
             let candidates = self.collect_folder_candidates();
@@ -1192,27 +1503,39 @@ impl Sought {
                 };
                 let (tier, score) = folder_rank_key(source, m.score, frecency, query_empty);
                 let (display_name, parent_text) = split_folder_display(&path);
-                let parent_len = parent_text.chars().count();
-                let name_start = if parent_len == 0 {
-                    0
-                } else if parent_text.ends_with(['/', '\\']) {
-                    parent_len
-                } else {
-                    parent_len + 1
-                };
-                let mut parent_match_indices = Vec::new();
-                let mut name_match_indices = Vec::new();
-                for idx in m.indices {
-                    if idx < parent_len {
-                        parent_match_indices.push(idx);
-                    } else if idx >= name_start {
-                        name_match_indices.push(idx - name_start);
-                    }
-                }
+                let (name_match_indices, parent_match_indices) =
+                    split_match_indices(&parent_text, m.indices);
                 ranked.push((
                     (tier, score),
                     ord,
                     PaletteEntry::Folder {
+                        path,
+                        display_name,
+                        parent_text,
+                        name_match_indices,
+                        parent_match_indices,
+                        source,
+                        score,
+                    },
+                ));
+            }
+        }
+
+        if include_files {
+            let candidates = self.collect_file_candidates();
+            for (ord, (path, source, frecency)) in candidates.into_iter().enumerate() {
+                let path_str = path.to_string_lossy();
+                let Some(m) = fuzzy_match(query, &path_str) else {
+                    continue;
+                };
+                let (tier, score) = file_rank_key(source, m.score, frecency, query_empty);
+                let (display_name, parent_text) = split_folder_display(&path);
+                let (name_match_indices, parent_match_indices) =
+                    split_match_indices(&parent_text, m.indices);
+                ranked.push((
+                    (tier, score),
+                    5_000 + ord,
+                    PaletteEntry::File {
                         path,
                         display_name,
                         parent_text,

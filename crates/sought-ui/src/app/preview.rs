@@ -68,6 +68,17 @@ impl Sought {
         if entry.kind.is_dir_like() {
             return Task::none();
         }
+        self.open_preview_entry(entry, fs)
+    }
+
+    /// Open a new standalone `F3` preview window for a specific entry and record file frecency.
+    pub(super) fn open_preview_entry(
+        &mut self,
+        entry: sought_fs::FileEntry,
+        fs: Arc<dyn sought_fs::FileSystem>,
+    ) -> Task<Message> {
+        self.palette.record_file_open(&entry.path);
+        let save_task = self.persist_session();
         let (previewer, load_task) = Previewer::open(
             Arc::clone(&self.preview.registry),
             fs,
@@ -109,7 +120,7 @@ impl Sought {
             Task::batch([gain, attach])
         });
         let mapped_load = load_task.map(move |m| Message::PreviewWindow(id, m));
-        Task::batch([focus_and_attach, mapped_load])
+        Task::batch([save_task, focus_and_attach, mapped_load])
     }
 
     /// Close a standalone `F3` preview window and cancel its in-flight reads.

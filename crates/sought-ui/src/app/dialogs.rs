@@ -325,11 +325,13 @@ impl Sought {
                 let cmd = app.trim().to_string();
                 if !cmd.is_empty() {
                     if let Some(local_path) = self.active_panel().fs.local_path(&path) {
+                        self.palette.record_file_open(&path);
+                        let save_task = self.persist_session();
                         let launcher = Arc::clone(&self.launcher);
                         let launch_task = spawn_blocking(move || {
                             Message::LaunchFinished(launcher.open_with(&cmd, &local_path))
                         });
-                        return Task::batch([close_task, launch_task]);
+                        return Task::batch([close_task, save_task, launch_task]);
                     }
                     self.active_panel_mut().error =
                         Some("Opening files on a non-local filesystem is not supported yet".into());
