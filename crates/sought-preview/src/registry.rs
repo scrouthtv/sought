@@ -284,6 +284,9 @@ mod tests {
             attr_text: String::new(),
             modified: None,
             mime_type: mime.map(str::to_string),
+            mode: None,
+            readonly: false,
+            accessible: true,
         }
     }
 

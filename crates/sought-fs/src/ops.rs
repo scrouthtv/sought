@@ -1,4 +1,4 @@
-use crate::{split_name_ext, EntryKind, FileEntry, FileSystem};
+use crate::{split_name_ext, EntryKind, FileEntry, FileSystem, FsAction, FsError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -8,11 +8,12 @@ use std::thread;
 const CHUNK_SIZE: usize = 1024 * 1024;
 const FAST_COPY_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Whether a background [`FileOperation`] is copying or moving entries.
+/// Whether a background [`FileOperation`] is copying, moving, or deleting entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileOpKind {
     Copy,
     Move,
+    Delete,
 }
 
 /// Lifecycle state of a background [`FileOperation`].
@@ -51,9 +52,38 @@ pub struct FileConflict {
     pub dst: FileEntry,
 }
 
+/// Information about a single permission failure awaiting user decision mid-operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionPrompt {
+    pub op_kind: FileOpKind,
+    pub action: FsAction,
+    pub path: PathBuf,
+    pub secondary_path: Option<PathBuf>,
+    pub detail: String,
+    pub os_message: String,
+}
+
+/// User choice when a copy, move, or delete operation hits a permission error.
+#[derive(Clone)]
+pub enum PermissionResolution {
+    /// Retry only the failed item/step using the supplied elevated filesystem.
+    ElevateSingle(Arc<dyn FileSystem>),
+    /// Use the supplied elevated filesystem for this and all remaining steps of *this* operation.
+    ElevateAllForOp(Arc<dyn FileSystem>),
+    /// Leave the failed item untouched (preserving source on Move) and continue with remaining items.
+    Skip,
+    /// Abort the entire file operation.
+    Cancel,
+}
+
 #[derive(Default)]
 struct ConflictSlot {
     resolution: Option<ConflictResolution>,
+}
+
+#[derive(Default)]
+struct PermissionSlot {
+    resolution: Option<PermissionResolution>,
 }
 
 /// Increment or append a ` (N)` suffix to a filename stem.
@@ -105,6 +135,7 @@ pub struct FileOpProgress {
     pub bytes_total: u64,
     pub state: FileOpState,
     pub conflict: Option<FileConflict>,
+    pub permission_prompt: Option<PermissionPrompt>,
 }
 
 impl FileOpProgress {
@@ -125,13 +156,14 @@ impl FileOpProgress {
     }
 }
 
-/// Handle to an asynchronous background file operation (copy or move).
+/// Handle to an asynchronous background file operation (copy, move, or delete).
 #[derive(Clone)]
 pub struct FileOperation {
     progress: Arc<Mutex<FileOpProgress>>,
     bytes_done: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
     conflict_sync: Arc<(Mutex<ConflictSlot>, Condvar)>,
+    permission_sync: Arc<(Mutex<PermissionSlot>, Condvar)>,
     handle: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
 }
 
@@ -158,12 +190,29 @@ impl FileOperation {
         cvar.notify_all();
     }
 
+    /// Resolve a pending permission failure reported in [`FileOpProgress::permission_prompt`].
+    pub fn resolve_permission(&self, resolution: PermissionResolution) {
+        if matches!(resolution, PermissionResolution::Cancel) {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
+        let (lock, cvar) = &*self.permission_sync;
+        let mut slot = lock.lock().unwrap();
+        slot.resolution = Some(resolution);
+        {
+            let mut guard = self.progress.lock().unwrap();
+            guard.permission_prompt = None;
+        }
+        cvar.notify_all();
+    }
+
     /// Request cooperative cancellation during the source scan, between files, and on every
-    /// 1 MiB chunk. Also wakes any paused conflict prompt.
+    /// 1 MiB chunk. Also wakes any paused conflict or permission prompt.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         let (_, cvar) = &*self.conflict_sync;
         cvar.notify_all();
+        let (_, pcvar) = &*self.permission_sync;
+        pcvar.notify_all();
     }
 
     /// Returns `true` if the background thread has reached a terminal [`FileOpState`].
@@ -354,6 +403,70 @@ pub fn start_move_to_interactive(
     )
 }
 
+/// Start a non-blocking interactive delete that pauses on [`FileOpProgress::permission_prompt`]
+/// if any target fails with [`FsError::PermissionDenied`].
+pub fn start_delete_interactive(
+    fs: Arc<dyn FileSystem>,
+    targets: Vec<PathBuf>,
+) -> FileOperation {
+    let progress = Arc::new(Mutex::new(FileOpProgress {
+        kind: FileOpKind::Delete,
+        current_item: String::new(),
+        files_done: 0,
+        files_total: targets.len(),
+        bytes_done: 0,
+        bytes_total: 0,
+        state: FileOpState::Running,
+        conflict: None,
+        permission_prompt: None,
+    }));
+    let bytes_done = Arc::new(AtomicU64::new(0));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let conflict_sync = Arc::new((Mutex::new(ConflictSlot::default()), Condvar::new()));
+    let permission_sync = Arc::new((Mutex::new(PermissionSlot::default()), Condvar::new()));
+
+    let p = Arc::clone(&progress);
+    let bd = Arc::clone(&bytes_done);
+    let c = Arc::clone(&cancelled);
+    let cs = Arc::clone(&conflict_sync);
+    let ps = Arc::clone(&permission_sync);
+    let handle = thread::spawn(move || {
+        let mut ctx = OpContext {
+            kind: FileOpKind::Delete,
+            interactive: true,
+            auto_rename_same_dir: false,
+            intra_fs: true,
+            policy: None,
+            elevated_for_op: None,
+            progress: &p,
+            bytes_done: &bd,
+            cancelled: &c,
+            conflict_sync: &cs,
+            permission_sync: &ps,
+        };
+        let result = run_delete_operation(fs, targets, &mut ctx);
+        let mut guard = p.lock().unwrap();
+        guard.bytes_done = bd.load(Ordering::Relaxed);
+        guard.conflict = None;
+        guard.permission_prompt = None;
+        guard.state = match result {
+            Ok(()) if c.load(Ordering::SeqCst) => FileOpState::Cancelled,
+            Ok(()) => FileOpState::Completed,
+            Err(_) if c.load(Ordering::SeqCst) => FileOpState::Cancelled,
+            Err(err) => FileOpState::Failed(err),
+        };
+    });
+
+    FileOperation {
+        progress,
+        bytes_done,
+        cancelled,
+        conflict_sync,
+        permission_sync,
+        handle: Arc::new(Mutex::new(Some(handle))),
+    }
+}
+
 enum OpTarget {
     IntoDir(PathBuf),
     ExactPath(PathBuf),
@@ -377,15 +490,18 @@ fn spawn_op(
         bytes_total: 0,
         state: FileOpState::Running,
         conflict: None,
+        permission_prompt: None,
     }));
     let bytes_done = Arc::new(AtomicU64::new(0));
     let cancelled = Arc::new(AtomicBool::new(false));
     let conflict_sync = Arc::new((Mutex::new(ConflictSlot::default()), Condvar::new()));
+    let permission_sync = Arc::new((Mutex::new(PermissionSlot::default()), Condvar::new()));
 
     let p = Arc::clone(&progress);
     let bd = Arc::clone(&bytes_done);
     let c = Arc::clone(&cancelled);
     let cs = Arc::clone(&conflict_sync);
+    let ps = Arc::clone(&permission_sync);
     let intra_fs = Arc::ptr_eq(&src_fs, &dst_fs);
     let handle = thread::spawn(move || {
         let mut ctx = OpContext {
@@ -394,15 +510,18 @@ fn spawn_op(
             auto_rename_same_dir,
             intra_fs,
             policy: None,
+            elevated_for_op: None,
             progress: &p,
             bytes_done: &bd,
             cancelled: &c,
             conflict_sync: &cs,
+            permission_sync: &ps,
         };
         let result = run_operation(src_fs, dst_fs, sources, target, &mut ctx);
         let mut guard = p.lock().unwrap();
         guard.bytes_done = bd.load(Ordering::Relaxed);
         guard.conflict = None;
+        guard.permission_prompt = None;
         guard.state = match result {
             Ok(()) if c.load(Ordering::SeqCst) => FileOpState::Cancelled,
             Ok(()) => FileOpState::Completed,
@@ -416,6 +535,7 @@ fn spawn_op(
         bytes_done,
         cancelled,
         conflict_sync,
+        permission_sync,
         handle: Arc::new(Mutex::new(Some(handle))),
     }
 }
@@ -426,13 +546,71 @@ struct OpContext<'a> {
     auto_rename_same_dir: bool,
     intra_fs: bool,
     policy: Option<ConflictResolution>,
+    elevated_for_op: Option<Arc<dyn FileSystem>>,
     progress: &'a Arc<Mutex<FileOpProgress>>,
     bytes_done: &'a AtomicU64,
     cancelled: &'a AtomicBool,
     conflict_sync: &'a Arc<(Mutex<ConflictSlot>, Condvar)>,
+    permission_sync: &'a Arc<(Mutex<PermissionSlot>, Condvar)>,
 }
 
 impl OpContext<'_> {
+    fn resolve_permission_error(
+        &mut self,
+        err: FsError,
+    ) -> Result<PermissionResolution, String> {
+        let FsError::PermissionDenied {
+            path,
+            secondary_path,
+            action,
+            detail,
+            os_message,
+        } = err
+        else {
+            return Err(err.to_string());
+        };
+
+        if !self.interactive {
+            return Err(detail);
+        }
+
+        if let Some(elev) = &self.elevated_for_op {
+            return Ok(PermissionResolution::ElevateSingle(Arc::clone(elev)));
+        }
+
+        let prompt = PermissionPrompt {
+            op_kind: self.kind,
+            action,
+            path,
+            secondary_path,
+            detail,
+            os_message,
+        };
+
+        let (lock, cvar) = &**self.permission_sync;
+        let mut slot = lock.lock().unwrap();
+        slot.resolution = None;
+        {
+            let mut guard = self.progress.lock().unwrap();
+            guard.permission_prompt = Some(prompt);
+        }
+
+        loop {
+            if self.cancelled.load(Ordering::SeqCst) {
+                let mut guard = self.progress.lock().unwrap();
+                guard.permission_prompt = None;
+                return Ok(PermissionResolution::Cancel);
+            }
+            if let Some(res) = slot.resolution.take() {
+                if let PermissionResolution::ElevateAllForOp(ref elev) = res {
+                    self.elevated_for_op = Some(Arc::clone(elev));
+                }
+                return Ok(res);
+            }
+            slot = cvar.wait(slot).unwrap();
+        }
+    }
+
     fn resolve_conflict(
         &mut self,
         src_fs: &dyn FileSystem,
@@ -496,12 +674,90 @@ impl OpContext<'_> {
     }
 }
 
-fn remove_existing(dst_fs: &dyn FileSystem, path: &Path) -> Result<(), String> {
-    if dst_fs.is_dir(path) {
+enum PermOutcome<T> {
+    Done(T),
+    Skipped,
+    Cancelled,
+}
+
+fn run_with_perm<T, F>(
+    ctx: &mut OpContext<'_>,
+    base_fs: &dyn FileSystem,
+    mut op: F,
+) -> Result<PermOutcome<T>, String>
+where
+    F: FnMut(&dyn FileSystem) -> Result<T, FsError>,
+{
+    let active: &dyn FileSystem = ctx.elevated_for_op.as_deref().unwrap_or(base_fs);
+    match op(active) {
+        Ok(val) => Ok(PermOutcome::Done(val)),
+        Err(err) if err.is_permission_denied() && ctx.elevated_for_op.is_none() => {
+            match ctx.resolve_permission_error(err)? {
+                PermissionResolution::ElevateSingle(elev)
+                | PermissionResolution::ElevateAllForOp(elev) => op(elev.as_ref())
+                    .map(PermOutcome::Done)
+                    .map_err(|e| e.to_string()),
+                PermissionResolution::Skip => Ok(PermOutcome::Skipped),
+                PermissionResolution::Cancel => Ok(PermOutcome::Cancelled),
+            }
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+fn remove_existing_err(dst_fs: &dyn FileSystem, path: &Path, for_overwrite: bool) -> Result<(), FsError> {
+    let res = if dst_fs.is_dir(path) {
         dst_fs.remove_dir_all(path)
     } else {
         dst_fs.remove_file(path)
+    };
+    if for_overwrite
+        && let Err(FsError::PermissionDenied {
+            path,
+            secondary_path,
+            os_message,
+            ..
+        }) = res
+    {
+        let detail = crate::diagnose_permission_denied(FsAction::Overwrite, &path, secondary_path.as_deref());
+        return Err(FsError::permission_denied(
+            FsAction::Overwrite,
+            path,
+            secondary_path,
+            detail,
+            os_message,
+        ));
     }
+    res
+}
+
+fn run_delete_operation(
+    fs: Arc<dyn FileSystem>,
+    targets: Vec<PathBuf>,
+    ctx: &mut OpContext<'_>,
+) -> Result<(), String> {
+    for target in targets {
+        if ctx.cancelled.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| target.to_string_lossy().into_owned());
+        {
+            let mut guard = ctx.progress.lock().unwrap();
+            guard.current_item = name;
+        }
+        match run_with_perm(ctx, fs.as_ref(), |f| remove_existing_err(f, &target, false))? {
+            PermOutcome::Done(()) => {
+                let mut guard = ctx.progress.lock().unwrap();
+                guard.files_done += 1;
+            }
+            PermOutcome::Skipped => {}
+            PermOutcome::Cancelled => return Ok(()),
+        }
+    }
+    Ok(())
 }
 
 fn run_operation(
@@ -564,6 +820,7 @@ fn run_operation(
                 match kind {
                     FileOpKind::Copy => "copy",
                     FileOpKind::Move => "move",
+                    FileOpKind::Delete => "delete",
                 },
                 src.display()
             ));
@@ -611,16 +868,25 @@ fn run_operation(
         // Intra-FS fast move via rename.
         if kind == FileOpKind::Move && intra_fs {
             if overwrite_existing && dst_fs.exists(&dest) {
-                remove_existing(dst_fs.as_ref(), &dest)?;
+                match run_with_perm(ctx, dst_fs.as_ref(), |f| remove_existing_err(f, &dest, true))? {
+                    PermOutcome::Done(()) => {}
+                    PermOutcome::Skipped => continue,
+                    PermOutcome::Cancelled => return Ok(()),
+                }
             }
             {
                 let mut guard = ctx.progress.lock().unwrap();
                 guard.current_item = name.to_string_lossy().into_owned();
             }
-            if src_fs.try_rename(&src, &dest)? {
-                let mut guard = ctx.progress.lock().unwrap();
-                guard.files_done += 1;
-                continue;
+            match run_with_perm(ctx, src_fs.as_ref(), |f| f.try_rename(&src, &dest))? {
+                PermOutcome::Done(true) => {
+                    let mut guard = ctx.progress.lock().unwrap();
+                    guard.files_done += 1;
+                    continue;
+                }
+                PermOutcome::Done(false) => {}
+                PermOutcome::Skipped => continue,
+                PermOutcome::Cancelled => return Ok(()),
             }
         }
 
@@ -667,7 +933,10 @@ fn run_operation(
                 &mut skipped_any,
             )?;
             if kind == FileOpKind::Move && !skipped_any && !ctx.cancelled.load(Ordering::SeqCst) {
-                src_fs.remove_dir_all(&src)?;
+                match run_with_perm(ctx, src_fs.as_ref(), |f| f.remove_dir_all(&src))? {
+                    PermOutcome::Done(()) | PermOutcome::Skipped => {}
+                    PermOutcome::Cancelled => return Ok(()),
+                }
             }
         } else {
             let mut skipped = false;
@@ -681,7 +950,10 @@ fn run_operation(
                 &mut skipped,
             )?;
             if kind == FileOpKind::Move && !skipped && !ctx.cancelled.load(Ordering::SeqCst) {
-                src_fs.remove_file(&src)?;
+                match run_with_perm(ctx, src_fs.as_ref(), |f| f.remove_file(&src))? {
+                    PermOutcome::Done(()) | PermOutcome::Skipped => {}
+                    PermOutcome::Cancelled => return Ok(()),
+                }
             }
         }
     }
@@ -735,19 +1007,54 @@ fn copy_dir_recursive(
                 }
                 ConflictResolution::AutoRename => {
                     target_dir = auto_rename_path(dst_fs, &target_dir, true);
-                    dst_fs.create_dir(&target_dir)?;
+                    match run_with_perm(ctx, dst_fs, |f| f.create_dir(&target_dir))? {
+                        PermOutcome::Done(()) => {}
+                        PermOutcome::Skipped => {
+                            *skipped_any = true;
+                            return Ok(());
+                        }
+                        PermOutcome::Cancelled => return Ok(()),
+                    }
                 }
                 ConflictResolution::Overwrite | ConflictResolution::OverwriteAll => {
-                    remove_existing(dst_fs, &target_dir)?;
-                    dst_fs.create_dir(&target_dir)?;
+                    match run_with_perm(ctx, dst_fs, |f| remove_existing_err(f, &target_dir, true))? {
+                        PermOutcome::Done(()) => {}
+                        PermOutcome::Skipped => {
+                            *skipped_any = true;
+                            return Ok(());
+                        }
+                        PermOutcome::Cancelled => return Ok(()),
+                    }
+                    match run_with_perm(ctx, dst_fs, |f| f.create_dir(&target_dir))? {
+                        PermOutcome::Done(()) => {}
+                        PermOutcome::Skipped => {
+                            *skipped_any = true;
+                            return Ok(());
+                        }
+                        PermOutcome::Cancelled => return Ok(()),
+                    }
                 }
             }
         }
     } else {
-        dst_fs.create_dir(&target_dir)?;
+        match run_with_perm(ctx, dst_fs, |f| f.create_dir(&target_dir))? {
+            PermOutcome::Done(()) => {}
+            PermOutcome::Skipped => {
+                *skipped_any = true;
+                return Ok(());
+            }
+            PermOutcome::Cancelled => return Ok(()),
+        }
     }
 
-    let entries = src_fs.read_directory_unsorted(src)?;
+    let entries = match run_with_perm(ctx, src_fs, |f| f.read_directory_unsorted(src))? {
+        PermOutcome::Done(e) => e,
+        PermOutcome::Skipped => {
+            *skipped_any = true;
+            return Ok(());
+        }
+        PermOutcome::Cancelled => return Ok(()),
+    };
     for entry in entries {
         if ctx.cancelled.load(Ordering::SeqCst) {
             return Ok(());
@@ -786,7 +1093,14 @@ fn copy_single_file(
     let mut target = dest.to_path_buf();
     if dst_fs.exists(&target) {
         if already_resolved_overwrite {
-            remove_existing(dst_fs, &target)?;
+            match run_with_perm(ctx, dst_fs, |f| remove_existing_err(f, &target, true))? {
+                PermOutcome::Done(()) => {}
+                PermOutcome::Skipped => {
+                    *skipped = true;
+                    return Ok(());
+                }
+                PermOutcome::Cancelled => return Ok(()),
+            }
         } else {
             match ctx.resolve_conflict(src_fs, dst_fs, src, &target)? {
                 ConflictResolution::Cancel => return Ok(()),
@@ -800,7 +1114,14 @@ fn copy_single_file(
                     target = auto_rename_path(dst_fs, &target, false);
                 }
                 ConflictResolution::Overwrite | ConflictResolution::OverwriteAll => {
-                    remove_existing(dst_fs, &target)?;
+                    match run_with_perm(ctx, dst_fs, |f| remove_existing_err(f, &target, true))? {
+                        PermOutcome::Done(()) => {}
+                        PermOutcome::Skipped => {
+                            *skipped = true;
+                            return Ok(());
+                        }
+                        PermOutcome::Cancelled => return Ok(()),
+                    }
                 }
             }
         }
@@ -821,16 +1142,39 @@ fn copy_single_file(
         && src_fs
             .file_size(src)
             .is_ok_and(|size| size <= FAST_COPY_MAX_BYTES)
-        && let Some(bytes_copied) = src_fs.try_copy_file(src, &target)?
     {
-        ctx.bytes_done.fetch_add(bytes_copied, Ordering::Relaxed);
-        let mut guard = ctx.progress.lock().unwrap();
-        guard.files_done += 1;
-        return Ok(());
+        match run_with_perm(ctx, src_fs, |f| f.try_copy_file(src, &target))? {
+            PermOutcome::Done(Some(bytes_copied)) => {
+                ctx.bytes_done.fetch_add(bytes_copied, Ordering::Relaxed);
+                let mut guard = ctx.progress.lock().unwrap();
+                guard.files_done += 1;
+                return Ok(());
+            }
+            PermOutcome::Done(None) => {}
+            PermOutcome::Skipped => {
+                *skipped = true;
+                return Ok(());
+            }
+            PermOutcome::Cancelled => return Ok(()),
+        }
     }
 
-    let mut reader = src_fs.open_read(src)?;
-    let mut writer = dst_fs.create_write(&target)?;
+    let mut reader = match run_with_perm(ctx, src_fs, |f| f.open_read(src))? {
+        PermOutcome::Done(r) => r,
+        PermOutcome::Skipped => {
+            *skipped = true;
+            return Ok(());
+        }
+        PermOutcome::Cancelled => return Ok(()),
+    };
+    let mut writer = match run_with_perm(ctx, dst_fs, |f| f.create_write(&target))? {
+        PermOutcome::Done(w) => w,
+        PermOutcome::Skipped => {
+            *skipped = true;
+            return Ok(());
+        }
+        PermOutcome::Cancelled => return Ok(()),
+    };
     let mut buf = vec![0u8; CHUNK_SIZE];
 
     loop {
@@ -855,6 +1199,13 @@ fn copy_single_file(
     writer
         .flush()
         .map_err(|err| format!("Flush failed for '{}': {err}", target.display()))?;
+    drop(writer);
+
+    // Preserve Unix permission bits (including executable bit) on streaming copies.
+    if let Some(mode) = src_fs.get_mode(src) {
+        let active_dst: &dyn FileSystem = ctx.elevated_for_op.as_deref().unwrap_or(dst_fs);
+        let _ = active_dst.set_permissions(&target, mode);
+    }
 
     let mut guard = ctx.progress.lock().unwrap();
     guard.files_done += 1;
@@ -1410,5 +1761,137 @@ mod tests {
             fs.read_file_bytes(Path::new("/dst/keep.txt")).as_deref(),
             Some(b"newer-dst".as_slice())
         );
+    }
+
+    fn wait_for_permission_prompt(op: &FileOperation) -> PermissionPrompt {
+        for _ in 0..200 {
+            let p = op.progress();
+            if let Some(prompt) = p.permission_prompt {
+                return prompt;
+            }
+            assert!(!p.is_finished(), "op finished before permission prompt: {:?}", p.state);
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("timed out waiting for permission prompt");
+    }
+
+    #[test]
+    fn copy_permission_elevate_single_prompts_again_for_next_file() {
+        let fs = Arc::new(MockFs::new(true));
+        fs.add_file("/src/a.txt", b"aaa".as_slice());
+        fs.add_file("/src/b.txt", b"bbb".as_slice());
+        fs.add_dir("/dst");
+        fs.deny_write("/dst");
+        let elevated = fs.bypass_permissions_clone();
+
+        let op = start_copy_interactive(
+            fs.clone(),
+            fs.clone(),
+            vec![PathBuf::from("/src/a.txt"), PathBuf::from("/src/b.txt")],
+            PathBuf::from("/dst"),
+        );
+
+        let p1 = wait_for_permission_prompt(&op);
+        assert_eq!(p1.action, FsAction::CreateWrite);
+        assert_eq!(p1.path, PathBuf::from("/dst/a.txt"));
+        op.resolve_permission(PermissionResolution::ElevateSingle(elevated.clone()));
+
+        let p2 = wait_for_permission_prompt(&op);
+        assert_eq!(p2.path, PathBuf::from("/dst/b.txt"));
+        op.resolve_permission(PermissionResolution::Skip);
+
+        assert_eq!(op.wait().state, FileOpState::Completed);
+        assert_eq!(fs.read_file_bytes(Path::new("/dst/a.txt")).as_deref(), Some(b"aaa".as_slice()));
+        assert!(!fs.exists(Path::new("/dst/b.txt")));
+    }
+
+    #[test]
+    fn copy_permission_elevate_all_for_op_completes_without_reprompt() {
+        let fs = Arc::new(MockFs::new(true));
+        fs.add_file("/src/a.txt", b"aaa".as_slice());
+        fs.add_file("/src/b.txt", b"bbb".as_slice());
+        fs.add_dir("/dst");
+        fs.deny_write("/dst");
+        let elevated = fs.bypass_permissions_clone();
+
+        let op = start_copy_interactive(
+            fs.clone(),
+            fs.clone(),
+            vec![PathBuf::from("/src/a.txt"), PathBuf::from("/src/b.txt")],
+            PathBuf::from("/dst"),
+        );
+
+        let _p1 = wait_for_permission_prompt(&op);
+        op.resolve_permission(PermissionResolution::ElevateAllForOp(elevated));
+
+        assert_eq!(op.wait().state, FileOpState::Completed);
+        assert_eq!(fs.read_file_bytes(Path::new("/dst/a.txt")).as_deref(), Some(b"aaa".as_slice()));
+        assert_eq!(fs.read_file_bytes(Path::new("/dst/b.txt")).as_deref(), Some(b"bbb".as_slice()));
+    }
+
+    #[test]
+    fn move_permission_skip_preserves_source() {
+        let fs = Arc::new(MockFs::new(false));
+        fs.add_file("/src/keep.txt", b"keep".as_slice());
+        fs.add_dir("/dst");
+        fs.deny_write("/dst");
+
+        let op = start_move_interactive(
+            fs.clone(),
+            fs.clone(),
+            vec![PathBuf::from("/src/keep.txt")],
+            PathBuf::from("/dst"),
+        );
+
+        let _p = wait_for_permission_prompt(&op);
+        op.resolve_permission(PermissionResolution::Skip);
+
+        assert_eq!(op.wait().state, FileOpState::Completed);
+        assert!(fs.exists(Path::new("/src/keep.txt")));
+        assert!(!fs.exists(Path::new("/dst/keep.txt")));
+    }
+
+    #[test]
+    fn delete_interactive_pauses_and_elevates() {
+        let fs = Arc::new(MockFs::new(true));
+        fs.add_file("/protected/a.txt", b"a".as_slice());
+        fs.add_file("/protected/b.txt", b"b".as_slice());
+        fs.deny_delete("/protected/a.txt");
+        let elevated = fs.bypass_permissions_clone();
+
+        let op = start_delete_interactive(
+            fs.clone(),
+            vec![
+                PathBuf::from("/protected/a.txt"),
+                PathBuf::from("/protected/b.txt"),
+            ],
+        );
+
+        let p = wait_for_permission_prompt(&op);
+        assert_eq!(p.op_kind, FileOpKind::Delete);
+        assert_eq!(p.path, PathBuf::from("/protected/a.txt"));
+        op.resolve_permission(PermissionResolution::ElevateSingle(elevated));
+
+        assert_eq!(op.wait().state, FileOpState::Completed);
+        assert!(!fs.exists(Path::new("/protected/a.txt")));
+        assert!(!fs.exists(Path::new("/protected/b.txt")));
+    }
+
+    #[test]
+    fn streaming_copy_preserves_unix_mode_bits() {
+        let fs = Arc::new(MockFs::new(true));
+        fs.add_file("/src/script.sh", b"#!/bin/sh\necho hi\n".as_slice());
+        fs.set_mock_mode("/src/script.sh", 0o755);
+        fs.add_dir("/dst");
+
+        let op = start_copy(
+            fs.clone(),
+            fs.clone(),
+            vec![PathBuf::from("/src/script.sh")],
+            PathBuf::from("/dst"),
+        );
+
+        assert_eq!(op.wait().state, FileOpState::Completed);
+        assert_eq!(fs.get_mode(Path::new("/dst/script.sh")), Some(0o755));
     }
 }

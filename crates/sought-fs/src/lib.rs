@@ -1,3 +1,4 @@
+pub mod error;
 pub mod filter;
 pub mod format;
 pub mod local;
@@ -7,6 +8,7 @@ pub mod ops;
 pub mod watch;
 pub mod worker;
 
+pub use error::{diagnose_permission_denied, is_io_permission_denied, FsAction, FsError};
 pub use filter::{CompiledFilter, matches_filter, matches_filter_with_case};
 
 pub use format::{format_attr, format_relative_date, format_size, split_name_ext};
@@ -15,9 +17,9 @@ pub use mime::{detect_mime_from_bytes, icon_candidates_for_mime};
 pub use mock::{MockFs, MockMeta};
 pub use ops::{
     auto_rename_path, start_copy, start_copy_interactive, start_copy_to, start_copy_to_interactive,
-    start_move, start_move_interactive, start_move_to, start_move_to_interactive,
-    start_paste_copy_interactive, ConflictResolution, FileConflict, FileOpKind, FileOpProgress,
-    FileOpState, FileOperation,
+    start_delete_interactive, start_move, start_move_interactive, start_move_to,
+    start_move_to_interactive, start_paste_copy_interactive, ConflictResolution, FileConflict,
+    FileOpKind, FileOpProgress, FileOpState, FileOperation, PermissionPrompt, PermissionResolution,
 };
 pub use watch::{DirWatchEvent, DirWatcher, WatchCallback};
 pub use worker::spawn_worker;
@@ -65,6 +67,12 @@ pub struct FileEntry {
     pub attr_text: String,
     pub modified: Option<SystemTime>,
     pub mime_type: Option<String>,
+    /// Unix permission bits (`st_mode & 0o7777`), or `None` on non-Unix backends.
+    pub mode: Option<u32>,
+    /// Cross-platform read-only attribute flag.
+    pub readonly: bool,
+    /// Best-effort indicator of whether the current un-elevated process can access/read this entry.
+    pub accessible: bool,
 }
 
 impl FileEntry {
@@ -89,6 +97,9 @@ impl FileEntry {
             attr_text: String::new(),
             modified: None,
             mime_type: None,
+            mode: None,
+            readonly: false,
+            accessible: true,
         }
     }
 }
@@ -99,16 +110,16 @@ impl FileEntry {
 /// `Arc<dyn FileSystem>` and used from background worker threads in [`ops`].
 pub trait FileSystem: Send + Sync {
     /// List all entries in `path`, including a synthetic `..` entry when `path` has a parent.
-    fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, String>;
+    fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, FsError>;
     /// List all entries in `path` without guaranteeing sort order.
     /// Backends may override this to skip redundant sorting when the caller sorts immediately.
-    fn read_directory_unsorted(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
+    fn read_directory_unsorted(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
         self.read_directory(path)
     }
     /// Recursively count files and bytes for transfer progress estimation.
-    fn scan_totals(&self, path: &Path) -> Result<(usize, u64), String> {
+    fn scan_totals(&self, path: &Path) -> Result<(usize, u64), FsError> {
         self.scan_totals_cancellable(path, &|| false)?
-            .ok_or_else(|| "Transfer scan cancelled".to_owned())
+            .ok_or_else(|| FsError::Other("Transfer scan cancelled".to_owned()))
     }
     /// Walk a source tree for transfer totals, returning `None` if cancelled.
     ///
@@ -119,7 +130,7 @@ pub trait FileSystem: Send + Sync {
         &self,
         path: &Path,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<Option<(usize, u64)>, String> {
+    ) -> Result<Option<(usize, u64)>, FsError> {
         let mut totals = (0, 0);
         let completed = scan_totals_default(self, path, cancelled, &mut totals)?;
         Ok((completed && !cancelled()).then_some(totals))
@@ -129,37 +140,64 @@ pub trait FileSystem: Send + Sync {
     /// Returns `true` if `path` is a directory (or symlink to a directory).
     fn is_dir(&self, path: &Path) -> bool;
     /// Returns the size in bytes of the file at `path`.
-    fn file_size(&self, path: &Path) -> Result<u64, String>;
+    fn file_size(&self, path: &Path) -> Result<u64, FsError>;
 
     /// Create a single new directory at `path`, failing if it already exists.
-    fn create_dir(&self, path: &Path) -> Result<(), String>;
+    fn create_dir(&self, path: &Path) -> Result<(), FsError>;
     /// Create a new empty file at `path`, failing if it already exists.
-    fn create_file(&self, path: &Path) -> Result<(), String>;
+    fn create_file(&self, path: &Path) -> Result<(), FsError>;
     /// Open an existing file for streaming reads.
-    fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, String>;
+    fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, FsError>;
     /// Optional seekable read handle for random-access file previewing (e.g. Hex offset jumps).
     /// Returns `Ok(None)` if this backend only supports sequential streaming via [`Self::open_read`].
-    fn open_read_seek(&self, _path: &Path) -> Result<Option<Box<dyn ReadSeek>>, String> {
+    fn open_read_seek(&self, _path: &Path) -> Result<Option<Box<dyn ReadSeek>>, FsError> {
         Ok(None)
     }
     /// Create a new file for streaming writes, failing if it already exists.
-    fn create_write(&self, path: &Path) -> Result<Box<dyn Write + Send>, String>;
+    fn create_write(&self, path: &Path) -> Result<Box<dyn Write + Send>, FsError>;
     /// Delete a single file or symlink at `path`.
-    fn remove_file(&self, path: &Path) -> Result<(), String>;
+    fn remove_file(&self, path: &Path) -> Result<(), FsError>;
     /// Recursively delete a directory and all of its contents.
-    fn remove_dir_all(&self, path: &Path) -> Result<(), String>;
+    fn remove_dir_all(&self, path: &Path) -> Result<(), FsError>;
 
     /// Optional intra-FS fast move (e.g. `std::fs::rename`), used when `Arc::ptr_eq(&src_fs, &dst_fs)`.
     /// Returns `Ok(true)` if handled, `Ok(false)` to fall back to streaming copy + delete.
-    fn try_rename(&self, _src: &Path, _dest: &Path) -> Result<bool, String> {
+    fn try_rename(&self, _src: &Path, _dest: &Path) -> Result<bool, FsError> {
         Ok(false)
     }
 
     /// Optional intra-FS fast file copy (e.g. `std::fs::copy`), used when
     /// `Arc::ptr_eq(&src_fs, &dst_fs)`.
     /// Returns `Ok(Some(bytes_copied))` if handled, or `Ok(None)` to fall back to streaming copy.
-    fn try_copy_file(&self, _src: &Path, _dest: &Path) -> Result<Option<u64>, String> {
+    fn try_copy_file(&self, _src: &Path, _dest: &Path) -> Result<Option<u64>, FsError> {
         Ok(None)
+    }
+
+    /// Set Unix permission mode bits (`0o7777`) on `path`.
+    fn set_permissions(&self, path: &Path, _mode: u32) -> Result<(), FsError> {
+        Err(FsError::Other(format!(
+            "Changing permissions is not supported on '{}'",
+            path.display()
+        )))
+    }
+
+    /// Set the cross-platform read-only flag on `path`.
+    fn set_readonly(&self, path: &Path, _readonly: bool) -> Result<(), FsError> {
+        Err(FsError::Other(format!(
+            "Changing read-only flag is not supported on '{}'",
+            path.display()
+        )))
+    }
+
+    /// Return the Unix mode bits (`st_mode & 0o7777`) for `path`, if supported.
+    fn get_mode(&self, _path: &Path) -> Option<u32> {
+        None
+    }
+
+    /// Return `(owner, group)` display names for `path`, if supported.
+    /// Called lazily (e.g. Properties window), never during directory listing.
+    fn stat_owner(&self, _path: &Path) -> Option<(String, String)> {
+        None
     }
 
     /// Optional canonicalization used for intra-FS self-descendant safety checks.
@@ -235,7 +273,7 @@ pub trait FileSystem: Send + Sync {
     }
 
     /// Returns a [`FileEntry`] describing a single path (used by conflict dialogs).
-    fn stat_entry(&self, path: &Path) -> Result<FileEntry, String> {
+    fn stat_entry(&self, path: &Path) -> Result<FileEntry, FsError> {
         let raw_name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -262,6 +300,9 @@ pub trait FileSystem: Send + Sync {
             attr_text: String::new(),
             modified: None,
             mime_type: None,
+            mode: self.get_mode(path),
+            readonly: false,
+            accessible: true,
         })
     }
 }
@@ -338,7 +379,7 @@ fn scan_totals_default<F: FileSystem + ?Sized>(
     path: &Path,
     cancelled: &dyn Fn() -> bool,
     totals: &mut (usize, u64),
-) -> Result<bool, String> {
+) -> Result<bool, FsError> {
     if cancelled() {
         return Ok(false);
     }
@@ -488,6 +529,9 @@ mod tests {
                 attr_text: "-rw-r--r--".into(),
                 modified: Some(base + Duration::from_secs(10)),
                 mime_type: None,
+                mode: None,
+                readonly: false,
+                accessible: true,
             },
             FileEntry {
                 name: "a".into(),
@@ -500,6 +544,9 @@ mod tests {
                 attr_text: "-rwxr-xr-x".into(),
                 modified: Some(base + Duration::from_secs(30)),
                 mime_type: None,
+                mode: None,
+                readonly: false,
+                accessible: true,
             },
             FileEntry {
                 name: "c".into(),
@@ -512,6 +559,9 @@ mod tests {
                 attr_text: "-rw-------".into(),
                 modified: Some(base + Duration::from_secs(20)),
                 mime_type: None,
+                mode: None,
+                readonly: false,
+                accessible: true,
             },
         ];
 

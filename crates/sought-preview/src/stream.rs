@@ -155,7 +155,10 @@ pub fn load_document_task(ctx: &PreviewContext, force_override: bool) -> Task<Pr
             let mut reader = match fs.open_read(&path) {
                 Ok(r) => r,
                 Err(message) => {
-                    let _ = tx.unbounded_send(PreviewEvent::LoadError { generation, message });
+                    let _ = tx.unbounded_send(PreviewEvent::LoadError {
+                        generation,
+                        message: message.to_string(),
+                    });
                     return;
                 }
             };
