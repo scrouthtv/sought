@@ -289,6 +289,7 @@ pub fn view_panel<'a>(
     history_open: bool,
     cut_paths: Option<&'a HashSet<PathBuf>>,
     file_list_font: &FontSpec,
+    show_inaccessible_indicator: bool,
 ) -> Element<'a, Message> {
     let list_font = sought_preview::resolve_optional_font(file_list_font);
     let attr_font = sought_preview::resolve_font(file_list_font, Font::MONOSPACE);
@@ -546,13 +547,25 @@ pub fn view_panel<'a>(
             if let Some(fg) = row_fg { t.color(fg) } else { t }
         };
         let attr_text = {
-            let t = text(entry.attr_text.as_str())
+            let show_lock = show_inaccessible_indicator && !entry.accessible;
+            let label = if show_lock {
+                format!("!{}", entry.attr_text)
+            } else {
+                entry.attr_text.clone()
+            };
+            let t = text(label)
                 .font(attr_font)
                 .size(list_font_size)
                 .width(attr_w)
                 .align_x(Horizontal::Left)
                 .wrapping(text::Wrapping::None);
-            if let Some(fg) = row_fg { t.color(fg) } else { t }
+            if show_lock && !is_selected {
+                t.color(to_color(palette.warning_fg))
+            } else if let Some(fg) = row_fg {
+                t.color(fg)
+            } else {
+                t
+            }
         };
 
         let icon_cell_w = icon_w + SEP_W * 0.5;

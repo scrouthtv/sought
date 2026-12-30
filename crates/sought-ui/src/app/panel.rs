@@ -226,6 +226,7 @@ pub struct PanelState {
     pub locked: bool,
     pub(crate) generation: u64,
     pub(super) icon_work: PanelIconWork,
+    pub(super) elevated_read_roots: Vec<PathBuf>,
     pub(super) stale: bool,
     pub(super) reload_pending: bool,
     pub(crate) cached_breadcrumbs: Vec<(String, PathBuf)>,
@@ -261,6 +262,7 @@ impl PanelState {
             locked: false,
             generation: 0,
             icon_work: PanelIconWork::default(),
+            elevated_read_roots: Vec::new(),
             stale: false,
             reload_pending: false,
             cached_breadcrumbs,
@@ -297,6 +299,7 @@ impl PanelState {
                 sniffed_paths: other.icon_work.sniffed_paths.clone(),
                 ..PanelIconWork::default()
             },
+            elevated_read_roots: other.elevated_read_roots.clone(),
             stale: false,
             reload_pending: false,
             cached_breadcrumbs: other.cached_breadcrumbs.clone(),
@@ -895,6 +898,20 @@ impl PanelState {
             AbsoluteOffset { x: 0.0, y: 0.0 },
         )
     }
+
+    pub(super) fn grant_elevated_read_root(&mut self, root: PathBuf) {
+        if !self.elevated_read_roots.iter().any(|r| r == &root) {
+            self.elevated_read_roots.push(root);
+        }
+    }
+
+    pub fn has_elevated_read_for(&self, path: &Path) -> bool {
+        self.elevated_read_roots.iter().any(|root| path.starts_with(root))
+    }
+
+    pub(super) fn clear_elevated_read_roots(&mut self) {
+        self.elevated_read_roots.clear();
+    }
 }
 
 /// Collection of open tabs belonging to a single browsing panel (left or right).
@@ -1070,16 +1087,26 @@ impl TabGroup {
                 .collect(),
         }
     }
+
+    pub(super) fn tab_by_id_mut(&mut self, tab_id: u64) -> Option<&mut PanelState> {
+        self.tabs.iter_mut().find(|t| t.id == tab_id)
+    }
+
+    pub(super) fn clear_all_elevated_read_roots(&mut self) {
+        for tab in &mut self.tabs {
+            tab.clear_elevated_read_roots();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sought_fs::split_name_ext;
+    use sought_fs::{split_name_ext, FsError};
 
     struct DummyFs;
     impl FileSystem for DummyFs {
-        fn read_directory(&self, _path: &std::path::Path) -> Result<Vec<FileEntry>, String> {
+        fn read_directory(&self, _path: &std::path::Path) -> Result<Vec<FileEntry>, FsError> {
             Ok(Vec::new())
         }
         fn exists(&self, _path: &std::path::Path) -> bool {
@@ -1088,31 +1115,31 @@ mod tests {
         fn is_dir(&self, _path: &std::path::Path) -> bool {
             false
         }
-        fn file_size(&self, _path: &std::path::Path) -> Result<u64, String> {
+        fn file_size(&self, _path: &std::path::Path) -> Result<u64, FsError> {
             Ok(0)
         }
-        fn create_dir(&self, _path: &std::path::Path) -> Result<(), String> {
+        fn create_dir(&self, _path: &std::path::Path) -> Result<(), FsError> {
             Ok(())
         }
-        fn create_file(&self, _path: &std::path::Path) -> Result<(), String> {
+        fn create_file(&self, _path: &std::path::Path) -> Result<(), FsError> {
             Ok(())
         }
         fn open_read(
             &self,
             _path: &std::path::Path,
-        ) -> Result<Box<dyn std::io::Read + Send>, String> {
-            Err("unused".into())
+        ) -> Result<Box<dyn std::io::Read + Send>, FsError> {
+            Err(FsError::Other("unused".into()))
         }
         fn create_write(
             &self,
             _path: &std::path::Path,
-        ) -> Result<Box<dyn std::io::Write + Send>, String> {
-            Err("unused".into())
+        ) -> Result<Box<dyn std::io::Write + Send>, FsError> {
+            Err(FsError::Other("unused".into()))
         }
-        fn remove_file(&self, _path: &std::path::Path) -> Result<(), String> {
+        fn remove_file(&self, _path: &std::path::Path) -> Result<(), FsError> {
             Ok(())
         }
-        fn remove_dir_all(&self, _path: &std::path::Path) -> Result<(), String> {
+        fn remove_dir_all(&self, _path: &std::path::Path) -> Result<(), FsError> {
             Ok(())
         }
     }
@@ -1130,6 +1157,9 @@ mod tests {
             attr_text: String::new(),
             modified: None,
             mime_type: None,
+            mode: None,
+            readonly: false,
+            accessible: true,
         }
     }
 

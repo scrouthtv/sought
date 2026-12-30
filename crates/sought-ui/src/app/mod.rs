@@ -3,6 +3,7 @@ mod command;
 mod dialogs;
 mod dnd;
 mod drives;
+mod elevation;
 mod keyboard;
 mod message;
 mod panel;
@@ -17,6 +18,7 @@ pub use clipboard::ClipboardState;
 pub use dialogs::{ActiveOp, Dialog};
 pub use dnd::{ActiveDrag, DndState, DragCandidate, DropTarget, DropZones, ExternalHoverState};
 pub use drives::{DriveContextMenuState, DriveState};
+pub use elevation::{ElevationState, PendingElevation, PropertiesMetaState};
 pub use message::{
     CONSOLE_INPUT_ID, DIALOG_INPUT_ID, FILTER_INPUT_ID, LoadMode, Message, Side, TopMenu,
 };
@@ -46,6 +48,7 @@ use sought_config::{
 };
 use sought_console::Console;
 use sought_drives::{DriveManager, SystemDriveManager};
+use sought_elevate::{ElevationManager, SystemElevationManager};
 use sought_fs::{FileOpKind, FileSystem, LocalFs};
 use sought_theme::{detect_theme, AppPalette, Rgb};
 use std::collections::HashMap;
@@ -82,6 +85,7 @@ pub struct Sought {
     pub dnd: DndState,
     pub clipboard: ClipboardState,
     pub drives: DriveState,
+    pub elevation: ElevationState,
     pub menus: MenuState,
     pub watch: WatchState,
     pointer: PointerState,
@@ -117,6 +121,7 @@ pub struct AppDeps {
     pub gestures: Arc<dyn GesturePlatform>,
     pub clipboard: Arc<dyn Clipboard>,
     pub drive_manager: Arc<dyn DriveManager>,
+    pub elevation_manager: Arc<dyn ElevationManager>,
     pub palette: AppPalette,
     pub icons: IconSet,
     pub window_size: Size,
@@ -172,6 +177,7 @@ impl Sought {
             dnd: DndState::new(deps.dnd),
             clipboard: ClipboardState::new(deps.clipboard),
             drives: DriveState::new(deps.drive_manager),
+            elevation: ElevationState::new(deps.elevation_manager),
             menus: MenuState::new(),
             watch: WatchState::new(),
             pointer: PointerState::new(),
@@ -256,6 +262,7 @@ impl Sought {
                 gestures,
                 clipboard,
                 drive_manager: Arc::new(SystemDriveManager::new()),
+                elevation_manager: Arc::new(SystemElevationManager::new()),
                 palette,
                 icons,
                 window_size: Size::new(1280.0, 768.0),
@@ -379,18 +386,23 @@ impl Sought {
                     Dialog::OpenWith { .. } => "Open with",
                     Dialog::Delete { .. } => "Confirm delete",
                     Dialog::LockedTabNotice => "Tab is locked",
+                    Dialog::ElevationConfirm { title, .. } => title.as_str(),
                 }
                 .to_string();
             }
         if let Some(active) = &self.active_op
             && window == active.window_id
         {
+            if active.progress.permission_prompt.is_some() {
+                return "Permission denied".to_string();
+            }
             if active.progress.conflict.is_some() {
                 return "File conflict".to_string();
             }
             return match active.progress.kind {
                 FileOpKind::Copy => "Copying...",
                 FileOpKind::Move => "Moving...",
+                FileOpKind::Delete => "Deleting...",
             }
             .to_string();
         }
@@ -494,9 +506,14 @@ impl Sought {
         if self
             .active_op
             .as_ref()
-            .is_some_and(|op| op.progress.conflict.is_none())
+            .is_some_and(|op| {
+                op.progress.conflict.is_none() && op.progress.permission_prompt.is_none()
+            })
         {
             subs.push(time::every(Duration::from_millis(50)).map(|_| Message::PollActiveOp));
+        }
+        if self.elevation.is_active() {
+            subs.push(time::every(Duration::from_secs(1)).map(|_| Message::ElevationStatusTick));
         }
         if self.dnd.is_dragging() {
             subs.push(event::listen_with(|evt, _status, _id| match evt {
@@ -774,6 +791,109 @@ impl Sought {
                 Task::none()
             }
             Message::CloseProperties => self.close_properties(),
+            Message::PropertiesOwnerReady { path, owner } => {
+                if let Some((_, prop_entry)) = &self.windows.properties
+                    && prop_entry.path == path
+                {
+                    self.elevation.properties_meta.owner = owner;
+                }
+                Task::none()
+            }
+            Message::PropertiesModeBitToggled(bit) => {
+                if let Some(m) = self.elevation.properties_meta.mode.as_mut() {
+                    *m ^= bit;
+                    self.elevation.properties_meta.sync_octal_from_mode();
+                    self.elevation.properties_meta.status_message = None;
+                }
+                Task::none()
+            }
+            Message::PropertiesOctalChanged(raw) => {
+                self.elevation.properties_meta.octal_input = raw.clone();
+                if let Ok(parsed) = u32::from_str_radix(raw.trim(), 8)
+                    && parsed <= 0o7777
+                {
+                    self.elevation.properties_meta.mode = Some(parsed);
+                    self.elevation.properties_meta.status_message = None;
+                }
+                Task::none()
+            }
+            Message::PropertiesReadonlyToggled(val) => {
+                self.elevation.properties_meta.readonly = val;
+                self.elevation.properties_meta.status_message = None;
+                Task::none()
+            }
+            Message::ApplyPropertiesPermissions => {
+                let Some((_, entry)) = &self.windows.properties else {
+                    return Task::none();
+                };
+                let path = entry.path.clone();
+                let mode = self.elevation.properties_meta.mode;
+                let readonly = self.elevation.properties_meta.readonly;
+                let fs = Arc::clone(&self.active_panel().fs);
+                tasks::spawn_blocking(move || {
+                    let res = if let Some(m) = mode {
+                        fs.set_permissions(&path, m)
+                    } else {
+                        fs.set_readonly(&path, readonly)
+                    };
+                    Message::ApplyPropertiesPermissionsFinished {
+                        path,
+                        mode,
+                        readonly,
+                        error: res.err(),
+                    }
+                })
+            }
+            Message::ApplyPropertiesPermissionsFinished {
+                path,
+                mode,
+                readonly,
+                error,
+            } => {
+                if let Some(err) = error {
+                    if err.is_permission_denied() {
+                        let summary = format!(
+                            "Changing permissions on '{}' requires elevated privileges.",
+                            path.display()
+                        );
+                        return self.prompt_elevation(
+                            PendingElevation::SetPermissions {
+                                path,
+                                mode,
+                                readonly,
+                            },
+                            summary,
+                            &err,
+                        );
+                    }
+                    self.elevation.properties_meta.status_message = Some(err.to_string());
+                    return Task::none();
+                }
+                self.elevation.properties_meta.status_message =
+                    Some("Permissions updated.".to_string());
+                self.reload_all_tabs(false, None)
+            }
+            Message::ElevationAuthFinished { result } => {
+                self.handle_elevation_auth_finished(result.map(|r| r.0))
+            }
+            Message::ElevationStatusTick => self.handle_elevation_status_tick(),
+            Message::DropElevatedPrivileges => self.handle_drop_elevated_privileges(),
+            Message::ResolvePermissionSingle => {
+                self.start_elevation_auth(PendingElevation::ActiveOpSingle)
+            }
+            Message::ResolvePermissionAllForOp => {
+                self.start_elevation_auth(PendingElevation::ActiveOpAll)
+            }
+            Message::ResolvePermissionSkip => self.handle_resolve_permission_skip(),
+            Message::ResolvePermissionCancel => self.handle_resolve_permission_cancel(),
+            Message::SetElevationIdleTimeout(secs) => {
+                self.config.elevation.idle_timeout_secs = secs;
+                self.persist_config()
+            }
+            Message::SetShowInaccessibleIndicator(val) => {
+                self.config.elevation.show_inaccessible_indicator = val;
+                self.persist_config()
+            }
             Message::SortColumnClicked(side, key) => {
                 self.active = side;
                 self.dismiss_transient_ui();

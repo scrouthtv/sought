@@ -95,6 +95,9 @@ fn async_mime_sniffing_populates_extensionless_script() {
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(clipboard.clone()),
         drive_manager: Arc::clone(&drives) as Arc<dyn sought_drives::DriveManager>,
+        elevation_manager: Arc::new(sought_elevate::MockElevationManager::new(
+            Arc::new(sought_fs::MockFs::new(true)),
+        )),
         palette: AppPalette::default_dark(),
         icons: IconSet::embedded(true),
         window_size: TEST_WINDOW_SIZE,

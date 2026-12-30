@@ -1,13 +1,15 @@
 use crate::app::{
-    ContextMenuState, DirHistory, DriveContextMenuState, Message, Side, TabContextMenuState,
+    ContextMenuState, DirHistory, DriveContextMenuState, Message, PropertiesMetaState, Side,
+    TabContextMenuState,
 };
 use crate::theme::{
-    dialog_button_style, divider_style, flat_button_style, menu_dropdown_style, to_color,
-    toolbar_style,
+    console_input_style, dialog_button_style, dialog_primary_button_style, divider_style,
+    flat_button_style, menu_dropdown_style, to_color, toolbar_style,
 };
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
-    button, column, container, mouse_area, progress_bar, row, scrollable, text, Space,
+    button, checkbox, column, container, mouse_area, progress_bar, row, scrollable, text,
+    text_input, Space,
 };
 use iced::{Element, Length, Padding, Point, Size};
 use sought_fs::{format_size, EntryKind, FileEntry};
@@ -552,8 +554,12 @@ pub fn view_context_menu<'a>(
         .into()
 }
 
-/// Native window showing metadata properties for a single entry.
-pub fn view_properties_window<'a>(entry: &'a FileEntry, palette: AppPalette) -> Element<'a, Message> {
+/// Native window showing metadata properties, owner/group, and interactive permissions editor.
+pub fn view_properties_window<'a>(
+    entry: &'a FileEntry,
+    meta: &'a PropertiesMetaState,
+    palette: AppPalette,
+) -> Element<'a, Message> {
     let kind_str = match entry.kind {
         EntryKind::Parent => "Parent directory",
         EntryKind::Dir => "Directory",
@@ -576,6 +582,10 @@ pub fn view_properties_window<'a>(entry: &'a FileEntry, palette: AppPalette) -> 
         }
     });
     let full_path = entry.path.to_string_lossy().into_owned();
+    let owner_str = match &meta.owner {
+        Some((user, group)) => format!("{user}:{group}"),
+        None => "—".to_string(),
+    };
 
     let field_row = |label: &'static str, value: String| {
         row![
@@ -588,31 +598,100 @@ pub fn view_properties_window<'a>(entry: &'a FileEntry, palette: AppPalette) -> 
         .spacing(8)
     };
 
-    container(
-        column![
-            text(display_name).size(18),
-            container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)),
-            field_row("Type:", kind_str.to_string()),
-            field_row("Path:", full_path),
-            field_row("Size:", size_str),
-            field_row("Modified:", entry.date_text.clone()),
-            field_row("Attributes:", entry.attr_text.clone()),
-            field_row("MIME type:", mime_str),
-            Space::new().height(Length::Fill),
+    let mut content = column![
+        text(display_name).size(18),
+        container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)),
+        field_row("Type:", kind_str.to_string()),
+        field_row("Path:", full_path),
+        field_row("Size:", size_str),
+        field_row("Modified:", entry.date_text.clone()),
+        field_row("Owner:", owner_str),
+        field_row("Attributes:", entry.attr_text.clone()),
+        field_row("MIME type:", mime_str),
+        container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)),
+    ]
+    .spacing(6)
+    .height(Length::Fill);
+
+    if let Some(mode) = meta.mode {
+        let perm_row = |label: &'static str, r_bit: u32, w_bit: u32, x_bit: u32| {
             row![
-                Space::new().width(Length::Fill),
-                button(text("Close").size(13))
-                    .padding(Padding::from([6, 16]))
-                    .style(dialog_button_style(palette))
-                    .on_press(Message::CloseProperties),
-            ],
+                text(label).size(12).width(60),
+                checkbox((mode & r_bit) != 0)
+                    .label("Read")
+                    .size(14)
+                    .text_size(12)
+                    .on_toggle(move |_| Message::PropertiesModeBitToggled(r_bit)),
+                checkbox((mode & w_bit) != 0)
+                    .label("Write")
+                    .size(14)
+                    .text_size(12)
+                    .on_toggle(move |_| Message::PropertiesModeBitToggled(w_bit)),
+                checkbox((mode & x_bit) != 0)
+                    .label("Exec")
+                    .size(14)
+                    .text_size(12)
+                    .on_toggle(move |_| Message::PropertiesModeBitToggled(x_bit)),
+            ]
+            .spacing(12)
+            .align_y(Vertical::Center)
+        };
+        content = content
+            .push(text("Permissions").size(13))
+            .push(perm_row("Owner:", 0o400, 0o200, 0o100))
+            .push(perm_row("Group:", 0o040, 0o020, 0o010))
+            .push(perm_row("Other:", 0o004, 0o002, 0o001))
+            .push(
+                row![
+                    text("Octal:").size(12).width(60),
+                    text_input("0644", &meta.octal_input)
+                        .on_input(Message::PropertiesOctalChanged)
+                        .size(12)
+                        .width(80)
+                        .padding(Padding::from([4, 6]))
+                        .style(console_input_style(palette)),
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center),
+            );
+    } else {
+        content = content.push(
+            checkbox(meta.readonly)
+                .label("Read-only")
+                .size(14)
+                .text_size(12)
+                .on_toggle(Message::PropertiesReadonlyToggled),
+        );
+    }
+
+    if let Some(msg) = &meta.status_message {
+        content = content.push(
+            text(msg.as_str())
+                .size(11)
+                .color(to_color(palette.warning_fg)),
+        );
+    }
+
+    content = content.push(Space::new().height(Length::Fill));
+    content = content.push(
+        row![
+            Space::new().width(Length::Fill),
+            button(text("Apply").size(13))
+                .padding(Padding::from([6, 16]))
+                .style(dialog_primary_button_style(palette))
+                .on_press(Message::ApplyPropertiesPermissions),
+            button(text("Close").size(13))
+                .padding(Padding::from([6, 16]))
+                .style(dialog_button_style(palette))
+                .on_press(Message::CloseProperties),
         ]
-        .spacing(8)
-        .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .padding(18)
-    .style(toolbar_style(palette))
-    .into()
+        .spacing(8),
+    );
+
+    container(content)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(18)
+        .style(toolbar_style(palette))
+        .into()
 }

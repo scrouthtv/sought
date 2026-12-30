@@ -4,7 +4,7 @@ use super::Sought;
 use crate::ui::chrome::{
     view_about_window, view_command_help_window, view_configuration_dropdown, view_conflict_window,
     view_console_bar, view_dialog_window, view_edit_dropdown, view_help_dropdown, view_icon_bar,
-    view_mark_dropdown, view_menu_bar, view_progress_window,
+    view_mark_dropdown, view_menu_bar, view_permission_prompt_window, view_progress_window,
 };
 use crate::ui::context_menu::{
     view_context_menu, view_drag_badge, view_drive_context_menu, view_history_dropdown,
@@ -28,9 +28,14 @@ impl Sought {
             );
         }
         if let Some((id, entry)) = &self.windows.properties
-            && window == *id {
-                return view_properties_window(entry, self.appearance.palette);
-            }
+            && window == *id
+        {
+            return view_properties_window(
+                entry,
+                &self.elevation.properties_meta,
+                self.appearance.palette,
+            );
+        }
         if Some(window) == self.windows.options.window {
             let base_palette = self
                 .appearance
@@ -54,6 +59,13 @@ impl Sought {
         if let Some(active) = &self.active_op
             && window == active.window_id
         {
+            if let Some(prompt) = &active.progress.permission_prompt {
+                return view_permission_prompt_window(
+                    prompt,
+                    self.elevation.authorizing,
+                    self.appearance.palette,
+                );
+            }
             if let Some(conflict) = &active.progress.conflict {
                 let selected = super::dialogs::CONFLICT_OPTIONS[active.conflict_selected];
                 return view_conflict_window(
@@ -84,6 +96,7 @@ impl Sought {
             self.appearance.palette,
             &self.appearance.icons,
             self.preview.is_quick_view_active(),
+            self.elevation.status,
             &self.config.fonts.toolbar,
         );
 
@@ -180,6 +193,7 @@ impl Sought {
                 self.history_dropdown.map(|(s, _)| s) == Some(Side::Left),
                 self.clipboard.cut_paths_for(&self.left.active_tab().fs),
                 &self.config.fonts.file_list,
+                self.config.elevation.show_inaccessible_indicator,
             )
         };
         let right_slot: Element<'_, Message> = if let Some(qv) = &self.preview.quick_view
@@ -210,6 +224,7 @@ impl Sought {
                 self.history_dropdown.map(|(s, _)| s) == Some(Side::Right),
                 self.clipboard.cut_paths_for(&self.right.active_tab().fs),
                 &self.config.fonts.file_list,
+                self.config.elevation.show_inaccessible_indicator,
             )
         };
 

@@ -6,9 +6,9 @@ use iced::widget::{operation, Id};
 use iced::{window, Size, Task};
 use sought_clipboard::ClipboardData;
 use sought_fs::{
-    split_name_ext, start_copy_interactive, start_copy_to_interactive, start_move_interactive,
-    start_move_to_interactive, ConflictResolution, FileEntry, FileOpKind, FileOpProgress,
-    FileOpState, FileOperation, FileSystem,
+    split_name_ext, start_copy_interactive, start_copy_to_interactive, start_delete_interactive,
+    start_move_interactive, start_move_to_interactive, ConflictResolution, FileEntry, FileOpKind,
+    FileOpProgress, FileOpState, FileOperation, FileSystem, PermissionResolution,
 };
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -46,6 +46,12 @@ pub enum Dialog {
     OpenWith { path: PathBuf, app: String },
     Delete { targets: Vec<PathBuf> },
     LockedTabNotice,
+    ElevationConfirm {
+        title: String,
+        summary: String,
+        detail: String,
+        os_message: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,7 +132,9 @@ impl Sought {
     pub(super) fn open_dialog(&mut self, dialog: Dialog) -> Task<Message> {
         self.menus.open = None;
         let selection = match &dialog {
-            Dialog::Delete { .. } | Dialog::LockedTabNotice => DialogSelection::None,
+            Dialog::Delete { .. } | Dialog::LockedTabNotice | Dialog::ElevationConfirm { .. } => {
+                DialogSelection::None
+            }
             Dialog::CreateFromClipboard { filename, .. } => stem_selection(filename, false),
             Dialog::Rename { source, input } | Dialog::CopyToName { source, input } => {
                 let is_dir = self
@@ -138,15 +146,20 @@ impl Sought {
             }
             _ => DialogSelection::All,
         };
-        let height = if matches!(dialog, Dialog::CreateFromClipboard { .. }) {
-            175.0
+        let height = match &dialog {
+            Dialog::CreateFromClipboard { .. } => 175.0,
+            Dialog::ElevationConfirm { .. } => 230.0,
+            _ => 150.0,
+        };
+        let width = if matches!(dialog, Dialog::ElevationConfirm { .. }) {
+            540.0
         } else {
-            150.0
+            460.0
         };
         let old_id = self.dialog.take().map(|(id, _)| id);
 
         let (id, open_task) = window::open(window::Settings {
-            size: Size::new(460.0, height),
+            size: Size::new(width, height),
             resizable: false,
             position: window::Position::Centered,
             ..base_window_settings()
@@ -176,7 +189,10 @@ impl Sought {
     }
 
     pub(super) fn close_dialog(&mut self) -> Task<Message> {
-        if let Some((id, _)) = self.dialog.take() {
+        if let Some((id, dialog)) = self.dialog.take() {
+            if matches!(dialog, Dialog::ElevationConfirm { .. }) {
+                self.elevation.pending = None;
+            }
             if self.windows.focused == Some(id) {
                 self.windows.focused = Some(self.windows.main);
             }
@@ -204,7 +220,9 @@ impl Sought {
                 Dialog::OpenWith { app, .. } => {
                     *app = value;
                 }
-                Dialog::Delete { .. } | Dialog::LockedTabNotice => {}
+                Dialog::Delete { .. }
+                | Dialog::LockedTabNotice
+                | Dialog::ElevationConfirm { .. } => {}
             }
         }
         Task::none()
@@ -337,29 +355,30 @@ impl Sought {
                 close_task
             }
             Dialog::Delete { targets } => {
+                if targets.is_empty() || self.active_op.is_some() {
+                    return close_task;
+                }
                 let fs = Arc::clone(&self.active_panel().fs);
-                let delete_task = spawn_blocking(move || {
-                    let mut last_err = None;
-                    for target in targets {
-                        let res = if fs.is_dir(&target) {
-                            fs.remove_dir_all(&target)
-                        } else {
-                            fs.remove_file(&target)
-                        };
-                        if let Err(err) = res {
-                            last_err = Some(err);
-                            break;
-                        }
-                    }
-                    Message::DeleteFinished { error: last_err }
-                });
-                Task::batch([close_task, delete_task])
+                let op = start_delete_interactive(Arc::clone(&fs), targets);
+                let op_task = self.open_active_op_window(op, Arc::clone(&fs), fs, None, false);
+                Task::batch([close_task, op_task])
             }
             Dialog::LockedTabNotice => {
                 if self.windows.focused == Some(win_id) {
                     self.windows.focused = Some(self.windows.main);
                 }
                 close_task
+            }
+            Dialog::ElevationConfirm { .. } => {
+                if self.windows.focused == Some(win_id) {
+                    self.windows.focused = Some(self.windows.main);
+                }
+                let auth_task = if let Some(pending) = self.elevation.pending.take() {
+                    self.start_elevation_auth(pending)
+                } else {
+                    Task::none()
+                };
+                Task::batch([close_task, auth_task])
             }
         }
     }
@@ -426,6 +445,16 @@ impl Sought {
     }
 
     pub(super) fn open_properties(&mut self, side: Side, entry: FileEntry) -> Task<Message> {
+        self.elevation.properties_meta = super::elevation::PropertiesMetaState::from_entry(&entry);
+        let owner_fs = Arc::clone(&self.panel_tabs(side).active_tab().fs);
+        let owner_path = entry.path.clone();
+        let owner_task = spawn_blocking(move || {
+            let owner = owner_fs.stat_owner(&owner_path);
+            Message::PropertiesOwnerReady {
+                path: owner_path,
+                owner,
+            }
+        });
         let sniff_task = if !entry.kind.is_dir_like() && entry.mime_type.is_none() {
             let fs = Arc::clone(&self.panel_tabs(side).active_tab().fs);
             let path = entry.path.clone();
@@ -441,7 +470,7 @@ impl Sought {
 
         if let Some((old_id, _)) = self.windows.properties.take() {
             let (id, open_task) = window::open(window::Settings {
-                size: Size::new(460.0, 260.0),
+                size: Size::new(480.0, 390.0),
                 resizable: false,
                 position: window::Position::Centered,
                 ..base_window_settings()
@@ -452,17 +481,18 @@ impl Sought {
                 window::close(old_id),
                 open_task.then(window::gain_focus),
                 sniff_task,
+                owner_task,
             ]);
         }
         let (id, open_task) = window::open(window::Settings {
-            size: Size::new(460.0, 260.0),
+            size: Size::new(480.0, 390.0),
             resizable: false,
             position: window::Position::Centered,
             ..base_window_settings()
         });
         self.windows.properties = Some((id, entry));
         self.windows.focused = Some(id);
-        Task::batch([open_task.then(window::gain_focus), sniff_task])
+        Task::batch([open_task.then(window::gain_focus), sniff_task, owner_task])
     }
 
     pub(super) fn close_properties(&mut self) -> Task<Message> {
@@ -512,6 +542,7 @@ impl Sought {
                 sources,
                 dest_dir,
             ),
+            FileOpKind::Delete => start_delete_interactive(dst_fs.clone(), sources),
         };
         self.open_active_op_window(op, src_fs, dst_fs, None, false)
     }
@@ -535,6 +566,7 @@ impl Sought {
             FileOpKind::Move => {
                 start_move_to_interactive(Arc::clone(&fs), Arc::clone(&fs), source, dest_path)
             }
+            FileOpKind::Delete => start_delete_interactive(Arc::clone(&fs), vec![source]),
         };
         self.open_active_op_window(op, Arc::clone(&fs), fs, select_on_complete, false)
     }
@@ -580,6 +612,7 @@ impl Sought {
         let select_on_complete = active.select_on_complete.clone();
         let clear_cut_on_complete = active.clear_cut_on_complete;
         let had_conflict = active.progress.conflict.is_some();
+        let had_perm_prompt = active.progress.permission_prompt.is_some();
         let prog = active.op.progress();
         if prog.is_finished() {
             self.active_op = None;
@@ -680,7 +713,28 @@ impl Sought {
             });
             tasks.push(window::close(old_id));
             tasks.push(open_task.then(window::gain_focus));
-        } else if prog.conflict.is_none() && had_conflict {
+        } else if prog.permission_prompt.is_some() && !had_perm_prompt {
+            let (new_id, open_task) = window::open(window::Settings {
+                size: Size::new(620.0, 260.0),
+                resizable: false,
+                position: window::Position::Centered,
+                ..base_window_settings()
+            });
+            self.active_op = Some(ActiveOp {
+                window_id: new_id,
+                op: op_clone,
+                progress: prog,
+                src_fs,
+                dst_fs,
+                select_on_complete,
+                clear_cut_on_complete,
+                conflict_selected: 0,
+            });
+            tasks.push(window::close(old_id));
+            tasks.push(open_task.then(window::gain_focus));
+        } else if (prog.permission_prompt.is_none() && had_perm_prompt)
+            || (prog.conflict.is_none() && had_conflict)
+        {
             let (new_id, open_task) = window::open(window::Settings {
                 size: Size::new(440.0, 160.0),
                 resizable: false,
@@ -773,9 +827,42 @@ impl Sought {
             .map(|a| CONFLICT_OPTIONS[a.conflict_selected])
     }
 
+    pub(super) fn reopen_progress_window_after_prompt(&mut self) -> Task<Message> {
+        let Some(mut active) = self.active_op.take() else {
+            return Task::none();
+        };
+        let old_id = active.window_id;
+        let (new_id, open_task) = window::open(window::Settings {
+            size: Size::new(440.0, 160.0),
+            resizable: false,
+            position: window::Position::Centered,
+            ..base_window_settings()
+        });
+        active.window_id = new_id;
+        self.active_op = Some(active);
+        Task::batch([window::close(old_id), open_task.then(window::gain_focus)])
+    }
+
+    pub(super) fn handle_resolve_permission_skip(&mut self) -> Task<Message> {
+        if let Some(active) = &mut self.active_op {
+            active.progress.permission_prompt = None;
+            active.op.resolve_permission(PermissionResolution::Skip);
+        }
+        self.reopen_progress_window_after_prompt()
+    }
+
+    pub(super) fn handle_resolve_permission_cancel(&mut self) -> Task<Message> {
+        if let Some(active) = &mut self.active_op {
+            active.progress.permission_prompt = None;
+            active.op.resolve_permission(PermissionResolution::Cancel);
+        }
+        self.reopen_progress_window_after_prompt()
+    }
+
     pub(super) fn cancel_active_op(&mut self) -> Task<Message> {
         if let Some(active) = &mut self.active_op {
             active.progress.conflict = None;
+            active.progress.permission_prompt = None;
             active.op.cancel();
         }
         Task::none()

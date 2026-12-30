@@ -68,6 +68,34 @@ impl Sought {
         if entry.kind.is_dir_like() {
             return Task::none();
         }
+        if !entry.accessible && self.active_panel().fs.local_path(&entry.path).is_some() {
+            if let Some(elev_fs) = self.elevation.manager.active_elevated_fs()
+                && self.active_panel().has_elevated_read_for(&entry.path)
+            {
+                return self.open_preview_entry(entry, elev_fs);
+            }
+            let summary = format!("Opening '{}' requires elevated privileges.", entry.path.display());
+            let err = sought_fs::FsError::permission_denied(
+                sought_fs::FsAction::OpenRead,
+                entry.path.clone(),
+                None,
+                sought_fs::diagnose_permission_denied(sought_fs::FsAction::OpenRead, &entry.path, None),
+                "Permission denied",
+            );
+            return self.prompt_elevation(
+                super::elevation::PendingElevation::PreviewFile { entry },
+                summary,
+                &err,
+            );
+        }
+        self.open_preview_entry(entry, fs)
+    }
+
+    pub(super) fn open_preview_entry(
+        &mut self,
+        entry: sought_fs::FileEntry,
+        fs: Arc<dyn sought_fs::FileSystem>,
+    ) -> Task<Message> {
         let (previewer, load_task) = Previewer::open(
             Arc::clone(&self.preview.registry),
             fs,

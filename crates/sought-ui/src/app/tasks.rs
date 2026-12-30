@@ -5,7 +5,7 @@ use crate::icons::ResolvedIcons;
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::Task;
 use sought_config::SessionState;
-use sought_fs::{EntryKind, detect_mime_from_bytes, sort_entries_by};
+use sought_fs::{EntryKind, FsError, detect_mime_from_bytes, sort_entries_by};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -162,11 +162,34 @@ impl Sought {
         target: PathBuf,
         mode: LoadMode,
     ) -> Task<Message> {
+        let Some(tab) = self.panel_tabs(side).find_tab(tab_id) else {
+            return Task::none();
+        };
+        let use_elevated = tab.has_elevated_read_for(&target)
+            && self.elevation.manager.active_elevated_fs().is_some();
+        let fs = if use_elevated {
+            self.elevation
+                .manager
+                .active_elevated_fs()
+                .unwrap_or_else(|| Arc::clone(&tab.fs))
+        } else {
+            Arc::clone(&tab.fs)
+        };
+        self.start_load_tab_with_fs(side, tab_id, fs, target, mode)
+    }
+
+    pub(super) fn start_load_tab_with_fs(
+        &mut self,
+        side: Side,
+        tab_id: u64,
+        fs: Arc<dyn sought_fs::FileSystem>,
+        target: PathBuf,
+        mode: LoadMode,
+    ) -> Task<Message> {
         let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) else {
             return Task::none();
         };
         let generation = tab.begin_load();
-        let fs = Arc::clone(&tab.fs);
         let sort = tab.sort;
 
         spawn_blocking(move || {
@@ -552,7 +575,7 @@ impl Sought {
         generation: u64,
         target: PathBuf,
         mode: LoadMode,
-        result: Result<LoadedDirectory, String>,
+        result: Result<LoadedDirectory, FsError>,
     ) -> Task<Message> {
         let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
         let fallback_h = self.fallback_viewport_height();
@@ -625,7 +648,24 @@ impl Sought {
             }
             Err(err) => {
                 tab.loading = false;
-                tab.error = Some(err);
+                tab.error = Some(err.to_string());
+                let is_user_nav = !matches!(mode, LoadMode::Reload { .. });
+                if err.is_permission_denied() && is_user_nav && is_active_tab {
+                    let summary = format!(
+                        "Opening '{}' requires elevated privileges (read access will be granted for this folder subtree in this tab).",
+                        target.display()
+                    );
+                    return self.prompt_elevation(
+                        super::elevation::PendingElevation::BrowseDir {
+                            side,
+                            tab_id,
+                            target,
+                            mode,
+                        },
+                        summary,
+                        &err,
+                    );
+                }
                 Task::none()
             }
         }
@@ -636,7 +676,7 @@ impl Sought {
         side: Side,
         tab_id: u64,
         name: String,
-        result: Result<(), String>,
+        result: Result<(), FsError>,
     ) -> Task<Message> {
         match result {
             Ok(()) => {
@@ -659,8 +699,25 @@ impl Sought {
                 )
             }
             Err(err) => {
+                let cwd = self.panel_tabs(side).find_tab(tab_id).map(|t| t.cwd.clone());
                 if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) {
-                    tab.error = Some(err);
+                    tab.error = Some(err.to_string());
+                }
+                if err.is_permission_denied()
+                    && let Some(cwd) = cwd
+                {
+                    let target = cwd.join(&name);
+                    let summary = format!("Creating folder '{}' requires elevated privileges.", target.display());
+                    return self.prompt_elevation(
+                        super::elevation::PendingElevation::CreateDir {
+                            side,
+                            tab_id,
+                            target,
+                            name,
+                        },
+                        summary,
+                        &err,
+                    );
                 }
                 Task::none()
             }
@@ -673,7 +730,7 @@ impl Sought {
         tab_id: u64,
         target: PathBuf,
         name: String,
-        result: Result<(), String>,
+        result: Result<(), FsError>,
     ) -> Task<Message> {
         match result {
             Ok(()) => {
@@ -703,7 +760,20 @@ impl Sought {
             }
             Err(err) => {
                 if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) {
-                    tab.error = Some(err);
+                    tab.error = Some(err.to_string());
+                }
+                if err.is_permission_denied() {
+                    let summary = format!("Creating file '{}' requires elevated privileges.", target.display());
+                    return self.prompt_elevation(
+                        super::elevation::PendingElevation::CreateFile {
+                            side,
+                            tab_id,
+                            target,
+                            name,
+                        },
+                        summary,
+                        &err,
+                    );
                 }
                 Task::none()
             }

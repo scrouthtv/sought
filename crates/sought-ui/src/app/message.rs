@@ -16,7 +16,8 @@ use sought_config::{
 };
 use sought_console::CommandOutput;
 use sought_drives::{DriveId, DriveInfo};
-use sought_fs::{ConflictResolution, DirWatchEvent, SortKey};
+use sought_elevate::ElevationError;
+use sought_fs::{ConflictResolution, DirWatchEvent, FsError, SortKey};
 use sought_preview::PreviewMessage;
 use std::fmt;
 use std::path::PathBuf;
@@ -114,6 +115,31 @@ pub enum Message {
     ContextNewFile,
     ContextNewFromClipboard,
     CloseProperties,
+    PropertiesOwnerReady {
+        path: PathBuf,
+        owner: Option<(String, String)>,
+    },
+    PropertiesModeBitToggled(u32),
+    PropertiesOctalChanged(String),
+    PropertiesReadonlyToggled(bool),
+    ApplyPropertiesPermissions,
+    ApplyPropertiesPermissionsFinished {
+        path: PathBuf,
+        mode: Option<u32>,
+        readonly: bool,
+        error: Option<FsError>,
+    },
+    ElevationAuthFinished {
+        result: Result<FsRef, ElevationError>,
+    },
+    ElevationStatusTick,
+    DropElevatedPrivileges,
+    ResolvePermissionSingle,
+    ResolvePermissionAllForOp,
+    ResolvePermissionSkip,
+    ResolvePermissionCancel,
+    SetElevationIdleTimeout(u64),
+    SetShowInaccessibleIndicator(bool),
     SortColumnClicked(Side, SortKey),
     BreadcrumbClicked(Side, PathBuf),
     ToggleHistoryDropdown(Side),
@@ -279,7 +305,7 @@ pub enum Message {
         generation: u64,
         target: PathBuf,
         mode: LoadMode,
-        result: Result<LoadedDirectory, String>,
+        result: Result<LoadedDirectory, FsError>,
     },
     MimeAndIconsReady {
         side: Side,
@@ -310,14 +336,14 @@ pub enum Message {
         side: Side,
         tab_id: u64,
         name: String,
-        result: Result<(), String>,
+        result: Result<(), FsError>,
     },
     CreateFileFinished {
         side: Side,
         tab_id: u64,
         target: PathBuf,
         name: String,
-        result: Result<(), String>,
+        result: Result<(), FsError>,
     },
     DeleteFinished {
         error: Option<String>,

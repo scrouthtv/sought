@@ -7,6 +7,7 @@ mod console;
 mod dnd;
 mod file_ops;
 mod navigation;
+mod permissions;
 mod preview;
 mod sorting_and_filtering;
 mod tabs;
