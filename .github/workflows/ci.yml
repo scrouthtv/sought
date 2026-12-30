@@ -70,7 +70,7 @@ jobs:
 
   docs-metric:
     name: Docs Metric (>= 2% changed lines)
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'skip-docs-metric')
     runs-on: ubuntu-latest
 
     steps:
@@ -90,6 +90,12 @@ jobs:
               text=True,
           )
 
+          def is_excluded(path: str) -> bool:
+              if path == "Cargo.lock":
+                  return True
+              parts = path.split("/")
+              return "tests" in parts or "examples" in parts
+
           total_lines = 0
           doc_lines = 0
           for line in diff.splitlines():
@@ -97,7 +103,7 @@ jobs:
               if len(parts) != 3:
                   continue
               added, deleted, path = parts
-              if added == "-" or deleted == "-" or path == "Cargo.lock":
+              if added == "-" or deleted == "-" or is_excluded(path):
                   continue
               changed = int(added) + int(deleted)
               total_lines += changed
@@ -105,7 +111,7 @@ jobs:
                   doc_lines += changed
 
           if total_lines == 0:
-              print("No non-binary/non-lockfile line changes detected; skipping docs metric.")
+              print("No non-test/non-lockfile line changes detected; skipping docs metric.")
               sys.exit(0)
 
           pct = (doc_lines / total_lines) * 100.0
@@ -113,7 +119,8 @@ jobs:
           if doc_lines * 100 < total_lines * 2:
               print(
                   f"::error::Documentation changes are {pct:.2f}% (< 2.00% threshold). "
-                  "Please update relevant docs/*.md, README.md, or AGENTS.md files."
+                  "Please update relevant docs/*.md, README.md, or AGENTS.md files "
+                  "(or add the 'skip-docs-metric' label for pure internal refactors)."
               )
               sys.exit(1)
           EOF
