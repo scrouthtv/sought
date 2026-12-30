@@ -115,16 +115,36 @@ fn helper_terminates_on_disconnect_and_does_not_inherit_ipc_fds() {
     let (stream, _) = listener.accept().expect("accept helper");
     let child_pid = child.id();
 
-    // Verify none of our CLOEXEC IPC FDs were inherited across execve by the child process.
-    let listener_fd = listener.as_raw_fd();
-    let pair_a_fd = extra_a.as_raw_fd();
-    let pair_b_fd = extra_b.as_raw_fd();
-    for fd in [listener_fd, pair_a_fd, pair_b_fd] {
-        let proc_fd = format!("/proc/{child_pid}/fd/{fd}");
-        assert!(
-            !Path::new(&proc_fd).exists(),
-            "IPC FD {fd} leaked into child process ({proc_fd})"
-        );
+    // Verify none of our CLOEXEC IPC socket inodes were inherited across execve by the child
+    // process. Compare `/proc/<pid>/fd/*` symlink targets (e.g. `socket:[12345]`) rather than
+    // raw integer FD numbers, because the child allocates its own independent FDs at low numbers.
+    let parent_targets: Vec<(i32, PathBuf)> = [
+        listener.as_raw_fd(),
+        extra_a.as_raw_fd(),
+        extra_b.as_raw_fd(),
+    ]
+    .into_iter()
+    .map(|fd| {
+        let target = std::fs::read_link(format!("/proc/self/fd/{fd}"))
+            .expect("readlink parent fd");
+        (fd, target)
+    })
+    .collect();
+
+    let child_fd_dir = format!("/proc/{child_pid}/fd");
+    if let Ok(entries) = std::fs::read_dir(&child_fd_dir) {
+        for entry in entries.flatten() {
+            if let Ok(child_target) = std::fs::read_link(entry.path()) {
+                for (fd, parent_target) in &parent_targets {
+                    assert_ne!(
+                        &child_target,
+                        parent_target,
+                        "Parent IPC FD {fd} ({parent_target:?}) leaked into child process at {:?}",
+                        entry.path()
+                    );
+                }
+            }
+        }
     }
 
     // Verify live cross-process RPC succeeds.
