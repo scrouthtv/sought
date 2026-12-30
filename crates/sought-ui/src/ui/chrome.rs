@@ -10,7 +10,7 @@ use iced::widget::{
     tooltip, Space,
 };
 use iced::{Element, Font, Length, Padding};
-use sought_config::CommandExecutionMode;
+use sought_config::{CommandExecutionMode, FontSpec, MIN_FONT_SIZE};
 use sought_console::{Console, ConsoleOutput, BUILTIN_HELP};
 use sought_fs::{
     format_size, ConflictResolution, FileConflict, FileEntry, FileOpKind, FileOpProgress,
@@ -62,8 +62,10 @@ fn menu_bar_button<'a>(
     menu: TopMenu,
     open_menu: Option<TopMenu>,
     palette: AppPalette,
+    font: Font,
+    font_size: f32,
 ) -> Element<'a, Message> {
-    let btn = button(text(label).size(13))
+    let btn = button(text(label).font(font).size(font_size))
         .padding(Padding::from([4, 10]))
         .style(menu_bar_button_style(palette, open_menu == Some(menu)))
         .on_press(Message::ToggleMenu(menu));
@@ -76,11 +78,21 @@ fn menu_bar_button<'a>(
 pub fn view_menu_bar<'a>(
     palette: AppPalette,
     open_menu: Option<TopMenu>,
+    toolbar_font: &FontSpec,
 ) -> Element<'a, Message> {
-    let edit_btn = menu_bar_button("Edit", TopMenu::Edit, open_menu, palette);
-    let mark_btn = menu_bar_button("Mark", TopMenu::Mark, open_menu, palette);
-    let config_btn = menu_bar_button("Configuration", TopMenu::Configuration, open_menu, palette);
-    let help_btn = menu_bar_button("Help", TopMenu::Help, open_menu, palette);
+    let font = sought_preview::resolve_font(toolbar_font, Font::DEFAULT);
+    let font_size = toolbar_font.clamped_size() as f32;
+    let edit_btn = menu_bar_button("Edit", TopMenu::Edit, open_menu, palette, font, font_size);
+    let mark_btn = menu_bar_button("Mark", TopMenu::Mark, open_menu, palette, font, font_size);
+    let config_btn = menu_bar_button(
+        "Configuration",
+        TopMenu::Configuration,
+        open_menu,
+        palette,
+        font,
+        font_size,
+    );
+    let help_btn = menu_bar_button("Help", TopMenu::Help, open_menu, palette, font, font_size);
 
     let trailing_spacer: Element<'a, Message> = if open_menu.is_some() {
         mouse_area(Space::new().width(Length::Fill).height(24.0))
@@ -110,7 +122,10 @@ pub fn view_icon_bar<'a>(
     palette: AppPalette,
     icons: &'a IconSet,
     quick_view_active: bool,
+    toolbar_font: &FontSpec,
 ) -> Element<'a, Message> {
+    let font = sought_preview::resolve_font(toolbar_font, Font::DEFAULT);
+    let item_size = (toolbar_font.clamped_size() as f32 - 1.0).max(MIN_FONT_SIZE as f32);
     let reload_btn = button(icons.reload.view(18.0))
         .padding(Padding::from([5, 7]))
         .style(flat_button_style(palette))
@@ -118,28 +133,37 @@ pub fn view_icon_bar<'a>(
 
     let reload_with_tip = tooltip(
         reload_btn,
-        container(text(RELOAD_TOOLTIP).size(12))
+        container(text(RELOAD_TOOLTIP).font(font).size(item_size))
             .padding(Padding::from([4, 8]))
             .style(menu_dropdown_style(palette)),
         tooltip::Position::Bottom,
     );
 
-    let qv_btn = button(text("Quick View").size(12).color(to_color(if quick_view_active {
-        palette.accent
-    } else {
-        palette.window_fg
-    })))
+    let qv_btn = button(
+        text("Quick View")
+            .font(font)
+            .size(item_size)
+            .color(to_color(if quick_view_active {
+                palette.accent
+            } else {
+                palette.window_fg
+            })),
+    )
     .padding(Padding::from([5, 8]))
     .style(flat_button_style(palette))
     .on_press(Message::ToggleQuickView);
 
     let qv_with_tip = tooltip(
         qv_btn,
-        container(text(if cfg!(target_os = "macos") {
-            "Quick View (⌘Q)"
-        } else {
-            "Quick View (Ctrl+Q)"
-        }).size(12))
+        container(
+            text(if cfg!(target_os = "macos") {
+                "Quick View (⌘Q)"
+            } else {
+                "Quick View (Ctrl+Q)"
+            })
+            .font(font)
+            .size(item_size),
+        )
         .padding(Padding::from([4, 8]))
         .style(menu_dropdown_style(palette)),
         tooltip::Position::Bottom,

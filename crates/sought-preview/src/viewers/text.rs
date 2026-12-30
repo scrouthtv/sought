@@ -246,7 +246,10 @@ impl PreviewInstance for TextInstance {
         }
     }
 
-    fn view(&self, palette: AppPalette) -> Element<'_, PreviewEvent> {
+    fn view(&self, palette: AppPalette, font_spec: &sought_config::FontSpec) -> Element<'_, PreviewEvent> {
+        let font = crate::resolve_font(font_spec, Font::MONOSPACE);
+        let font_size = font_spec.clamped_size() as f32;
+        let line_h = crate::line_height_for_font_size(font_spec.clamped_size());
         if let Some(err) = &self.error {
             return container(
                 text(err)
@@ -266,12 +269,12 @@ impl PreviewInstance for TextInstance {
             600.0
         };
 
-        let first = ((self.scroll_y / LINE_HEIGHT).floor() as usize).saturating_sub(OVERSCAN_LINES);
-        let visible_count = ((vp_h / LINE_HEIGHT).ceil() as usize) + OVERSCAN_LINES * 2;
+        let first = ((self.scroll_y / line_h).floor() as usize).saturating_sub(OVERSCAN_LINES);
+        let visible_count = ((vp_h / line_h).ceil() as usize) + OVERSCAN_LINES * 2;
         let last = (first + visible_count).min(total_lines);
 
-        let top_space = first as f32 * LINE_HEIGHT;
-        let bottom_space = (total_lines.saturating_sub(last)) as f32 * LINE_HEIGHT;
+        let top_space = first as f32 * line_h;
+        let bottom_space = (total_lines.saturating_sub(last)) as f32 * line_h;
 
         let mut list = column![].width(Length::Fill).padding(Padding::from([6, 10]));
         if top_space > 0.0 {
@@ -288,12 +291,12 @@ impl PreviewInstance for TextInstance {
             list = list.push(
                 container(
                     text(display)
-                        .font(Font::MONOSPACE)
-                        .size(13)
+                        .font(font)
+                        .size(font_size)
                         .color(to_color(palette.view_fg))
                         .wrapping(text::Wrapping::None),
                 )
-                .height(LINE_HEIGHT)
+                .height(line_h)
                 .align_y(Vertical::Center),
             );
         }

@@ -9,7 +9,7 @@ use iced::{window, Point};
 use sought_clipboard::ClipboardContent;
 use sought_config::{
     BreadcrumbSeparator, CommandExecutionMode, CustomColorSlot, DirectTypingAction,
-    DriveClickBehavior, QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior,
+    DriveClickBehavior, FontArea, QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior,
     ResizableColumn, ThemeMode,
 };
 use sought_console::CommandOutput;
@@ -219,6 +219,9 @@ pub enum Message {
     SetCustomColorInput(CustomColorSlot, String),
     ResetCustomColor(CustomColorSlot),
     ResetAllCustomColors,
+    SetFontFamily(FontArea, String),
+    SetFontSize(FontArea, u16),
+    ResetFont(FontArea),
     SetOpenFolderOnSingleClick(bool),
     SetAdvanceCursorOnSelect(bool),
     SetAutoRefresh(bool),

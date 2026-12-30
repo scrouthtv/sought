@@ -1,7 +1,7 @@
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::scrollable;
 use iced::{Element, Task};
-use sought_config::PreviewConfig;
+use sought_config::{FontSpec, PreviewConfig};
 use sought_fs::{FileEntry, FileSystem};
 use sought_theme::AppPalette;
 use std::any::Any;
@@ -114,7 +114,7 @@ pub trait PreviewInstance {
     /// Sync current host keyboard modifiers (so Ctrl+Wheel zoom works reliably).
     fn set_modifiers(&mut self, _modifiers: Modifiers) {}
     /// Render the viewer body.
-    fn view(&self, palette: AppPalette) -> Element<'_, PreviewEvent>;
+    fn view(&self, palette: AppPalette, font: &FontSpec) -> Element<'_, PreviewEvent>;
     /// Optional status summary shown in the previewer footer.
     fn status_text(&self) -> String {
         String::new()

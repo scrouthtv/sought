@@ -10,9 +10,10 @@ use iced::widget::{
 use iced::{Element, Length, Padding};
 use sought_config::{
     BreadcrumbSeparator, CommandExecutionMode, Config, CustomColorSlot, DirectTypingAction,
-    DriveClickBehavior, QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior,
-    ResizableColumn, ThemeMode, MAX_CHUNK_SIZE_KB, MAX_COLUMN_WIDTH, MAX_MAX_AUTO_LOAD_MB,
-    MIN_CHUNK_SIZE_KB, MIN_COLUMN_WIDTH, MIN_MAX_AUTO_LOAD_MB,
+    DriveClickBehavior, FontArea, QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior,
+    ResizableColumn, ThemeMode, MAX_CHUNK_SIZE_KB, MAX_COLUMN_WIDTH, MAX_FONT_SIZE,
+    MAX_MAX_AUTO_LOAD_MB, MIN_CHUNK_SIZE_KB, MIN_COLUMN_WIDTH, MIN_FONT_SIZE,
+    MIN_MAX_AUTO_LOAD_MB,
 };
 use sought_theme::{AppPalette, Rgb};
 use std::collections::{HashMap, HashSet};
@@ -20,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 /// Identifier for a settings category in the Options window tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CategoryId {
-    Color,
+    Appearance,
     Columns,
     CommandLine,
     Drives,
@@ -33,7 +34,7 @@ impl CategoryId {
     /// Display title shown in the right-hand pane header.
     pub fn title(self) -> &'static str {
         match self {
-            Self::Color => "Color",
+            Self::Appearance => "Appearance",
             Self::Columns => "Columns",
             Self::CommandLine => "Command Line",
             Self::Drives => "Drives",
@@ -54,8 +55,8 @@ pub struct CategoryNode {
 /// Hierarchical category list rendered in the left sidebar of the Options window.
 pub const CATEGORY_TREE: &[CategoryNode] = &[
     CategoryNode {
-        id: CategoryId::Color,
-        label: "Color",
+        id: CategoryId::Appearance,
+        label: "Appearance",
         children: &[],
     },
     CategoryNode {
@@ -145,7 +146,7 @@ pub fn view_options_window<'a>(state: OptionsViewState<'a>) -> Element<'a, Messa
         .style(divider_style(palette));
 
     let settings_body: Element<'a, Message> = match selected {
-        CategoryId::Color => {
+        CategoryId::Appearance => {
             let mut custom_header = row![
                 text("Custom colors (#RRGGBB)").size(14),
                 Space::new().width(Length::Fill),
@@ -233,6 +234,53 @@ pub fn view_options_window<'a>(state: OptionsViewState<'a>) -> Element<'a, Messa
                     .size(12)
                     .color(to_color(palette.muted_fg)),
                 color_rows,
+                Space::new().height(10),
+                text("Fonts").size(14),
+                text("Leave typeface blank to use the default font for each area.")
+                    .size(12)
+                    .color(to_color(palette.muted_fg)),
+                column(FontArea::ALL.iter().map(|&area| {
+                    let spec = config.fonts.get(area);
+                    let family_val = spec.family.as_deref().unwrap_or("");
+                    let size_val = spec.clamped_size();
+                    let dec_size = size_val.saturating_sub(1).max(MIN_FONT_SIZE);
+                    let inc_size = size_val.saturating_add(1).min(MAX_FONT_SIZE);
+                    let placeholder = match area {
+                        FontArea::Previewer => "Default monospace",
+                        FontArea::FileList | FontArea::Toolbar => "Default UI font",
+                    };
+
+                    let mut r = row![
+                        text(format!("{}:", area.label())).size(13).width(80),
+                        text_input(placeholder, family_val)
+                            .on_input(move |v| Message::SetFontFamily(area, v))
+                            .size(13)
+                            .padding(Padding::from([4, 8]))
+                            .width(150),
+                        button(text("-").size(13))
+                            .on_press(Message::SetFontSize(area, dec_size))
+                            .padding(Padding::from([3, 8]))
+                            .style(dialog_button_style(palette)),
+                        text(format!("{size_val} px")).size(13).width(44),
+                        button(text("+").size(13))
+                            .on_press(Message::SetFontSize(area, inc_size))
+                            .padding(Padding::from([3, 8]))
+                            .style(dialog_button_style(palette)),
+                    ]
+                    .spacing(6)
+                    .align_y(Vertical::Center);
+
+                    if spec.is_custom_for(area) {
+                        r = r.push(
+                            button(text("Reset").size(12))
+                                .on_press(Message::ResetFont(area))
+                                .padding(Padding::from([3, 8]))
+                                .style(dialog_button_style(palette)),
+                        );
+                    }
+                    r.into()
+                }))
+                .spacing(6),
             ]
             .spacing(8)
             .into()
@@ -475,7 +523,17 @@ pub fn view_options_window<'a>(state: OptionsViewState<'a>) -> Element<'a, Messa
             text(selected.title()).size(18),
             container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)),
             Space::new().height(4),
-            settings_body,
+            scrollable(
+                container(settings_body)
+                    .width(Length::Fill)
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 8.0,
+                        bottom: 8.0,
+                        left: 0.0,
+                    }),
+            )
+            .height(Length::Fill),
         ]
         .spacing(8)
         .width(Length::Fill)

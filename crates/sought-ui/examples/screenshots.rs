@@ -583,7 +583,7 @@ fn capture_options_color_window(palette: AppPalette, output_path: &Path) {
 
     let open_task = app.update(Message::OpenOptions);
     drain_task(&mut app, open_task);
-    let select_task = app.update(Message::SelectOptionsCategory(CategoryId::Color));
+    let select_task = app.update(Message::SelectOptionsCategory(CategoryId::Appearance));
     drain_task(&mut app, select_task);
 
     let options_id = app

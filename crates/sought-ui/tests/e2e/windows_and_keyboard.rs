@@ -69,7 +69,7 @@ fn context_menu_properties_options_and_about_windows() {
     h.interact_window(opt_id, Size::new(680.0, 460.0), |ui| {
         assert!(ui.find("Column widths (px)").is_ok());
     });
-    h.update(Message::SelectOptionsCategory(CategoryId::Color));
+    h.update(Message::SelectOptionsCategory(CategoryId::Appearance));
     h.assert_window_renders(opt_id, Size::new(680.0, 460.0));
     h.click_window(opt_id, Size::new(680.0, 460.0), "Close");
     assert!(h.app.windows.options_window().is_none());
@@ -341,7 +341,7 @@ fn color_options_switch_theme_mode_and_apply_custom_colors_live() {
     // Open Options and select the Color category.
     h.update(Message::OpenOptions);
     let opt_id = h.app.windows.options_window().expect("options window open");
-    h.update(Message::SelectOptionsCategory(CategoryId::Color));
+    h.update(Message::SelectOptionsCategory(CategoryId::Appearance));
     h.assert_window_renders(opt_id, Size::new(680.0, 460.0));
 
     // Switch to Light mode live without restart.
@@ -377,4 +377,82 @@ fn color_options_switch_theme_mode_and_apply_custom_colors_live() {
     // Switching back to System restores the original detected palette.
     h.update(Message::SetThemeMode(ThemeMode::System));
     assert_eq!(h.app.palette(), AppPalette::default_dark());
+}
+
+#[test]
+fn font_options_configure_file_list_toolbar_and_previewer_independently() {
+    use sought_config::{FontArea, MAX_FONT_SIZE, MIN_FONT_SIZE};
+    use sought_ui::ui::options::CategoryId;
+
+    let mut h = TestHarness::new_with_fixture();
+    let main_id = h.main_window();
+
+    // Open Options -> Appearance.
+    h.update(Message::OpenOptions);
+    let opt_id = h.app.windows.options_window().expect("options window open");
+    h.update(Message::SelectOptionsCategory(CategoryId::Appearance));
+    h.assert_window_renders(opt_id, Size::new(680.0, 460.0));
+
+    // Configure independent family and size for each area.
+    h.update(Message::SetFontFamily(FontArea::FileList, " Inter ".into()));
+    h.update(Message::SetFontSize(FontArea::FileList, 16));
+    h.update(Message::SetFontFamily(
+        FontArea::Toolbar,
+        "Noto Sans".into(),
+    ));
+    h.update(Message::SetFontSize(FontArea::Toolbar, 11));
+    h.update(Message::SetFontFamily(
+        FontArea::Previewer,
+        "JetBrains Mono".into(),
+    ));
+    h.update(Message::SetFontSize(FontArea::Previewer, 18));
+
+    assert_eq!(
+        h.app.config().fonts.file_list.trimmed_family(),
+        Some("Inter")
+    );
+    assert_eq!(h.app.config().fonts.file_list.clamped_size(), 16);
+    assert_eq!(
+        h.app.config().fonts.toolbar.trimmed_family(),
+        Some("Noto Sans")
+    );
+    assert_eq!(h.app.config().fonts.toolbar.clamped_size(), 11);
+    assert_eq!(
+        h.app.config().fonts.previewer.trimmed_family(),
+        Some("JetBrains Mono")
+    );
+    assert_eq!(h.app.config().fonts.previewer.clamped_size(), 18);
+
+    // Out-of-bounds sizes clamp cleanly.
+    h.update(Message::SetFontSize(FontArea::Toolbar, 1));
+    assert_eq!(h.app.config().fonts.toolbar.size, MIN_FONT_SIZE);
+    h.update(Message::SetFontSize(FontArea::Previewer, 100));
+    assert_eq!(h.app.config().fonts.previewer.size, MAX_FONT_SIZE);
+
+    // Main window, Appearance options, and Quick View previewer render cleanly.
+    h.assert_window_renders(main_id, TEST_WINDOW_SIZE);
+    h.assert_window_renders(opt_id, Size::new(680.0, 460.0));
+    h.update(Message::ToggleQuickView);
+    h.assert_window_renders(main_id, TEST_WINDOW_SIZE);
+
+    // Resetting one area leaves the others untouched.
+    h.update(Message::ResetFont(FontArea::FileList));
+    assert!(!h
+        .app
+        .config()
+        .fonts
+        .file_list
+        .is_custom_for(FontArea::FileList));
+    assert_eq!(
+        h.app.config().fonts.toolbar.trimmed_family(),
+        Some("Noto Sans")
+    );
+    assert_eq!(
+        h.app.config().fonts.previewer.trimmed_family(),
+        Some("JetBrains Mono")
+    );
+
+    // Blank family clears the override back to default.
+    h.update(Message::SetFontFamily(FontArea::Toolbar, "   ".into()));
+    assert_eq!(h.app.config().fonts.toolbar.family, None);
 }

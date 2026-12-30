@@ -21,6 +21,7 @@ pub struct Config {
     pub drives: DrivesConfig,
     pub file_browsing: FileBrowsingConfig,
     pub file_operations: FileOperationsConfig,
+    pub fonts: FontsConfig,
     pub preview: PreviewConfig,
 }
 
@@ -243,6 +244,140 @@ impl ColorConfig {
         for &slot in CustomColorSlot::ALL {
             self.set_custom(slot, None);
         }
+    }
+}
+
+/// Minimum allowed font size in logical pixels.
+pub const MIN_FONT_SIZE: u16 = 8;
+/// Maximum allowed font size in logical pixels.
+pub const MAX_FONT_SIZE: u16 = 32;
+/// Default font size for the file list area.
+pub const DEFAULT_FILE_LIST_FONT_SIZE: u16 = 13;
+/// Default font size for the toolbar / menu bar area.
+pub const DEFAULT_TOOLBAR_FONT_SIZE: u16 = 13;
+/// Default font size for the previewer area.
+pub const DEFAULT_PREVIEWER_FONT_SIZE: u16 = 13;
+
+/// Selectable UI area for independent font configuration under `[fonts]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FontArea {
+    FileList,
+    Toolbar,
+    Previewer,
+}
+
+impl FontArea {
+    /// All configurable font areas in display order.
+    pub const ALL: &'static [Self] = &[Self::FileList, Self::Toolbar, Self::Previewer];
+
+    /// Human-readable label shown in Options → Appearance.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FileList => "File List",
+            Self::Toolbar => "Toolbar",
+            Self::Previewer => "Previewer",
+        }
+    }
+
+    /// Default font size for this area.
+    pub fn default_size(self) -> u16 {
+        match self {
+            Self::FileList => DEFAULT_FILE_LIST_FONT_SIZE,
+            Self::Toolbar => DEFAULT_TOOLBAR_FONT_SIZE,
+            Self::Previewer => DEFAULT_PREVIEWER_FONT_SIZE,
+        }
+    }
+}
+
+/// Typeface and size configuration for a single UI area.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FontSpec {
+    /// Optional typeface/family name (e.g. `"Inter"`, `"JetBrains Mono"`).
+    /// When `None` or blank, uses the area's built-in default font.
+    pub family: Option<String>,
+    /// Font size in logical pixels (clamped to `MIN_FONT_SIZE..=MAX_FONT_SIZE`).
+    pub size: u16,
+}
+
+impl Default for FontSpec {
+    fn default() -> Self {
+        Self {
+            family: None,
+            size: DEFAULT_FILE_LIST_FONT_SIZE,
+        }
+    }
+}
+
+impl FontSpec {
+    /// Create a default font spec with the given size and no custom family.
+    pub fn with_size(size: u16) -> Self {
+        Self {
+            family: None,
+            size: size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
+        }
+    }
+
+    /// Return `size` clamped to `MIN_FONT_SIZE..=MAX_FONT_SIZE`.
+    pub fn clamped_size(&self) -> u16 {
+        self.size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+    }
+
+    /// Return the trimmed custom family name if non-empty.
+    pub fn trimmed_family(&self) -> Option<&str> {
+        self.family
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Whether this spec differs from the built-in default for `area`.
+    pub fn is_custom_for(&self, area: FontArea) -> bool {
+        self.trimmed_family().is_some() || self.clamped_size() != area.default_size()
+    }
+}
+
+/// `[fonts]` configuration section with independent font settings per UI area.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FontsConfig {
+    pub file_list: FontSpec,
+    pub toolbar: FontSpec,
+    pub previewer: FontSpec,
+}
+
+impl Default for FontsConfig {
+    fn default() -> Self {
+        Self {
+            file_list: FontSpec::with_size(DEFAULT_FILE_LIST_FONT_SIZE),
+            toolbar: FontSpec::with_size(DEFAULT_TOOLBAR_FONT_SIZE),
+            previewer: FontSpec::with_size(DEFAULT_PREVIEWER_FONT_SIZE),
+        }
+    }
+}
+
+impl FontsConfig {
+    /// Borrow the font spec for `area`.
+    pub fn get(&self, area: FontArea) -> &FontSpec {
+        match area {
+            FontArea::FileList => &self.file_list,
+            FontArea::Toolbar => &self.toolbar,
+            FontArea::Previewer => &self.previewer,
+        }
+    }
+
+    /// Mutably borrow the font spec for `area`.
+    pub fn get_mut(&mut self, area: FontArea) -> &mut FontSpec {
+        match area {
+            FontArea::FileList => &mut self.file_list,
+            FontArea::Toolbar => &mut self.toolbar,
+            FontArea::Previewer => &mut self.previewer,
+        }
+    }
+
+    /// Reset `area` to its built-in default family and size.
+    pub fn reset(&mut self, area: FontArea) {
+        *self.get_mut(area) = FontSpec::with_size(area.default_size());
     }
 }
 
@@ -865,6 +1000,24 @@ fn collect_unknown_keys(root: &toml::Table) -> Vec<String> {
                 }
             }
             "file_operations" => check_section_keys("file_operations", value, &[], &mut warnings),
+            "fonts" => {
+                check_section_keys(
+                    "fonts",
+                    value,
+                    &["file_list", "toolbar", "previewer"],
+                    &mut warnings,
+                );
+                for sub in ["file_list", "toolbar", "previewer"] {
+                    if let Some(sub_val) = value.as_table().and_then(|t| t.get(sub)) {
+                        check_section_keys(
+                            &format!("fonts.{sub}"),
+                            sub_val,
+                            &["family", "size"],
+                            &mut warnings,
+                        );
+                    }
+                }
+            }
             "preview" => {
                 check_section_keys(
                     "preview",
@@ -1299,5 +1452,62 @@ selection_fg = "#FFFFFF"
             .warnings
             .iter()
             .any(|w| w.contains("color.bogus")));
+    }
+
+    #[test]
+    fn fonts_config_defaults_round_trip_and_unknown_key_validation() {
+        let def = FontsConfig::default();
+        for &area in FontArea::ALL {
+            assert_eq!(def.get(area).trimmed_family(), None);
+            assert_eq!(def.get(area).clamped_size(), area.default_size());
+            assert!(!def.get(area).is_custom_for(area));
+        }
+
+        let toml = r#"
+[fonts.file_list]
+family = "Inter"
+size = 15
+
+[fonts.toolbar]
+size = 11
+
+[fonts.previewer]
+family = "JetBrains Mono"
+size = 16
+"#;
+        let parsed = parse_config_toml(toml).expect("valid fonts toml");
+        assert!(
+            parsed.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            parsed.warnings
+        );
+        assert_eq!(parsed.config.fonts.file_list.trimmed_family(), Some("Inter"));
+        assert_eq!(parsed.config.fonts.file_list.clamped_size(), 15);
+        assert_eq!(parsed.config.fonts.toolbar.trimmed_family(), None);
+        assert_eq!(parsed.config.fonts.toolbar.clamped_size(), 11);
+        assert_eq!(
+            parsed.config.fonts.previewer.trimmed_family(),
+            Some("JetBrains Mono")
+        );
+        assert_eq!(parsed.config.fonts.previewer.clamped_size(), 16);
+
+        let serialized = toml::to_string_pretty(&parsed.config).expect("serialize");
+        let reparsed = parse_config_toml(&serialized).expect("reparse");
+        assert!(reparsed.warnings.is_empty());
+        assert_eq!(reparsed.config.fonts, parsed.config.fonts);
+
+        // Size clamping bounds.
+        assert_eq!(FontSpec::with_size(2).clamped_size(), MIN_FONT_SIZE);
+        assert_eq!(FontSpec::with_size(99).clamped_size(), MAX_FONT_SIZE);
+
+        let unknown = parse_config_toml(
+            "[fonts]\nextra = 1\n[fonts.file_list]\nbogus = true\n",
+        )
+        .expect("valid toml");
+        assert!(unknown.warnings.iter().any(|w| w.contains("fonts.extra")));
+        assert!(unknown
+            .warnings
+            .iter()
+            .any(|w| w.contains("fonts.file_list.bogus")));
     }
 }
