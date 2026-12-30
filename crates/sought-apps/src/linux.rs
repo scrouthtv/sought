@@ -17,6 +17,7 @@ struct DesktopEntry {
     exec: String,
     icon: Option<String>,
     terminal: bool,
+    #[allow(dead_code)]
     no_display: bool,
     hidden: bool,
 }
@@ -436,9 +437,9 @@ pub fn apps_for_file(path: &Path, mime_type: Option<&str>) -> Vec<AppInfo> {
             continue;
         };
         let is_default = default_id.as_deref() == Some(id.as_str());
-        if entry.no_display && !is_default {
-            continue;
-        }
+        // Include `NoDisplay=true` entries when they explicitly register for this MIME type
+        // (e.g. viewers like `mupdf.desktop` hidden from app launchers); `Hidden=true` entries
+        // are already skipped by `parse_desktop_file`.
         // Keep the first occurrence when duplicate desktop IDs or identical display entries exist.
         if !seen_names.insert((entry.name.clone(), entry.exec.clone())) && !is_default {
             continue;

@@ -39,7 +39,7 @@ Implementation: [`crates/sought-apps/src/linux.rs`](../crates/sought-apps/src/li
    - Only parses the matched `.desktop` files instead of scanning all installed applications (typically ~1–5 ms cold).
 4. **`.desktop` parsing**:
    - Extracts `Type`, `Name`, `Exec`, `Icon`, `Terminal`, `NoDisplay`, and `Hidden` from `[Desktop Entry]`.
-   - Skips entries where `Type != Application` or `Hidden=true`, and skips `NoDisplay=true` entries unless they are the current default.
+   - Skips entries where `Type != Application` or `Hidden=true`. `apps_for_file()` **includes** `NoDisplay=true` entries that explicitly register for the MIME type in `mimeinfo.cache` / `[Added Associations]` (e.g. viewers like `mupdf.desktop`), while `all_apps()` still omits `NoDisplay=true` entries.
    - Maps hyphenated Flatpak/subdirectory desktop IDs (e.g. `org.kde.kate.desktop` or `kde4-kate.desktop`) by checking both direct and `-` → `/` relative paths.
 5. **All Applications (`all_apps`)**:
    - Recursively scans XDG `applications/` directories (deduplicated by desktop ID, highest-precedence dir wins), filters out `NoDisplay`/`Hidden` entries, and sorts alphabetically by `Name`.

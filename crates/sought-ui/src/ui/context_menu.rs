@@ -339,6 +339,24 @@ fn context_item<'a>(
     .into()
 }
 
+const OPEN_WITH_SUBMENU_WIDTH: f32 = 230.0;
+const OPEN_WITH_NAME_MAX_CHARS: usize = 24;
+const OPEN_WITH_DEFAULT_NAME_MAX_CHARS: usize = 18;
+
+fn abbreviate_app_name(name: &str, max_chars: usize) -> String {
+    if name.chars().count() <= max_chars {
+        return name.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = name.chars().take(keep).collect();
+    // Avoid leaving a dangling space right before the ellipsis.
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('…');
+    out
+}
+
 /// Floating context menu opened by holding right-click or instant right-click.
 pub fn view_context_menu<'a>(
     menu: &'a ContextMenuState,
@@ -523,7 +541,7 @@ pub fn view_context_menu<'a>(
             Some((SUBMENU_WIDTH, new_submenu_top, submenu.into()))
         }
         Some(ContextSubmenu::OpenWith) => menu.open_with.as_ref().map(|ow| {
-            let ow_width = 230.0;
+            let ow_width = OPEN_WITH_SUBMENU_WIDTH;
             let mut items = column![].spacing(1);
             if ow.loading {
                 items = items.push(
@@ -553,8 +571,14 @@ pub fn view_context_menu<'a>(
                     } else {
                         r = r.push(Space::new().width(16).height(16));
                     }
+                    let max_chars = if app.is_default {
+                        OPEN_WITH_DEFAULT_NAME_MAX_CHARS
+                    } else {
+                        OPEN_WITH_NAME_MAX_CHARS
+                    };
+                    let display_name = abbreviate_app_name(&app.name, max_chars);
                     r = r.push(
-                        text(&app.name)
+                        text(display_name)
                             .size(13)
                             .width(Length::Fill)
                             .wrapping(text::Wrapping::None),
@@ -718,4 +742,26 @@ pub fn view_properties_window<'a>(entry: &'a FileEntry, palette: AppPalette) -> 
     .padding(18)
     .style(toolbar_style(palette))
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abbreviate_app_name_keeps_short_names_and_truncates_long_ones() {
+        assert_eq!(abbreviate_app_name("Kate", 24), "Kate");
+        assert_eq!(
+            abbreviate_app_name("Visual Studio Code", 24),
+            "Visual Studio Code"
+        );
+        assert_eq!(
+            abbreviate_app_name("GNU Image Manipulation Program", 24),
+            "GNU Image Manipulation…"
+        );
+        assert_eq!(
+            abbreviate_app_name("GNU Image Manipulation Program", 18),
+            "GNU Image Manipul…"
+        );
+    }
 }
