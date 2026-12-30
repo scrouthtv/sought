@@ -238,7 +238,7 @@ impl Sought {
                 content,
                 view_mark_dropdown(
                     self.appearance.palette,
-                    self.config.file_browsing.quick_filter_default_mode
+                    self.config.file_browsing.quick_filter_hide_non_matching
                 )
             ]
             .into(),

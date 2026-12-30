@@ -2,11 +2,10 @@ use crate::common::{primary_mod, TestHarness};
 use iced::keyboard::key::Named;
 use iced::keyboard::Modifiers;
 use sought_config::{
-    MemoryConfigStore, MemorySessionStore, QuickFilterCase, QuickFilterMode, QuickFilterShortcut,
-    ResizableColumn,
+    MemoryConfigStore, MemorySessionStore, QuickFilterCase, QuickFilterShortcut, ResizableColumn,
 };
 use sought_fs::{MockFs, SortKey, SortOrder};
-use sought_ui::app::{Message, Side, TopMenu};
+use sought_ui::app::{Message, QuickFilterMode, Side, TopMenu};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -180,7 +179,7 @@ fn quick_filter_and_case_sensitivity_modes() {
     let mut h = TestHarness::new_with_fixture();
 
     // Switch default mode to Filter to verify classic filtering behavior.
-    h.update(Message::SetQuickFilterDefaultMode(QuickFilterMode::Filter));
+    h.update(Message::SetQuickFilterHideNonMatching(true));
 
     // Trigger quick filter via Ctrl+Alt+r.
     h.press_char_with_mods("r", Modifiers::CTRL | Modifiers::ALT);
@@ -258,11 +257,8 @@ fn quick_search_mode_shortcuts_navigation_and_mark_menu() {
         Modifiers::CTRL
     };
 
-    // Default mode is Quick Search.
-    assert_eq!(
-        h.app.config().file_browsing.quick_filter_default_mode,
-        QuickFilterMode::Search
-    );
+    // Default mode is Quick Search (hide_non_matching = false).
+    assert!(!h.app.config().file_browsing.quick_filter_hide_non_matching);
 
     // Ctrl+S opens the bar immediately before typing, in Search mode.
     h.press_char_with_mods("s", primary);
@@ -270,10 +266,10 @@ fn quick_search_mode_shortcuts_navigation_and_mark_menu() {
     assert_eq!(h.app.active_panel().filter_mode, QuickFilterMode::Search);
     assert!(h.app.active_panel().filter.is_empty());
 
-    // Typing a query matching multiple entries (`*.*` or `c` / `*.toml` / `*e*`):
+    // Typing `*e` (implicit trailing `*`) matches multiple entries across dirs and files:
     // Fixture has Cargo.toml, README.md, assets, crates, docs, notes.txt, photo.png, script.sh.
     let total_entries = h.app.active_panel().entry_count();
-    h.update(Message::FilterChanged("*e*".to_string()));
+    h.update(Message::FilterChanged("*e".to_string()));
     // Search mode keeps all entries visible.
     assert_eq!(h.app.active_panel().entry_count(), total_entries);
     let (cur_pos, match_total) = h.app.active_panel().search_match_position();
@@ -290,29 +286,49 @@ fn quick_search_mode_shortcuts_navigation_and_mark_menu() {
     h.press_named(Named::ArrowUp);
     assert_eq!(h.app.active_panel().cursor, first_match);
     h.press_named(Named::ArrowUp);
+    let last_match = h.app.active_panel().cursor;
     assert_eq!(h.app.active_panel().search_match_position().0, match_total);
     h.press_named(Named::ArrowDown);
     assert_eq!(h.app.active_panel().cursor, first_match);
 
-    // Pressing Ctrl+S while open toggles to Filter mode, preserving the query.
+    // End / Home / PageDown / PageUp / Ctrl+Down / Ctrl+Up stay strictly on matching entries.
+    h.press_named(Named::End);
+    assert_eq!(h.app.active_panel().cursor, last_match);
+    assert!(h.app.active_panel().is_search_match(h.app.active_panel().cursor));
+    h.press_named(Named::Home);
+    assert_eq!(h.app.active_panel().cursor, first_match);
+    assert!(h.app.active_panel().is_search_match(h.app.active_panel().cursor));
+    h.press_named(Named::PageDown);
+    assert!(h.app.active_panel().is_search_match(h.app.active_panel().cursor));
+    h.press_named(Named::PageUp);
+    assert_eq!(h.app.active_panel().cursor, first_match);
+    h.press_named_with_mods(Named::ArrowDown, Modifiers::CTRL);
+    assert!(h.app.active_panel().is_search_match(h.app.active_panel().cursor));
+    h.press_named_with_mods(Named::ArrowUp, Modifiers::CTRL);
+    assert!(h.app.active_panel().is_search_match(h.app.active_panel().cursor));
+
+    // Pressing Ctrl+S while open toggles to Filter mode, preserving the query and persisting config.
     h.press_char_with_mods("s", primary);
     assert_eq!(h.app.active_panel().filter_mode, QuickFilterMode::Filter);
-    assert_eq!(h.app.active_panel().filter, "*e*");
+    assert!(h.app.config().file_browsing.quick_filter_hide_non_matching);
+    assert_eq!(h.app.active_panel().filter, "*e");
     assert!(h.app.active_panel().entry_count() < total_entries);
 
-    // Pressing Ctrl+S again toggles back to Search mode, restoring all entries.
+    // Pressing Ctrl+S again toggles back to Search mode, restoring all entries and persisting config.
     h.press_char_with_mods("s", primary);
     assert_eq!(h.app.active_panel().filter_mode, QuickFilterMode::Search);
+    assert!(!h.app.config().file_browsing.quick_filter_hide_non_matching);
     assert_eq!(h.app.active_panel().entry_count(), total_entries);
 
     // Escape closes the bar.
     h.press_named(Named::Escape);
     assert!(!h.app.active_panel().filter_active);
 
-    // Ctrl+Shift+S opens the non-default mode (Filter) directly.
+    // Ctrl+Shift+S opens the non-default mode (Filter) ephemerally without changing config.
     h.press_char_with_mods("s", primary | Modifiers::SHIFT);
     assert!(h.app.active_panel().filter_active);
     assert_eq!(h.app.active_panel().filter_mode, QuickFilterMode::Filter);
+    assert!(!h.app.config().file_browsing.quick_filter_hide_non_matching);
     h.press_named(Named::Escape);
 
     // `/` opens the bar in the default mode (Search).

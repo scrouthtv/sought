@@ -3,9 +3,7 @@ use crate::ui::panel::ROW_HEIGHT;
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::widget::Id;
 use iced::Task;
-use sought_config::{
-    PanelSession, QuickFilterCase, QuickFilterMode, TabHistorySession, TabSortSession,
-};
+use sought_config::{PanelSession, QuickFilterCase, TabHistorySession, TabSortSession};
 use sought_fs::{
     sort_entries_by, CompiledFilter, EntryKind, FileEntry, FileSystem, SortKey, SortOrder,
     SortSpec,
@@ -207,6 +205,37 @@ pub(super) struct PanelIconWork {
     pub in_flight: bool,
     pub checked_viewport: Option<Range<usize>>,
     pub sniffed_paths: HashSet<PathBuf>,
+}
+
+/// Active mode for the panel's quick search/filter bar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum QuickFilterMode {
+    /// Jump cursor to matching entries without hiding non-matches (Total Commander style).
+    #[default]
+    Search,
+    /// Hide non-matching entries in the active panel.
+    Filter,
+}
+
+impl QuickFilterMode {
+    pub fn from_hide_non_matching(hide: bool) -> Self {
+        if hide {
+            Self::Filter
+        } else {
+            Self::Search
+        }
+    }
+
+    pub fn is_filter(self) -> bool {
+        matches!(self, Self::Filter)
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Search => Self::Filter,
+            Self::Filter => Self::Search,
+        }
+    }
 }
 
 pub struct PanelState {
@@ -742,6 +771,125 @@ impl PanelState {
         } else {
             false
         }
+    }
+
+    pub fn first_search_match(&mut self) -> bool {
+        let Some(&first) = self.search_matches.first() else {
+            return false;
+        };
+        if first != self.cursor {
+            self.cursor = first;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn last_search_match(&mut self) -> bool {
+        let Some(&last) = self.search_matches.last() else {
+            return false;
+        };
+        if last != self.cursor {
+            self.cursor = last;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn page_up_search_match(&mut self, fallback_view_h: f32) -> bool {
+        if self.search_matches.is_empty() {
+            return false;
+        }
+        let (step, _) = self.effective_page_step(fallback_view_h, false);
+        let target = self.cursor.saturating_sub(step);
+        let mut next = self
+            .search_matches
+            .iter()
+            .rev()
+            .copied()
+            .find(|&idx| idx <= target)
+            .unwrap_or(self.search_matches[0]);
+        if next >= self.cursor
+            && let Some(&prev) = self
+                .search_matches
+                .iter()
+                .rev()
+                .find(|&&idx| idx < self.cursor)
+        {
+            next = prev;
+        }
+        if next != self.cursor {
+            self.cursor = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn page_down_search_match(&mut self, fallback_view_h: f32) -> bool {
+        if self.search_matches.is_empty() {
+            return false;
+        }
+        let (step, _) = self.effective_page_step(fallback_view_h, true);
+        let target = self.cursor.saturating_add(step);
+        let mut next = self
+            .search_matches
+            .iter()
+            .copied()
+            .find(|&idx| idx >= target)
+            .unwrap_or(*self.search_matches.last().unwrap());
+        if next <= self.cursor
+            && let Some(&after) = self.search_matches.iter().find(|&&idx| idx > self.cursor)
+        {
+            next = after;
+        }
+        if next != self.cursor {
+            self.cursor = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn next_category_search_match(&mut self) -> bool {
+        let Some(cur_entry) = self.cursor_entry() else {
+            return false;
+        };
+        let cur_cat = entry_category(cur_entry, self.sort.key);
+        for &idx in &self.search_matches {
+            if idx > self.cursor
+                && entry_category(&self.all_entries[idx], self.sort.key) != cur_cat
+            {
+                self.cursor = idx;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn prev_category_search_match(&mut self) -> bool {
+        let Some(cur_entry) = self.cursor_entry() else {
+            return false;
+        };
+        let cur_cat = entry_category(cur_entry, self.sort.key);
+        let Some(end_pos) = self.search_matches.iter().rposition(|&idx| {
+            idx < self.cursor && entry_category(&self.all_entries[idx], self.sort.key) != cur_cat
+        }) else {
+            return false;
+        };
+        let prev_cat = entry_category(&self.all_entries[self.search_matches[end_pos]], self.sort.key);
+        let mut start_pos = end_pos;
+        while start_pos > 0
+            && entry_category(
+                &self.all_entries[self.search_matches[start_pos - 1]],
+                self.sort.key,
+            ) == prev_cat
+        {
+            start_pos -= 1;
+        }
+        self.cursor = self.search_matches[start_pos];
+        true
     }
 
     /// Returns `(1-based current match index, total matches)` for the Search mode counter.

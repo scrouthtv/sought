@@ -1,5 +1,6 @@
 use super::dialogs::Dialog;
 use super::message::{LoadMode, Message, FILTER_INPUT_ID};
+use super::panel::QuickFilterMode;
 use super::tasks::spawn_blocking;
 use super::Sought;
 use iced::keyboard::key::{Code, Named, Physical};
@@ -7,8 +8,7 @@ use iced::keyboard::{Key, Location, Modifiers};
 use iced::widget::{operation, Id};
 use iced::Task;
 use sought_config::{
-    DirectTypingAction, QuickFilterCase, QuickFilterMode, QuickFilterShortcut,
-    QuickViewTabBehavior,
+    DirectTypingAction, QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior,
 };
 use sought_fs::EntryKind;
 use sought_preview::PreviewAction;
@@ -325,18 +325,23 @@ impl Sought {
             return Task::none();
         }
 
-        // Primary+S: open quick search/filter bar (in default mode), or toggle Search/Filter if already open.
-        // Primary+Shift+S: open bar directly in the non-default mode (or switch to it if open).
+        // Primary+S: open quick search/filter bar (in default mode), or toggle Search/Filter if already open (persists).
+        // Primary+Shift+S: open bar directly in the non-default mode ephemerally (does not overwrite config).
         if matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("s")) {
             if modifiers == primary {
                 if self.active_panel().filter_active {
                     return self.toggle_quick_filter_mode();
                 }
-                let default_mode = self.config.file_browsing.quick_filter_default_mode;
+                let default_mode = QuickFilterMode::from_hide_non_matching(
+                    self.config.file_browsing.quick_filter_hide_non_matching,
+                );
                 return self.open_quick_filter(default_mode);
             }
             if modifiers == (primary | Modifiers::SHIFT) {
-                let alt_mode = self.config.file_browsing.quick_filter_default_mode.toggle();
+                let alt_mode = QuickFilterMode::from_hide_non_matching(
+                    self.config.file_browsing.quick_filter_hide_non_matching,
+                )
+                .toggle();
                 return self.open_quick_filter(alt_mode);
             }
         }
@@ -364,18 +369,34 @@ impl Sought {
         // while still allowing list navigation and Enter to open the highlighted item.
         if self.active_panel().filter_active && self.filter_focused {
             let fallback_h = self.fallback_viewport_height();
+            let search_active = self.active_panel().filter_mode == QuickFilterMode::Search
+                && !self.active_panel().filter.is_empty();
             if modifiers == Modifiers::CTRL {
                 match key {
                     Key::Named(Named::ArrowUp) => {
                         let panel = self.active_panel_mut();
-                        if panel.move_cursor_prev_category() {
-                            return panel.scroll_cursor_into_view(fallback_h);
+                        let moved = if search_active {
+                            panel.prev_category_search_match()
+                        } else {
+                            panel.move_cursor_prev_category()
+                        };
+                        if moved {
+                            let scroll = panel.scroll_cursor_into_view(fallback_h);
+                            let qv = self.sync_quick_view();
+                            return Task::batch([scroll, qv]);
                         }
                     }
                     Key::Named(Named::ArrowDown) => {
                         let panel = self.active_panel_mut();
-                        if panel.move_cursor_next_category() {
-                            return panel.scroll_cursor_into_view(fallback_h);
+                        let moved = if search_active {
+                            panel.next_category_search_match()
+                        } else {
+                            panel.move_cursor_next_category()
+                        };
+                        if moved {
+                            let scroll = panel.scroll_cursor_into_view(fallback_h);
+                            let qv = self.sync_quick_view();
+                            return Task::batch([scroll, qv]);
                         }
                     }
                     _ => {}
@@ -386,9 +407,7 @@ impl Sought {
                 match key {
                     Key::Named(Named::ArrowUp) => {
                         let panel = self.active_panel_mut();
-                        let moved = if panel.filter_mode == QuickFilterMode::Search
-                            && !panel.filter.is_empty()
-                        {
+                        let moved = if search_active {
                             panel.prev_search_match()
                         } else if panel.cursor > 0 {
                             panel.cursor -= 1;
@@ -404,9 +423,7 @@ impl Sought {
                     }
                     Key::Named(Named::ArrowDown) => {
                         let panel = self.active_panel_mut();
-                        let moved = if panel.filter_mode == QuickFilterMode::Search
-                            && !panel.filter.is_empty()
-                        {
+                        let moved = if search_active {
                             panel.next_search_match()
                         } else if panel.cursor + 1 < panel.entry_count() {
                             panel.cursor += 1;
@@ -422,26 +439,58 @@ impl Sought {
                     }
                     Key::Named(Named::PageUp) => {
                         let panel = self.active_panel_mut();
-                        if panel.move_cursor_page_up(fallback_h) {
-                            return panel.scroll_cursor_into_view(fallback_h);
+                        let moved = if search_active {
+                            panel.page_up_search_match(fallback_h)
+                        } else {
+                            panel.move_cursor_page_up(fallback_h)
+                        };
+                        if moved {
+                            let scroll = panel.scroll_cursor_into_view(fallback_h);
+                            let qv = self.sync_quick_view();
+                            return Task::batch([scroll, qv]);
                         }
                     }
                     Key::Named(Named::PageDown) => {
                         let panel = self.active_panel_mut();
-                        if panel.move_cursor_page_down(fallback_h) {
-                            return panel.scroll_cursor_into_view(fallback_h);
+                        let moved = if search_active {
+                            panel.page_down_search_match(fallback_h)
+                        } else {
+                            panel.move_cursor_page_down(fallback_h)
+                        };
+                        if moved {
+                            let scroll = panel.scroll_cursor_into_view(fallback_h);
+                            let qv = self.sync_quick_view();
+                            return Task::batch([scroll, qv]);
                         }
                     }
                     Key::Named(Named::Home) => {
                         let panel = self.active_panel_mut();
-                        panel.cursor = 0;
-                        return panel.scroll_to_top();
+                        if search_active {
+                            if panel.first_search_match() {
+                                let scroll = panel.scroll_cursor_into_view(fallback_h);
+                                let qv = self.sync_quick_view();
+                                return Task::batch([scroll, qv]);
+                            }
+                        } else {
+                            panel.cursor = 0;
+                            let scroll = panel.scroll_to_top();
+                            let qv = self.sync_quick_view();
+                            return Task::batch([scroll, qv]);
+                        }
                     }
                     Key::Named(Named::End) => {
                         let panel = self.active_panel_mut();
-                        if !panel.is_empty() {
+                        if search_active {
+                            if panel.last_search_match() {
+                                let scroll = panel.scroll_cursor_into_view(fallback_h);
+                                let qv = self.sync_quick_view();
+                                return Task::batch([scroll, qv]);
+                            }
+                        } else if !panel.is_empty() {
                             panel.cursor = panel.entry_count() - 1;
-                            return panel.scroll_cursor_into_view(fallback_h);
+                            let scroll = panel.scroll_cursor_into_view(fallback_h);
+                            let qv = self.sync_quick_view();
+                            return Task::batch([scroll, qv]);
                         }
                     }
                     Key::Named(Named::Enter) => return self.enter_selected(),
@@ -475,7 +524,9 @@ impl Sought {
         if (modifiers.is_empty() || modifiers == Modifiers::SHIFT)
             && matches!(&key, Key::Character(c) if c == "/")
         {
-            let default_mode = self.config.file_browsing.quick_filter_default_mode;
+            let default_mode = QuickFilterMode::from_hide_non_matching(
+                self.config.file_browsing.quick_filter_hide_non_matching,
+            );
             return self.open_quick_filter(default_mode);
         }
 
@@ -784,17 +835,24 @@ impl Sought {
         let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
         let fallback_h = self.fallback_viewport_height();
         self.filter_focused = true;
-        let panel = self.active_panel_mut();
-        panel.filter_mode = panel.filter_mode.toggle();
-        panel.apply_filter(case_mode);
-        let scroll = panel.scroll_cursor_into_view(fallback_h);
+        let new_mode = {
+            let panel = self.active_panel_mut();
+            panel.filter_mode = panel.filter_mode.toggle();
+            panel.apply_filter(case_mode);
+            panel.filter_mode
+        };
+        self.config.file_browsing.quick_filter_hide_non_matching = new_mode.is_filter();
+        let scroll = self.active_panel_mut().scroll_cursor_into_view(fallback_h);
         let qv = self.sync_quick_view();
-        Task::batch([scroll, qv, operation::focus(Id::new(FILTER_INPUT_ID))])
+        let save = self.persist_config();
+        Task::batch([scroll, qv, save, operation::focus(Id::new(FILTER_INPUT_ID))])
     }
 
     fn start_quick_filter_with_char(&mut self, c: &str, shift: bool) -> Task<Message> {
         let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
-        let default_mode = self.config.file_browsing.quick_filter_default_mode;
+        let default_mode = QuickFilterMode::from_hide_non_matching(
+            self.config.file_browsing.quick_filter_hide_non_matching,
+        );
         let fallback_h = self.fallback_viewport_height();
         let letter = if case_mode == QuickFilterCase::Insensitive {
             c.to_ascii_lowercase()

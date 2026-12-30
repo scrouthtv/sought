@@ -1,4 +1,4 @@
-use crate::app::{DriveState, Message, Side, TabGroup, FILTER_INPUT_ID};
+use crate::app::{DriveState, Message, QuickFilterMode, Side, TabGroup, FILTER_INPUT_ID};
 use crate::icons::IconSet;
 use crate::theme::{
     col_header_style, divider_style, drive_bar_style, drive_button_style, filter_input_style,
@@ -12,8 +12,8 @@ use iced::widget::{
 };
 use iced::{font, mouse, Element, Font, Length, Padding};
 use sought_config::{
-    BreadcrumbSeparator, FileBrowsingConfig, FontSpec, QuickFilterCase, QuickFilterMode,
-    ResizableColumn, MAX_FONT_SIZE, MIN_FONT_SIZE,
+    BreadcrumbSeparator, FileBrowsingConfig, FontSpec, QuickFilterCase, ResizableColumn,
+    MAX_FONT_SIZE, MIN_FONT_SIZE,
 };
 use sought_drives::format_drive_tooltip;
 use sought_fs::{EntryKind, SortKey, SortOrder, SortSpec};
@@ -646,7 +646,7 @@ pub fn view_panel<'a>(
     .on_enter(Message::PanelBodyHovered(side))
     .on_exit(Message::PanelBodyHoverLeft(side));
 
-    let list_area: Element<'a, Message> = if active && panel.filter_active {
+    let filter_bar: Option<Element<'a, Message>> = if active && panel.filter_active {
         let is_search = panel.filter_mode == QuickFilterMode::Search;
         let placeholder = if panel.filter_regex {
             if is_search {
@@ -759,7 +759,7 @@ pub fn view_panel<'a>(
             to_color(palette.muted_fg)
         };
 
-        let filter_bar = container(
+        let bar = container(
             row![
                 input_widget,
                 mode_btn,
@@ -778,17 +778,11 @@ pub fn view_panel<'a>(
         )
         .width(Length::Fill)
         .padding(Padding::from([4, 6]))
-        .style(menu_dropdown_style(palette));
+        .style(col_header_style(palette));
 
-        let overlay = container(filter_bar)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_y(Vertical::Bottom)
-            .padding(Padding::from([0, 6]));
-
-        stack![list, overlay].into()
+        Some(bar.into())
     } else {
-        list.into()
+        None
     };
 
     let status_text = if panel.loading {
@@ -824,7 +818,15 @@ pub fn view_panel<'a>(
         .push(divider)
         .push(col_headers)
         .push(container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)))
-        .push(list_area)
+        .push(list);
+    if let Some(fbar) = filter_bar {
+        body = body
+            .push(
+                container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)),
+            )
+            .push(fbar);
+    }
+    body = body
         .push(container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)))
         .push(footer);
 

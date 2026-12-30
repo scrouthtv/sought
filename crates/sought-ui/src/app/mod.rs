@@ -20,7 +20,9 @@ pub use drives::{DriveContextMenuState, DriveState};
 pub use message::{
     CONSOLE_INPUT_ID, DIALOG_INPUT_ID, FILTER_INPUT_ID, LoadMode, Message, Side, TopMenu,
 };
-pub use panel::{DirHistory, LoadedDirectory, MAX_TAB_HISTORY, PanelState, TabGroup};
+pub use panel::{
+    DirHistory, LoadedDirectory, MAX_TAB_HISTORY, PanelState, QuickFilterMode, TabGroup,
+};
 pub use pointer::{ContextMenuState, TabContextMenuState};
 pub use preview::{PreviewState, QuickViewState};
 pub use state::{Appearance, MenuState, OptionsState, WindowState};
@@ -988,10 +990,8 @@ impl Sought {
                 let panel = self.active_panel_mut();
                 panel.set_filter(value, case_mode);
                 let scroll = match panel.filter_mode {
-                    sought_config::QuickFilterMode::Filter => panel.scroll_to_top(),
-                    sought_config::QuickFilterMode::Search => {
-                        panel.scroll_cursor_into_view(fallback_h)
-                    }
+                    QuickFilterMode::Filter => panel.scroll_to_top(),
+                    QuickFilterMode::Search => panel.scroll_cursor_into_view(fallback_h),
                 };
                 let qv = self.sync_quick_view();
                 Task::batch([scroll, qv])
@@ -1259,9 +1259,8 @@ impl Sought {
                 self.sync_watches();
                 self.persist_config()
             }
-            Message::SetQuickFilterDefaultMode(mode) => {
-                self.windows.options.open_dropdown_count = 0;
-                self.config.file_browsing.quick_filter_default_mode = mode;
+            Message::SetQuickFilterHideNonMatching(hide) => {
+                self.config.file_browsing.quick_filter_hide_non_matching = hide;
                 self.persist_config()
             }
             Message::SetQuickFilterCase(mode) => {
