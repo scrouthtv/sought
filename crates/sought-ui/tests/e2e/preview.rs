@@ -236,3 +236,41 @@ fn native_pinch_zoom_routes_to_standalone_window_and_quick_view() {
     });
     h.assert_window_renders(h.main_window(), TEST_WINDOW_SIZE);
 }
+
+#[test]
+fn text_and_code_preview_horizontal_scroll_and_word_wrap_toggle_render() {
+    let mut h = TestHarness::new_with_fixture();
+    let long_line = format!("pub fn very_long_function_name() -> &'static str {{ \"{}\" }}\n", "x".repeat(260));
+    h.fs.add_file("/home/alex/projects/sought/long.txt", long_line.as_bytes().to_vec());
+    h.fs.add_file("/home/alex/projects/sought/long.rs", long_line.as_bytes().to_vec());
+    h.press_char_with_mods("r", primary_mod());
+
+    // Open long.txt in standalone preview: default horizontal scroll mode, ArrowRight scrolls, `w` wraps.
+    let txt_idx = h.cursor_index_of(Side::Left, "long.txt");
+    h.update(Message::RowClicked(Side::Left, txt_idx));
+    h.press_named(Named::F3);
+    let win_id = *h.app.preview.windows.keys().next().expect("preview window open");
+    h.assert_window_renders(win_id, Size::new(640.0, 480.0));
+    h.press_named(Named::ArrowRight);
+    h.press_char("w");
+    h.assert_window_renders(win_id, Size::new(640.0, 480.0));
+    h.press_char("q");
+
+    // Open long.rs in Code viewer (when enabled) and verify both modes render cleanly.
+    #[cfg(feature = "preview-code")]
+    {
+        let rs_idx = h.cursor_index_of(Side::Left, "long.rs");
+        h.update(Message::RowClicked(Side::Left, rs_idx));
+        h.press_named(Named::F3);
+        let win_id = *h.app.preview.windows.keys().next().expect("preview window open");
+        assert_eq!(
+            h.app.preview.windows.get(&win_id).unwrap().active_module_label(),
+            Some("Code")
+        );
+        h.assert_window_renders(win_id, Size::new(640.0, 480.0));
+        h.press_named(Named::ArrowRight);
+        h.press_char("w");
+        h.assert_window_renders(win_id, Size::new(640.0, 480.0));
+        h.press_char("q");
+    }
+}

@@ -45,6 +45,8 @@ pub enum PreviewEvent {
     },
     /// Request loading more data (e.g. scrolled near bottom of Text/Hex).
     LoadMore,
+    /// Toggle soft word wrapping in Text/Code viewers.
+    ToggleWordWrap,
     /// User clicked "Load anyway" on an oversized document prompt.
     ForceLoad,
     /// Viewer scrolled (for virtualized Text/Hex rendering).

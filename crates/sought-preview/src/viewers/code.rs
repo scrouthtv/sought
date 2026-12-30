@@ -1,7 +1,10 @@
 use crate::registry::{PreviewContext, PreviewEvent, PreviewInstance, PreviewModule};
 use crate::stream::{read_chunk_sync, run_on_worker};
 use crate::styles::{control_button_style, divider_style, to_color};
-use crate::viewers::text::is_unsafe_display_char;
+use crate::viewers::text::{
+    chars_per_row, is_unsafe_display_char, text_scrollable_direction, wrap_toggle_button,
+    wrapped_visible_range,
+};
 use iced::alignment::{Horizontal, Vertical};
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
@@ -19,8 +22,10 @@ use two_face::re_exports::syntect::parsing::{
 };
 
 const LINE_HEIGHT: f32 = 18.0;
+const H_SCROLL_STEP: f32 = 40.0;
 const OVERSCAN_LINES: usize = 20;
 const MAX_DISPLAY_LINE_CHARS: usize = 2048;
+const CONTENT_H_PADDING: f32 = 20.0;
 
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 
@@ -474,8 +479,12 @@ struct CodeInstance {
     syntax_name: String,
     lines: Vec<Vec<HighlightedSpan>>,
     lexer: Option<LexerState>,
+    scroll_x: f32,
     scroll_y: f32,
+    viewport_width: f32,
     viewport_height: f32,
+    content_width: f32,
+    word_wrap: bool,
     scroll_id: String,
 }
 
@@ -494,6 +503,38 @@ impl CodeInstance {
         let digits = self.lines.len().max(1).ilog10() as usize + 1;
         let chars = digits.max(2);
         chars as f32 * 8.0 + 14.0
+    }
+
+    fn scroll_horizontally(&mut self, delta_x: f32) -> Task<PreviewEvent> {
+        if self.word_wrap {
+            return Task::none();
+        }
+        let max_scroll_x = (self.content_width - self.viewport_width).max(0.0);
+        let new_x = if max_scroll_x > 0.0 {
+            (self.scroll_x + delta_x).clamp(0.0, max_scroll_x)
+        } else {
+            (self.scroll_x + delta_x).max(0.0)
+        };
+        self.scroll_x = new_x;
+        operation::scroll_to(
+            Id::from(self.scroll_id.clone()),
+            AbsoluteOffset {
+                x: new_x,
+                y: self.scroll_y,
+            },
+        )
+    }
+
+    fn toggle_word_wrap(&mut self) -> Task<PreviewEvent> {
+        self.word_wrap = !self.word_wrap;
+        self.scroll_x = 0.0;
+        operation::scroll_to(
+            Id::from(self.scroll_id.clone()),
+            AbsoluteOffset {
+                x: 0.0,
+                y: self.scroll_y,
+            },
+        )
     }
 }
 
@@ -549,9 +590,13 @@ impl PreviewInstance for CodeInstance {
                 }
                 self.start_chunk(ctx, self.bytes_loaded)
             }
+            PreviewEvent::ToggleWordWrap => self.toggle_word_wrap(),
             PreviewEvent::Scrolled(vp) => {
+                self.scroll_x = vp.absolute_offset().x;
                 self.scroll_y = vp.absolute_offset().y;
+                self.viewport_width = vp.bounds().width;
                 self.viewport_height = vp.bounds().height;
+                self.content_width = vp.content_bounds().width;
                 let content_h = vp.content_bounds().height;
                 let near_bottom =
                     content_h > 0.0 && self.scroll_y + self.viewport_height >= content_h * 0.85;
@@ -574,9 +619,10 @@ impl PreviewInstance for CodeInstance {
         let max_scroll = (total_lines as f32 * LINE_HEIGHT + 12.0 - vp_h).max(0.0);
         let new_y = (self.scroll_y + delta_y).clamp(0.0, max_scroll);
         self.scroll_y = new_y;
+        let x = if self.word_wrap { 0.0 } else { self.scroll_x };
         let scroll_task = operation::scroll_to(
             Id::from(self.scroll_id.clone()),
-            AbsoluteOffset { x: 0.0, y: new_y },
+            AbsoluteOffset { x, y: new_y },
         );
         let near_bottom = max_scroll > 0.0 && new_y >= max_scroll * 0.85;
         if near_bottom && !self.loading && !self.eof {
@@ -603,9 +649,16 @@ impl PreviewInstance for CodeInstance {
         match key {
             Key::Named(Named::ArrowUp) => (true, self.scroll_by(ctx, -LINE_HEIGHT * 3.0)),
             Key::Named(Named::ArrowDown) => (true, self.scroll_by(ctx, LINE_HEIGHT * 3.0)),
+            Key::Named(Named::ArrowLeft) if !self.word_wrap => {
+                (true, self.scroll_horizontally(-H_SCROLL_STEP))
+            }
+            Key::Named(Named::ArrowRight) if !self.word_wrap => {
+                (true, self.scroll_horizontally(H_SCROLL_STEP))
+            }
             Key::Named(Named::PageUp) => (true, self.scroll_by(ctx, -page)),
             Key::Named(Named::PageDown) => (true, self.scroll_by(ctx, page)),
             Key::Named(Named::Home) => {
+                self.scroll_x = 0.0;
                 self.scroll_y = 0.0;
                 (
                     true,
@@ -619,6 +672,7 @@ impl PreviewInstance for CodeInstance {
                 let max_scroll = (self.lines.len() as f32 * LINE_HEIGHT + 12.0 - vp_h).max(0.0);
                 (true, self.scroll_by(ctx, max_scroll - self.scroll_y))
             }
+            Key::Character(c) if c.eq_ignore_ascii_case("w") => (true, self.toggle_word_wrap()),
             _ => (false, Task::none()),
         }
     }
@@ -648,18 +702,43 @@ impl PreviewInstance for CodeInstance {
             600.0
         };
 
-        let first = ((self.scroll_y / line_h).floor() as usize).saturating_sub(OVERSCAN_LINES);
-        let visible_count = ((vp_h / line_h).ceil() as usize) + OVERSCAN_LINES * 2;
-        let last = (first + visible_count).min(total_lines);
-
-        let top_space = first as f32 * line_h;
-        let bottom_space = (total_lines.saturating_sub(last)) as f32 * line_h;
         let gutter_w = self.line_number_width();
+        let (first, last, top_space, bottom_space) = if self.word_wrap {
+            let vp_w = if self.viewport_width > 0.0 {
+                self.viewport_width
+            } else {
+                800.0
+            };
+            let code_w = vp_w - CONTENT_H_PADDING - gutter_w - 6.0;
+            let cpr = chars_per_row(code_w, font_size);
+            wrapped_visible_range(total_lines, self.scroll_y, vp_h, line_h, cpr, |idx| {
+                self.lines[idx].iter().map(|s| s.text.chars().count()).sum()
+            })
+        } else {
+            let first = ((self.scroll_y / line_h).floor() as usize).saturating_sub(OVERSCAN_LINES);
+            let visible_count = ((vp_h / line_h).ceil() as usize) + OVERSCAN_LINES * 2;
+            let last = (first + visible_count).min(total_lines);
+            let top_space = first as f32 * line_h;
+            let bottom_space = (total_lines.saturating_sub(last)) as f32 * line_h;
+            (first, last, top_space, bottom_space)
+        };
 
-        let mut list = column![].width(Length::Fill).padding(Padding::from([6, 10]));
+        let mut list = column![]
+            .width(if self.word_wrap {
+                Length::Fill
+            } else {
+                Length::Shrink
+            })
+            .padding(Padding::from([6, 10]));
         if top_space > 0.0 {
             list = list.push(Space::new().height(top_space));
         }
+
+        let wrapping = if self.word_wrap {
+            text::Wrapping::WordOrGlyph
+        } else {
+            text::Wrapping::None
+        };
 
         for (idx, line_spans) in self.lines.iter().enumerate().take(last).skip(first) {
             let gutter = container(
@@ -677,7 +756,7 @@ impl PreviewInstance for CodeInstance {
                 text(" ")
                     .font(base_font)
                     .size(font_size)
-                    .wrapping(text::Wrapping::None)
+                    .wrapping(wrapping)
                     .into()
             } else {
                 let mut rich_spans: Vec<Span<'_, (), Font>> = Vec::with_capacity(line_spans.len());
@@ -696,16 +775,30 @@ impl PreviewInstance for CodeInstance {
                             .color(to_color(s.role.color(syntax_palette))),
                     );
                 }
-                rich_text(rich_spans)
-                    .wrapping(text::Wrapping::None)
-                    .into()
+                let rt = rich_text(rich_spans).wrapping(wrapping);
+                if self.word_wrap {
+                    rt.width(Length::Fill).into()
+                } else {
+                    rt.into()
+                }
             };
 
-            list = list.push(
-                container(row![gutter, code_el].align_y(Vertical::Center).spacing(6))
+            let row_align = if self.word_wrap {
+                Vertical::Top
+            } else {
+                Vertical::Center
+            };
+            let line_row = row![gutter, code_el].align_y(row_align).spacing(6);
+            let line_el = if self.word_wrap {
+                container(line_row)
+                    .width(Length::Fill)
+                    .align_y(Vertical::Top)
+            } else {
+                container(line_row)
                     .height(line_h)
-                    .align_y(Vertical::Center),
-            );
+                    .align_y(Vertical::Center)
+            };
+            list = list.push(line_el);
         }
 
         if bottom_space > 0.0 {
@@ -714,9 +807,20 @@ impl PreviewInstance for CodeInstance {
 
         let body = scrollable(list)
             .id(self.scroll_id.clone())
+            .direction(text_scrollable_direction(self.word_wrap))
             .on_scroll(PreviewEvent::Scrolled)
             .width(Length::Fill)
             .height(Length::Fill);
+
+        let mut bar_row = row![
+            text(self.status_text())
+                .size(12)
+                .color(to_color(palette.muted_fg)),
+            Space::new().width(Length::Fill),
+            wrap_toggle_button(palette, self.word_wrap),
+        ]
+        .align_y(Vertical::Center)
+        .spacing(8);
 
         if !self.eof {
             let load_btn = button(
@@ -730,32 +834,21 @@ impl PreviewInstance for CodeInstance {
             .padding(Padding::from([2, 8]))
             .style(control_button_style(palette))
             .on_press_maybe((!self.loading).then_some(PreviewEvent::LoadMore));
+            bar_row = bar_row.push(load_btn);
+        }
 
-            let bar = container(
-                row![
-                    text(self.status_text())
-                        .size(12)
-                        .color(to_color(palette.muted_fg)),
-                    Space::new().width(Length::Fill),
-                    load_btn,
-                ]
-                .align_y(Vertical::Center)
-                .spacing(8),
-            )
+        let bar = container(bar_row)
             .padding(Padding::from([4, 10]))
             .width(Length::Fill);
 
-            return column![
-                body,
-                container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)),
-                bar,
-            ]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into();
-        }
-
-        body.into()
+        column![
+            body,
+            container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)),
+            bar,
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     }
 
     fn status_text(&self) -> String {
