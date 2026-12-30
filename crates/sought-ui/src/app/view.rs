@@ -91,32 +91,62 @@ impl Sought {
         let show_drive_bar = self.config.drives.show_drive_bar;
         let drag_view_for = |side: Side| {
             let panel_fs = &self.panel_tabs(side).active_tab().fs;
-            let hovered_row_target = self.dnd.active.as_ref().and_then(|d| match &d.hover_target {
-                Some(DropTarget::Row { side: s, idx, dest_dir })
-                    if *s == side
-                        && Self::is_valid_drop_target(&d.source_fs, panel_fs, &d.sources, dest_dir) =>
-                {
-                    Some(*idx)
-                }
-                _ => None,
-            });
-            let is_panel_drop_target = self.dnd.active.as_ref().is_some_and(|d| {
-                matches!(&d.hover_target, Some(DropTarget::Panel { side: s, dest_dir }) if *s == side && Self::is_valid_drop_target(&d.source_fs, panel_fs, &d.sources, dest_dir))
-            }) || self
+            let hovered_row_target = self
                 .dnd
-                .external_hover
+                .active
                 .as_ref()
-                .is_some_and(|h| h.target_side == side);
-            let hovered_tab = self.dnd.active.as_ref().and_then(|d| match d.hovered_tab {
-                Some((s, idx, _)) if s == side => Some(idx),
-                _ => None,
+                .filter(|d| d.over_self)
+                .and_then(|d| match &d.hover_target {
+                    Some(DropTarget::Row { side: s, idx, dest_dir })
+                        if *s == side
+                            && Self::is_valid_drop_target(
+                                &d.source_fs,
+                                panel_fs,
+                                &d.sources,
+                                dest_dir,
+                            ) =>
+                    {
+                        Some(*idx)
+                    }
+                    _ => None,
+                })
+                .or_else(|| {
+                    self.dnd.external_hover.as_ref().and_then(|h| match &h.hover_target {
+                        Some(DropTarget::Row { side: s, idx, .. }) if *s == side => Some(*idx),
+                        _ => None,
+                    })
+                });
+            let is_panel_drop_target = self.dnd.active.as_ref().is_some_and(|d| {
+                d.over_self
+                    && matches!(&d.hover_target, Some(DropTarget::Panel { side: s, dest_dir }) if *s == side && Self::is_valid_drop_target(&d.source_fs, panel_fs, &d.sources, dest_dir))
+            }) || self.dnd.external_hover.as_ref().is_some_and(|h| {
+                match &h.hover_target {
+                    Some(DropTarget::Panel { side: s, .. }) => *s == side,
+                    Some(DropTarget::Row { .. }) => false,
+                    None => h.target_side == side,
+                }
             });
+            let hovered_tab = self
+                .dnd
+                .active
+                .as_ref()
+                .filter(|d| d.over_self)
+                .and_then(|d| match d.hovered_tab {
+                    Some((s, idx, _)) if s == side => Some(idx),
+                    _ => None,
+                })
+                .or_else(|| {
+                    self.dnd.external_hover.as_ref().and_then(|h| match h.hovered_tab {
+                        Some((s, idx, _)) if s == side => Some(idx),
+                        _ => None,
+                    })
+                });
             DragViewState {
-                is_dragging: self.dnd.active.is_some(),
+                is_dragging: self.dnd.active.as_ref().is_some_and(|d| d.over_self),
                 hovered_row_target,
                 is_panel_drop_target,
                 hovered_tab,
-                track_row_hover: self.dnd.active.is_some()
+                track_row_hover: self.dnd.active.as_ref().is_some_and(|d| !d.native_started)
                     || self.pointer.right_drag.is_some()
                     || self.config.file_browsing.open_folder_on_single_click,
             }
@@ -243,17 +273,20 @@ impl Sought {
                 view_history_dropdown(side, history, top_y, win_size, self.appearance.palette)
             ]
             .into()
-        } else if let Some(drag) = &self.dnd.active {
+        } else if let Some(drag) = self.dnd.active.as_ref().filter(|d| d.over_self) {
             let valid_target = drag.hover_target.as_ref().is_some_and(|t| {
                 let dst_fs = &self.panel_tabs(t.side()).active_tab().fs;
                 Self::is_valid_drop_target(&drag.source_fs, dst_fs, &drag.sources, t.dest_dir())
             });
+            let is_move = drag
+                .native_is_move
+                .unwrap_or_else(|| self.modifiers.shift());
             stack![
                 with_menu,
                 view_drag_badge(
                     self.pointer.last_cursor_pos,
                     &drag.label,
-                    self.modifiers.shift(),
+                    is_move,
                     valid_target,
                     win_size,
                     self.appearance.palette,
@@ -268,12 +301,15 @@ impl Sought {
                 };
                 Point::new(x, 96.0)
             });
+            let is_move = hover
+                .native_is_move
+                .unwrap_or_else(|| self.modifiers.shift());
             stack![
                 with_menu,
                 view_drag_badge(
                     badge_pos,
                     &hover.label,
-                    self.modifiers.shift(),
+                    is_move,
                     true,
                     win_size,
                     self.appearance.palette,
