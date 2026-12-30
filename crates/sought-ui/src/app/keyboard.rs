@@ -247,6 +247,9 @@ impl Sought {
         }
 
         let primary = primary_modifier();
+        if modifiers == primary && matches!(&key, Key::Character(c) if c == ".") {
+            return self.open_options();
+        }
         if modifiers == primary
             && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("q"))
         {

@@ -1,6 +1,6 @@
 # File Previewer (`sought-preview`)
 
-`sought-preview` provides a modular, Total Commander Lister–inspired file previewer that runs either in standalone native windows (`F3`) or embedded inline in the opposite panel (`Ctrl+Q` / **Quick View** toolbar button).
+`sought-preview` provides a modular, Total Commander Lister–inspired file previewer that runs either in standalone native windows (`F3`) or embedded inline in the opposite panel (`Ctrl+Q` / **Quick View** toolbar icon).
 
 | Standalone `F3` Image Preview (dark) | Standalone `F3` Image Preview (light) |
 | --- | --- |
