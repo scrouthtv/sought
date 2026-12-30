@@ -20,6 +20,7 @@ use sought_ui::app::{AppDeps, Message, Side, Sought};
 use sought_ui::dnd::NoopDndPlatform;
 use sought_ui::icons::IconSet;
 use sought_ui::launcher::MockLauncher;
+use sought_ui::ui::options::CategoryId;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,6 +28,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 const SCREENSHOT_SIZE: Size = Size::new(1280.0, 768.0);
 const CONFLICT_DIALOG_SIZE: Size = Size::new(620.0, 290.0);
+const OPTIONS_WINDOW_SIZE: Size = Size::new(680.0, 460.0);
 const PREVIEW_WINDOW_SIZE: Size = Size::new(860.0, 640.0);
 const TITLE_BAR_HEIGHT: f32 = 28.0;
 const MODAL_BACKDROP_ALPHA: f32 = 0.28;
@@ -79,6 +81,14 @@ fn main() {
     capture_quick_view_code(
         AppPalette::default_light(),
         &out_dir.join("quick-view-code-light.png"),
+    );
+    capture_options_color_window(
+        AppPalette::default_dark(),
+        &out_dir.join("color-options-dark.png"),
+    );
+    capture_options_color_window(
+        AppPalette::default_light(),
+        &out_dir.join("color-options-light.png"),
     );
 
     let sample_image_path = out_dir.join("assets/beach-fishing.jpg");
@@ -549,6 +559,52 @@ fn capture_conflict_dialog(palette: AppPalette, output_path: &Path) {
     save_snapshot(snapshot, output_path);
 
     let _ = app.update(Message::CancelActiveOp);
+}
+
+fn capture_options_color_window(palette: AppPalette, output_path: &Path) {
+    let fs_dyn: Arc<dyn FileSystem> = Arc::new(build_showcase_fs());
+    let (mut app, init_task) = Sought::with_deps(AppDeps {
+        left_fs: Arc::clone(&fs_dyn),
+        right_fs: fs_dyn,
+        left_start: PathBuf::from("/home/alex/projects/sought"),
+        right_start: PathBuf::from("/home/alex/Documents"),
+        config_store: Arc::new(MemoryConfigStore::new()),
+        session_store: Arc::new(MemorySessionStore::new()),
+        launcher: Arc::new(MockLauncher::new()),
+        dnd: Arc::new(NoopDndPlatform),
+        gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
+        clipboard: Arc::new(MockClipboard::new()),
+        drive_manager: showcase_drive_manager(),
+        palette,
+        icons: IconSet::embedded(palette.is_dark),
+        window_size: SCREENSHOT_SIZE,
+    });
+    drain_task(&mut app, init_task);
+
+    let open_task = app.update(Message::OpenOptions);
+    drain_task(&mut app, open_task);
+    let select_task = app.update(Message::SelectOptionsCategory(CategoryId::Color));
+    drain_task(&mut app, select_task);
+
+    let options_id = app
+        .windows
+        .options_window()
+        .expect("options window should open");
+    let options_title = app.title(options_id);
+    let snapshot = render_composite_snapshot(
+        &app,
+        palette,
+        app.windows.main_window_id(),
+        SCREENSHOT_SIZE,
+        &[OverlayLayer {
+            window_id: options_id,
+            size: OPTIONS_WINDOW_SIZE,
+            placement: WindowPlacement::Centered,
+            chrome: WindowChrome::Titled(options_title),
+            backdrop_alpha: 0.0,
+        }],
+    );
+    save_snapshot(snapshot, output_path);
 }
 
 #[derive(Debug, Clone, Copy)]

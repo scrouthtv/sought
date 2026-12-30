@@ -104,6 +104,8 @@ See [Drives & Drive Bar](drives.md) for backend and interaction details.
 
 All `[color]` settings can be changed live under **Configuration → Options → Color** (including per-slot **Reset** and **Reset all** controls).
 
+![Color configuration options (dark and light)](screenshots/color-options-split.png)
+
 #### `[command_line]`
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
