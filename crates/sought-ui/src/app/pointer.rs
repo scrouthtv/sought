@@ -34,6 +34,7 @@ pub(super) struct RightDragState {
     pub(super) started_at: Instant,
     pub(super) hold_progress: f32,
     pub(super) moved: bool,
+    pub(super) instant_menu: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -164,25 +165,45 @@ impl Sought {
         let panel = self.active_panel_mut();
         if idx < panel.entries.len() {
             panel.cursor = idx;
-            if instant_menu {
-                let target_entry = panel.entries.get(idx).cloned();
-                self.menus.context = Some(ContextMenuState {
-                    side,
-                    position: self.pointer.last_cursor_pos,
-                    target_entry,
-                    new_submenu_open: false,
-                });
+            let mark = if instant_menu {
+                // Defer marking until the pointer actually moves to another row, so a
+                // plain right-click opens the context menu without mutating selection.
+                let entry = &panel.entries[idx];
+                entry.kind == EntryKind::Parent || !panel.marked.contains(&entry.path)
             } else {
-                let mark = panel.toggle_mark(idx).unwrap_or(true);
-                self.pointer.right_drag = Some(RightDragState {
-                    side,
-                    mark,
-                    last_idx: idx,
-                    started_at: Instant::now(),
-                    hold_progress: 0.0,
-                    moved: false,
-                });
-            }
+                panel.toggle_mark(idx).unwrap_or(true)
+            };
+            self.pointer.right_drag = Some(RightDragState {
+                side,
+                mark,
+                last_idx: idx,
+                started_at: Instant::now(),
+                hold_progress: 0.0,
+                moved: false,
+                instant_menu,
+            });
+        }
+        Task::none()
+    }
+
+    pub(super) fn handle_right_drag_ended(&mut self) -> Task<Message> {
+        let Some(drag) = self.pointer.right_drag.take() else {
+            return Task::none();
+        };
+        if drag.instant_menu && !drag.moved {
+            self.sync_cursor_pos();
+            let target_entry = self
+                .panel_tabs(drag.side)
+                .active_tab()
+                .entries
+                .get(drag.last_idx)
+                .cloned();
+            self.menus.context = Some(ContextMenuState {
+                side: drag.side,
+                position: self.pointer.last_cursor_pos,
+                target_entry,
+                new_submenu_open: false,
+            });
         }
         Task::none()
     }

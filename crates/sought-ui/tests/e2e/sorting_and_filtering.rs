@@ -276,17 +276,29 @@ fn right_click_instant_mode_and_configurable_hold_duration() {
     assert_eq!(saved.file_browsing.right_click_mode, RightClickMode::InstantMenu);
     assert_eq!(saved.file_browsing.right_click_hold_ms, 300);
 
-    // Instant mode: right-click immediately opens the context menu without marking the row.
+    // Instant mode: a right-click without dragging opens the context menu on release
+    // without marking the row.
     h.update(Message::RowRightClicked(Side::Left, 1));
+    assert!(h.app.active_panel().marked.is_empty());
+    assert!(h.app.menus.context_menu().is_none());
+    h.update(Message::RightDragEnded);
     assert!(h.app.active_panel().marked.is_empty());
     let menu = h
         .app
         .menus
         .context_menu()
-        .expect("context menu should open immediately in InstantMenu mode");
+        .expect("context menu should open on right-click release in InstantMenu mode");
     assert_eq!(menu.side, Side::Left);
     assert!(menu.target_entry.is_some());
     h.update(Message::CloseContextMenu);
+
+    // Instant mode: right-dragging across rows selects the range instead of opening the menu.
+    h.update(Message::RowRightClicked(Side::Left, 1));
+    h.update(Message::RowHovered(Side::Left, 3));
+    h.update(Message::RightDragEnded);
+    assert!(h.app.menus.context_menu().is_none());
+    assert_eq!(h.app.active_panel().marked.len(), 3);
+    h.update(Message::SelectNone);
 
     // Options -> File Browsing renders cleanly with the new controls.
     h.update(Message::OpenOptions);

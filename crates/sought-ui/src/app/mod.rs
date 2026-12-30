@@ -517,7 +517,7 @@ impl Sought {
                 | Event::Window(window::Event::Unfocused) => Some(Message::RightDragEnded),
                 _ => None,
             }));
-            if !drag.moved {
+            if !drag.moved && !drag.instant_menu {
                 subs.push(time::every(RIGHT_HOLD_TICK).map(|_| Message::RightHoldTick));
             }
         }
@@ -662,10 +662,7 @@ impl Sought {
             Message::RowMiddleClicked(side, idx) => self.handle_row_middle_clicked(side, idx),
             Message::RowRightClicked(side, idx) => self.handle_row_right_clicked(side, idx),
             Message::RowHovered(side, idx) => self.handle_row_hovered(side, idx),
-            Message::RightDragEnded => {
-                self.pointer.right_drag = None;
-                Task::none()
-            }
+            Message::RightDragEnded => self.handle_right_drag_ended(),
             Message::CursorMoved(position) => self.handle_cursor_moved(position),
             Message::TouchpadScrolled(id, delta_y) => self.handle_touchpad_scrolled(id, delta_y),
             Message::RightHoldTick => self.handle_right_hold_tick(),
