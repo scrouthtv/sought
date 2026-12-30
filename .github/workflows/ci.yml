@@ -36,6 +36,8 @@ jobs:
             libwayland-dev \
             libxkbcommon-dev \
             libfontconfig1-dev \
+            fonts-noto-core \
+            fonts-noto-mono \
             python3-pil
 
       - name: Install Rust toolchain

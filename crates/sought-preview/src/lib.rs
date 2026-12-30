@@ -40,6 +40,13 @@ pub fn resolve_font(spec: &FontSpec, base: Font) -> Font {
     }
 }
 
+/// Return a custom [`Font`] only when `spec` specifies a non-empty family name,
+/// leaving `text.font` as `None` so `iced` falls back to `renderer.default_font()`.
+pub fn resolve_optional_font(spec: &FontSpec) -> Option<Font> {
+    spec.trimmed_family()?;
+    Some(resolve_font(spec, Font::DEFAULT))
+}
+
 /// Scaled line height for monospace text/code/hex preview rows (18 px at default 13 px).
 pub fn line_height_for_font_size(size: u16) -> f32 {
     (size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE) as f32 + 5.0).max(14.0)

@@ -349,32 +349,35 @@ impl Previewer {
         font: &FontSpec,
     ) -> Element<'_, PreviewMessage> {
         let font_size = font.clamped_size() as f32;
-        let ui_font = crate::resolve_font(font, iced::Font::DEFAULT);
-        let mut header_row = row![
-            text(self.entry.display_file_name())
-                .font(ui_font)
-                .size(font_size)
-                .color(to_color(palette.window_fg)),
-        ]
-        .spacing(8)
-        .align_y(Vertical::Center);
+        let ui_font = crate::resolve_optional_font(font);
+        let mut header_name = text(self.entry.display_file_name())
+            .size(font_size)
+            .color(to_color(palette.window_fg));
+        if let Some(f) = ui_font {
+            header_name = header_name.font(f);
+        }
+        let mut header_row = row![header_name]
+            .spacing(8)
+            .align_y(Vertical::Center);
 
         if let Some(size) = self.entry.size_bytes {
-            header_row = header_row.push(
-                text(format_size(size))
-                    .font(ui_font)
-                    .size((font_size - 1.0).max(8.0))
-                    .color(to_color(palette.muted_fg)),
-            );
+            let mut size_text = text(format_size(size))
+                .size((font_size - 1.0).max(8.0))
+                .color(to_color(palette.muted_fg));
+            if let Some(f) = ui_font {
+                size_text = size_text.font(f);
+            }
+            header_row = header_row.push(size_text);
         }
 
         if let Some(mime) = &self.entry.mime_type {
-            header_row = header_row.push(
-                text(mime)
-                    .font(ui_font)
-                    .size((font_size - 1.0).max(8.0))
-                    .color(to_color(palette.muted_fg)),
-            );
+            let mut mime_text = text(mime)
+                .size((font_size - 1.0).max(8.0))
+                .color(to_color(palette.muted_fg));
+            if let Some(f) = ui_font {
+                mime_text = mime_text.font(f);
+            }
+            header_row = header_row.push(mime_text);
         }
 
         header_row = header_row.push(Space::new().width(Length::Fill));
@@ -386,7 +389,11 @@ impl Previewer {
             } else {
                 module.label().to_string()
             };
-            let btn = button(text(label).font(ui_font).size((font_size - 1.0).max(8.0)))
+            let mut btn_label = text(label).size((font_size - 1.0).max(8.0));
+            if let Some(f) = ui_font {
+                btn_label = btn_label.font(f);
+            }
+            let btn = button(btn_label)
                 .padding(Padding::from([2, 8]))
                 .style(tab_button_style(palette, active))
                 .on_press(PreviewMessage::SelectModule(idx));
