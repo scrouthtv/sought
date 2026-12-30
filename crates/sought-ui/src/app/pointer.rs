@@ -107,12 +107,11 @@ impl Sought {
 
         let is_dir_like = {
             let panel = self.active_panel_mut();
-            if idx < panel.entries.len() {
+            if idx < panel.entry_count() {
                 panel.cursor = idx;
             }
             panel
-                .entries
-                .get(panel.cursor)
+                .cursor_entry()
                 .map(|e| e.kind.is_dir_like())
                 .unwrap_or(false)
         };
@@ -145,8 +144,7 @@ impl Sought {
         let entry = self
             .panel_tabs(side)
             .active_tab()
-            .entries
-            .get(idx)
+            .entry(idx)
             .cloned();
         if let Some(entry) = entry
             && entry.kind.is_dir_like() {
@@ -163,12 +161,12 @@ impl Sought {
         let instant_menu =
             self.config.file_browsing.right_click_mode == RightClickMode::InstantMenu;
         let panel = self.active_panel_mut();
-        if idx < panel.entries.len() {
+        if idx < panel.entry_count() {
             panel.cursor = idx;
             let mark = if instant_menu {
                 // Defer marking until the pointer actually moves to another row, so a
                 // plain right-click opens the context menu without mutating selection.
-                let entry = &panel.entries[idx];
+                let entry = panel.entry(idx).expect("idx checked in bounds");
                 entry.kind == EntryKind::Parent || !panel.marked.contains(&entry.path)
             } else {
                 panel.toggle_mark(idx).unwrap_or(true)
@@ -195,8 +193,7 @@ impl Sought {
             let target_entry = self
                 .panel_tabs(drag.side)
                 .active_tab()
-                .entries
-                .get(drag.last_idx)
+                .entry(drag.last_idx)
                 .cloned();
             self.menus.context = Some(ContextMenuState {
                 side: drag.side,
@@ -218,7 +215,7 @@ impl Sought {
                 return Task::none();
             }
             let panel = self.panel_tabs_mut(side).active_tab_mut();
-            if idx < panel.entries.len() {
+            if idx < panel.entry_count() {
                 if idx != drag.last_idx {
                     drag.moved = true;
                     drag.hold_progress = 0.0;
@@ -251,7 +248,7 @@ impl Sought {
             }
             let prev_cursor = self.active_panel().cursor;
             let panel = self.active_panel_mut();
-            if idx < panel.entries.len() {
+            if idx < panel.entry_count() {
                 panel.cursor = idx;
                 if idx != prev_cursor && self.config.preview.quick_view_follow_hover {
                     return self.sync_quick_view();
@@ -294,7 +291,7 @@ impl Sought {
         } else {
             fallback_h
         };
-        let max_scroll = (panel.entries.len() as f32 * row_h - view_h).max(0.0);
+        let max_scroll = (panel.entry_count() as f32 * row_h - view_h).max(0.0);
         let new_y = (panel.scroll_y + extra).clamp(0.0, max_scroll);
         if (new_y - panel.scroll_y).abs() < 0.5 {
             return Task::none();
@@ -321,7 +318,7 @@ impl Sought {
         if progress >= 1.0 {
             let panel = self.panel_tabs_mut(drag.side).active_tab_mut();
             // Undo the quick-click mark toggle since the user held for the context menu.
-            let target_entry = panel.entries.get(drag.last_idx).cloned();
+            let target_entry = panel.entry(drag.last_idx).cloned();
             if target_entry
                 .as_ref()
                 .is_some_and(|e| e.kind != EntryKind::Parent)

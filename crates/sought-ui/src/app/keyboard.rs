@@ -376,7 +376,7 @@ impl Sought {
                     }
                     Key::Named(Named::ArrowDown) => {
                         let panel = self.active_panel_mut();
-                        if panel.cursor + 1 < panel.entries.len() {
+                        if panel.cursor + 1 < panel.entry_count() {
                             panel.cursor += 1;
                             return panel.scroll_cursor_into_view(fallback_h);
                         }
@@ -400,8 +400,8 @@ impl Sought {
                     }
                     Key::Named(Named::End) => {
                         let panel = self.active_panel_mut();
-                        if !panel.entries.is_empty() {
-                            panel.cursor = panel.entries.len() - 1;
+                        if !panel.is_empty() {
+                            panel.cursor = panel.entry_count() - 1;
                             return panel.scroll_cursor_into_view(fallback_h);
                         }
                     }
@@ -527,7 +527,7 @@ impl Sought {
                 Key::Named(Named::F5) => {
                     let entry = {
                         let panel = self.active_panel();
-                        panel.entries.get(panel.cursor).cloned()
+                        panel.cursor_entry().cloned()
                     };
                     if let Some(entry) = entry
                         && entry.kind != EntryKind::Parent
@@ -542,7 +542,7 @@ impl Sought {
                 Key::Named(Named::F6) => {
                     let entry = {
                         let panel = self.active_panel();
-                        panel.entries.get(panel.cursor).cloned()
+                        panel.cursor_entry().cloned()
                     };
                     if let Some(entry) = entry
                         && entry.kind != EntryKind::Parent
@@ -584,7 +584,7 @@ impl Sought {
             Key::Named(Named::ArrowDown) => {
                 let fallback_h = self.fallback_viewport_height();
                 let panel = self.active_panel_mut();
-                if panel.cursor + 1 < panel.entries.len() {
+                if panel.cursor + 1 < panel.entry_count() {
                     panel.cursor += 1;
                     let scroll = panel.scroll_cursor_into_view(fallback_h);
                     let qv = self.sync_quick_view();
@@ -618,7 +618,7 @@ impl Sought {
                 let panel = self.active_panel_mut();
                 let idx = panel.cursor;
                 panel.toggle_mark(idx);
-                if advance && panel.cursor + 1 < panel.entries.len() {
+                if advance && panel.cursor + 1 < panel.entry_count() {
                     panel.cursor += 1;
                     let scroll = panel.scroll_cursor_into_view(fallback_h);
                     let qv = self.sync_quick_view();
@@ -629,7 +629,7 @@ impl Sought {
             Key::Named(Named::F3) => self.open_preview_selected(),
             Key::Named(Named::Home) => {
                 let panel = self.active_panel_mut();
-                if !panel.entries.is_empty() {
+                if !panel.is_empty() {
                     panel.cursor = 0;
                     let scroll = panel.scroll_to_top();
                     let qv = self.sync_quick_view();
@@ -640,8 +640,8 @@ impl Sought {
             Key::Named(Named::End) => {
                 let fallback_h = self.fallback_viewport_height();
                 let panel = self.active_panel_mut();
-                if !panel.entries.is_empty() {
-                    panel.cursor = panel.entries.len() - 1;
+                if !panel.is_empty() {
+                    panel.cursor = panel.entry_count() - 1;
                     let scroll = panel.scroll_cursor_into_view(fallback_h);
                     let qv = self.sync_quick_view();
                     return Task::batch([scroll, qv]);
@@ -653,7 +653,7 @@ impl Sought {
             Key::Named(Named::F4) => {
                 let (entry, fs) = {
                     let panel = self.active_panel();
-                    (panel.entries.get(panel.cursor).cloned(), Arc::clone(&panel.fs))
+                    (panel.cursor_entry().cloned(), Arc::clone(&panel.fs))
                 };
                 if let Some(entry) = entry
                     && !entry.kind.is_dir_like()

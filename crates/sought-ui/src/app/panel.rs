@@ -184,7 +184,7 @@ pub struct PanelState {
     pub prev_cwd: Option<PathBuf>,
     pub history: DirHistory,
     pub(super) all_entries: Vec<FileEntry>,
-    pub entries: Vec<FileEntry>,
+    pub(super) visible_indices: Vec<usize>,
     pub filter: String,
     pub filter_active: bool,
     pub cursor: usize,
@@ -219,7 +219,7 @@ impl PanelState {
             prev_cwd: None,
             history,
             all_entries: Vec::new(),
-            entries: Vec::new(),
+            visible_indices: Vec::new(),
             filter: String::new(),
             filter_active: false,
             cursor: 0,
@@ -252,7 +252,7 @@ impl PanelState {
             prev_cwd: other.prev_cwd.clone(),
             history: other.history.clone(),
             all_entries: other.all_entries.clone(),
-            entries: other.all_entries.clone(),
+            visible_indices: (0..other.all_entries.len()).collect(),
             filter: String::new(),
             filter_active: false,
             cursor: 0,
@@ -277,6 +277,37 @@ impl PanelState {
         }
     }
 
+    /// Number of currently visible (filtered) entries in this panel.
+    pub fn entry_count(&self) -> usize {
+        self.visible_indices.len()
+    }
+
+    /// Returns `true` if there are no visible entries in this panel.
+    pub fn is_empty(&self) -> bool {
+        self.visible_indices.is_empty()
+    }
+
+    /// Returns the visible entry at `idx`, if in bounds.
+    pub fn entry(&self, idx: usize) -> Option<&FileEntry> {
+        self.visible_indices
+            .get(idx)
+            .and_then(|&all_idx| self.all_entries.get(all_idx))
+    }
+
+    /// Returns the entry currently under the cursor, if any.
+    pub fn cursor_entry(&self) -> Option<&FileEntry> {
+        self.entry(self.cursor)
+    }
+
+    /// Iterator over all currently visible entries in display order.
+    pub fn visible_entries(
+        &self,
+    ) -> impl ExactSizeIterator<Item = &FileEntry> + DoubleEndedIterator + '_ {
+        self.visible_indices
+            .iter()
+            .map(|&all_idx| &self.all_entries[all_idx])
+    }
+
     fn refresh_counts(&mut self) {
         self.cached_total_count = self
             .all_entries
@@ -286,8 +317,7 @@ impl PanelState {
         self.cached_filtered_count = if self.filter.is_empty() {
             self.cached_total_count
         } else {
-            self.entries
-                .iter()
+            self.visible_entries()
                 .filter(|e| e.kind != EntryKind::Parent)
                 .count()
         };
@@ -325,8 +355,8 @@ impl PanelState {
                 self.history.push(self.cwd.clone());
                 self.cached_breadcrumbs = self.fs.breadcrumbs(&self.cwd);
                 self.sniffed_paths.clear();
-                self.all_entries = entries.clone();
-                self.entries = entries;
+                self.visible_indices = (0..entries.len()).collect();
+                self.all_entries = entries;
                 self.filter.clear();
                 self.filter_active = false;
                 self.cursor = 0;
@@ -342,15 +372,14 @@ impl PanelState {
                 self.history.push(self.cwd.clone());
                 self.cached_breadcrumbs = self.fs.breadcrumbs(&self.cwd);
                 self.sniffed_paths.clear();
-                self.all_entries = entries.clone();
-                self.entries = entries;
+                self.visible_indices = (0..entries.len()).collect();
+                self.all_entries = entries;
                 self.filter.clear();
                 self.filter_active = false;
                 self.marked.clear();
                 self.cursor = select_name
                     .and_then(|name| {
-                        self.entries
-                            .iter()
+                        self.visible_entries()
                             .position(|e| e.display_file_name() == name)
                     })
                     .unwrap_or(0);
@@ -365,8 +394,8 @@ impl PanelState {
                 self.history.jump_to(index, &self.cwd);
                 self.cached_breadcrumbs = self.fs.breadcrumbs(&self.cwd);
                 self.sniffed_paths.clear();
-                self.all_entries = entries.clone();
-                self.entries = entries;
+                self.visible_indices = (0..entries.len()).collect();
+                self.all_entries = entries;
                 self.filter.clear();
                 self.filter_active = false;
                 self.cursor = 0;
@@ -381,45 +410,49 @@ impl PanelState {
                 if !preserve_error {
                     self.error = None;
                 }
-                let prev_name = select_name
-                    .or_else(|| self.entries.get(self.cursor).map(|e| e.display_file_name()));
-                struct CachedEntryMeta {
-                    size_bytes: Option<u64>,
-                    modified: Option<std::time::SystemTime>,
-                    mime_type: Option<String>,
-                }
-                let prev_meta: HashMap<PathBuf, CachedEntryMeta> = self
-                    .all_entries
-                    .iter()
-                    .map(|e| {
-                        (
-                            e.path.clone(),
-                            CachedEntryMeta {
-                                size_bytes: e.size_bytes,
-                                modified: e.modified,
-                                mime_type: e.mime_type.clone(),
-                            },
-                        )
-                    })
-                    .collect();
+                let prev_name =
+                    select_name.or_else(|| self.cursor_entry().map(|e| e.display_file_name()));
                 let mut entries = entries;
                 let mut unchanged_sniffed: HashSet<PathBuf> = HashSet::new();
-                let mut existing: HashSet<PathBuf> = HashSet::with_capacity(entries.len());
-                for entry in &mut entries {
-                    existing.insert(entry.path.clone());
-                    if let Some(prev) = prev_meta.get(&entry.path)
-                        && prev.size_bytes == entry.size_bytes
-                        && prev.modified == entry.modified
-                    {
-                        if entry.mime_type.is_none() {
-                            entry.mime_type = prev.mime_type.clone();
-                        }
-                        if self.sniffed_paths.contains(&entry.path) {
-                            unchanged_sniffed.insert(entry.path.clone());
+                {
+                    struct CachedEntryMeta<'a> {
+                        size_bytes: Option<u64>,
+                        modified: Option<std::time::SystemTime>,
+                        mime_type: Option<&'a str>,
+                    }
+                    let prev_meta: HashMap<&Path, CachedEntryMeta<'_>> = self
+                        .all_entries
+                        .iter()
+                        .map(|e| {
+                            (
+                                e.path.as_path(),
+                                CachedEntryMeta {
+                                    size_bytes: e.size_bytes,
+                                    modified: e.modified,
+                                    mime_type: e.mime_type.as_deref(),
+                                },
+                            )
+                        })
+                        .collect();
+                    for entry in &mut entries {
+                        if let Some(prev) = prev_meta.get(entry.path.as_path())
+                            && prev.size_bytes == entry.size_bytes
+                            && prev.modified == entry.modified
+                        {
+                            if entry.mime_type.is_none() {
+                                entry.mime_type = prev.mime_type.map(str::to_owned);
+                            }
+                            if let Some(sniffed_path) = self.sniffed_paths.take(&entry.path) {
+                                unchanged_sniffed.insert(sniffed_path);
+                            }
                         }
                     }
                 }
-                self.marked.retain(|p| existing.contains(p));
+                if !self.marked.is_empty() {
+                    let existing: HashSet<&Path> =
+                        entries.iter().map(|e| e.path.as_path()).collect();
+                    self.marked.retain(|p| existing.contains(p.as_path()));
+                }
                 self.sniffed_paths = unchanged_sniffed;
                 self.all_entries = entries;
                 self.apply_filter(case_mode);
@@ -445,11 +478,6 @@ impl PanelState {
                 entry.mime_type = Some(mime.clone());
             }
         }
-        for entry in &mut self.entries {
-            if let Some(mime) = mimes.get(&entry.path) {
-                entry.mime_type = Some(mime.clone());
-            }
-        }
     }
 
     pub(super) fn set_sort(&mut self, key: SortKey, case_mode: QuickFilterCase) {
@@ -459,7 +487,7 @@ impl PanelState {
             self.sort.key = key;
             self.sort.order = SortOrder::Asc;
         }
-        let prev_name = self.entries.get(self.cursor).map(|e| e.display_file_name());
+        let prev_name = self.cursor_entry().map(|e| e.display_file_name());
         sort_entries_by(&mut self.all_entries, self.sort);
         self.apply_filter(case_mode);
         if let Some(name) = prev_name {
@@ -473,7 +501,7 @@ impl PanelState {
         case_mode: QuickFilterCase,
     ) {
         self.sort.ignore_leading_dot = ignore;
-        let prev_name = self.entries.get(self.cursor).map(|e| e.display_file_name());
+        let prev_name = self.cursor_entry().map(|e| e.display_file_name());
         sort_entries_by(&mut self.all_entries, self.sort);
         self.apply_filter(case_mode);
         if let Some(name) = prev_name {
@@ -482,37 +510,37 @@ impl PanelState {
     }
 
     pub fn apply_filter(&mut self, case_mode: QuickFilterCase) {
-        let prev_path = self.entries.get(self.cursor).map(|e| e.path.clone());
+        let prev_path = self.cursor_entry().map(|e| e.path.clone());
         if self.filter.is_empty() {
-            self.entries = self.all_entries.clone();
+            self.visible_indices = (0..self.all_entries.len()).collect();
         } else {
             let case_sensitive = case_mode.is_case_sensitive(&self.filter);
             let compiled = CompiledFilter::new(&self.filter, case_sensitive);
-            self.entries = self
+            self.visible_indices = self
                 .all_entries
                 .iter()
-                .filter(|e| {
-                    e.kind == EntryKind::Parent
+                .enumerate()
+                .filter_map(|(idx, e)| {
+                    let matched = e.kind == EntryKind::Parent
                         || compiled.matches_chars(
                             e.name
                                 .chars()
                                 .chain((!e.ext.is_empty()).then_some('.'))
                                 .chain(e.ext.chars()),
-                        )
+                        );
+                    matched.then_some(idx)
                 })
-                .cloned()
                 .collect();
         }
         self.cursor = prev_path
-            .and_then(|path| self.entries.iter().position(|e| e.path == path))
+            .and_then(|path| self.visible_entries().position(|e| e.path == path))
             .unwrap_or(0)
-            .min(self.entries.len().saturating_sub(1));
+            .min(self.visible_indices.len().saturating_sub(1));
         if !self.filter.is_empty()
             && self
-                .entries
-                .get(self.cursor)
+                .cursor_entry()
                 .is_some_and(|e| e.kind == EntryKind::Parent)
-            && self.entries.len() > 1
+            && self.visible_indices.len() > 1
         {
             self.cursor += 1;
         }
@@ -525,22 +553,24 @@ impl PanelState {
     }
 
     pub fn clear_filter(&mut self) {
-        let prev_path = self.entries.get(self.cursor).map(|e| e.path.clone());
+        let prev_path = self.cursor_entry().map(|e| e.path.clone());
         self.filter.clear();
         self.filter_active = false;
-        self.entries = self.all_entries.clone();
+        self.visible_indices = (0..self.all_entries.len()).collect();
         self.cursor = prev_path
-            .and_then(|path| self.entries.iter().position(|e| e.path == path))
+            .and_then(|path| self.visible_entries().position(|e| e.path == path))
             .unwrap_or(0)
-            .min(self.entries.len().saturating_sub(1));
+            .min(self.visible_indices.len().saturating_sub(1));
         self.refresh_counts();
     }
 
     pub fn filtered_count(&self) -> usize {
-        if self.cached_filtered_count == 0 && !self.entries.is_empty() && self.filter.is_empty() {
+        if self.cached_filtered_count == 0
+            && !self.visible_indices.is_empty()
+            && self.filter.is_empty()
+        {
             return self
-                .entries
-                .iter()
+                .visible_entries()
                 .filter(|e| e.kind != EntryKind::Parent)
                 .count();
         }
@@ -559,47 +589,48 @@ impl PanelState {
     }
 
     fn select_by_name(&mut self, name: &str) {
-        if let Some(idx) = self
-            .entries
-            .iter()
-            .position(|e| e.display_file_name() == name)
-        {
+        let found = self
+            .visible_entries()
+            .position(|e| e.display_file_name() == name);
+        if let Some(idx) = found {
             self.cursor = idx;
         }
     }
 
     pub fn toggle_mark(&mut self, idx: usize) -> Option<bool> {
-        let entry = self.entries.get(idx)?;
+        let entry = self.entry(idx)?;
         if entry.kind == EntryKind::Parent {
             return None;
         }
-        if self.marked.remove(&entry.path) {
+        let path = entry.path.clone();
+        if self.marked.remove(&path) {
             Some(false)
         } else {
-            self.marked.insert(entry.path.clone());
+            self.marked.insert(path);
             Some(true)
         }
     }
 
     pub fn set_mark(&mut self, idx: usize, marked: bool) {
-        let Some(entry) = self.entries.get(idx) else {
+        let Some(entry) = self.entry(idx) else {
             return;
         };
         if entry.kind == EntryKind::Parent {
             return;
         }
+        let path = entry.path.clone();
         if marked {
-            self.marked.insert(entry.path.clone());
+            self.marked.insert(path);
         } else {
-            self.marked.remove(&entry.path);
+            self.marked.remove(&path);
         }
     }
 
     pub fn set_mark_range(&mut self, from: usize, to: usize, marked: bool) {
-        if self.entries.is_empty() {
+        if self.visible_indices.is_empty() {
             return;
         }
-        let max_idx = self.entries.len() - 1;
+        let max_idx = self.visible_indices.len() - 1;
         let start = from.min(to).min(max_idx);
         let end = from.max(to).min(max_idx);
         for idx in start..=end {
@@ -609,7 +640,8 @@ impl PanelState {
 
     pub fn select_all(&mut self) {
         self.marked.clear();
-        for entry in &self.entries {
+        for &all_idx in &self.visible_indices {
+            let entry = &self.all_entries[all_idx];
             if entry.kind != EntryKind::Parent {
                 self.marked.insert(entry.path.clone());
             }
@@ -623,14 +655,15 @@ impl PanelState {
     /// Match files with the same non-empty extension (case-insensitive).
     /// No-op on directories or extensionless files.
     pub fn select_same_extension(&mut self) {
-        let Some(cursor_entry) = self.entries.get(self.cursor) else {
+        let Some(cursor_entry) = self.cursor_entry() else {
             return;
         };
         if cursor_entry.kind.is_dir_like() || cursor_entry.ext.is_empty() {
             return;
         }
         let target_ext = cursor_entry.ext.to_lowercase();
-        for entry in &self.entries {
+        for &all_idx in &self.visible_indices {
+            let entry = &self.all_entries[all_idx];
             if !entry.kind.is_dir_like() && entry.ext.to_lowercase() == target_ext {
                 self.marked.insert(entry.path.clone());
             }
@@ -641,13 +674,12 @@ impl PanelState {
     pub fn operation_targets(&self) -> Vec<PathBuf> {
         if !self.marked.is_empty() {
             return self
-                .entries
-                .iter()
+                .visible_entries()
                 .filter(|e| e.kind != EntryKind::Parent && self.marked.contains(&e.path))
                 .map(|e| e.path.clone())
                 .collect();
         }
-        match self.entries.get(self.cursor) {
+        match self.cursor_entry() {
             Some(e) if e.kind != EntryKind::Parent => vec![e.path.clone()],
             _ => Vec::new(),
         }
@@ -677,7 +709,7 @@ impl PanelState {
     }
 
     pub fn move_cursor_page_up(&mut self, fallback_view_h: f32) -> bool {
-        if self.entries.is_empty() {
+        if self.visible_indices.is_empty() {
             return false;
         }
         let (step, used_last) = self.effective_page_step(fallback_view_h, false);
@@ -700,11 +732,11 @@ impl PanelState {
     }
 
     pub fn move_cursor_page_down(&mut self, fallback_view_h: f32) -> bool {
-        if self.entries.is_empty() {
+        if self.visible_indices.is_empty() {
             return false;
         }
         let (step, used_last) = self.effective_page_step(fallback_view_h, true);
-        let next = (self.cursor + step).min(self.entries.len() - 1);
+        let next = (self.cursor + step).min(self.visible_indices.len() - 1);
         if next != self.cursor {
             self.cursor = next;
             self.last_page_move = if used_last {
@@ -723,12 +755,14 @@ impl PanelState {
     }
 
     pub fn move_cursor_next_category(&mut self) -> bool {
-        let Some(cur_entry) = self.entries.get(self.cursor) else {
+        let Some(cur_entry) = self.cursor_entry() else {
             return false;
         };
         let cur_cat = entry_category(cur_entry, self.sort.key);
-        for idx in (self.cursor + 1)..self.entries.len() {
-            if entry_category(&self.entries[idx], self.sort.key) != cur_cat {
+        for idx in (self.cursor + 1)..self.visible_indices.len() {
+            if entry_category(&self.all_entries[self.visible_indices[idx]], self.sort.key)
+                != cur_cat
+            {
                 self.cursor = idx;
                 return true;
             }
@@ -737,13 +771,15 @@ impl PanelState {
     }
 
     pub fn move_cursor_prev_category(&mut self) -> bool {
-        let Some(cur_entry) = self.entries.get(self.cursor) else {
+        let Some(cur_entry) = self.cursor_entry() else {
             return false;
         };
         let cur_cat = entry_category(cur_entry, self.sort.key);
         let mut prev_end = None;
         for idx in (0..self.cursor).rev() {
-            if entry_category(&self.entries[idx], self.sort.key) != cur_cat {
+            if entry_category(&self.all_entries[self.visible_indices[idx]], self.sort.key)
+                != cur_cat
+            {
                 prev_end = Some(idx);
                 break;
             }
@@ -751,10 +787,14 @@ impl PanelState {
         let Some(end_idx) = prev_end else {
             return false;
         };
-        let prev_cat = entry_category(&self.entries[end_idx], self.sort.key);
+        let prev_cat =
+            entry_category(&self.all_entries[self.visible_indices[end_idx]], self.sort.key);
         let mut start_idx = end_idx;
         while start_idx > 0
-            && entry_category(&self.entries[start_idx - 1], self.sort.key) == prev_cat
+            && entry_category(
+                &self.all_entries[self.visible_indices[start_idx - 1]],
+                self.sort.key,
+            ) == prev_cat
         {
             start_idx -= 1;
         }
@@ -769,7 +809,7 @@ impl PanelState {
             fallback_view_h
         };
         let row_h = self.row_height.max(1.0);
-        let content_h = self.entries.len() as f32 * row_h;
+        let content_h = self.visible_indices.len() as f32 * row_h;
         let max_scroll = (content_h - view_h).max(0.0);
 
         let margin = SCROLL_LOOKAHEAD_ROWS * row_h;
@@ -1050,7 +1090,7 @@ mod tests {
             make_entry("README", EntryKind::File),
             make_entry("c.txt", EntryKind::File),
         ];
-        p.entries = p.all_entries.clone();
+        p.visible_indices = (0..p.all_entries.len()).collect();
         p
     }
 
@@ -1060,16 +1100,19 @@ mod tests {
         p.all_entries.push(make_entry("Downloads", EntryKind::Dir));
         p.all_entries.push(make_entry("Documents", EntryKind::Dir));
         p.all_entries.push(make_entry("Desktop", EntryKind::Dir));
-        p.entries = p.all_entries.clone();
+        p.visible_indices = (0..p.all_entries.len()).collect();
 
         p.filter_active = true;
         assert_eq!(p.cursor, 0);
         p.set_filter("do".to_string(), QuickFilterCase::Insensitive);
-        let names: Vec<String> = p.entries.iter().map(|e| e.display_file_name()).collect();
+        let names: Vec<String> = p
+            .visible_entries()
+            .map(|e| e.display_file_name())
+            .collect();
         assert_eq!(names, vec!["..", "Downloads", "Documents"]);
         // Cursor was on `..` (index 0) and should move down to the first matching entry.
         assert_eq!(p.cursor, 1);
-        assert_eq!(p.entries[p.cursor].display_file_name(), "Downloads");
+        assert_eq!(p.cursor_entry().unwrap().display_file_name(), "Downloads");
         assert_eq!(p.filtered_count(), 2);
         assert_eq!(p.total_count(), 8);
 
@@ -1077,7 +1120,7 @@ mod tests {
         p.cursor = 2;
         p.set_filter("doc".to_string(), QuickFilterCase::Insensitive);
         assert_eq!(p.cursor, 1);
-        assert_eq!(p.entries[p.cursor].display_file_name(), "Documents");
+        assert_eq!(p.cursor_entry().unwrap().display_file_name(), "Documents");
 
         // Reset to `do` for smart case checks.
         p.cursor = 0;
@@ -1094,7 +1137,7 @@ mod tests {
         p.clear_filter();
         assert!(!p.filter_active);
         assert!(p.filter.is_empty());
-        assert_eq!(p.entries.len(), p.all_entries.len());
+        assert_eq!(p.entry_count(), p.all_entries.len());
     }
 
     #[test]
@@ -1260,10 +1303,10 @@ mod tests {
     fn page_navigation_steps_and_clamps() {
         let mut p =
             PanelState::new_empty(Arc::new(DummyFs), PathBuf::from("/test"), "test-scroll");
-        p.entries = (0..30)
+        p.all_entries = (0..30)
             .map(|i| make_entry(&format!("file_{i:02}.txt"), EntryKind::File))
             .collect();
-        p.all_entries = p.entries.clone();
+        p.visible_indices = (0..p.all_entries.len()).collect();
         p.viewport_height = ROW_HEIGHT * 10.0; // step = 9
 
         assert!(!p.move_cursor_page_up(400.0));
@@ -1292,10 +1335,10 @@ mod tests {
     fn page_down_then_up_does_not_drift_when_viewport_height_arrives() {
         let mut p =
             PanelState::new_empty(Arc::new(DummyFs), PathBuf::from("/test"), "test-scroll");
-        p.entries = (0..60)
+        p.all_entries = (0..60)
             .map(|i| make_entry(&format!("file_{i:02}.txt"), EntryKind::File))
             .collect();
-        p.all_entries = p.entries.clone();
+        p.visible_indices = (0..p.all_entries.len()).collect();
         // Before the first scroll event, viewport_height is 0.0 so PageDown uses fallback_view_h.
         let fallback_h = ROW_HEIGHT * 12.0; // step = 11
         assert_eq!(p.viewport_height, 0.0);
@@ -1329,21 +1372,21 @@ mod tests {
             make_entry("cherry.txt", EntryKind::File),
         ];
         sort_entries_by(&mut p.all_entries, p.sort);
-        p.entries = p.all_entries.clone();
+        p.visible_indices = (0..p.all_entries.len()).collect();
 
         // Sorted by Name Asc: .. | alpha_dir | beta_dir | apple.rs, Apricot.txt | banana.md, berry.RS | cherry.txt
-        let mut visited_down = vec![p.entries[p.cursor].display_file_name()];
+        let mut visited_down = vec![p.cursor_entry().unwrap().display_file_name()];
         while p.move_cursor_next_category() {
-            visited_down.push(p.entries[p.cursor].display_file_name());
+            visited_down.push(p.cursor_entry().unwrap().display_file_name());
         }
         assert_eq!(
             visited_down,
             vec!["..", "alpha_dir", "beta_dir", "apple.rs", "banana.md", "cherry.txt"]
         );
 
-        let mut visited_up = vec![p.entries[p.cursor].display_file_name()];
+        let mut visited_up = vec![p.cursor_entry().unwrap().display_file_name()];
         while p.move_cursor_prev_category() {
-            visited_up.push(p.entries[p.cursor].display_file_name());
+            visited_up.push(p.cursor_entry().unwrap().display_file_name());
         }
         assert_eq!(
             visited_up,
@@ -1351,20 +1394,20 @@ mod tests {
         );
 
         // Middle of category ('Apricot.txt') -> Ctrl+Up jumps to previous category start ('beta_dir').
-        p.cursor = p
-            .entries
-            .iter()
+        let apricot_idx = p
+            .visible_entries()
             .position(|e| e.display_file_name() == "Apricot.txt")
             .unwrap();
+        p.cursor = apricot_idx;
         assert!(p.move_cursor_prev_category());
-        assert_eq!(p.entries[p.cursor].display_file_name(), "beta_dir");
+        assert_eq!(p.cursor_entry().unwrap().display_file_name(), "beta_dir");
 
         // Sort by Ext Asc: .. | alpha_dir, beta_dir (ext "") | banana.md | apple.rs, berry.RS | Apricot.txt, cherry.txt
         p.set_sort(SortKey::Ext, QuickFilterCase::Smart);
         p.cursor = 0;
-        let mut ext_down = vec![p.entries[p.cursor].display_file_name()];
+        let mut ext_down = vec![p.cursor_entry().unwrap().display_file_name()];
         while p.move_cursor_next_category() {
-            ext_down.push(p.entries[p.cursor].display_file_name());
+            ext_down.push(p.cursor_entry().unwrap().display_file_name());
         }
         assert_eq!(
             ext_down,
@@ -1389,14 +1432,14 @@ mod tests {
             make_rich("c.bin", 4096, "2d ago", "-rwxr-xr-x"),
             make_rich("d.bin", 2 * 1024 * 1024, "1y ago", "-rwxr-xr-x"),
         ];
-        p.entries = p.all_entries.clone();
+        p.visible_indices = (0..p.all_entries.len()).collect();
 
         // Size categories: 0B -> Bytes -> KiB -> MiB
         p.set_sort(SortKey::Size, QuickFilterCase::Smart);
         p.cursor = 0;
-        let mut sizes = vec![p.entries[p.cursor].display_file_name()];
+        let mut sizes = vec![p.cursor_entry().unwrap().display_file_name()];
         while p.move_cursor_next_category() {
-            sizes.push(p.entries[p.cursor].display_file_name());
+            sizes.push(p.cursor_entry().unwrap().display_file_name());
         }
         assert_eq!(sizes, vec!["a.bin", "b.bin", "c.bin", "d.bin"]);
 
@@ -1407,18 +1450,18 @@ mod tests {
             ignore_leading_dot: false,
         };
         p.cursor = 0;
-        let mut dates = vec![p.entries[p.cursor].display_file_name()];
+        let mut dates = vec![p.cursor_entry().unwrap().display_file_name()];
         while p.move_cursor_next_category() {
-            dates.push(p.entries[p.cursor].display_file_name());
+            dates.push(p.cursor_entry().unwrap().display_file_name());
         }
         assert_eq!(dates, vec!["a.bin", "c.bin", "d.bin"]);
 
         // Attr categories: "-rw-r--r--" (a, b) -> "-rwxr-xr-x" (c, d)
         p.set_sort(SortKey::Attr, QuickFilterCase::Smart);
         p.cursor = 0;
-        let mut attrs = vec![p.entries[p.cursor].display_file_name()];
+        let mut attrs = vec![p.cursor_entry().unwrap().display_file_name()];
         while p.move_cursor_next_category() {
-            attrs.push(p.entries[p.cursor].display_file_name());
+            attrs.push(p.cursor_entry().unwrap().display_file_name());
         }
         assert_eq!(attrs, vec!["a.bin", "c.bin"]);
     }
@@ -1437,7 +1480,7 @@ mod tests {
         p.sniffed_paths.insert(a.path.clone());
         p.sniffed_paths.insert(b.path.clone());
         p.all_entries = vec![a.clone(), b.clone()];
-        p.entries = p.all_entries.clone();
+        p.visible_indices = (0..p.all_entries.len()).collect();
 
         // Reload returns fresh entries with mime_type: None; b.bin changed size.
         let mut a_new = make_entry("a.txt", EntryKind::File);
@@ -1458,14 +1501,14 @@ mod tests {
             QuickFilterCase::Smart,
         );
 
-        assert_eq!(p.entries[0].mime_type.as_deref(), Some("text/plain"));
+        assert_eq!(p.entry(0).unwrap().mime_type.as_deref(), Some("text/plain"));
         assert!(p.sniffed_paths.contains(&a.path));
 
-        assert_eq!(p.entries[1].mime_type, None);
+        assert_eq!(p.entry(1).unwrap().mime_type, None);
         assert!(!p.sniffed_paths.contains(&b.path));
 
-        assert_eq!(p.entries[2].mime_type, None);
-        assert!(!p.sniffed_paths.contains(&p.entries[2].path));
+        assert_eq!(p.entry(2).unwrap().mime_type, None);
+        assert!(!p.sniffed_paths.contains(&p.entry(2).unwrap().path));
     }
 
     #[test]

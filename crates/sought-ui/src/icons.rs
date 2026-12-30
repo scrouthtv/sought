@@ -35,6 +35,9 @@ impl fmt::Debug for IconHandle {
     }
 }
 
+/// Maximum number of per-path platform icon handles retained in [`IconSet::path_cache`].
+pub const MAX_PATH_CACHE_ENTRIES: usize = 2048;
+
 /// Standard Freedesktop SVG icon size buckets available in common Linux themes (Breeze, Adwaita, Papirus).
 pub const LINUX_ICON_BUCKETS: &[u16] = &[16, 22, 24, 32, 48, 64];
 /// Windows Shell icon size buckets (`SHGFI_LARGEICON`, `SHIL_EXTRALARGE`, `SHIL_JUMBO`).
@@ -481,12 +484,23 @@ impl IconSet {
         }
     }
 
+    /// Returns `true` if an icon for `mime` is already cached.
+    pub fn has_mime(&self, mime: &str) -> bool {
+        self.mime_cache.contains_key(mime)
+    }
+
     /// Merge icons resolved on a background thread into this cache (O(k) in-memory inserts).
     pub fn apply_resolved(&mut self, resolved: ResolvedIcons) {
         for (mime, handle) in resolved.mime_icons {
             self.mime_cache.insert(mime, handle);
         }
-        for (path, handle) in resolved.path_icons {
+        if !resolved.path_icons.is_empty()
+            && self.path_cache.len().saturating_add(resolved.path_icons.len())
+                > MAX_PATH_CACHE_ENTRIES
+        {
+            self.path_cache.clear();
+        }
+        for (path, handle) in resolved.path_icons.into_iter().take(MAX_PATH_CACHE_ENTRIES) {
             self.path_cache.insert(path, handle);
         }
         for (key, handle) in resolved.icon_names {
@@ -680,7 +694,31 @@ mod tests {
         assert_eq!(resolved.mime_icons.len(), 1);
 
         icons.apply_resolved(resolved);
-        assert!(icons.mime_cache.contains_key("application/pdf"));
+        assert!(icons.has_mime("application/pdf"));
+        assert!(!icons.has_mime("application/x-nonexistent"));
+    }
+
+    #[test]
+    fn path_cache_is_capped_at_max_entries() {
+        let mut icons = IconSet::embedded(true);
+        let handle = icons.file.clone();
+
+        let batch1: Vec<(PathBuf, IconHandle)> = (0..MAX_PATH_CACHE_ENTRIES)
+            .map(|i| (PathBuf::from(format!("/mock/file_{i}")), handle.clone()))
+            .collect();
+        icons.apply_resolved(ResolvedIcons {
+            path_icons: batch1,
+            ..Default::default()
+        });
+        assert_eq!(icons.path_cache.len(), MAX_PATH_CACHE_ENTRIES);
+
+        // Adding one more entry resets the cache instead of growing without bound.
+        icons.apply_resolved(ResolvedIcons {
+            path_icons: vec![(PathBuf::from("/mock/overflow"), handle)],
+            ..Default::default()
+        });
+        assert_eq!(icons.path_cache.len(), 1);
+        assert!(icons.path_cache.contains_key(std::path::Path::new("/mock/overflow")));
     }
 
     #[test]

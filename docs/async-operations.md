@@ -73,14 +73,14 @@ Recursive copies and moves (`start_copy_interactive`, `start_move_interactive`) 
 - Refreshes continue while the window is unfocused. `Access` events are filtered out in `sought-fs::watch` so MIME content sniffing and preview reads never trigger reload loops.
 
 ### Two-Phase MIME Detection & Icon Resolution
-`LocalFs::read_directory` leaves `FileEntry::mime_type` as `None` so listing never blocks on MIME DB initialization, globbing, or file opens. Once a directory loads, `start_mime_and_icons_task` streams two phases off the UI thread:
+`LocalFs::read_directory` leaves `FileEntry::mime_type` as `None` so listing never blocks on MIME DB initialization, globbing, or file opens. Once a directory loads, `start_mime_and_icons_task` prioritizes currently visible rows (plus overscan) and streams two phases off the UI thread (skipping the task altogether on tab switches when all MIME types and platform icons are already cached):
 
 1. **Phase 1 (fast)**: resolves filename/extension/executable MIME types via cached `detect_mime_from_bytes` and resolves platform/theme icons via an `IconResolver` snapshot. Sends `MimeAndIconsReady` immediately so icons appear without waiting for content sniffing.
-2. **Phase 2 (content sniffing)**: for remaining extensionless files, calls `fs.detect_mime(...)` (up to 512-byte magic sniffing on regular files; `LocalFs` checks `metadata.is_file()` before opening so FIFOs like `/tmp/mpd.fifo`, sockets, and device nodes never block). Sends a second `MimeAndIconsReady` with any refined MIME types and icons.
+2. **Phase 2 (content sniffing)**: for remaining extensionless files, calls `fs.detect_mime(...)` (up to 512-byte magic sniffing on regular files; `LocalFs` checks `metadata.is_file()` before opening so FIFOs like `/tmp/mpd.fifo`, sockets, and device nodes never block). Flushes `MimeAndIconsReady` incrementally in batches (every 64 files or 50 ms) so visible rows update immediately in large directories.
 
 Both phases check `tab.mime_cancel` (`Arc<AtomicBool>`) on every item. `begin_load()` and `TabGroup::close()` flip `mime_cancel` to `true`, stopping in-flight sniffing immediately. Already-inspected paths are recorded in `tab.sniffed_paths` so switching tabs does not re-sniff them.
 
-Resolved icon handles (`ResolvedIcons`) are **always** merged into `self.icons` via `IconSet::apply_resolved` even if the tab moved on, because the icon cache is global and reusable.
+Resolved icon handles (`ResolvedIcons`) are **always** merged into `self.icons` via `IconSet::apply_resolved` even if the tab moved on, because the icon cache is global and reusable (`path_cache` is capped at `MAX_PATH_CACHE_ENTRIES` to keep memory bounded across long sessions).
 
 ### Serialized & Coalesced Persistence
 Rapid config or session updates (for example, clicking several options or navigating quickly) could race if spawned freely. Both `persist_config` and `persist_session` pair a `Mutex<()>` with a monotonic `AtomicU64` sequence number:
@@ -88,8 +88,8 @@ Rapid config or session updates (for example, clicking several options or naviga
 2. Inside the background thread, the worker acquires the mutex and checks `seq_counter.load(Acquire) > my_seq`.
 3. If a newer save has already been queued, the stale write is skipped cleanly; otherwise the latest snapshot is written in order.
 
-### Virtualized Rendering
-`view_panel` (`crates/sought-ui/src/ui/panel.rs`) uses the fixed `ROW_HEIGHT` together with `panel.scroll_y` and `panel.viewport_height` to build only the visible slice of rows plus a 12-row overscan buffer, padded by top and bottom `Space` widgets. Frame build time stays proportional to viewport height even in directories with thousands of entries.
+### Virtualized Rendering & Index-Based `PanelState`
+`PanelState` stores full `FileEntry` records once in `all_entries: Vec<FileEntry>` and maintains `visible_indices: Vec<usize>` for the active quick filter, so filtering, clearing filters, reloading, and applying async MIME updates avoid deep-cloning `FileEntry` strings and paths. `view_panel` (`crates/sought-ui/src/ui/panel.rs`) uses the fixed `ROW_HEIGHT` together with `panel.scroll_y` and `panel.viewport_height` to build only the visible slice of rows plus a 12-row overscan buffer, padded by top and bottom `Space` widgets. Frame build time stays proportional to viewport height even in directories with thousands of entries.
 
 ---
 

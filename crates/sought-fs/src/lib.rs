@@ -105,6 +105,17 @@ pub trait FileSystem: Send + Sync {
     fn read_directory_unsorted(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
         self.read_directory(path)
     }
+    /// Recursively count files and total bytes under `path` for transfer progress estimation.
+    ///
+    /// The default implementation walks via [`Self::read_directory_unsorted`], while backends such
+    /// as [`LocalFs`] override it with a lightweight stat walk that avoids `FileEntry` allocation
+    /// and display-string formatting.
+    fn scan_totals(&self, path: &Path) -> Result<(usize, u64), String> {
+        let mut files = 0usize;
+        let mut bytes = 0u64;
+        scan_totals_default(self, path, &mut files, &mut bytes)?;
+        Ok((files, bytes))
+    }
     /// Returns `true` if `path` exists (including symlinks).
     fn exists(&self, path: &Path) -> bool;
     /// Returns `true` if `path` is a directory (or symlink to a directory).
@@ -314,12 +325,51 @@ fn entry_name_chars(
         .chain(entry.ext.chars())
 }
 
+fn scan_totals_default<F: FileSystem + ?Sized>(
+    fs: &F,
+    path: &Path,
+    files_total: &mut usize,
+    bytes_total: &mut u64,
+) -> Result<(), String> {
+    if fs.is_dir(path) {
+        let entries = fs.read_directory_unsorted(path)?;
+        for entry in entries {
+            if entry.kind == EntryKind::Parent {
+                continue;
+            }
+            scan_totals_default(fs, &entry.path, files_total, bytes_total)?;
+        }
+    } else {
+        *files_total += 1;
+        *bytes_total += fs.file_size(path).unwrap_or(0);
+    }
+    Ok(())
+}
+
 fn cmp_chars_ci(
-    a: impl Iterator<Item = char>,
-    b: impl Iterator<Item = char>,
+    mut a: impl Iterator<Item = char>,
+    mut b: impl Iterator<Item = char>,
 ) -> std::cmp::Ordering {
-    a.flat_map(char::to_lowercase)
-        .cmp(b.flat_map(char::to_lowercase))
+    loop {
+        match (a.next(), b.next()) {
+            (Some(ca), Some(cb)) => {
+                if ca.is_ascii() && cb.is_ascii() {
+                    let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                } else {
+                    return ca
+                        .to_lowercase()
+                        .chain(a.flat_map(char::to_lowercase))
+                        .cmp(cb.to_lowercase().chain(b.flat_map(char::to_lowercase)));
+                }
+            }
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+        }
+    }
 }
 
 /// Sort entries: `..` first, then folders, then files.
@@ -574,5 +624,49 @@ mod tests {
             names_desc,
             vec!["..", "Downloads", ".dotfiles", "Documents", "gamma.txt", "beta", ".beta", "alpha.txt"]
         );
+    }
+
+    #[test]
+    fn cmp_chars_ci_matches_unicode_lowercase_for_ascii_and_unicode() {
+        let pairs = [
+            ("alpha", "ALPHA"),
+            ("alpha", "beta"),
+            ("alpha", "alpha1"),
+            ("README.md", "readme.MD"),
+            ("Äpfel", "äpfel"),
+            ("Über", "uber"),
+            ("straße", "STRASSE"),
+            ("café", "CAFÉ"),
+        ];
+        for (a, b) in pairs {
+            let expected = a
+                .chars()
+                .flat_map(char::to_lowercase)
+                .cmp(b.chars().flat_map(char::to_lowercase));
+            assert_eq!(
+                cmp_chars_ci(a.chars(), b.chars()),
+                expected,
+                "mismatch for ({a:?}, {b:?})"
+            );
+            assert_eq!(
+                cmp_chars_ci(b.chars(), a.chars()),
+                expected.reverse(),
+                "reverse mismatch for ({b:?}, {a:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_totals_counts_nested_files_and_bytes() {
+        let fs = MockFs::new(true);
+        fs.add_dir("/mock/tree");
+        fs.add_dir("/mock/tree/empty");
+        fs.add_dir("/mock/tree/sub");
+        fs.add_file("/mock/tree/a.txt", b"hello".as_slice());
+        fs.add_file("/mock/tree/sub/b.bin", vec![0u8; 128]);
+
+        assert_eq!(fs.scan_totals(Path::new("/mock/tree")).unwrap(), (2, 133));
+        assert_eq!(fs.scan_totals(Path::new("/mock/tree/empty")).unwrap(), (0, 0));
+        assert_eq!(fs.scan_totals(Path::new("/mock/tree/a.txt")).unwrap(), (1, 5));
     }
 }

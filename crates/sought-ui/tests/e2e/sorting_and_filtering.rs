@@ -71,8 +71,7 @@ fn sort_ignore_leading_dot_option_resorts_and_persists() {
     let names = |h: &TestHarness| -> Vec<String> {
         h.app
             .active_panel()
-            .entries
-            .iter()
+            .visible_entries()
             .map(|e| e.display_file_name())
             .collect()
     };
@@ -145,7 +144,7 @@ fn marking_selection_menus_and_right_drag() {
     assert_eq!(h.app.menus.open_menu(), None);
     assert_eq!(
         h.app.active_panel().marked.len(),
-        h.app.active_panel().entries.len() - 1 // excludes `..`
+        h.app.active_panel().entry_count() - 1 // excludes `..`
     );
 
     // Ctrl+Shift+A selects none.

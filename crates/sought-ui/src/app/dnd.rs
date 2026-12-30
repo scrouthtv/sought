@@ -191,7 +191,7 @@ impl Sought {
         self.dismiss_transient_ui();
 
         let panel = self.active_panel_mut();
-        if idx < panel.entries.len() {
+        if idx < panel.entry_count() {
             panel.cursor = idx;
         }
         self.dnd.candidate = Some(DragCandidate {
@@ -234,7 +234,7 @@ impl Sought {
         };
         let target = {
             let panel = self.panel_tabs(side).active_tab();
-            panel.entries.get(idx).and_then(|entry| {
+            panel.entry(idx).and_then(|entry| {
                 if entry.kind.is_dir_like() {
                     Some(DropTarget::Row {
                         side,
@@ -365,12 +365,11 @@ impl Sought {
             if (dx * dx + dy * dy).sqrt() >= DRAG_THRESHOLD_PX {
                 self.dnd.candidate = None;
                 let panel = self.panel_tabs(candidate.side).active_tab();
-                if let Some(entry) = panel.entries.get(candidate.idx)
+                if let Some(entry) = panel.entry(candidate.idx)
                     && entry.kind != EntryKind::Parent {
                         let (sources, label) = if panel.marked.contains(&entry.path) {
                             let list: Vec<PathBuf> = panel
-                                .entries
-                                .iter()
+                                .visible_entries()
                                 .filter(|e| {
                                     e.kind != EntryKind::Parent && panel.marked.contains(&e.path)
                                 })

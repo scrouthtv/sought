@@ -638,7 +638,9 @@ fn run_operation(
         if ctx.cancelled.load(Ordering::SeqCst) {
             return Ok(());
         }
-        scan_totals(src_fs.as_ref(), src, &mut files_total, &mut bytes_total)?;
+        let (files, bytes) = src_fs.scan_totals(src)?;
+        files_total += files;
+        bytes_total += bytes;
     }
 
     {
@@ -707,27 +709,6 @@ fn is_same_or_descendant(fs: &dyn FileSystem, dir: &Path, candidate: &Path) -> b
         .canonicalize(candidate)
         .unwrap_or_else(|| candidate.to_path_buf());
     cand_canon == dir_canon || cand_canon.starts_with(&dir_canon)
-}
-
-fn scan_totals(
-    fs: &dyn FileSystem,
-    path: &Path,
-    files_total: &mut usize,
-    bytes_total: &mut u64,
-) -> Result<(), String> {
-    if fs.is_dir(path) {
-        let entries = fs.read_directory_unsorted(path)?;
-        for entry in entries {
-            if entry.kind == EntryKind::Parent {
-                continue;
-            }
-            scan_totals(fs, &entry.path, files_total, bytes_total)?;
-        }
-    } else {
-        *files_total += 1;
-        *bytes_total += fs.file_size(path).unwrap_or(0);
-    }
-    Ok(())
 }
 
 fn copy_dir_recursive(

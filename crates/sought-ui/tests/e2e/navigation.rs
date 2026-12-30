@@ -37,7 +37,7 @@ fn startup_navigation_breadcrumbs_and_reload() {
     h.press_named(Named::End);
     assert_eq!(
         h.app.active_panel().cursor,
-        h.app.active_panel().entries.len() - 1
+        h.app.active_panel().entry_count() - 1
     );
     h.press_named(Named::Home);
     assert_eq!(h.app.active_panel().cursor, 0);
@@ -60,7 +60,11 @@ fn startup_navigation_breadcrumbs_and_reload() {
         PathBuf::from("/home/alex/projects/sought")
     );
     assert_eq!(
-        h.app.active_panel().entries[h.app.active_panel().cursor].display_file_name(),
+        h.app
+            .active_panel()
+            .cursor_entry()
+            .unwrap()
+            .display_file_name(),
         "crates"
     );
 
@@ -122,37 +126,53 @@ fn page_up_down_and_ctrl_category_navigation() {
     // Ctrl+Down / Ctrl+Up jump between starting-letter categories when sorted by Name.
     h.press_named_with_mods(Named::ArrowDown, Modifiers::CTRL);
     assert_eq!(
-        h.app.active_panel().entries[h.app.active_panel().cursor].display_file_name(),
+        h.app
+            .active_panel()
+            .cursor_entry()
+            .unwrap()
+            .display_file_name(),
         "alpha_00.md"
     );
     h.press_named_with_mods(Named::ArrowDown, Modifiers::CTRL);
     assert_eq!(
-        h.app.active_panel().entries[h.app.active_panel().cursor].display_file_name(),
+        h.app
+            .active_panel()
+            .cursor_entry()
+            .unwrap()
+            .display_file_name(),
         "beta_08.txt"
     );
     h.press_named_with_mods(Named::ArrowDown, Modifiers::CTRL);
     assert_eq!(
-        h.app.active_panel().entries[h.app.active_panel().cursor].display_file_name(),
+        h.app
+            .active_panel()
+            .cursor_entry()
+            .unwrap()
+            .display_file_name(),
         "gamma_16.rs"
     );
     h.press_named_with_mods(Named::ArrowUp, Modifiers::CTRL);
     assert_eq!(
-        h.app.active_panel().entries[h.app.active_panel().cursor].display_file_name(),
+        h.app
+            .active_panel()
+            .cursor_entry()
+            .unwrap()
+            .display_file_name(),
         "beta_08.txt"
     );
 
     // Sort by Extension: Ctrl+Down jumps between extensions (.. -> md -> rs -> txt).
     h.update(Message::SortColumnClicked(Side::Left, SortKey::Ext));
     h.press_named(Named::Home);
-    assert_eq!(h.app.active_panel().entries[h.app.active_panel().cursor].name, "..");
+    assert_eq!(h.app.active_panel().cursor_entry().unwrap().name, "..");
     h.press_named_with_mods(Named::ArrowDown, Modifiers::CTRL);
-    assert_eq!(h.app.active_panel().entries[h.app.active_panel().cursor].ext, "md");
+    assert_eq!(h.app.active_panel().cursor_entry().unwrap().ext, "md");
     h.press_named_with_mods(Named::ArrowDown, Modifiers::CTRL);
-    assert_eq!(h.app.active_panel().entries[h.app.active_panel().cursor].ext, "rs");
+    assert_eq!(h.app.active_panel().cursor_entry().unwrap().ext, "rs");
     h.press_named_with_mods(Named::ArrowDown, Modifiers::CTRL);
-    assert_eq!(h.app.active_panel().entries[h.app.active_panel().cursor].ext, "txt");
+    assert_eq!(h.app.active_panel().cursor_entry().unwrap().ext, "txt");
     h.press_named_with_mods(Named::ArrowUp, Modifiers::CTRL);
-    assert_eq!(h.app.active_panel().entries[h.app.active_panel().cursor].ext, "rs");
+    assert_eq!(h.app.active_panel().cursor_entry().unwrap().ext, "rs");
 }
 
 #[test]
