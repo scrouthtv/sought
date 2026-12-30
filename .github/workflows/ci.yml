@@ -56,55 +56,7 @@ jobs:
 
       - name: Verify screenshots are up to date
         if: runner.os == 'Linux'
-        run: |
-          mkdir -p /tmp/committed-screenshots
-          cp docs/screenshots/*.png /tmp/committed-screenshots/
-          cargo run -p sought-ui --example screenshots --features papirus-icons
-          python3 docs/screenshots/combine.py
-          python3 - <<'EOF'
-          import sys
-          from pathlib import Path
-          from PIL import Image, ImageChops, ImageStat
-
-          # Allow small cross-distro font-hinting drift (mean channel diff <= 2.5 / 255 ≈ 1%),
-          # while catching real layout, color, widget, or missing-screenshot regressions.
-          MAX_MEAN_DIFF = 2.5
-
-          committed_dir = Path("/tmp/committed-screenshots")
-          current_dir = Path("docs/screenshots")
-          committed = {p.name: p for p in sorted(committed_dir.glob("*.png"))}
-          current = {p.name: p for p in sorted(current_dir.glob("*.png"))}
-
-          failed = False
-          for name in sorted(set(committed) | set(current)):
-              if name not in committed:
-                  print(f"::error::New uncommitted screenshot generated: docs/screenshots/{name}")
-                  failed = True
-                  continue
-              if name not in current:
-                  print(f"::error::Committed screenshot missing after regeneration: docs/screenshots/{name}")
-                  failed = True
-                  continue
-              img_a = Image.open(committed[name]).convert("RGBA")
-              img_b = Image.open(current[name]).convert("RGBA")
-              if img_a.size != img_b.size:
-                  print(f"::error::{name}: dimensions changed ({img_a.size} -> {img_b.size})")
-                  failed = True
-                  continue
-              diff = ImageChops.difference(img_a, img_b)
-              mean_diff = sum(ImageStat.Stat(diff).mean) / 4.0
-              status = "OK" if mean_diff <= MAX_MEAN_DIFF else "OUT OF DATE"
-              print(f"  {name}: mean channel diff = {mean_diff:.3f}/255 ({status})")
-              if mean_diff > MAX_MEAN_DIFF:
-                  failed = True
-
-          if failed:
-              print(
-                  "::error::Screenshots in docs/screenshots/ are out of date. Regenerate them with:\n"
-                  "  cargo run -p sought-ui --example screenshots --features papirus-icons && python3 docs/screenshots/combine.py"
-              )
-              sys.exit(1)
-          EOF
+        run: python3 docs/screenshots/verify.py
 
       - name: Upload generated screenshots on mismatch
         if: failure() && runner.os == 'Linux'
