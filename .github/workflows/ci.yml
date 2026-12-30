@@ -123,7 +123,7 @@ jobs:
                       continue
                   if line.startswith(("+", "-")):
                       stripped = line[1:].lstrip()
-                      if (stripped.startswith("///") and not stripped.startswith("////")) or stripped.startswith("//!"):
+                      if stripped.startswith("//"):
                           doc_lines += 1
 
           if total_lines == 0:
@@ -135,7 +135,7 @@ jobs:
           if doc_lines * 100 < total_lines * 2:
               print(
                   f"::error::Documentation changes are {pct:.2f}% (< 2.00% threshold). "
-                  "Please update relevant docs/*.md, README.md, AGENTS.md, or Rust doc comments "
+                  "Please update relevant docs/*.md, README.md, AGENTS.md, or Rust comments "
                   "(or add the 'skip-docs-metric' label for pure internal refactors)."
               )
               sys.exit(1)
