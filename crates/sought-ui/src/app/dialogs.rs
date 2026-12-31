@@ -583,7 +583,10 @@ impl Sought {
         let prog = active.op.progress();
         if prog.is_finished() {
             self.active_op = None;
-            let has_err = matches!(prog.state, FileOpState::Failed(_));
+            let preserve_notice = matches!(
+                prog.state,
+                FileOpState::Failed(_) | FileOpState::CompletedWithRetainedSources(_)
+            );
             let mut clear_task = Task::none();
             let select_after = match prog.state {
                 FileOpState::Completed => {
@@ -598,13 +601,22 @@ impl Sought {
                     }
                     select_on_complete
                 }
+                FileOpState::CompletedWithRetainedSources(sources) => {
+                    let paths = sources.iter()
+                        .map(|source| format!("'{}'", source.display()))
+                        .collect::<Vec<_>>().join(", ");
+                    self.active_panel_mut().error = Some(format!(
+                        "Move finished with skipped items. Sources retained: {paths}"
+                    ));
+                    None
+                }
                 FileOpState::Failed(err) => {
                     self.active_panel_mut().error = Some(err);
                     None
                 }
                 FileOpState::Cancelled | FileOpState::Running => None,
             };
-            let reload_task = self.reload_all_tabs(has_err, select_after);
+            let reload_task = self.reload_all_tabs(preserve_notice, select_after);
             return Task::batch([window::close(old_id), reload_task, clear_task]);
         }
 

@@ -300,6 +300,8 @@ impl FileSystem for LocalFs {
 
     fn remove_copied_source(&self, path: &Path, expected: &crate::MoveSourceStamp) -> Result<(), String> {
         let current = self.move_source_stamp(path)?;
+        // Removing the copied children changes their parent directory's revision.
+        // Match its identity here and let the empty-only removal check its contents.
         if !current.as_ref().is_some_and(|stamp| {
             stamp.identity == expected.identity && stamp.directory == expected.directory
                 && (expected.directory || stamp.revision == expected.revision)
@@ -451,7 +453,9 @@ fn local_move_stamp(path: &Path) -> std::io::Result<Option<crate::MoveSourceStam
         return Err(std::io::Error::last_os_error());
     }
     let info = unsafe { info.assume_init() };
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || (info.nFileIndexHigh == 0 && info.nFileIndexLow == 0)
+    {
         return Ok(None);
     }
     let combine = |high, low| (u64::from(high) << 32) | u64::from(low);

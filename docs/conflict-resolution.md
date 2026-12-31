@@ -116,7 +116,6 @@ Only a space followed by digits in parentheses (`" (N)"`) at the end of the stem
     cargo run -p sought-ui --example screenshots --features papirus-icons --quiet
     ```
 
-
 ### Source cleanup when a move falls back to copying
 
-The transfer verifies the source tree before copying and checks recorded identities and revisions before cleanup. An incomplete listing, skipped item, cancellation or unverifiable source retains the affected tree. Directories are removed from the leaves upward using an empty-only operation, so a newly arrived child survives. The operation reports when it copied data and retained source entries. A successful native rename keeps its existing behavior. Explicit Delete still has its own recursive semantics.
+The transfer verifies the source tree before copying and checks recorded identities and revisions before cleanup. An incomplete listing, skipped item, cancellation or unverifiable source retains the affected tree. Directories are removed from the leaves upward using an empty-only operation, so a newly arrived child survives. A skipped conflict reports retained sources separately from I/O and verification errors. Streaming moves skip symbolic links instead of copying their targets and then attempting cleanup. A successful native rename keeps its existing behavior. Explicit Delete still has its own recursive semantics.
