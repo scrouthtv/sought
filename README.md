@@ -22,6 +22,8 @@
 
 ## Building & Running
 
+Supported platforms: Linux (Wayland/X11), Windows 10/11, and **macOS 12 (Monterey) or later** (required for `NSWorkspace` content-type default-application APIs).
+
 ```bash
 cargo run -p sought-ui
 ```
