@@ -531,6 +531,7 @@ fn capture_preview_hex_window(palette: AppPalette, output_path: &Path) {
             modified: Some(base + Duration::from_secs(950)),
             is_symlink: false,
             is_executable: true,
+            readonly: false,
         },
     );
     let fs_dyn: Arc<dyn FileSystem> = Arc::new(fs);
