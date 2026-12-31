@@ -345,8 +345,11 @@ impl ElevationManager for MockElevationManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use sought_fs::MockFs;
+    #[cfg(unix)]
     use std::io::{Read, Write};
+    #[cfg(unix)]
     use std::path::Path;
 
     #[cfg(unix)]

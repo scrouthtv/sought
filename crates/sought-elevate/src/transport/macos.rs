@@ -137,10 +137,9 @@ unsafe extern "C" {
         connection: XpcConnection,
         requirement: *const c_char,
     ) -> c_int;
-    fn xpc_connection_set_event_handler_f(
-        connection: XpcConnection,
-        handler: extern "C" fn(XpcObject),
-    );
+    static _NSConcreteGlobalBlock: c_void;
+
+    fn xpc_connection_set_event_handler(connection: XpcConnection, handler: *const c_void);
     fn xpc_connection_resume(connection: XpcConnection);
     fn xpc_connection_cancel(connection: XpcConnection);
     fn xpc_connection_send_message_with_reply_sync(
@@ -324,7 +323,46 @@ fn verify_external_authorization_form(
     Ok(())
 }
 
-extern "C" fn noop_client_event_handler(_event: XpcObject) {}
+const BLOCK_IS_GLOBAL: c_int = 1 << 28;
+
+#[repr(C)]
+struct GlobalBlockDescriptor {
+    reserved: usize,
+    size: usize,
+}
+
+#[repr(C)]
+struct XpcEventBlock {
+    isa: *const c_void,
+    flags: c_int,
+    reserved: c_int,
+    invoke: extern "C" fn(*const c_void, XpcObject),
+    descriptor: *const GlobalBlockDescriptor,
+}
+
+// SAFETY: `XpcEventBlock` is immutable and represents a stateless `_NSConcreteGlobalBlock`
+// with no captured environment.
+unsafe impl Sync for XpcEventBlock {}
+
+static XPC_EVENT_BLOCK_DESCRIPTOR: GlobalBlockDescriptor = GlobalBlockDescriptor {
+    reserved: 0,
+    size: std::mem::size_of::<XpcEventBlock>(),
+};
+
+macro_rules! register_xpc_event_handler {
+    ($conn:expr, $handler:path) => {{
+        static BLOCK: XpcEventBlock = XpcEventBlock {
+            isa: unsafe { std::ptr::addr_of!(_NSConcreteGlobalBlock) },
+            flags: BLOCK_IS_GLOBAL,
+            reserved: 0,
+            invoke: $handler,
+            descriptor: std::ptr::addr_of!(XPC_EVENT_BLOCK_DESCRIPTOR),
+        };
+        unsafe { xpc_connection_set_event_handler($conn, std::ptr::addr_of!(BLOCK).cast()) };
+    }};
+}
+
+extern "C" fn noop_client_event_handler(_block: *const c_void, _event: XpcObject) {}
 
 /// Connect to the privileged `org.sought.helper` XPC Mach service with mutual code-signing
 /// verification and `AuthorizationExternalForm` transfer.
@@ -375,8 +413,8 @@ fn spawn_and_connect_xpc(idle_timeout: Duration) -> Result<Box<dyn ByteStream>, 
         )));
     }
 
+    register_xpc_event_handler!(conn, noop_client_event_handler);
     unsafe {
-        xpc_connection_set_event_handler_f(conn, noop_client_event_handler);
         xpc_connection_resume(conn);
     }
 
@@ -453,7 +491,7 @@ fn spawn_and_connect_xpc(idle_timeout: Duration) -> Result<Box<dyn ByteStream>, 
     Ok(Box::new(stream))
 }
 
-extern "C" fn xpc_peer_message_handler(event: XpcObject) {
+extern "C" fn xpc_peer_message_handler(_block: *const c_void, event: XpcObject) {
     let event_type = unsafe { xpc_get_type(event) };
     if event_type != unsafe { &_xpc_type_dictionary as *const c_void } {
         return;
@@ -521,7 +559,7 @@ extern "C" fn xpc_peer_message_handler(event: XpcObject) {
     }
 }
 
-extern "C" fn xpc_listener_event_handler(peer: XpcObject) {
+extern "C" fn xpc_listener_event_handler(_block: *const c_void, peer: XpcObject) {
     let peer_type = unsafe { xpc_get_type(peer) };
     if peer_type != unsafe { &_xpc_type_connection as *const c_void } {
         return;
@@ -547,8 +585,8 @@ extern "C" fn xpc_listener_event_handler(peer: XpcObject) {
         return;
     }
 
+    register_xpc_event_handler!(peer, xpc_peer_message_handler);
     unsafe {
-        xpc_connection_set_event_handler_f(peer, xpc_peer_message_handler);
         xpc_connection_resume(peer);
     }
 }
@@ -584,8 +622,8 @@ pub fn run_xpc_service() -> Result<(), String> {
         return Err("xpc_connection_create_mach_service(LISTENER) failed".into());
     }
 
+    register_xpc_event_handler!(listener, xpc_listener_event_handler);
     unsafe {
-        xpc_connection_set_event_handler_f(listener, xpc_listener_event_handler);
         xpc_connection_resume(listener);
         dispatch_main();
     }
