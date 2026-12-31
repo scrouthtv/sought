@@ -57,9 +57,20 @@ pub(crate) fn read_chunk_sync(
     path: &std::path::Path,
     offset: u64,
     chunk_bytes: usize,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<(Vec<u8>, Option<u64>, bool, bool), String> {
-    let total_size = fs.file_size(path).ok();
+    let context = sought_fs::RequestContext::default().with_cancellation(Arc::clone(cancel));
+    context.check_cancelled().map_err(|_| "Cancelled".to_string())?;
+    let total_size = match fs.lookup_metadata(path, &context) {
+        Ok(Some(metadata)) => metadata.size.exact(),
+        Ok(None) => None,
+        Err(error) if error.kind == sought_fs::LookupErrorKind::Unsupported => {
+            fs.file_size(path).ok().filter(|size| *size > 0)
+        }
+        // Opening the reader provides the actionable error for this read.
+        Err(_) => None,
+    };
+    context.check_cancelled().map_err(|_| "Cancelled".to_string())?;
     let seek_handle = fs.open_read_seek(path)?;
     let seekable = seek_handle.is_some();
 
@@ -238,7 +249,7 @@ mod tests {
         let fs = MockFs::new(true);
         let data: Vec<u8> = (0u8..=255).cycle().take(1024).collect();
         fs.add_file("/data.bin", data.clone());
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
 
         let (chunk, total, eof, seekable) =
             read_chunk_sync(&fs, std::path::Path::new("/data.bin"), 0, 256, &cancel).unwrap();
@@ -254,11 +265,28 @@ mod tests {
     }
 
     #[test]
+    fn unknown_or_estimated_length_does_not_end_preview_early() {
+        let fs = MockFs::new(true);
+        let path = std::path::Path::new("/generated");
+        fs.add_file(path, b"still producing bytes".to_vec());
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        for hint in [sought_fs::SizeHint::Unknown, sought_fs::SizeHint::Estimated(0)] {
+            fs.set_metadata_size_hint(path, hint);
+            let (bytes, total, eof, _) = read_chunk_sync(&fs, path, 0, 5, &cancel).unwrap();
+            assert_eq!(bytes, b"still");
+            assert_eq!(total, None);
+            assert!(!eof);
+        }
+    }
+
+    #[test]
     fn read_chunk_respects_cancellation() {
         let fs = MockFs::new(true);
         fs.add_file("/file.txt", vec![b'a'; 1024]);
-        let cancel = AtomicBool::new(true);
+        let cancel = Arc::new(AtomicBool::new(true));
         let res = read_chunk_sync(&fs, std::path::Path::new("/file.txt"), 0, 512, &cancel);
         assert_eq!(res.unwrap_err(), "Cancelled");
+        assert_eq!(fs.metadata_lookup_count(), 0);
     }
 }

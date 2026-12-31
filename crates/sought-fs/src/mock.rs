@@ -17,12 +17,16 @@ pub struct MockMeta {
     pub modified: Option<SystemTime>,
     pub is_symlink: bool,
     pub is_executable: bool,
+    pub readonly: bool,
 }
 
 #[derive(Default)]
 struct MockState {
     dirs: HashSet<PathBuf>,
     files: HashMap<PathBuf, Vec<u8>>,
+    metadata_calls: usize,
+    metadata_errors: HashMap<PathBuf, crate::LookupError>,
+    metadata_size_hints: HashMap<PathBuf, crate::SizeHint>,
     meta: HashMap<PathBuf, MockMeta>,
     rename_calls: usize,
 }
@@ -220,7 +224,64 @@ impl Write for MockWriter {
     }
 }
 
+impl MockFs {
+    pub fn metadata_lookup_count(&self) -> usize {
+        self.state.lock().unwrap().metadata_calls
+    }
+
+    pub fn set_metadata_lookup_error(&self, path: impl Into<PathBuf>, error: crate::LookupError) {
+        self.state.lock().unwrap().metadata_errors.insert(path.into(), error);
+    }
+
+    pub fn set_metadata_size_hint(&self, path: impl Into<PathBuf>, hint: crate::SizeHint) {
+        self.state.lock().unwrap().metadata_size_hints.insert(path.into(), hint);
+    }
+}
+
+fn mock_flags(name: &str, meta: Option<&MockMeta>) -> crate::EntryFlags {
+    crate::EntryFlags {
+        executable: meta.is_some_and(|meta| meta.is_executable),
+        readonly: meta.is_some_and(|meta| meta.readonly),
+        hidden: name.starts_with('.'),
+        special: None
+    }
+}
+
 impl FileSystem for MockFs {
+    fn lookup_metadata(
+        &self,
+        path: &Path,
+        context: &crate::RequestContext,
+    ) -> Result<Option<crate::EntryMetadata>, crate::LookupError> {
+        context.charge(0, 1)?;
+        let mut state = self.state.lock().unwrap();
+        state.metadata_calls += 1;
+        if let Some(error) = state.metadata_errors.get(path) {
+            return Err(error.clone());
+        }
+        let is_dir = state.dirs.contains(path);
+        let file = state.files.get(path);
+        if !is_dir && file.is_none() {
+            return Ok(None);
+        }
+        let mock = state.meta.get(path);
+        let kind = match (mock.is_some_and(|meta| meta.is_symlink), is_dir) {
+            (true, true) => EntryKind::SymlinkDir,
+            (true, false) => EntryKind::SymlinkFile,
+            (false, true) => EntryKind::Dir,
+            (false, false) => EntryKind::File,
+        };
+        let mut metadata = crate::EntryMetadata::new(kind);
+        metadata.flags = mock_flags(&path.file_name().unwrap_or_default().to_string_lossy(), mock);
+        metadata.size = state.metadata_size_hints.get(path).copied().unwrap_or_else(|| {
+            file.map_or(crate::SizeHint::Unknown, |bytes| crate::SizeHint::Exact(bytes.len() as u64))
+        });
+        metadata.modified = mock.and_then(|meta| meta.modified);
+        metadata.open_cost = crate::AccessCost::Cheap;
+        metadata.residency = crate::Residency::Resident;
+        Ok(Some(metadata))
+    }
+
     fn path_separator(&self) -> &'static str {
         "/"
     }
@@ -265,6 +326,7 @@ impl FileSystem for MockFs {
                     ext,
                     path: dir.clone(),
                     kind,
+                    flags: mock_flags(&name, meta),
                     size_bytes: None,
                     size_text: "<DIR>".to_string(),
                     date_text: meta.map(|m| m.date_text.clone()).unwrap_or_default(),
@@ -295,6 +357,7 @@ impl FileSystem for MockFs {
                     ext,
                     path: file.clone(),
                     kind,
+                    flags: mock_flags(&name, meta),
                     size_bytes: Some(len),
                     size_text: format_size(len),
                     date_text: meta.map(|m| m.date_text.clone()).unwrap_or_default(),
@@ -563,6 +626,7 @@ impl FileSystem for MockFs {
                 ext,
                 path: path.to_path_buf(),
                 kind,
+                flags: mock_flags(&raw_name, meta),
                 size_bytes: None,
                 size_text: "<DIR>".to_string(),
                 date_text: meta.map(|m| m.date_text.clone()).unwrap_or_default(),
@@ -584,6 +648,7 @@ impl FileSystem for MockFs {
                 ext,
                 path: path.to_path_buf(),
                 kind,
+                flags: mock_flags(&raw_name, meta),
                 size_bytes: Some(len),
                 size_text: format_size(len),
                 date_text: meta.map(|m| m.date_text.clone()).unwrap_or_default(),

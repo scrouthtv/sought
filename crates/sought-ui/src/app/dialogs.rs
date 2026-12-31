@@ -430,7 +430,7 @@ impl Sought {
             let fs = Arc::clone(&self.panel_tabs(side).active_tab().fs);
             let path = entry.path.clone();
             let raw_name = entry.display_file_name();
-            let is_exec = entry.attr_text.starts_with('-') && entry.attr_text.contains('x');
+            let is_exec = entry.flags.executable;
             spawn_blocking(move || {
                 let mime = fs.detect_mime(&path, &raw_name, false, is_exec);
                 Message::PropertiesMimeReady { path, mime }
@@ -623,8 +623,7 @@ impl Sought {
                             return entry.mime_type.clone();
                         }
                         let raw_name = entry.display_file_name();
-                        let is_exec =
-                            entry.attr_text.starts_with('-') && entry.attr_text.contains('x');
+                        let is_exec = entry.flags.executable;
                         fs.detect_mime(&entry.path, &raw_name, false, is_exec)
                     };
                     let src_mime = resolve_entry(&conflict.src, icon_src_fs.as_ref());
