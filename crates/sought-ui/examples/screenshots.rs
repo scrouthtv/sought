@@ -431,6 +431,7 @@ fn capture_preview_image_window(palette: AppPalette, image_bytes: Vec<u8>, outpu
             modified: Some(base + Duration::from_secs(920)),
             is_symlink: false,
             is_executable: false,
+            ..MockMeta::default()
         },
     );
     let fs_dyn: Arc<dyn FileSystem> = Arc::new(fs);
@@ -509,6 +510,7 @@ fn capture_conflict_dialog(palette: AppPalette, output_path: &Path) {
             modified: Some(base + Duration::from_secs(500)),
             is_symlink: false,
             is_executable: false,
+            ..MockMeta::default()
         },
     );
     let fs_dyn: Arc<dyn FileSystem> = Arc::new(fs);
@@ -893,6 +895,7 @@ fn build_showcase_fs() -> MockFs {
         modified: Some(base + Duration::from_secs(offset_secs)),
         is_symlink,
         is_executable: attr.contains('x'),
+        ..MockMeta::default()
     };
 
     // Left panel: /home/alex/projects/sought

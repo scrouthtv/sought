@@ -45,8 +45,11 @@ pub enum SpecialKind {
 /// Facts about an entry that do not depend on how its attributes are displayed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EntryFlags {
+    /// Describes the target of a resolved symbolic link.
     pub executable: bool,
+    /// Describes the entry's own name or hidden attribute.
     pub hidden: bool,
+    /// Describes the target of a resolved symbolic link.
     pub readonly: bool,
     /// Describes the node, or the target for a resolved symbolic link.
     pub special: Option<SpecialKind>,
@@ -194,8 +197,15 @@ impl RequestContext {
         }
     }
 
+    /// Set the progress listener for this context and clones made from it afterward.
     pub fn with_progress(mut self, sink: impl Fn(WorkProgress) + Send + Sync + 'static) -> Self {
         self.progress = Some(Arc::new(sink));
+        self
+    }
+
+    /// Use the caller's existing cancellation flag. Attach this before sharing the context.
+    pub fn with_cancellation(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancelled = flag;
         self
     }
 
@@ -261,6 +271,7 @@ mod tests {
             vec![],
             MockMeta {
                 is_executable: true,
+                readonly: true,
                 attr_text: "unrelated".into(),
                 ..MockMeta::default()
             },
@@ -285,7 +296,7 @@ mod tests {
         );
         let entry = fs.lookup_metadata(executable, &context).unwrap().unwrap();
         assert_eq!(entry.size, SizeHint::Exact(0));
-        assert!(entry.flags.executable && entry.flags.hidden);
+        assert!(entry.flags.executable && entry.flags.hidden && entry.flags.readonly);
         assert_eq!(fs.metadata_lookup_count(), 4);
     }
 

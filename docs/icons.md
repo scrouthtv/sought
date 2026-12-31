@@ -74,6 +74,8 @@ On Linux, `filter_existing_themes` then removes theme names that are not found b
 2. **Linux shared MIME database** (`xdg-mime`): on Linux, lazily loads the shared database once via `OnceLock<SharedMimeInfo>`, checks filename/extension probes, and ignores `application/octet-stream`.
 3. **In-memory or local content sniffing** (up to 512 bytes): `LocalFs` reads only regular local files; `MockFs` reads from its in-memory file map. Linux passes the sample to `SharedMimeInfo::get_mime_type_for_data`; files outside the Linux build use the executable/content fallbacks below.
 4. **Executable bit promotion**: if the file still has no specific MIME type and `is_executable` (`mode & 0o111 != 0`) is true, returns `Some("application/x-executable")`.
+
+MIME detection takes the executable flag from provider metadata. The displayed attribute text can vary by platform or provider without affecting classification. A provider with typed lookup can also report special nodes and optional access hints without formatting them for the UI.
 5. **Cross-platform fallback**: after Linux filename lookup and in-memory sniffing, `mime_guess::from_ext(ext).first_raw()` supplies an extension guess on all platforms. For compound extensions such as `.tar.gz`, non-Linux platforms fall back to the trailing extension (`gz`) when `mime_guess` has no compound entry.
 
 ### Icon Name Resolution
@@ -238,6 +240,3 @@ In `crates/sought-ui/src/ui/panel.rs`, `EntryKind::SymlinkDir` and `EntryKind::S
 | [`crates/sought-ui/src/ui/panel.rs`](../crates/sought-ui/src/ui/panel.rs) | Dynamic icon/row sizing (`row_height_for_font_size`, `icon_size_for_font_size`), zero-padding icon cell centering, header alignment, and symlink badge overlay (`stack!`) |
 | [`crates/sought-ui/src/app/tasks.rs`](../crates/sought-ui/src/app/tasks.rs) | Runs background MIME & platform icon resolution for startup and directory updates, then sends `ResolvedIcons` back to the UI |
 | [`crates/sought-ui/src/app/dialogs.rs`](../crates/sought-ui/src/app/dialogs.rs) | Resolves file conflict dialog icons asynchronously via `IconResolver` and `Message::ConflictIconsReady` |
-
-
-MIME detection takes the executable flag from provider metadata. The displayed attribute text can vary by platform or provider without affecting classification. A provider with typed lookup can also report special nodes and optional access hints without formatting them for the UI.

@@ -28,21 +28,29 @@ fn directory_link_is_cyclic(
         .any(|ancestor| canonicalize(ancestor).as_ref() == Some(&target))
 }
 
+fn local_size_hint(stat_size: u64) -> crate::SizeHint {
+    if stat_size == 0 {
+        crate::SizeHint::Estimated(0)
+    } else {
+        crate::SizeHint::Exact(stat_size)
+    }
+}
+
 fn entry_flags(
     name: &str,
-    node: Option<&fs::Metadata>,
+    _node: Option<&fs::Metadata>,
     target: Option<&fs::Metadata>,
 ) -> crate::EntryFlags {
     let mut flags = crate::EntryFlags {
         hidden: name.starts_with('.'),
-        readonly: node.is_some_and(|meta| meta.permissions().readonly()),
+        readonly: target.is_some_and(|meta| meta.permissions().readonly()),
         ..crate::EntryFlags::default()
     };
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-        flags.hidden |= node.is_some_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0);
+        flags.hidden |= _node.is_some_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0);
     }
     if let Some(meta) = target {
         #[cfg(unix)]
@@ -340,11 +348,8 @@ impl FileSystem for LocalFs {
         let is_link = node.is_symlink();
         let followed = if is_link {
             context.check_cancelled()?;
-            match fs::metadata(path) {
-                Ok(meta) => Some(meta),
-                Err(error) if error.kind() == ErrorKind::NotFound => None,
-                Err(error) => return Err(crate::LookupError::from_io(error)),
-            }
+            // The link was found. Following it only supplies target hints.
+            fs::metadata(path).ok()
         } else {
             None
         };
@@ -361,8 +366,8 @@ impl FileSystem for LocalFs {
         metadata.flags = entry_flags(&name, Some(&node), target);
         // Some virtual kernel files are regular files with a reported length of zero.
         metadata.size = target
-            .filter(|meta| meta.is_file() && meta.len() != 0)
-            .map_or(crate::SizeHint::Unknown, |meta| crate::SizeHint::Exact(meta.len()));
+            .filter(|meta| meta.is_file())
+            .map_or(crate::SizeHint::Unknown, |meta| local_size_hint(meta.len()));
         metadata.modified = target.unwrap_or(&node).modified().ok();
         Ok(Some(metadata))
     }
@@ -479,6 +484,12 @@ impl FileSystem for LocalFs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_from_a_local_stat_preserves_the_value_without_promising_eof() {
+        assert_eq!(local_size_hint(0), crate::SizeHint::Estimated(0));
+        assert_eq!(local_size_hint(12), crate::SizeHint::Exact(12));
+    }
 
     #[test]
     fn only_a_link_to_an_ancestor_in_the_source_is_cyclic() {

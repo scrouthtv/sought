@@ -17,15 +17,16 @@ pub struct MockMeta {
     pub modified: Option<SystemTime>,
     pub is_symlink: bool,
     pub is_executable: bool,
+    pub readonly: bool,
 }
 
 #[derive(Default)]
 struct MockState {
+    dirs: HashSet<PathBuf>,
+    files: HashMap<PathBuf, Vec<u8>>,
     metadata_calls: usize,
     metadata_errors: HashMap<PathBuf, crate::LookupError>,
     metadata_size_hints: HashMap<PathBuf, crate::SizeHint>,
-    dirs: HashSet<PathBuf>,
-    files: HashMap<PathBuf, Vec<u8>>,
     meta: HashMap<PathBuf, MockMeta>,
     rename_calls: usize,
 }
@@ -240,8 +241,9 @@ impl MockFs {
 fn mock_flags(name: &str, meta: Option<&MockMeta>) -> crate::EntryFlags {
     crate::EntryFlags {
         executable: meta.is_some_and(|meta| meta.is_executable),
+        readonly: meta.is_some_and(|meta| meta.readonly),
         hidden: name.starts_with('.'),
-        ..crate::EntryFlags::default()
+        special: None
     }
 }
 
