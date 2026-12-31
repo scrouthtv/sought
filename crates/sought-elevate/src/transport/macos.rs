@@ -352,7 +352,7 @@ static XPC_EVENT_BLOCK_DESCRIPTOR: GlobalBlockDescriptor = GlobalBlockDescriptor
 macro_rules! register_xpc_event_handler {
     ($conn:expr, $handler:path) => {{
         static BLOCK: XpcEventBlock = XpcEventBlock {
-            isa: unsafe { std::ptr::addr_of!(_NSConcreteGlobalBlock) },
+            isa: std::ptr::addr_of!(_NSConcreteGlobalBlock),
             flags: BLOCK_IS_GLOBAL,
             reserved: 0,
             invoke: $handler,
