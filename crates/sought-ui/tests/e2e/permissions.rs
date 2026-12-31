@@ -131,3 +131,361 @@ fn properties_chmod_permission_denied_prompts_and_elevates() {
     h.update(Message::DialogConfirm);
     assert_eq!(fs.get_mode(Path::new("/etc/app.conf")), Some(0o604));
 }
+
+type AuthResult = Result<Arc<dyn FileSystem>, sought_elevate::ElevationError>;
+
+/// Controllable mock `ElevationManager` that pauses each `ensure_elevated_fs` call
+/// until the test explicitly releases it, enabling deterministic late-completion tests.
+struct ControllableElevationManager {
+    elevated_fs: Arc<dyn FileSystem>,
+    started_tx: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+    gates: std::sync::Mutex<std::collections::VecDeque<std::sync::mpsc::Sender<AuthResult>>>,
+    release_rx: std::sync::Mutex<std::collections::VecDeque<std::sync::mpsc::Receiver<AuthResult>>>,
+    active: std::sync::Mutex<bool>,
+}
+
+impl ControllableElevationManager {
+    fn new(
+        elevated_fs: Arc<dyn FileSystem>,
+    ) -> (Arc<Self>, std::sync::mpsc::Receiver<()>) {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let mgr = Arc::new(Self {
+            elevated_fs,
+            started_tx: std::sync::Mutex::new(started_tx),
+            gates: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            release_rx: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            active: std::sync::Mutex::new(false),
+        });
+        (mgr, started_rx)
+    }
+
+    fn queue_gate(
+        &self,
+    ) -> std::sync::mpsc::Sender<Result<Arc<dyn FileSystem>, sought_elevate::ElevationError>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.gates.lock().unwrap().push_back(tx.clone());
+        self.release_rx.lock().unwrap().push_back(rx);
+        tx
+    }
+
+    fn elevated_fs(&self) -> Arc<dyn FileSystem> {
+        Arc::clone(&self.elevated_fs)
+    }
+}
+
+impl sought_elevate::ElevationManager for ControllableElevationManager {
+    fn ensure_elevated_fs(
+        &self,
+        _idle_timeout: std::time::Duration,
+    ) -> Result<Arc<dyn FileSystem>, sought_elevate::ElevationError> {
+        let rx = self
+            .release_rx
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("test must call queue_gate before ensure_elevated_fs");
+        let _ = self.started_tx.lock().unwrap().send(());
+        let res = rx.recv().expect("gate sender dropped");
+        if res.is_ok() {
+            *self.active.lock().unwrap() = true;
+        }
+        res
+    }
+
+    fn active_elevated_fs(&self) -> Option<Arc<dyn FileSystem>> {
+        self.active
+            .lock()
+            .unwrap()
+            .then(|| Arc::clone(&self.elevated_fs))
+    }
+
+    fn status(&self) -> sought_elevate::ElevationStatus {
+        sought_elevate::ElevationStatus {
+            active: *self.active.lock().unwrap(),
+            idle_remaining: None,
+        }
+    }
+
+    fn drop_privileges(&self) {
+        *self.active.lock().unwrap() = false;
+    }
+}
+
+fn spawn_task_messages(task: iced::Task<Message>) -> std::sync::mpsc::Receiver<Message> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use iced::futures::StreamExt;
+        let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+            return;
+        };
+        iced::futures::executor::block_on(async move {
+            while let Some(action) = stream.next().await {
+                if let iced_runtime::Action::Output(msg) = action {
+                    let _ = tx.send(msg);
+                }
+            }
+        });
+    });
+    rx
+}
+
+fn build_controllable_app(
+    fs: Arc<sought_fs::MockFs>,
+    left_start: PathBuf,
+    right_start: PathBuf,
+) -> (
+    sought_ui::app::Sought,
+    Arc<ControllableElevationManager>,
+    std::sync::mpsc::Receiver<()>,
+) {
+    let (elev_mgr, started_rx) = ControllableElevationManager::new(fs.bypass_permissions_clone());
+    let fs_dyn: Arc<dyn FileSystem> = Arc::clone(&fs) as Arc<dyn FileSystem>;
+    let (mut app, init_task) = sought_ui::app::Sought::with_deps(sought_ui::app::AppDeps {
+        left_fs: Arc::clone(&fs_dyn),
+        right_fs: fs_dyn,
+        left_start,
+        right_start,
+        config_store: Arc::new(MemoryConfigStore::default()),
+        session_store: Arc::new(MemorySessionStore::default()),
+        launcher: Arc::new(sought_ui::launcher::MockLauncher::new()),
+        dnd: Arc::new(sought_ui::dnd::NoopDndPlatform),
+        gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
+        clipboard: Arc::new(sought_clipboard::MockClipboard::new()),
+        drive_manager: Arc::new(sought_drives::MockDriveManager::new(Vec::new())),
+        elevation_manager: Arc::clone(&elev_mgr) as Arc<dyn sought_elevate::ElevationManager>,
+        palette: sought_theme::AppPalette::default_dark(),
+        icons: sought_ui::icons::IconSet::embedded(true),
+        window_size: iced::Size::new(1024.0, 720.0),
+    });
+    let init_rx = spawn_task_messages(init_task);
+    while let Ok(msg) = init_rx.recv() {
+        let _ = app.update(msg);
+    }
+    (app, elev_mgr, started_rx)
+}
+
+fn wait_for_active_op_prompt(
+    app: &mut sought_ui::app::Sought,
+) -> sought_fs::PermissionPrompt {
+    for _ in 0..200 {
+        let _ = app.update(Message::PollActiveOp);
+        if let Some(prompt) = app.active_op_permission_prompt() {
+            return prompt.clone();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("timed out waiting for active op permission prompt");
+}
+
+#[test]
+fn late_elevation_auth_after_skip_does_not_apply_to_next_prompt() {
+    let fs = Arc::new(build_fixture_fs());
+    fs.add_dir("/protected");
+    fs.add_file("/protected/a.txt", b"aaa".as_slice());
+    fs.add_file("/protected/b.txt", b"bbb".as_slice());
+    fs.deny_delete("/protected/a.txt");
+    fs.deny_delete("/protected/b.txt");
+
+    let (mut app, mgr, started_rx) =
+        build_controllable_app(Arc::clone(&fs), PathBuf::from("/protected"), PathBuf::from("/"));
+
+    // Select both a.txt and b.txt and start Delete via F8 -> DialogConfirm.
+    let _ = app.update(Message::KeyPressed(
+        iced::keyboard::Key::Character("a".into()),
+        iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::KeyA),
+        iced::keyboard::Location::Standard,
+        iced::keyboard::Modifiers::CTRL,
+    ));
+    let _ = app.update(Message::KeyPressed(
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::Delete),
+        iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Delete),
+        iced::keyboard::Location::Standard,
+        iced::keyboard::Modifiers::empty(),
+    ));
+    assert!(matches!(app.dialog(), Some((_, Dialog::Delete { .. }))));
+    let _ = app.update(Message::DialogConfirm);
+
+    let p1 = wait_for_active_op_prompt(&mut app);
+    assert_eq!(p1.path, PathBuf::from("/protected/a.txt"));
+
+    // Start OS auth for prompt #1 and wait until ensure_elevated_fs blocks.
+    let gate1 = mgr.queue_gate();
+    let auth1_task = app.update(Message::ResolvePermissionSingle);
+    let auth1_rx = spawn_task_messages(auth1_task);
+    started_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    assert!(app.elevation.is_authorizing());
+
+    // User clicks Skip on prompt #1 while auth #1 is still in flight.
+    let _ = app.update(Message::ResolvePermissionSkip);
+    assert!(!app.elevation.is_authorizing());
+
+    // Operation advances to prompt #2 on b.txt.
+    let p2 = wait_for_active_op_prompt(&mut app);
+    assert_eq!(p2.path, PathBuf::from("/protected/b.txt"));
+    assert_ne!(p2.id, p1.id);
+
+    // Release late auth #1 and deliver its ElevationAuthFinished message.
+    gate1.send(Ok(mgr.elevated_fs())).unwrap();
+    let auth1_msg = auth1_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    let _ = app.update(auth1_msg);
+
+    // Prompt #2 must still be waiting and b.txt must NOT have been deleted.
+    assert_eq!(app.active_op_permission_prompt().map(|p| p.id), Some(p2.id));
+    assert!(fs.exists(Path::new("/protected/a.txt")));
+    assert!(fs.exists(Path::new("/protected/b.txt")));
+
+    // Cleanly cancel the operation.
+    let _ = app.update(Message::ResolvePermissionCancel);
+}
+
+#[test]
+fn late_elevation_auth_after_cancel_is_ignored() {
+    let fs = Arc::new(build_fixture_fs());
+    fs.add_dir("/protected");
+    fs.add_file("/protected/a.txt", b"aaa".as_slice());
+    fs.deny_delete("/protected/a.txt");
+
+    let (mut app, mgr, started_rx) =
+        build_controllable_app(Arc::clone(&fs), PathBuf::from("/protected"), PathBuf::from("/"));
+
+    let _ = app.update(Message::KeyPressed(
+        iced::keyboard::Key::Character("a".into()),
+        iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::KeyA),
+        iced::keyboard::Location::Standard,
+        iced::keyboard::Modifiers::CTRL,
+    ));
+    let _ = app.update(Message::KeyPressed(
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::Delete),
+        iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Delete),
+        iced::keyboard::Location::Standard,
+        iced::keyboard::Modifiers::empty(),
+    ));
+    let _ = app.update(Message::DialogConfirm);
+
+    let p1 = wait_for_active_op_prompt(&mut app);
+    assert_eq!(p1.path, PathBuf::from("/protected/a.txt"));
+
+    let gate = mgr.queue_gate();
+    let auth_rx = spawn_task_messages(app.update(Message::ResolvePermissionSingle));
+    started_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    assert!(app.elevation.is_authorizing());
+
+    // Cancel while auth is in flight -> invalidates the in-flight request.
+    let _ = app.update(Message::ResolvePermissionCancel);
+    assert!(!app.elevation.is_authorizing());
+
+    // Wait for op to finish cleanly.
+    for _ in 0..200 {
+        let _ = app.update(Message::PollActiveOp);
+        if app.active_op_window().is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    // Late completion arrives and must be ignored without deleting a.txt.
+    gate.send(Ok(mgr.elevated_fs())).unwrap();
+    let auth_msg = auth_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    let _ = app.update(auth_msg);
+
+    assert!(fs.exists(Path::new("/protected/a.txt")));
+}
+
+#[test]
+fn late_elevation_auth_after_drop_does_not_execute_stale_request() {
+    let fs = Arc::new(build_fixture_fs());
+    fs.add_dir("/locked");
+    fs.deny_write("/locked");
+
+    let (mut app, mgr, started_rx) =
+        build_controllable_app(Arc::clone(&fs), PathBuf::from("/locked"), PathBuf::from("/"));
+
+    // Trigger CreateDir -> ElevationConfirm dialog.
+    let _ = app.update(Message::KeyPressed(
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::F7),
+        iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::F7),
+        iced::keyboard::Location::Standard,
+        iced::keyboard::Modifiers::empty(),
+    ));
+    let _ = app.update(Message::DialogInputChanged("stale".to_string()));
+    let create_task = app.update(Message::DialogConfirm);
+    let create_rx = spawn_task_messages(create_task);
+    let denied_msg = create_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    let _ = app.update(denied_msg);
+    assert!(matches!(app.dialog(), Some((_, Dialog::ElevationConfirm { .. }))));
+
+    // Confirm elevation (blocks in mock ensure_elevated_fs).
+    let gate = mgr.queue_gate();
+    let auth_task = app.update(Message::DialogConfirm);
+    let auth_rx = spawn_task_messages(auth_task);
+    started_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    assert!(app.elevation.is_authorizing());
+
+    // User drops elevated privileges while auth is in flight.
+    let drop_task = app.update(Message::DropElevatedPrivileges);
+    let drop_rx = spawn_task_messages(drop_task);
+    while let Ok(msg) = drop_rx.recv() {
+        let _ = app.update(msg);
+    }
+    assert!(!app.elevation.is_authorizing());
+
+    // Release late auth and deliver it -> must be ignored.
+    gate.send(Ok(mgr.elevated_fs())).unwrap();
+    let auth_msg = auth_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    let follow_up = app.update(auth_msg);
+    let follow_rx = spawn_task_messages(follow_up);
+    while let Ok(msg) = follow_rx.recv() {
+        let _ = app.update(msg);
+    }
+
+    assert!(!fs.exists(Path::new("/locked/stale")));
+}
+
+#[test]
+fn late_elevation_auth_does_not_hijack_newer_pending_dialog() {
+    let fs = Arc::new(build_fixture_fs());
+    fs.add_dir("/locked");
+    fs.deny_write("/locked");
+
+    let (mut app, mgr, started_rx) =
+        build_controllable_app(Arc::clone(&fs), PathBuf::from("/locked"), PathBuf::from("/"));
+
+    // Prompt #1: CreateDir "first".
+    let _ = app.update(Message::KeyPressed(
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::F7),
+        iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::F7),
+        iced::keyboard::Location::Standard,
+        iced::keyboard::Modifiers::empty(),
+    ));
+    let _ = app.update(Message::DialogInputChanged("first".to_string()));
+    let rx1 = spawn_task_messages(app.update(Message::DialogConfirm));
+    let _ = app.update(rx1.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+
+    let gate1 = mgr.queue_gate();
+    let auth1_rx = spawn_task_messages(app.update(Message::DialogConfirm));
+    started_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+
+    // Prompt #2: CreateDir "second" opens while auth #1 is still in flight.
+    let _ = app.update(Message::KeyPressed(
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::F7),
+        iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::F7),
+        iced::keyboard::Location::Standard,
+        iced::keyboard::Modifiers::empty(),
+    ));
+    let _ = app.update(Message::DialogInputChanged("second".to_string()));
+    let rx2 = spawn_task_messages(app.update(Message::DialogConfirm));
+    let _ = app.update(rx2.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+    assert!(matches!(app.dialog(), Some((_, Dialog::ElevationConfirm { .. }))));
+
+    // Auth #1 completes -> creates ONLY "first", leaving "second" dialog untouched!
+    gate1.send(Ok(mgr.elevated_fs())).unwrap();
+    let auth1_msg = auth1_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    let follow1_rx = spawn_task_messages(app.update(auth1_msg));
+    while let Ok(msg) = follow1_rx.recv() {
+        let _ = app.update(msg);
+    }
+
+    assert!(fs.exists(Path::new("/locked/first")));
+    assert!(!fs.exists(Path::new("/locked/second")));
+    assert!(matches!(app.dialog(), Some((_, Dialog::ElevationConfirm { .. }))));
+}

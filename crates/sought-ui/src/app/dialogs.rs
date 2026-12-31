@@ -115,10 +115,15 @@ impl Sought {
             self.preview.gestures.detach_window(id);
             Task::none()
         } else if self.dialog.as_ref().map(|(w, _)| *w) == Some(id) {
-            self.dialog = None;
+            if let Some((_, dialog)) = self.dialog.take()
+                && matches!(dialog, Dialog::ElevationConfirm { .. })
+            {
+                self.elevation.pending = None;
+            }
             Task::none()
         } else if self.active_op.as_ref().map(|a| a.window_id) == Some(id) {
             if let Some(active) = &self.active_op {
+                self.elevation.invalidate_op(active.op.id());
                 active.op.cancel();
             }
             Task::none()
@@ -615,6 +620,7 @@ impl Sought {
         let had_perm_prompt = active.progress.permission_prompt.is_some();
         let prog = active.op.progress();
         if prog.is_finished() {
+            self.elevation.invalidate_op(op_clone.id());
             self.active_op = None;
             let has_err = matches!(prog.state, FileOpState::Failed(_));
             let mut clear_task = Task::none();
@@ -845,22 +851,35 @@ impl Sought {
 
     pub(super) fn handle_resolve_permission_skip(&mut self) -> Task<Message> {
         if let Some(active) = &mut self.active_op {
-            active.progress.permission_prompt = None;
-            active.op.resolve_permission(PermissionResolution::Skip);
+            let op_id = active.op.id();
+            if let Some(prompt) = active.progress.permission_prompt.take() {
+                self.elevation.invalidate_prompt(op_id, prompt.id);
+                active
+                    .op
+                    .resolve_permission_for(prompt.id, PermissionResolution::Skip);
+            }
         }
         self.reopen_progress_window_after_prompt()
     }
 
     pub(super) fn handle_resolve_permission_cancel(&mut self) -> Task<Message> {
         if let Some(active) = &mut self.active_op {
-            active.progress.permission_prompt = None;
-            active.op.resolve_permission(PermissionResolution::Cancel);
+            let op_id = active.op.id();
+            self.elevation.invalidate_op(op_id);
+            if let Some(prompt) = active.progress.permission_prompt.take() {
+                active
+                    .op
+                    .resolve_permission_for(prompt.id, PermissionResolution::Cancel);
+            } else {
+                active.op.cancel();
+            }
         }
         self.reopen_progress_window_after_prompt()
     }
 
     pub(super) fn cancel_active_op(&mut self) -> Task<Message> {
         if let Some(active) = &mut self.active_op {
+            self.elevation.invalidate_op(active.op.id());
             active.progress.conflict = None;
             active.progress.permission_prompt = None;
             active.op.cancel();

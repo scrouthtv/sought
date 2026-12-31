@@ -1207,3 +1207,41 @@ fn copy_dir_over_file_rollback_on_create_dir_failure() {
     );
     assert_eq!(dst_file_names(&inner, "/dst"), vec!["item"]);
 }
+
+#[test]
+fn resolve_permission_for_rejects_stale_prompt_id() {
+    let fs = Arc::new(MockFs::new(true));
+    fs.add_file("/protected/a.txt", b"a".as_slice());
+    fs.add_file("/protected/b.txt", b"b".as_slice());
+    fs.deny_delete("/protected/a.txt");
+    fs.deny_delete("/protected/b.txt");
+    let elevated = fs.bypass_permissions_clone();
+
+    let op = start_delete_interactive(
+        fs.clone(),
+        vec![
+            PathBuf::from("/protected/a.txt"),
+            PathBuf::from("/protected/b.txt"),
+        ],
+    );
+
+    let p1 = wait_for_permission_prompt(&op);
+    assert!(!op.resolve_permission_for(p1.id + 999, PermissionResolution::Skip));
+    // Prompt #1 must still be active after the stale resolution was rejected.
+    assert_eq!(op.progress().permission_prompt.as_ref().map(|p| p.id), Some(p1.id));
+
+    assert!(op.resolve_permission_for(p1.id, PermissionResolution::Skip));
+    let p2 = wait_for_permission_prompt(&op);
+    assert_ne!(p2.id, p1.id);
+    // Reusing prompt #1's ID must be rejected now that prompt #2 is active.
+    assert!(!op.resolve_permission_for(
+        p1.id,
+        PermissionResolution::ElevateSingle(elevated.clone())
+    ));
+    assert_eq!(op.progress().permission_prompt.as_ref().map(|p| p.id), Some(p2.id));
+
+    assert!(op.resolve_permission_for(p2.id, PermissionResolution::ElevateSingle(elevated)));
+    assert_eq!(op.wait().state, FileOpState::Completed);
+    assert!(fs.exists(Path::new("/protected/a.txt")));
+    assert!(!fs.exists(Path::new("/protected/b.txt")));
+}

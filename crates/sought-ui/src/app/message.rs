@@ -130,6 +130,7 @@ pub enum Message {
         error: Option<FsError>,
     },
     ElevationAuthFinished {
+        request_id: u64,
         result: Result<FsRef, ElevationError>,
     },
     ElevationStatusTick,

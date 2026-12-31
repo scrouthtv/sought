@@ -5,7 +5,8 @@ use iced::Task;
 use sought_clipboard::ClipboardData;
 use sought_elevate::{ElevationError, ElevationManager, ElevationStatus};
 use sought_fs::{FileEntry, FileSystem, FsError, PermissionResolution};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,8 +46,16 @@ pub enum PendingElevation {
         mode: Option<u32>,
         readonly: bool,
     },
-    ActiveOpSingle,
-    ActiveOpAll,
+    ActiveOpSingle {
+        op_id: u64,
+        prompt_id: u64,
+        item_path: PathBuf,
+    },
+    ActiveOpAll {
+        op_id: u64,
+        prompt_id: u64,
+        item_path: PathBuf,
+    },
 }
 
 impl PendingElevation {
@@ -58,8 +67,24 @@ impl PendingElevation {
             Self::BrowseDir { .. } => "Elevate to open folder",
             Self::PreviewFile { .. } => "Elevate to preview file",
             Self::SetPermissions { .. } => "Elevate to change permissions",
-            Self::ActiveOpSingle => "Elevate this item",
-            Self::ActiveOpAll => "Elevate entire operation",
+            Self::ActiveOpSingle { .. } => "Elevate this item",
+            Self::ActiveOpAll { .. } => "Elevate entire operation",
+        }
+    }
+
+    pub fn active_op_binding(&self) -> Option<(u64, u64, &Path)> {
+        match self {
+            Self::ActiveOpSingle {
+                op_id,
+                prompt_id,
+                item_path,
+            }
+            | Self::ActiveOpAll {
+                op_id,
+                prompt_id,
+                item_path,
+            } => Some((*op_id, *prompt_id, item_path.as_path())),
+            _ => None,
         }
     }
 }
@@ -101,7 +126,8 @@ pub struct ElevationState {
     pub manager: Arc<dyn ElevationManager>,
     pub status: ElevationStatus,
     pub pending: Option<PendingElevation>,
-    pub authorizing: bool,
+    next_request_id: u64,
+    in_flight: HashMap<u64, PendingElevation>,
     pub properties_meta: PropertiesMetaState,
 }
 
@@ -112,7 +138,8 @@ impl ElevationState {
             manager,
             status,
             pending: None,
-            authorizing: false,
+            next_request_id: 1,
+            in_flight: HashMap::new(),
             properties_meta: PropertiesMetaState::default(),
         }
     }
@@ -121,8 +148,45 @@ impl ElevationState {
         self.status.active
     }
 
+    pub fn is_authorizing(&self) -> bool {
+        !self.in_flight.is_empty()
+    }
+
     pub fn refresh_status(&mut self) {
         self.status = self.manager.status();
+    }
+
+    pub(super) fn invalidate_op(&mut self, op_id: u64) {
+        if self
+            .pending
+            .as_ref()
+            .and_then(PendingElevation::active_op_binding)
+            .is_some_and(|(id, _, _)| id == op_id)
+        {
+            self.pending = None;
+        }
+        self.in_flight
+            .retain(|_, req| req.active_op_binding().is_none_or(|(id, _, _)| id != op_id));
+    }
+
+    pub(super) fn invalidate_prompt(&mut self, op_id: u64, prompt_id: u64) {
+        if self
+            .pending
+            .as_ref()
+            .and_then(PendingElevation::active_op_binding)
+            .is_some_and(|(id, pid, _)| id == op_id && pid == prompt_id)
+        {
+            self.pending = None;
+        }
+        self.in_flight.retain(|_, req| {
+            req.active_op_binding()
+                .is_none_or(|(id, pid, _)| !(id == op_id && pid == prompt_id))
+        });
+    }
+
+    pub(super) fn invalidate_all(&mut self) {
+        self.pending = None;
+        self.in_flight.clear();
     }
 }
 
@@ -154,23 +218,27 @@ impl Sought {
     }
 
     pub(super) fn start_elevation_auth(&mut self, pending: PendingElevation) -> Task<Message> {
-        self.elevation.pending = Some(pending);
-        self.elevation.authorizing = true;
+        let request_id = self.elevation.next_request_id;
+        self.elevation.next_request_id += 1;
+        self.elevation.in_flight.insert(request_id, pending);
         let mgr = Arc::clone(&self.elevation.manager);
         let timeout = self.elevation_idle_timeout();
         spawn_blocking(move || {
             let res = mgr.ensure_elevated_fs(timeout).map(FsRef);
-            Message::ElevationAuthFinished { result: res }
+            Message::ElevationAuthFinished {
+                request_id,
+                result: res,
+            }
         })
     }
 
     pub(super) fn handle_elevation_auth_finished(
         &mut self,
+        request_id: u64,
         result: Result<Arc<dyn FileSystem>, ElevationError>,
     ) -> Task<Message> {
-        self.elevation.authorizing = false;
         self.elevation.refresh_status();
-        let Some(pending) = self.elevation.pending.take() else {
+        let Some(pending) = self.elevation.in_flight.remove(&request_id) else {
             return Task::none();
         };
 
@@ -182,33 +250,85 @@ impl Sought {
             }
             Err(err) => {
                 self.active_panel_mut().error = Some(err.to_string());
-                if matches!(pending, PendingElevation::ActiveOpSingle | PendingElevation::ActiveOpAll)
+                if let Some((op_id, prompt_id, item_path)) = pending.active_op_binding()
                     && let Some(active) = &self.active_op
+                    && active.op.id() == op_id
+                    && active
+                        .progress
+                        .permission_prompt
+                        .as_ref()
+                        .is_some_and(|p| p.id == prompt_id && p.path == item_path)
                 {
-                    active.op.resolve_permission(PermissionResolution::Cancel);
+                    active
+                        .op
+                        .resolve_permission_for(prompt_id, PermissionResolution::Cancel);
                 }
                 return Task::none();
             }
         };
 
         match pending {
-            PendingElevation::ActiveOpSingle => {
-                if let Some(active) = &mut self.active_op {
-                    active.progress.permission_prompt = None;
-                    active
-                        .op
-                        .resolve_permission(PermissionResolution::ElevateSingle(elev_fs));
+            PendingElevation::ActiveOpSingle {
+                op_id,
+                prompt_id,
+                item_path,
+            } => {
+                let delivered = if let Some(active) = &mut self.active_op
+                    && active.op.id() == op_id
+                    && active
+                        .progress
+                        .permission_prompt
+                        .as_ref()
+                        .is_some_and(|p| p.id == prompt_id && p.path == item_path)
+                {
+                    if active.op.resolve_permission_for(
+                        prompt_id,
+                        PermissionResolution::ElevateSingle(elev_fs),
+                    ) {
+                        active.progress.permission_prompt = None;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if delivered {
+                    self.reopen_progress_window_after_prompt()
+                } else {
+                    Task::none()
                 }
-                self.reopen_progress_window_after_prompt()
             }
-            PendingElevation::ActiveOpAll => {
-                if let Some(active) = &mut self.active_op {
-                    active.progress.permission_prompt = None;
-                    active
-                        .op
-                        .resolve_permission(PermissionResolution::ElevateAllForOp(elev_fs));
+            PendingElevation::ActiveOpAll {
+                op_id,
+                prompt_id,
+                item_path,
+            } => {
+                let delivered = if let Some(active) = &mut self.active_op
+                    && active.op.id() == op_id
+                    && active
+                        .progress
+                        .permission_prompt
+                        .as_ref()
+                        .is_some_and(|p| p.id == prompt_id && p.path == item_path)
+                {
+                    if active.op.resolve_permission_for(
+                        prompt_id,
+                        PermissionResolution::ElevateAllForOp(elev_fs),
+                    ) {
+                        active.progress.permission_prompt = None;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if delivered {
+                    self.reopen_progress_window_after_prompt()
+                } else {
+                    Task::none()
                 }
-                self.reopen_progress_window_after_prompt()
             }
             PendingElevation::CreateDir {
                 side,
@@ -296,7 +416,7 @@ impl Sought {
             self.panel_tabs_mut(side).clear_all_elevated_read_roots();
         }
         self.elevation.status = ElevationStatus::default();
-        self.elevation.pending = None;
+        self.elevation.invalidate_all();
         let mgr = Arc::clone(&self.elevation.manager);
         spawn_blocking(move || {
             mgr.drop_privileges();

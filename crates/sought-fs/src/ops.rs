@@ -8,6 +8,9 @@ use std::thread;
 const CHUNK_SIZE: usize = 1024 * 1024;
 const FAST_COPY_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
+static NEXT_OP_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_PROMPT_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Whether a background [`FileOperation`] is copying, moving, or deleting entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileOpKind {
@@ -55,6 +58,7 @@ pub struct FileConflict {
 /// Information about a single permission failure awaiting user decision mid-operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionPrompt {
+    pub id: u64,
     pub op_kind: FileOpKind,
     pub action: FsAction,
     pub path: PathBuf,
@@ -159,6 +163,7 @@ impl FileOpProgress {
 /// Handle to an asynchronous background file operation (copy, move, or delete).
 #[derive(Clone)]
 pub struct FileOperation {
+    id: u64,
     progress: Arc<Mutex<FileOpProgress>>,
     bytes_done: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
@@ -168,6 +173,11 @@ pub struct FileOperation {
 }
 
 impl FileOperation {
+    /// Return the unique identifier for this operation instance.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Return a cloned snapshot of the current progress.
     pub fn progress(&self) -> FileOpProgress {
         let mut snapshot = self.progress.lock().unwrap().clone();
@@ -203,6 +213,26 @@ impl FileOperation {
             guard.permission_prompt = None;
         }
         cvar.notify_all();
+    }
+
+    /// Resolve the currently pending permission prompt only if its [`PermissionPrompt::id`] matches.
+    ///
+    /// Returns `true` if the prompt matched and the resolution was delivered.
+    pub fn resolve_permission_for(&self, prompt_id: u64, resolution: PermissionResolution) -> bool {
+        let (lock, cvar) = &*self.permission_sync;
+        let mut slot = lock.lock().unwrap();
+        let mut guard = self.progress.lock().unwrap();
+        if guard.permission_prompt.as_ref().map(|p| p.id) != Some(prompt_id) {
+            return false;
+        }
+        if matches!(resolution, PermissionResolution::Cancel) {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
+        slot.resolution = Some(resolution);
+        guard.permission_prompt = None;
+        drop(guard);
+        cvar.notify_all();
+        true
     }
 
     /// Request cooperative cancellation during the source scan, between files, and on every
@@ -458,6 +488,7 @@ pub fn start_delete_interactive(
     });
 
     FileOperation {
+        id: NEXT_OP_ID.fetch_add(1, Ordering::Relaxed),
         progress,
         bytes_done,
         cancelled,
@@ -531,6 +562,7 @@ fn spawn_op(
     });
 
     FileOperation {
+        id: NEXT_OP_ID.fetch_add(1, Ordering::Relaxed),
         progress,
         bytes_done,
         cancelled,
@@ -579,6 +611,7 @@ impl OpContext<'_> {
         }
 
         let prompt = PermissionPrompt {
+            id: NEXT_PROMPT_ID.fetch_add(1, Ordering::Relaxed),
             op_kind: self.kind,
             action,
             path,

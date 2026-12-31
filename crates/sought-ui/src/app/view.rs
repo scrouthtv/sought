@@ -62,7 +62,7 @@ impl Sought {
             if let Some(prompt) = &active.progress.permission_prompt {
                 return view_permission_prompt_window(
                     prompt,
-                    self.elevation.authorizing,
+                    self.elevation.is_authorizing(),
                     self.appearance.palette,
                 );
             }

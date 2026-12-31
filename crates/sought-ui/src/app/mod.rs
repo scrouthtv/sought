@@ -348,6 +348,12 @@ impl Sought {
         self.active_op.as_ref().map(|a| a.window_id)
     }
 
+    pub fn active_op_permission_prompt(&self) -> Option<&sought_fs::PermissionPrompt> {
+        self.active_op
+            .as_ref()
+            .and_then(|a| a.progress.permission_prompt.as_ref())
+    }
+
     pub fn has_active_conflict(&self) -> bool {
         self.active_op
             .as_ref()
@@ -873,16 +879,42 @@ impl Sought {
                     Some("Permissions updated.".to_string());
                 self.reload_all_tabs(false, None)
             }
-            Message::ElevationAuthFinished { result } => {
-                self.handle_elevation_auth_finished(result.map(|r| r.0))
+            Message::ElevationAuthFinished { request_id, result } => {
+                self.handle_elevation_auth_finished(request_id, result.map(|r| r.0))
             }
             Message::ElevationStatusTick => self.handle_elevation_status_tick(),
             Message::DropElevatedPrivileges => self.handle_drop_elevated_privileges(),
             Message::ResolvePermissionSingle => {
-                self.start_elevation_auth(PendingElevation::ActiveOpSingle)
+                let Some(active) = &self.active_op else {
+                    return Task::none();
+                };
+                let Some(prompt) = &active.progress.permission_prompt else {
+                    return Task::none();
+                };
+                let op_id = active.op.id();
+                let prompt_id = prompt.id;
+                let item_path = prompt.path.clone();
+                self.start_elevation_auth(PendingElevation::ActiveOpSingle {
+                    op_id,
+                    prompt_id,
+                    item_path,
+                })
             }
             Message::ResolvePermissionAllForOp => {
-                self.start_elevation_auth(PendingElevation::ActiveOpAll)
+                let Some(active) = &self.active_op else {
+                    return Task::none();
+                };
+                let Some(prompt) = &active.progress.permission_prompt else {
+                    return Task::none();
+                };
+                let op_id = active.op.id();
+                let prompt_id = prompt.id;
+                let item_path = prompt.path.clone();
+                self.start_elevation_auth(PendingElevation::ActiveOpAll {
+                    op_id,
+                    prompt_id,
+                    item_path,
+                })
             }
             Message::ResolvePermissionSkip => self.handle_resolve_permission_skip(),
             Message::ResolvePermissionCancel => self.handle_resolve_permission_cancel(),
