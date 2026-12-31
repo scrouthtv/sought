@@ -11,6 +11,7 @@ path = "src/main.rs"
 default = [
     "desktop-integration",
     "preview-code",
+    "preview-html",
     "preview-image",
     "preview-markdown",
     "preview-pdf",
@@ -18,6 +19,7 @@ default = [
 desktop-integration = []
 papirus-icons = []
 preview-code = ["sought-preview/code"]
+preview-html = ["sought-preview/html"]
 preview-image = ["sought-preview/image"]
 preview-markdown = ["sought-preview/markdown"]
 preview-pdf = ["sought-preview/pdf"]

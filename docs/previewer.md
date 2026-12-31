@@ -35,6 +35,7 @@ The crate exposes a self-contained `struct Previewer` backed by an open `Preview
 | **Markdown** | `text/markdown`, `text/x-markdown`, `.md`/`.markdown`/`.mdown`/`.mkd` | `70` | `markdown` (default on) | Rendered via `iced::widget::markdown` |
 | **Image** | `image/*` | `80` | `image` (default on) | Raster (`iced::widget::image`) + SVG (`iced::widget::svg`) with pan/zoom |
 | **PDF** | `application/pdf` | `90` | `pdf` (default on) | Pure-Rust `hayro 0.10` + `RenderCache`, two-tier low-res pre-render + full-res LRU cache & ±1 prefetch |
+| **HTML** | `text/html`, `application/xhtml+xml`, `.html`/`.htm`/`.xhtml` | `90` | `html` (default on, enables `markdown`) | Safe non-interactive HTML via `htmd` (`html5ever`) → `SelectableMarkdownViewer`; local media & local `<iframe>` via `FileSystem`, zero scripts/remote fetches |
 
 For slim binaries with only **Text** and **Hex**, build with `--no-default-features`:
 
@@ -139,4 +140,26 @@ To support future file discovery by contents without instantiating GUI widgets o
 | **Markdown** | `true` | Uses `stream::search_utf8_stream` over the raw Markdown source. |
 | **Image** | SVG only (`image/svg+xml` / `.svg`) | Uses `stream::search_utf8_stream` for SVG text; raster images return `Unsupported` (OCR deferred). |
 | **PDF** | `true` | Parses via `hayro` and extracts text page-by-page with a headless `Device` (no rasterization), reporting 1-based page numbers in `SearchMatch::location`. |
+| **HTML** | `true` | Converts HTML through `htmd` with scripts/styles/forms stripped, then searches visible document text with `stream::search_in_str`. |
 | **Hex** | `false` | Not searchable (`SearchOutcome::Unsupported`). |
+
+---
+
+## 7. HTML Viewer (`html` Feature) & Crate Choice
+
+`HtmlModule` (`crates/sought-preview/src/viewers/html.rs`, priority `90`) provides a safe, non-interactive preview for `.html`, `.htm`, and `.xhtml` files by converting WHATWG-parsed HTML5 to Markdown via **`htmd` (`0.8`, pure-Rust `html5ever` + `ego-tree`)** and rendering it through the shared `SelectableMarkdownViewer`.
+
+### Why `htmd` (and Alternatives Considered)
+
+- **`htmd` (chosen)**: Minimal pure-Rust dependency tree (13 crates total), spec-compliant `html5ever` parsing, built-in `skip_tags(...)`, custom element handlers for links/images/iframes, and direct reuse of `SelectableMarkdownViewer` (dark/light theming, read-only cursor, selection, `Ctrl+C`, and two-step `Escape`).
+- **`scraper` / raw `html5ever` + custom Iced renderer**: Would require maintaining a full custom HTML-to-Iced layout & table widget (~600–1000 LOC) without adding CSS layout.
+- **`tl`**: Very fast zero-copy parser, but not WHATWG spec-compliant and fragile on malformed real-world HTML.
+- **`blitz-dom` + `blitz-paint`**: Full HTML/CSS layout engine (Stylo + Taffy + Parley + ICU4X), but brings ~150+ crates, pixel-buffer rendering (losing native Iced text selection/theming), and much heavier compile times than needed for a lightweight file previewer.
+
+### Security Model
+
+- **Stripped / never executed**: `<script>`, `<style>`, `<noscript>`, `<object>`, `<embed>`, `<applet>`, `<form>`, `<input>`, `<button>`, `<select>`, `<textarea>`, `<canvas>`, `<template>`, `<head>`, `<video>`, `<audio>`, `<source>`, `<meta>`, `<link>`.
+- **Zero remote network I/O**: `http://`, `https://`, `//`, and `data:` URLs are never fetched (`<img>` falls back to `[Image: alt]`, remote `<iframe>` is dropped).
+- **Local media & local `<iframe>` via `FileSystem`**: Relative paths resolve against the previewed HTML file's parent directory using `Arc<dyn FileSystem>` (with `MAX_IFRAME_DEPTH = 3` and a visited-path cycle guard).
+- **Strict link scheme allowlist**: Only `http://`, `https://`, and `mailto:` links are clickable; `javascript:`, `file:`, `data:`, and `vbscript:` links are neutralized to plain text.
+- **Bidi / control sanitization**: Unsafe display characters are stripped before rendering.

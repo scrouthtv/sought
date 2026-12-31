@@ -1,6 +1,8 @@
 #[cfg(feature = "code")]
 pub mod code;
 pub mod hex;
+#[cfg(feature = "html")]
+pub mod html;
 #[cfg(feature = "image")]
 pub mod image;
 #[cfg(feature = "markdown")]

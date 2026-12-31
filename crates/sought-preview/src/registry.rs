@@ -370,6 +370,8 @@ pub fn default_registry() -> PreviewRegistry {
     let mut reg = PreviewRegistry::new();
     #[cfg(feature = "pdf")]
     reg.register(Arc::new(crate::viewers::pdf::PdfModule));
+    #[cfg(feature = "html")]
+    reg.register(Arc::new(crate::viewers::html::HtmlModule));
     #[cfg(feature = "image")]
     reg.register(Arc::new(crate::viewers::image::ImageModule));
     #[cfg(feature = "markdown")]

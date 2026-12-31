@@ -102,7 +102,7 @@ fn spans_to_plain(md_text: &markdown::Text, style: markdown::Style) -> String {
         .collect()
 }
 
-fn collect_markdown_blocks(items: &[markdown::Item], style: markdown::Style) -> Vec<String> {
+pub(crate) fn collect_markdown_blocks(items: &[markdown::Item], style: markdown::Style) -> Vec<String> {
     struct BlockCollector {
         blocks: RefCell<Vec<String>>,
     }
@@ -159,11 +159,19 @@ fn collect_markdown_blocks(items: &[markdown::Item], style: markdown::Style) -> 
     collector.blocks.into_inner()
 }
 
-struct SelectableMarkdownViewer<'b> {
-    palette: AppPalette,
-    cursor: &'b TextCursorState,
-    block_lens: Vec<usize>,
-    next_idx: Cell<usize>,
+#[cfg(feature = "image")]
+pub(crate) enum LocalImageHandle {
+    Raster(iced::widget::image::Handle),
+    Svg(iced::widget::svg::Handle),
+}
+
+pub(crate) struct SelectableMarkdownViewer<'b> {
+    pub(crate) palette: AppPalette,
+    pub(crate) cursor: &'b TextCursorState,
+    pub(crate) block_lens: Vec<usize>,
+    pub(crate) next_idx: Cell<usize>,
+    #[cfg(feature = "image")]
+    pub(crate) local_images: Option<&'b std::collections::HashMap<String, LocalImageHandle>>,
 }
 
 impl<'b> SelectableMarkdownViewer<'b> {
@@ -223,6 +231,47 @@ impl<'b> SelectableMarkdownViewer<'b> {
 impl<'a> markdown::Viewer<'a, PreviewEvent> for SelectableMarkdownViewer<'a> {
     fn on_link_click(url: markdown::Uri) -> PreviewEvent {
         PreviewEvent::OpenUrl(url.to_string())
+    }
+
+    fn image(
+        &self,
+        settings: markdown::Settings,
+        url: &'a markdown::Uri,
+        title: &'a str,
+        alt: &markdown::Text,
+    ) -> Element<'a, PreviewEvent> {
+        #[cfg(feature = "image")]
+        if let Some(images) = self.local_images
+            && let Some(handle) = images.get(url.as_str())
+        {
+            return match handle {
+                LocalImageHandle::Raster(h) => iced::widget::image(h.clone())
+                    .content_fit(iced::ContentFit::Contain)
+                    .width(Length::Shrink)
+                    .height(Length::Shrink)
+                    .into(),
+                LocalImageHandle::Svg(h) => iced::widget::svg(h.clone())
+                    .content_fit(iced::ContentFit::Contain)
+                    .width(Length::Shrink)
+                    .height(Length::Shrink)
+                    .into(),
+            };
+        }
+        let alt_plain = spans_to_plain(alt, settings.style);
+        let label = if !alt_plain.trim().is_empty() {
+            format!("[Image: {alt_plain}]")
+        } else if !title.trim().is_empty() {
+            format!("[Image: {title}]")
+        } else {
+            format!("[Image: {url}]")
+        };
+        container(
+            text(label)
+                .size(settings.text_size.0 * 0.9)
+                .color(to_color(self.palette.muted_fg)),
+        )
+        .padding(Padding::from([4, 8]))
+        .into()
     }
 
     fn heading(
@@ -746,6 +795,8 @@ impl PreviewInstance for MarkdownInstance {
                     cursor: &self.cursor,
                     block_lens: blocks.iter().map(|s| s.chars().count()).collect(),
                     next_idx: Cell::new(0),
+                    #[cfg(feature = "image")]
+                    local_images: None,
                 };
                 let content = markdown::view_with(items, settings, &viewer);
                 scrollable(container(content).padding(Padding::from([12, 16])).width(Length::Fill))

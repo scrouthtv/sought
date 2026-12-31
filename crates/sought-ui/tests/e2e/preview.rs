@@ -405,3 +405,24 @@ fn markdown_preview_cursor_selection_and_escape_render() {
     h.press_named(Named::Escape);
     assert!(h.app.preview.windows.is_empty());
 }
+
+#[cfg(feature = "preview-html")]
+#[test]
+fn html_preview_defaults_renders_and_switches_to_code() {
+    let mut h = TestHarness::new_with_fixture();
+    let html_bytes = b"<html><head><title>Page</title></head><body><h1>Hello HTML</h1><script>alert(1)</script><p>Safe text.</p></body></html>";
+    h.fs.add_file("/home/alex/projects/sought/index.html", html_bytes.to_vec());
+    h.press_char_with_mods("r", primary_mod());
+
+    let idx = h.cursor_index_of(Side::Left, "index.html");
+    h.update(Message::RowClicked(Side::Left, idx));
+    h.press_named(Named::F3);
+    let win_id = *h.app.preview.windows.keys().next().expect("html preview open");
+    assert_eq!(
+        h.app.preview.windows.get(&win_id).unwrap().active_module_label(),
+        Some("HTML")
+    );
+    h.assert_window_renders(win_id, Size::new(720.0, 480.0));
+    h.press_char("q");
+    assert!(h.app.preview.windows.is_empty());
+}
