@@ -59,7 +59,15 @@ pub(crate) fn read_chunk_sync(
     chunk_bytes: usize,
     cancel: &AtomicBool,
 ) -> Result<(Vec<u8>, Option<u64>, bool, bool), String> {
-    let total_size = fs.file_size(path).ok();
+    let total_size = match fs.lookup_metadata(path, &sought_fs::RequestContext::default()) {
+        Ok(Some(metadata)) => metadata.size.exact(),
+        Ok(None) => None,
+        Err(error) if error.kind == sought_fs::LookupErrorKind::Unsupported => {
+            fs.file_size(path).ok().filter(|size| *size > 0)
+        }
+        // Opening the reader provides the actionable error for this read.
+        Err(_) => None,
+    };
     let seek_handle = fs.open_read_seek(path)?;
     let seekable = seek_handle.is_some();
 
@@ -251,6 +259,22 @@ mod tests {
             read_chunk_sync(&fs, std::path::Path::new("/data.bin"), 900, 256, &cancel).unwrap();
         assert_eq!(jumped, &data[900..1024]);
         assert!(eof2);
+    }
+
+    #[test]
+    fn unknown_or_estimated_length_does_not_end_preview_early() {
+        let fs = MockFs::new(true);
+        let path = std::path::Path::new("/generated");
+        fs.add_file(path, b"still producing bytes".to_vec());
+        let cancel = AtomicBool::new(false);
+
+        for hint in [sought_fs::SizeHint::Unknown, sought_fs::SizeHint::Estimated(0)] {
+            fs.set_metadata_size_hint(path, hint);
+            let (bytes, total, eof, _) = read_chunk_sync(&fs, path, 0, 5, &cancel).unwrap();
+            assert_eq!(bytes, b"still");
+            assert_eq!(total, None);
+            assert!(!eof);
+        }
     }
 
     #[test]

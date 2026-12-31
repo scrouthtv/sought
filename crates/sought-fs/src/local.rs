@@ -28,6 +28,49 @@ fn directory_link_is_cyclic(
         .any(|ancestor| canonicalize(ancestor).as_ref() == Some(&target))
 }
 
+fn entry_flags(
+    name: &str,
+    node: Option<&fs::Metadata>,
+    target: Option<&fs::Metadata>,
+) -> crate::EntryFlags {
+    let mut flags = crate::EntryFlags {
+        hidden: name.starts_with('.'),
+        readonly: node.is_some_and(|meta| meta.permissions().readonly()),
+        ..crate::EntryFlags::default()
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        flags.hidden |= node.is_some_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0);
+    }
+    if let Some(meta) = target {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+            use crate::SpecialKind;
+
+            flags.executable = meta.is_file() && meta.permissions().mode() & 0o111 != 0;
+            let file_type = meta.file_type();
+            flags.special = if file_type.is_fifo() {
+                Some(SpecialKind::Fifo)
+            } else if file_type.is_socket() {
+                Some(SpecialKind::Socket)
+            } else if file_type.is_block_device() {
+                Some(SpecialKind::BlockDevice)
+            } else if file_type.is_char_device() {
+                Some(SpecialKind::CharacterDevice)
+            } else {
+                None
+            };
+        }
+        if !meta.is_file() && !meta.is_dir() && !meta.is_symlink() && flags.special.is_none() {
+            flags.special = Some(crate::SpecialKind::Other);
+        }
+    }
+    flags
+}
+
 impl FileSystem for LocalFs {
     fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
         let mut entries = self.read_directory_unsorted(path)?;
@@ -107,6 +150,7 @@ impl FileSystem for LocalFs {
                 ext,
                 path: entry_path,
                 kind,
+                flags: entry_flags(&raw_name, meta_for_display.as_ref(), target_meta.as_ref()),
                 size_bytes,
                 size_text,
                 date_text,
@@ -280,6 +324,49 @@ impl FileSystem for LocalFs {
             .map_err(|err| format!("Cannot copy '{}' to '{}': {err}", src.display(), dest.display()))
     }
 
+    fn lookup_metadata(
+        &self,
+        path: &Path,
+        context: &crate::RequestContext,
+    ) -> Result<Option<crate::EntryMetadata>, crate::LookupError> {
+        use std::io::ErrorKind;
+
+        context.charge(0, 1)?;
+        let node = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(crate::LookupError::from_io(error)),
+        };
+        let is_link = node.is_symlink();
+        let followed = if is_link {
+            context.check_cancelled()?;
+            match fs::metadata(path) {
+                Ok(meta) => Some(meta),
+                Err(error) if error.kind() == ErrorKind::NotFound => None,
+                Err(error) => return Err(crate::LookupError::from_io(error)),
+            }
+        } else {
+            None
+        };
+        context.check_cancelled()?;
+        let target = if is_link { followed.as_ref() } else { Some(&node) };
+        let kind = match (is_link, target.is_some_and(fs::Metadata::is_dir)) {
+            (true, true) => EntryKind::SymlinkDir,
+            (true, false) => EntryKind::SymlinkFile,
+            (false, true) => EntryKind::Dir,
+            (false, false) => EntryKind::File,
+        };
+        let mut metadata = crate::EntryMetadata::new(kind);
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        metadata.flags = entry_flags(&name, Some(&node), target);
+        // Some virtual kernel files are regular files with a reported length of zero.
+        metadata.size = target
+            .filter(|meta| meta.is_file() && meta.len() != 0)
+            .map_or(crate::SizeHint::Unknown, |meta| crate::SizeHint::Exact(meta.len()));
+        metadata.modified = target.unwrap_or(&node).modified().ok();
+        Ok(Some(metadata))
+    }
+
     fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
         fs::canonicalize(path).ok()
     }
@@ -378,6 +465,7 @@ impl FileSystem for LocalFs {
             ext,
             path: path.to_path_buf(),
             kind,
+            flags: entry_flags(&raw_name, Some(&sym_meta), target_meta.as_ref()),
             size_bytes,
             size_text,
             date_text,

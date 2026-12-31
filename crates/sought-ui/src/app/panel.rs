@@ -1417,6 +1417,7 @@ mod tests {
             ext,
             path: PathBuf::from(format!("/test/{name}")),
             kind,
+            flags: sought_fs::EntryFlags::default(),
             size_bytes: None,
             size_text: String::new(),
             date_text: String::new(),

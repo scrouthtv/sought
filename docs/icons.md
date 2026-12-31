@@ -238,3 +238,6 @@ In `crates/sought-ui/src/ui/panel.rs`, `EntryKind::SymlinkDir` and `EntryKind::S
 | [`crates/sought-ui/src/ui/panel.rs`](../crates/sought-ui/src/ui/panel.rs) | Dynamic icon/row sizing (`row_height_for_font_size`, `icon_size_for_font_size`), zero-padding icon cell centering, header alignment, and symlink badge overlay (`stack!`) |
 | [`crates/sought-ui/src/app/tasks.rs`](../crates/sought-ui/src/app/tasks.rs) | Runs background MIME & platform icon resolution for startup and directory updates, then sends `ResolvedIcons` back to the UI |
 | [`crates/sought-ui/src/app/dialogs.rs`](../crates/sought-ui/src/app/dialogs.rs) | Resolves file conflict dialog icons asynchronously via `IconResolver` and `Message::ConflictIconsReady` |
+
+
+MIME detection takes the executable flag from provider metadata. The displayed attribute text can vary by platform or provider without affecting classification. A provider with typed lookup can also report special nodes and optional access hints without formatting them for the UI.

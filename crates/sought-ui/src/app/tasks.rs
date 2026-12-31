@@ -283,7 +283,7 @@ impl Sought {
                 None | Some("application/x-executable")
             ) && !tab.icon_work.sniffed_paths.contains(&entry.path)
             {
-                let executable = entry.attr_text.starts_with('-') && entry.attr_text.contains('x');
+                let executable = entry.flags.executable;
                 pending_files.push((entry.path.clone(), entry.display_file_name(), executable));
             }
         }
