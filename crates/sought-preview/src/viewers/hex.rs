@@ -1,6 +1,7 @@
 use crate::registry::{HexColumn, PreviewContext, PreviewEvent, PreviewInstance, PreviewModule};
 use crate::stream::read_chunk_task;
 use crate::styles::{control_button_style, divider_style, input_style, tab_button_style, to_color};
+use crate::virtual_scrollbar::VirtualScrollbar;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
 use iced::advanced::text::{self as adv_text, Text as AdvText};
@@ -26,6 +27,10 @@ const BYTES_PER_ROW: usize = 16;
 const ROW_HEIGHT: f32 = 18.0;
 const OVERSCAN_ROWS: usize = 20;
 const HEX_ROW_CHARS: usize = 78;
+/// Sliding window size for large seekable files (512 KiB = 32,768 rows, O(1) RAM).
+const HEX_WINDOW_BYTES: usize = 512 * 1024;
+/// Maximum RAM retained for non-seekable / streaming-only files before trimming old rows.
+const HEX_STREAM_MAX_RAM_BYTES: usize = 4 * 1024 * 1024;
 const COPIED_TOAST_DURATION: Duration = Duration::from_millis(1500);
 const UNFOCUS_ID: &str = "__sought_preview_unfocus__";
 
@@ -398,6 +403,8 @@ struct HexInstance {
     anchor: Option<usize>,
     active_column: HexColumn,
     pending_cursor_offset: Option<usize>,
+    pending_scroll_byte: Option<u64>,
+    pending_virtual_ratio: Option<f32>,
     dragging: bool,
     modifiers: Modifiers,
     inspector_signed: bool,
@@ -427,6 +434,8 @@ impl Default for HexInstance {
             anchor: None,
             active_column: HexColumn::Hex,
             pending_cursor_offset: None,
+            pending_scroll_byte: None,
+            pending_virtual_ratio: None,
             dragging: false,
             modifiers: Modifiers::empty(),
             inspector_signed: true,
@@ -480,8 +489,63 @@ impl HexInstance {
         if h > 0.0 { h } else { ROW_HEIGHT }
     }
 
+    /// True when the file is seekable and larger than a single sliding window, so Hex keeps
+    /// O(1) RAM (`HEX_WINDOW_BYTES`) and drives a byte-exact `VirtualScrollbar`.
+    fn is_windowed(&self) -> bool {
+        self.seekable && self.total_size.is_some_and(|t| t > HEX_WINDOW_BYTES as u64)
+    }
+
+    /// Compute `(position, thumb_ratio)` in `0.0..=1.0` for the exact byte-mapped scrollbar.
+    fn virtual_scrollbar_metrics(&self) -> (f32, f32) {
+        let total = self.total_size.unwrap_or(self.bytes.len() as u64).max(1);
+        let total_rows = total.div_ceil(BYTES_PER_ROW as u64).max(1);
+        let vp_h = if self.viewport_height > 0.0 {
+            self.viewport_height
+        } else {
+            600.0
+        };
+        let row_h = self.effective_row_height();
+        let visible_rows = ((vp_h / row_h).ceil() as u64).max(1);
+        let top_row = (self.base_offset / BYTES_PER_ROW as u64)
+            + ((self.scroll_y / row_h).floor().max(0.0) as u64);
+        let max_top = total_rows.saturating_sub(visible_rows);
+        let pos = if max_top == 0 {
+            0.0
+        } else {
+            (top_row as f64 / max_top as f64).clamp(0.0, 1.0) as f32
+        };
+        let thumb_ratio = (visible_rows as f64 / total_rows as f64).clamp(0.0, 1.0) as f32;
+        (pos, thumb_ratio)
+    }
+
+    /// Seek the sliding window so `target_byte` sits comfortably inside the loaded `HEX_WINDOW_BYTES`.
+    fn seek_window(
+        &mut self,
+        ctx: &PreviewContext,
+        target_byte: u64,
+        lead_fraction_quarters: u64,
+    ) -> Task<PreviewEvent> {
+        let total = self.total_size.unwrap_or(u64::MAX);
+        let clamped_target = target_byte.min(total.saturating_sub(1));
+        let lead = (HEX_WINDOW_BYTES as u64 * lead_fraction_quarters) / 4;
+        let mut window_base = clamped_target.saturating_sub(lead);
+        if total < u64::MAX && window_base + HEX_WINDOW_BYTES as u64 > total {
+            window_base = total.saturating_sub(HEX_WINDOW_BYTES as u64);
+        }
+        window_base = (window_base / BYTES_PER_ROW as u64) * BYTES_PER_ROW as u64;
+        self.loading = true;
+        self.pending_scroll_byte = Some(clamped_target);
+        read_chunk_task(ctx, window_base, HEX_WINDOW_BYTES)
+    }
+
+    fn current_top_byte(&self) -> u64 {
+        let row_h = self.effective_row_height();
+        let top_row = (self.scroll_y / row_h).floor().max(0.0) as u64;
+        self.base_offset + top_row * BYTES_PER_ROW as u64
+    }
+
     fn maybe_autofill_viewport(&mut self, ctx: &PreviewContext) -> Task<PreviewEvent> {
-        if self.loading || self.eof {
+        if self.loading || self.eof || self.is_windowed() {
             return Task::none();
         }
         let vp_h = if self.viewport_height > 0.0 {
@@ -544,6 +608,21 @@ impl HexInstance {
             Id::from(self.scroll_id.clone()),
             AbsoluteOffset { x: 0.0, y: new_y },
         );
+        if self.is_windowed() {
+            if !self.loading {
+                let near_bottom = row_idx + 24 >= self.row_count();
+                let near_top = row_idx < 24;
+                if near_bottom && !self.eof {
+                    let top_byte = self.current_top_byte();
+                    return Task::batch([scroll_task, self.seek_window(ctx, top_byte, 1)]);
+                }
+                if near_top && self.base_offset > 0 {
+                    let top_byte = self.current_top_byte();
+                    return Task::batch([scroll_task, self.seek_window(ctx, top_byte, 3)]);
+                }
+            }
+            return scroll_task;
+        }
         let near_bottom = row_idx + 24 >= self.row_count();
         if near_bottom && !self.loading && !self.eof {
             self.loading = true;
@@ -1095,9 +1174,11 @@ impl PreviewInstance for HexInstance {
         self.anchor = None;
         self.active_column = HexColumn::Hex;
         self.pending_cursor_offset = None;
+        self.pending_scroll_byte = None;
+        self.pending_virtual_ratio = None;
         self.dragging = false;
         self.copied_feedback = None;
-        let chunk_bytes = (ctx.config.clamped_chunk_size_kb() as usize) * 1024;
+        let chunk_bytes = (ctx.config.clamped_chunk_size_kb() as usize * 1024).min(HEX_WINDOW_BYTES);
         read_chunk_task(ctx, 0, chunk_bytes)
     }
 
@@ -1144,8 +1225,71 @@ impl PreviewInstance for HexInstance {
                 self.total_size = total_size;
                 self.eof = eof;
                 self.seekable = seekable;
+                let mut tasks = Vec::new();
+                if self.is_windowed() {
+                    // O(1)-RAM sliding window: replace buffer with the new window.
+                    self.base_offset = offset;
+                    self.bytes = bytes;
+                    self.anchor = None;
+                    let row_h = self.effective_row_height();
+                    let vp_h = if self.viewport_height > 0.0 {
+                        self.viewport_height
+                    } else {
+                        600.0
+                    };
+                    let max_scroll =
+                        (self.row_count() as f32 * row_h + 12.0 - vp_h).max(0.0);
+                    if let Some(target_byte) = self.pending_scroll_byte.take() {
+                        let rel = target_byte.saturating_sub(self.base_offset) as usize;
+                        let target_row = rel / BYTES_PER_ROW;
+                        self.scroll_y = (target_row as f32 * row_h).clamp(0.0, max_scroll);
+                        if let Some(cur) = self.pending_cursor_offset.take() {
+                            self.cursor = cur.min(self.bytes.len().saturating_sub(1));
+                        } else {
+                            self.cursor = rel.min(self.bytes.len().saturating_sub(1));
+                        }
+                        tasks.push(operation::scroll_to(
+                            Id::from(self.scroll_id.clone()),
+                            AbsoluteOffset {
+                                x: 0.0,
+                                y: self.scroll_y,
+                            },
+                        ));
+                    } else {
+                        self.scroll_y = 0.0;
+                        let target = self.pending_cursor_offset.take().unwrap_or(0);
+                        self.cursor = target.min(self.bytes.len().saturating_sub(1));
+                    }
+                    if let Some(ratio) = self.pending_virtual_ratio.take() {
+                        tasks.push(Task::done(PreviewEvent::VirtualScrollTo(ratio)));
+                    }
+                    return if tasks.is_empty() {
+                        Task::none()
+                    } else {
+                        Task::batch(tasks)
+                    };
+                }
                 if offset == self.base_offset + self.bytes.len() as u64 {
                     self.bytes.extend_from_slice(&bytes);
+                    // Non-seekable stream RAM cap: trim oldest full rows if exceeding 4 MiB.
+                    if !self.seekable && self.bytes.len() > HEX_STREAM_MAX_RAM_BYTES {
+                        let trim = ((self.bytes.len() / 2) / BYTES_PER_ROW) * BYTES_PER_ROW;
+                        if trim > 0 && trim < self.bytes.len() {
+                            self.bytes.drain(..trim);
+                            self.base_offset += trim as u64;
+                            self.cursor = self.cursor.saturating_sub(trim);
+                            self.anchor = self.anchor.map(|a| a.saturating_sub(trim));
+                            let trim_px = (trim / BYTES_PER_ROW) as f32 * self.effective_row_height();
+                            self.scroll_y = (self.scroll_y - trim_px).max(0.0);
+                            tasks.push(operation::scroll_to(
+                                Id::from(self.scroll_id.clone()),
+                                AbsoluteOffset {
+                                    x: 0.0,
+                                    y: self.scroll_y,
+                                },
+                            ));
+                        }
+                    }
                 } else {
                     // Fresh window from a jump
                     self.base_offset = offset;
@@ -1155,7 +1299,13 @@ impl PreviewInstance for HexInstance {
                     let target = self.pending_cursor_offset.take().unwrap_or(0);
                     self.cursor = target.min(self.bytes.len().saturating_sub(1));
                 }
-                self.maybe_autofill_viewport(ctx)
+                let fill = self.maybe_autofill_viewport(ctx);
+                if tasks.is_empty() {
+                    fill
+                } else {
+                    tasks.push(fill);
+                    Task::batch(tasks)
+                }
             }
             PreviewEvent::LoadError {
                 generation,
@@ -1180,6 +1330,22 @@ impl PreviewInstance for HexInstance {
                 self.scroll_y = vp.absolute_offset().y;
                 self.viewport_height = vp.bounds().height;
                 self.content_height = vp.content_bounds().height;
+                if self.is_windowed() {
+                    if !self.loading && self.content_height > 0.0 {
+                        let near_bottom =
+                            self.scroll_y + self.viewport_height >= self.content_height * 0.85;
+                        let near_top = self.scroll_y <= self.content_height * 0.15;
+                        if near_bottom && !self.eof {
+                            let top_byte = self.current_top_byte();
+                            return self.seek_window(ctx, top_byte, 1);
+                        }
+                        if near_top && self.base_offset > 0 {
+                            let top_byte = self.current_top_byte();
+                            return self.seek_window(ctx, top_byte, 3);
+                        }
+                    }
+                    return Task::none();
+                }
                 let near_bottom = self.content_height > 0.0
                     && self.scroll_y + self.viewport_height >= self.content_height * 0.85;
                 if near_bottom && !self.loading && !self.eof {
@@ -1189,6 +1355,48 @@ impl PreviewInstance for HexInstance {
                     return read_chunk_task(ctx, next_offset, chunk_bytes);
                 }
                 Task::none()
+            }
+            PreviewEvent::VirtualScrollTo(ratio) => {
+                if !self.is_windowed() {
+                    return Task::none();
+                }
+                let total = self.total_size.unwrap_or(0);
+                if total == 0 {
+                    return Task::none();
+                }
+                let row_h = self.effective_row_height();
+                let vp_h = if self.viewport_height > 0.0 {
+                    self.viewport_height
+                } else {
+                    600.0
+                };
+                let total_rows = total.div_ceil(BYTES_PER_ROW as u64);
+                let visible_rows = ((vp_h / row_h).ceil() as u64).max(1);
+                let max_top_row = total_rows.saturating_sub(visible_rows);
+                let target_row = (ratio.clamp(0.0, 1.0) as f64 * max_top_row as f64).round() as u64;
+                let target_byte = target_row * BYTES_PER_ROW as u64;
+                let win_end = self.base_offset + self.bytes.len() as u64;
+                let vis_bytes = visible_rows * BYTES_PER_ROW as u64;
+                if target_byte >= self.base_offset
+                    && (target_byte + vis_bytes <= win_end || self.eof)
+                {
+                    // Already inside the current window: scroll instantaneously without I/O.
+                    let local_row = (target_byte - self.base_offset) / BYTES_PER_ROW as u64;
+                    let max_scroll = (self.row_count() as f32 * row_h + 12.0 - vp_h).max(0.0);
+                    self.scroll_y = (local_row as f32 * row_h).clamp(0.0, max_scroll);
+                    return operation::scroll_to(
+                        Id::from(self.scroll_id.clone()),
+                        AbsoluteOffset {
+                            x: 0.0,
+                            y: self.scroll_y,
+                        },
+                    );
+                }
+                if self.loading {
+                    self.pending_virtual_ratio = Some(ratio);
+                    return Task::none();
+                }
+                self.seek_window(ctx, target_byte, 1)
             }
             PreviewEvent::HexCursorPress {
                 byte_idx,
@@ -1310,6 +1518,19 @@ impl PreviewInstance for HexInstance {
             Id::from(self.scroll_id.clone()),
             AbsoluteOffset { x: 0.0, y: new_y },
         );
+        if self.is_windowed() {
+            if !self.loading && max_scroll > 0.0 {
+                if new_y >= max_scroll * 0.85 && !self.eof {
+                    let top_byte = self.current_top_byte();
+                    return Task::batch([scroll_task, self.seek_window(ctx, top_byte, 1)]);
+                }
+                if new_y <= max_scroll * 0.15 && self.base_offset > 0 {
+                    let top_byte = self.current_top_byte();
+                    return Task::batch([scroll_task, self.seek_window(ctx, top_byte, 3)]);
+                }
+            }
+            return scroll_task;
+        }
         let near_bottom = max_scroll > 0.0 && new_y >= max_scroll * 0.85;
         if near_bottom && !self.loading && !self.eof {
             self.loading = true;
@@ -1601,11 +1822,28 @@ impl PreviewInstance for HexInstance {
             list = list.push(Space::new().height(bottom_space));
         }
 
-        let body = scrollable(list)
-            .id(self.scroll_id.clone())
-            .on_scroll(PreviewEvent::Scrolled)
-            .width(Length::Fill)
-            .height(Length::Fill);
+        let body: Element<'_, PreviewEvent> = if self.is_windowed() {
+            let scroll = scrollable(list)
+                .id(self.scroll_id.clone())
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::hidden(),
+                ))
+                .on_scroll(PreviewEvent::Scrolled)
+                .width(Length::Fill)
+                .height(Length::Fill);
+            let (pos, thumb_ratio) = self.virtual_scrollbar_metrics();
+            row![scroll, VirtualScrollbar::new(pos, thumb_ratio, palette)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            scrollable(list)
+                .id(self.scroll_id.clone())
+                .on_scroll(PreviewEvent::Scrolled)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        };
 
         root = root
             .push(body)
@@ -1615,7 +1853,7 @@ impl PreviewInstance for HexInstance {
             )
             .push(self.inspector_view(palette, font, font_size));
 
-        if !self.eof {
+        if !self.eof || self.is_windowed() {
             root = root
                 .push(
                     container(Space::new().width(Length::Fill).height(1))
@@ -1878,5 +2116,28 @@ mod tests {
         let (handled, _) = inst.handle_key(&ctx, &Key::Named(Named::Escape), Modifiers::empty());
         assert!(handled);
         assert!(!inst.input_focused());
+    }
+
+    #[test]
+    fn hex_windowed_mode_replaces_buffer_and_maps_scrollbar_proportionally() {
+        let mut inst = HexInstance::default();
+        let ctx = test_ctx();
+        let total = 100 * 1024 * 1024u64; // 100 MiB
+        let _ = inst.update(
+            &ctx,
+            PreviewEvent::ChunkLoaded {
+                generation: 1,
+                offset: 50 * 1024 * 1024,
+                bytes: vec![0xAB; 4096],
+                total_size: Some(total),
+                eof: false,
+                seekable: true,
+            },
+        );
+        assert!(inst.is_windowed());
+        assert_eq!(inst.bytes.len(), 4096);
+        let (pos, thumb) = inst.virtual_scrollbar_metrics();
+        assert!((pos - 0.5).abs() < 0.01, "expected ~50% scrollbar pos, got {pos}");
+        assert!(thumb > 0.0 && thumb < 0.01);
     }
 }

@@ -5,6 +5,7 @@ pub mod registry;
 pub mod stream;
 mod styles;
 pub mod viewers;
+pub(crate) mod virtual_scrollbar;
 
 pub use previewer::{PreviewAction, PreviewHostMode, PreviewMessage, Previewer};
 pub use registry::{

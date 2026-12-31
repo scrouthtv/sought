@@ -10,6 +10,7 @@ use crate::stream::{
     read_chunk_sync, run_preview_worker, search_utf8_stream, sniff_binary_sample_ref,
 };
 use crate::styles::{divider_style, tab_button_style, to_color};
+use crate::virtual_scrollbar::VirtualScrollbar;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
 use iced::advanced::text::{self as adv_text, Paragraph as _, Text as AdvText};
@@ -39,6 +40,34 @@ const MONO_CHAR_WIDTH_RATIO: f32 = 0.6;
 const CONTENT_H_PADDING: f32 = 20.0;
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
 const MULTI_CLICK_MAX_DIST_SQ: f32 = 36.0;
+/// Seekable files larger than 2 MiB automatically use a Total Commander Lister–style O(1)-RAM
+/// sliding byte window paired with a byte-mapped virtual scrollbar.
+const TEXT_WINDOWED_THRESHOLD: u64 = 2 * 1024 * 1024;
+/// Sliding window size kept in RAM for large seekable text files (512 KiB).
+const TEXT_WINDOW_BYTES: usize = 512 * 1024;
+/// Maximum RAM retained for non-seekable / streaming-only files before trimming old lines.
+const TEXT_STREAM_MAX_RAM_BYTES: usize = 4 * 1024 * 1024;
+
+/// When seeking into the middle of a large file (`offset > 0`), advance past the first `\n`
+/// (up to 4 KiB) so the window starts cleanly on a line & UTF-8 boundary. If no newline exists
+/// (e.g. a minified or binary line), skip UTF-8 continuation bytes so we start on a valid char.
+fn snap_window_to_line_start(bytes: &[u8], offset: u64) -> usize {
+    if offset == 0 || bytes.is_empty() {
+        return 0;
+    }
+    let scan_limit = bytes.len().min(4096);
+    if let Some(pos) = bytes[..scan_limit].iter().position(|&b| b == b'\n') {
+        let next = pos + 1;
+        if next < bytes.len() {
+            return next;
+        }
+    }
+    let mut skip = 0usize;
+    while skip < bytes.len().min(4) && (bytes[skip] & 0xC0) == 0x80 {
+        skip += 1;
+    }
+    skip
+}
 
 /// Built-in plain-text viewer accepting all MIME types (`*/*`) with virtualized rendering
 /// and on-demand chunked streaming decoded off the UI thread into a contiguous buffer.
@@ -193,17 +222,28 @@ struct DecodedTextChunk {
     bytes_len: u64,
     total_size: Option<u64>,
     eof: bool,
+    seekable: bool,
+    /// When `true`, replace the viewer's buffer with this sliding window instead of appending.
+    replace_window: bool,
+    /// Exact byte offset in the file corresponding to `completed_ranges[0]`.
+    window_base: u64,
+    /// Exact byte offset in the file at the end of this chunk.
+    window_end: u64,
     /// Contiguous UTF-8 bytes for all completed lines in this chunk.
     completed_buf: String,
     /// `(start_byte, end_byte)` ranges relative to `completed_buf`.
     completed_ranges: Vec<(usize, usize)>,
     /// Precomputed char lengths matching `completed_ranges`.
     completed_char_lens: Vec<usize>,
+    /// Approximate/exact file byte offset for each line in `completed_ranges`.
+    completed_byte_offsets: Vec<u64>,
     /// Updated partial trailing line and stream carry-over state.
     partial_line: String,
     partial_line_chars: usize,
     stream: TextStreamState,
 }
+
+type DecodedLines = (String, Vec<(usize, usize)>, Vec<usize>, Vec<u64>);
 
 impl TextStreamState {
     fn reset(&mut self) {
@@ -216,30 +256,40 @@ impl TextStreamState {
     fn decode_chunk(
         &mut self,
         chunk: &[u8],
+        base_byte_offset: u64,
         eof: bool,
-    ) -> (String, Vec<(usize, usize)>, Vec<usize>) {
+    ) -> DecodedLines {
         let mut decoded = String::with_capacity(chunk.len());
         self.utf8.decode(chunk, eof, &mut decoded);
 
         let mut completed_buf = String::with_capacity(decoded.len());
         let mut completed_ranges = Vec::new();
         let mut completed_char_lens = Vec::new();
+        let mut completed_byte_offsets = Vec::new();
+        let mut cur_line_byte = base_byte_offset;
+        let mut raw_byte_pos = base_byte_offset;
 
         let flush = |partial: &mut String,
                      partial_chars: &mut usize,
                      buf: &mut String,
                      ranges: &mut Vec<(usize, usize)>,
-                     lens: &mut Vec<usize>| {
+                     lens: &mut Vec<usize>,
+                     offsets: &mut Vec<u64>,
+                     line_start: &mut u64,
+                     now_byte: u64| {
             let start = buf.len();
             buf.push_str(partial);
             let end = buf.len();
             ranges.push((start, end));
             lens.push(*partial_chars);
+            offsets.push(*line_start);
+            *line_start = now_byte;
             partial.clear();
             *partial_chars = 0;
         };
 
         for c in decoded.chars() {
+            raw_byte_pos = raw_byte_pos.saturating_add(c.len_utf8() as u64);
             if self.pending_cr {
                 self.pending_cr = false;
                 if c == '\n' {
@@ -249,6 +299,9 @@ impl TextStreamState {
                         &mut completed_buf,
                         &mut completed_ranges,
                         &mut completed_char_lens,
+                        &mut completed_byte_offsets,
+                        &mut cur_line_byte,
+                        raw_byte_pos,
                     );
                     continue;
                 }
@@ -263,6 +316,9 @@ impl TextStreamState {
                         &mut completed_buf,
                         &mut completed_ranges,
                         &mut completed_char_lens,
+                        &mut completed_byte_offsets,
+                        &mut cur_line_byte,
+                        raw_byte_pos,
                     );
                 }
             }
@@ -274,6 +330,9 @@ impl TextStreamState {
                     &mut completed_buf,
                     &mut completed_ranges,
                     &mut completed_char_lens,
+                    &mut completed_byte_offsets,
+                    &mut cur_line_byte,
+                    raw_byte_pos,
                 ),
                 '\r' => self.pending_cr = true,
                 '\t' => {
@@ -287,6 +346,9 @@ impl TextStreamState {
                                 &mut completed_buf,
                                 &mut completed_ranges,
                                 &mut completed_char_lens,
+                                &mut completed_byte_offsets,
+                                &mut cur_line_byte,
+                                raw_byte_pos,
                             );
                         }
                     }
@@ -301,6 +363,9 @@ impl TextStreamState {
                             &mut completed_buf,
                             &mut completed_ranges,
                             &mut completed_char_lens,
+                            &mut completed_byte_offsets,
+                            &mut cur_line_byte,
+                            raw_byte_pos,
                         );
                     }
                 }
@@ -314,6 +379,9 @@ impl TextStreamState {
                             &mut completed_buf,
                             &mut completed_ranges,
                             &mut completed_char_lens,
+                            &mut completed_byte_offsets,
+                            &mut cur_line_byte,
+                            raw_byte_pos,
                         );
                     }
                 }
@@ -326,7 +394,12 @@ impl TextStreamState {
             self.partial_line_chars += 1;
         }
 
-        (completed_buf, completed_ranges, completed_char_lens)
+        (
+            completed_buf,
+            completed_ranges,
+            completed_char_lens,
+            completed_byte_offsets,
+        )
     }
 }
 
@@ -335,6 +408,7 @@ fn read_and_decode_text_task(
     offset: u64,
     chunk_bytes: usize,
     mut stream: TextStreamState,
+    replace_window: bool,
 ) -> Task<PreviewEvent> {
     let fs = Arc::clone(&ctx.fs);
     let path = ctx.path.clone();
@@ -347,17 +421,24 @@ fn read_and_decode_text_task(
                 message: "Cancelled".to_string(),
             };
         }
-        let (bytes, total_size, eof, _seekable) =
+        let (bytes, total_size, eof, seekable) =
             match read_chunk_sync(fs.as_ref(), &path, offset, chunk_bytes, &cancel) {
                 Ok(res) => res,
                 Err(message) => return PreviewEvent::LoadError { generation, message },
             };
         let bytes_len = bytes.len() as u64;
-        if offset == 0 {
+        let skip = if replace_window {
+            snap_window_to_line_start(&bytes, offset)
+        } else {
+            0
+        };
+        let window_base = offset.saturating_add(skip as u64);
+        let window_end = offset.saturating_add(bytes_len);
+        if offset == 0 || replace_window {
             stream.reset();
         }
-        let (completed_buf, completed_ranges, completed_char_lens) =
-            stream.decode_chunk(&bytes, eof);
+        let (completed_buf, completed_ranges, completed_char_lens, completed_byte_offsets) =
+            stream.decode_chunk(&bytes[skip..], window_base, eof);
         let partial_line = stream.partial_line.clone();
         let partial_line_chars = stream.partial_line_chars;
 
@@ -368,9 +449,14 @@ fn read_and_decode_text_task(
                 bytes_len,
                 total_size,
                 eof,
+                seekable,
+                replace_window,
+                window_base,
+                window_end,
                 completed_buf,
                 completed_ranges,
                 completed_char_lens,
+                completed_byte_offsets,
                 partial_line,
                 partial_line_chars,
                 stream,
@@ -384,8 +470,16 @@ struct TextInstance {
     bytes_loaded: u64,
     total_size: Option<u64>,
     eof: bool,
+    seekable: bool,
     loading: bool,
     error: Option<String>,
+    /// File byte range currently buffered in `buffer` (used in windowed & streaming-cap modes).
+    window_base_offset: u64,
+    window_end_offset: u64,
+    /// File byte offset for each line in `line_ranges`.
+    line_byte_offsets: Vec<u64>,
+    pending_scroll_byte: Option<u64>,
+    pending_virtual_ratio: Option<f32>,
     /// Single contiguous backing buffer for all completed lines (avoids per-line heap `String`s).
     buffer: String,
     /// `(start_byte, end_byte)` slices into `buffer`.
@@ -422,16 +516,156 @@ impl TextInstance {
         self.buffer.clear();
         self.line_ranges.clear();
         self.line_char_lens.clear();
+        self.line_byte_offsets.clear();
         self.partial_line.clear();
         self.partial_line_chars = 0;
         self.stream.reset();
         self.bytes_loaded = 0;
+        self.window_base_offset = 0;
+        self.window_end_offset = 0;
+        self.pending_scroll_byte = None;
+        self.pending_virtual_ratio = None;
         self.cursor.reset();
     }
 
-    fn apply_decoded_chunk(&mut self, chunk: DecodedTextChunk) {
+    /// True when the file is seekable and exceeds `TEXT_WINDOWED_THRESHOLD`, so Text keeps
+    /// O(1) RAM (`TEXT_WINDOW_BYTES`) and drives a byte-mapped `VirtualScrollbar`.
+    fn is_windowed(&self) -> bool {
+        self.seekable && self.total_size.is_some_and(|t| t > TEXT_WINDOWED_THRESHOLD)
+    }
+
+    fn current_top_line(&self) -> usize {
+        let line_h = self.effective_line_height();
+        let count = self.displayed_line_count();
+        if count == 0 {
+            return 0;
+        }
+        ((self.scroll_y / line_h).floor().max(0.0) as usize).min(count - 1)
+    }
+
+    fn current_top_byte(&self) -> u64 {
+        let top_line = self.current_top_line();
+        self.line_byte_offsets
+            .get(top_line)
+            .copied()
+            .unwrap_or(self.window_base_offset)
+    }
+
+    fn virtual_scrollbar_metrics(&self) -> (f32, f32) {
+        let total = self.total_size.unwrap_or(self.window_end_offset).max(1);
+        let vp_h = if self.viewport_height > 0.0 {
+            self.viewport_height
+        } else {
+            600.0
+        };
+        let line_h = self.effective_line_height();
+        let visible_lines = ((vp_h / line_h).ceil() as usize).max(1);
+        let count = self.displayed_line_count();
+        let top_line = self.current_top_line();
+        let top_byte = self
+            .line_byte_offsets
+            .get(top_line)
+            .copied()
+            .unwrap_or(self.window_base_offset);
+        let bot_line = (top_line + visible_lines).min(count.saturating_sub(1));
+        let bot_byte = self
+            .line_byte_offsets
+            .get(bot_line)
+            .copied()
+            .unwrap_or(self.window_end_offset);
+        let visible_bytes = bot_byte.saturating_sub(top_byte).max(1);
+        let max_top = total.saturating_sub(visible_bytes);
+        let pos = if max_top == 0 {
+            0.0
+        } else {
+            (top_byte as f64 / max_top as f64).clamp(0.0, 1.0) as f32
+        };
+        let thumb_ratio = (visible_bytes as f64 / total as f64).clamp(0.0, 1.0) as f32;
+        (pos, thumb_ratio)
+    }
+
+    fn seek_window(
+        &mut self,
+        ctx: &PreviewContext,
+        target_byte: u64,
+        lead_quarters: u64,
+    ) -> Task<PreviewEvent> {
+        let total = self.total_size.unwrap_or(u64::MAX);
+        let clamped_target = target_byte.min(total.saturating_sub(1));
+        let lead = (TEXT_WINDOW_BYTES as u64 * lead_quarters) / 4;
+        let mut read_start = clamped_target.saturating_sub(lead);
+        if total < u64::MAX && read_start + TEXT_WINDOW_BYTES as u64 > total {
+            read_start = total.saturating_sub(TEXT_WINDOW_BYTES as u64);
+        }
+        self.loading = true;
+        self.pending_scroll_byte = Some(clamped_target);
+        read_and_decode_text_task(
+            ctx,
+            read_start,
+            TEXT_WINDOW_BYTES,
+            TextStreamState::default(),
+            true,
+        )
+    }
+
+    fn apply_decoded_chunk(&mut self, chunk: DecodedTextChunk) -> Task<PreviewEvent> {
+        self.seekable = chunk.seekable;
+        self.total_size = chunk.total_size;
+        self.eof = chunk.eof;
+
+        if chunk.replace_window || self.is_windowed() {
+            self.buffer = chunk.completed_buf;
+            self.line_ranges = chunk.completed_ranges;
+            self.line_char_lens = chunk.completed_char_lens;
+            self.line_byte_offsets = chunk.completed_byte_offsets;
+            self.partial_line = chunk.partial_line;
+            self.partial_line_chars = chunk.partial_line_chars;
+            self.stream = chunk.stream;
+            self.window_base_offset = chunk.window_base;
+            self.window_end_offset = chunk.window_end;
+            self.bytes_loaded = chunk.window_end;
+            self.cursor.clear_selection();
+
+            let mut tasks = Vec::new();
+            let line_h = self.effective_line_height();
+            let vp_h = if self.viewport_height > 0.0 {
+                self.viewport_height
+            } else {
+                600.0
+            };
+            let max_scroll =
+                (self.displayed_line_count() as f32 * line_h + 12.0 - vp_h).max(0.0);
+            if let Some(target_byte) = self.pending_scroll_byte.take() {
+                let target_line = self
+                    .line_byte_offsets
+                    .partition_point(|&b| b <= target_byte)
+                    .saturating_sub(1);
+                self.scroll_y = (target_line as f32 * line_h).clamp(0.0, max_scroll);
+                self.cursor.cursor = TextPos {
+                    line: target_line.min(self.displayed_line_count().saturating_sub(1)),
+                    col: 0,
+                };
+                let x = if self.word_wrap { 0.0 } else { self.scroll_x };
+                tasks.push(operation::scroll_to(
+                    Id::from(self.scroll_id.clone()),
+                    AbsoluteOffset { x, y: self.scroll_y },
+                ));
+            }
+            if let Some(ratio) = self.pending_virtual_ratio.take() {
+                tasks.push(Task::done(PreviewEvent::VirtualScrollTo(ratio)));
+            }
+            return if tasks.is_empty() {
+                Task::none()
+            } else {
+                Task::batch(tasks)
+            };
+        }
+
         if chunk.offset == 0 {
             self.reset_content();
+            self.seekable = chunk.seekable;
+            self.total_size = chunk.total_size;
+            self.eof = chunk.eof;
         }
         let base = self.buffer.len();
         self.buffer.push_str(&chunk.completed_buf);
@@ -440,37 +674,77 @@ impl TextInstance {
             self.line_ranges.push((base + s, base + e));
         }
         self.line_char_lens.extend_from_slice(&chunk.completed_char_lens);
+        self.line_byte_offsets
+            .extend_from_slice(&chunk.completed_byte_offsets);
         self.partial_line = chunk.partial_line;
         self.partial_line_chars = chunk.partial_line_chars;
         self.stream = chunk.stream;
         self.bytes_loaded = chunk.offset + chunk.bytes_len;
-        self.total_size = chunk.total_size;
-        self.eof = chunk.eof;
+        self.window_end_offset = self.bytes_loaded;
+
+        // Non-seekable stream RAM cap: trim oldest half of lines if exceeding 4 MiB.
+        if !self.seekable && self.buffer.len() > TEXT_STREAM_MAX_RAM_BYTES && self.line_ranges.len() > 2 {
+            let drop_lines = self.line_ranges.len() / 2;
+            let keep_byte_start = self.line_ranges[drop_lines].0;
+            let new_buf = self.buffer[keep_byte_start..].to_string();
+            let mut new_ranges = Vec::with_capacity(self.line_ranges.len() - drop_lines);
+            for &(s, e) in &self.line_ranges[drop_lines..] {
+                new_ranges.push((s - keep_byte_start, e - keep_byte_start));
+            }
+            self.buffer = new_buf;
+            self.line_ranges = new_ranges;
+            self.line_char_lens.drain(..drop_lines);
+            self.line_byte_offsets.drain(..drop_lines);
+            if let Some(&first_b) = self.line_byte_offsets.first() {
+                self.window_base_offset = first_b;
+            }
+            self.cursor.cursor.line = self.cursor.cursor.line.saturating_sub(drop_lines);
+            self.cursor.clear_selection();
+            let trim_px = drop_lines as f32 * self.effective_line_height();
+            self.scroll_y = (self.scroll_y - trim_px).max(0.0);
+            let x = if self.word_wrap { 0.0 } else { self.scroll_x };
+            return operation::scroll_to(
+                Id::from(self.scroll_id.clone()),
+                AbsoluteOffset { x, y: self.scroll_y },
+            );
+        }
+        Task::none()
     }
 
     /// Synchronous helper retained for direct `PreviewEvent::ChunkLoaded` injection in tests.
     fn append_bytes(&mut self, chunk: &[u8], eof: bool) {
-        let (completed_buf, completed_ranges, completed_char_lens) =
-            self.stream.decode_chunk(chunk, eof);
+        let base_file_off = self.bytes_loaded;
+        let (completed_buf, completed_ranges, completed_char_lens, completed_byte_offsets) =
+            self.stream.decode_chunk(chunk, base_file_off, eof);
         let base = self.buffer.len();
         self.buffer.push_str(&completed_buf);
         for (s, e) in completed_ranges {
             self.line_ranges.push((base + s, base + e));
         }
         self.line_char_lens.extend_from_slice(&completed_char_lens);
+        self.line_byte_offsets
+            .extend_from_slice(&completed_byte_offsets);
         self.partial_line = self.stream.partial_line.clone();
         self.partial_line_chars = self.stream.partial_line_chars;
     }
 
     fn start_chunk(&mut self, ctx: &PreviewContext, offset: u64) -> Task<PreviewEvent> {
         self.loading = true;
-        let chunk_bytes = (ctx.config.clamped_chunk_size_kb() as usize) * 1024;
+        let chunk_bytes = if offset == 0
+            && ctx
+                .size_bytes
+                .is_some_and(|s| s > TEXT_WINDOWED_THRESHOLD)
+        {
+            TEXT_WINDOW_BYTES
+        } else {
+            (ctx.config.clamped_chunk_size_kb() as usize) * 1024
+        };
         let stream = if offset == 0 {
             TextStreamState::default()
         } else {
             self.stream.clone()
         };
-        read_and_decode_text_task(ctx, offset, chunk_bytes, stream)
+        read_and_decode_text_task(ctx, offset, chunk_bytes, stream, false)
     }
 
     fn displayed_line_count(&self) -> usize {
@@ -588,7 +862,7 @@ impl TextInstance {
     }
 
     fn maybe_autofill_viewport(&mut self, ctx: &PreviewContext) -> Task<PreviewEvent> {
-        if self.loading || self.eof {
+        if self.loading || self.eof || self.is_windowed() {
             return Task::none();
         }
         let vp_h = if self.viewport_height > 0.0 {
@@ -1023,8 +1297,9 @@ impl PreviewInstance for TextInstance {
                     .downcast_ref::<Mutex<Option<DecodedTextChunk>>>()
                     .and_then(|m| m.lock().ok().and_then(|mut g| g.take()));
                 if let Some(chunk) = maybe {
-                    self.apply_decoded_chunk(chunk);
-                    return self.maybe_autofill_viewport(ctx);
+                    let apply_task = self.apply_decoded_chunk(chunk);
+                    let fill_task = self.maybe_autofill_viewport(ctx);
+                    return Task::batch([apply_task, fill_task]);
                 }
                 Task::none()
             }
@@ -1113,6 +1388,22 @@ impl PreviewInstance for TextInstance {
                 self.viewport_height = vp.bounds().height;
                 self.content_width = vp.content_bounds().width;
                 self.content_height = vp.content_bounds().height;
+                if self.is_windowed() {
+                    if !self.loading && self.content_height > 0.0 {
+                        let near_bottom =
+                            self.scroll_y + self.viewport_height >= self.content_height * 0.85;
+                        let near_top = self.scroll_y <= self.content_height * 0.15;
+                        if near_bottom && !self.eof {
+                            let top_byte = self.current_top_byte();
+                            return self.seek_window(ctx, top_byte, 1);
+                        }
+                        if near_top && self.window_base_offset > 0 {
+                            let top_byte = self.current_top_byte();
+                            return self.seek_window(ctx, top_byte, 3);
+                        }
+                    }
+                    return Task::none();
+                }
                 let content_h = self.content_height;
                 let near_bottom =
                     content_h > 0.0 && self.scroll_y + self.viewport_height >= content_h * 0.85;
@@ -1120,6 +1411,44 @@ impl PreviewInstance for TextInstance {
                     return self.start_chunk(ctx, self.bytes_loaded);
                 }
                 Task::none()
+            }
+            PreviewEvent::VirtualScrollTo(ratio) => {
+                if !self.is_windowed() {
+                    return Task::none();
+                }
+                let total = self.total_size.unwrap_or(0);
+                if total == 0 {
+                    return Task::none();
+                }
+                let line_h = self.effective_line_height();
+                let vp_h = if self.viewport_height > 0.0 {
+                    self.viewport_height
+                } else {
+                    600.0
+                };
+                let target_byte = (ratio.clamp(0.0, 1.0) as f64 * total.saturating_sub(1) as f64)
+                    .round() as u64;
+                if target_byte >= self.window_base_offset
+                    && (target_byte < self.window_end_offset || self.eof)
+                {
+                    let target_line = self
+                        .line_byte_offsets
+                        .partition_point(|&b| b <= target_byte)
+                        .saturating_sub(1);
+                    let max_scroll =
+                        (self.displayed_line_count() as f32 * line_h + 12.0 - vp_h).max(0.0);
+                    self.scroll_y = (target_line as f32 * line_h).clamp(0.0, max_scroll);
+                    let x = if self.word_wrap { 0.0 } else { self.scroll_x };
+                    return operation::scroll_to(
+                        Id::from(self.scroll_id.clone()),
+                        AbsoluteOffset { x, y: self.scroll_y },
+                    );
+                }
+                if self.loading {
+                    self.pending_virtual_ratio = Some(ratio);
+                    return Task::none();
+                }
+                self.seek_window(ctx, target_byte, 1)
             }
             _ => Task::none(),
         }
@@ -1142,6 +1471,19 @@ impl PreviewInstance for TextInstance {
             Id::from(self.scroll_id.clone()),
             AbsoluteOffset { x, y: new_y },
         );
+        if self.is_windowed() {
+            if !self.loading && max_scroll > 0.0 {
+                if new_y >= max_scroll * 0.85 && !self.eof {
+                    let top_byte = self.current_top_byte();
+                    return Task::batch([scroll_task, self.seek_window(ctx, top_byte, 1)]);
+                }
+                if new_y <= max_scroll * 0.15 && self.window_base_offset > 0 {
+                    let top_byte = self.current_top_byte();
+                    return Task::batch([scroll_task, self.seek_window(ctx, top_byte, 3)]);
+                }
+            }
+            return scroll_task;
+        }
         let near_bottom = max_scroll > 0.0 && new_y >= max_scroll * 0.85;
         if near_bottom && !self.loading && !self.eof {
             return Task::batch([scroll_task, self.start_chunk(ctx, self.bytes_loaded)]);
@@ -1506,12 +1848,35 @@ impl PreviewInstance for TextInstance {
             list = list.push(Space::new().height(bottom_space));
         }
 
-        let body = scrollable(list)
-            .id(self.scroll_id.clone())
-            .direction(text_scrollable_direction(self.word_wrap))
-            .on_scroll(PreviewEvent::Scrolled)
-            .width(Length::Fill)
-            .height(Length::Fill);
+        let body: Element<'_, PreviewEvent> = if self.is_windowed() {
+            let dir = if self.word_wrap {
+                scrollable::Direction::Vertical(scrollable::Scrollbar::hidden())
+            } else {
+                scrollable::Direction::Both {
+                    vertical: scrollable::Scrollbar::hidden(),
+                    horizontal: scrollable::Scrollbar::default(),
+                }
+            };
+            let scroll = scrollable(list)
+                .id(self.scroll_id.clone())
+                .direction(dir)
+                .on_scroll(PreviewEvent::Scrolled)
+                .width(Length::Fill)
+                .height(Length::Fill);
+            let (pos, thumb_ratio) = self.virtual_scrollbar_metrics();
+            row![scroll, VirtualScrollbar::new(pos, thumb_ratio, palette)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            scrollable(list)
+                .id(self.scroll_id.clone())
+                .direction(text_scrollable_direction(self.word_wrap))
+                .on_scroll(PreviewEvent::Scrolled)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        };
 
         let mut bar_row = row![
             text(self.status_text())
@@ -1547,16 +1912,33 @@ impl PreviewInstance for TextInstance {
 
     fn status_text(&self) -> String {
         let loaded = format_size(self.bytes_loaded);
-        let base = match self.total_size {
-            Some(total) if !self.eof => format!("Loaded {loaded} / {}", format_size(total)),
-            Some(total) => format!("{} ({} lines)", format_size(total), self.displayed_line_count()),
-            None => format!("{loaded} ({} lines)", self.displayed_line_count()),
+        let base = if self.is_windowed() {
+            let total = self.total_size.unwrap_or(self.window_end_offset).max(1);
+            let top_byte = self.current_top_byte();
+            let pct = (top_byte as f64 / total as f64 * 100.0).clamp(0.0, 100.0);
+            format!(
+                "{pct:.1}% · 0x{top_byte:X} / {} (windowed)",
+                format_size(total)
+            )
+        } else {
+            match self.total_size {
+                Some(total) if !self.eof => format!("Loaded {loaded} / {}", format_size(total)),
+                Some(total) => format!("{} ({} lines)", format_size(total), self.displayed_line_count()),
+                None if !self.seekable && self.window_base_offset > 0 => {
+                    format!("{loaded} (stream)")
+                }
+                None => format!("{loaded} ({} lines)", self.displayed_line_count()),
+            }
         };
-        let pos = format!(
-            "Ln {}, Col {}",
-            self.cursor.cursor.line + 1,
-            self.cursor.cursor.col + 1
-        );
+        let pos = if self.is_windowed() {
+            format!("Col {}", self.cursor.cursor.col + 1)
+        } else {
+            format!(
+                "Ln {}, Col {}",
+                self.cursor.cursor.line + 1,
+                self.cursor.cursor.col + 1
+            )
+        };
         if self.cursor.has_selection() {
             let sel = self.cursor.selected_char_count(|i| self.line_char_len(i));
             format!("{base}  |  {pos}  |  Sel {sel} chars")
@@ -1600,6 +1982,46 @@ mod tests {
         inst.append_bytes(&raw[..8], false);
         inst.append_bytes(&raw[8..], true);
         assert_eq!(inst.line_at(0), "héllo € world");
+    }
+
+    #[test]
+    fn snap_window_to_line_start_aligns_newlines_and_utf8_boundaries() {
+        assert_eq!(snap_window_to_line_start(b"abc\ndef\n", 0), 0);
+        assert_eq!(snap_window_to_line_start(b"partial\nnext line\n", 100), 8);
+        // No newline, starts on UTF-8 continuation bytes -> skips to valid boundary.
+        let mut bytes = vec![0x80, 0x80, b'A', b'B'];
+        assert_eq!(snap_window_to_line_start(&bytes, 100), 2);
+        bytes.clear();
+        assert_eq!(snap_window_to_line_start(&bytes, 100), 0);
+    }
+
+    #[test]
+    fn text_windowed_mode_replaces_buffer_and_maps_scrollbar_proportionally() {
+        let mut inst = TextInstance::default();
+        let total = 100 * 1024 * 1024u64; // 100 MiB
+        let chunk = DecodedTextChunk {
+            offset: 50 * 1024 * 1024,
+            bytes_len: 1024,
+            total_size: Some(total),
+            eof: false,
+            seekable: true,
+            replace_window: true,
+            window_base: 50 * 1024 * 1024,
+            window_end: 50 * 1024 * 1024 + 1024,
+            completed_buf: "lineAlineB".to_string(),
+            completed_ranges: vec![(0, 5), (5, 10)],
+            completed_char_lens: vec![5, 5],
+            completed_byte_offsets: vec![50 * 1024 * 1024, 50 * 1024 * 1024 + 512],
+            partial_line: String::new(),
+            partial_line_chars: 0,
+            stream: TextStreamState::default(),
+        };
+        let _ = inst.apply_decoded_chunk(chunk);
+        assert!(inst.is_windowed());
+        let (pos, thumb) = inst.virtual_scrollbar_metrics();
+        assert!((pos - 0.5).abs() < 0.01, "expected ~50% scrollbar pos, got {pos}");
+        assert!(thumb > 0.0 && thumb < 0.01);
+        assert!(inst.status_text().contains("windowed"));
     }
 
     #[test]

@@ -59,6 +59,8 @@ pub enum PreviewEvent {
     ForceLoad,
     /// Viewer scrolled (for virtualized Text/Hex rendering).
     Scrolled(scrollable::Viewport),
+    /// User clicked or dragged the byte-mapped virtual scrollbar to normalized position `0.0..=1.0`.
+    VirtualScrollTo(f32),
     /// Pointer moved within the preview viewport (used for cursor-anchored zooming).
     CursorMoved(iced::Point),
     /// Hex viewer offset jump input text changed.

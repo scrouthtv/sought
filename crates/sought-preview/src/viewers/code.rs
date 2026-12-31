@@ -28,6 +28,9 @@ use two_face::re_exports::syntect::parsing::{
 const LINE_HEIGHT: f32 = 18.0;
 const OVERSCAN_LINES: usize = 20;
 const MAX_DISPLAY_LINE_CHARS: usize = 2048;
+/// Cap incremental syntax highlighting at 4 MiB so giant generated/log files never exhaust RAM;
+/// users can switch to O(1)-RAM windowed Text mode with one click.
+const CODE_MAX_HIGHLIGHT_BYTES: u64 = 4 * 1024 * 1024;
 const MONO_CHAR_WIDTH_RATIO: f32 = 0.6;
 const CONTENT_H_PADDING: f32 = 20.0;
 /// Smaller initial chunk (32 KiB) so large code files render their first ~800 lines in
@@ -995,8 +998,12 @@ impl CodeInstance {
         )
     }
 
+    fn highlight_capped(&self) -> bool {
+        !self.eof && self.bytes_loaded >= CODE_MAX_HIGHLIGHT_BYTES
+    }
+
     fn maybe_autofill_viewport(&mut self, ctx: &PreviewContext) -> Task<PreviewEvent> {
-        if self.loading || self.eof {
+        if self.loading || self.eof || self.highlight_capped() {
             return Task::none();
         }
         let vp_h = if self.viewport_height > 0.0 {
@@ -1135,7 +1142,7 @@ impl PreviewInstance for CodeInstance {
                 Task::none()
             }
             PreviewEvent::LoadMore => {
-                if self.loading || self.eof {
+                if self.loading || self.eof || self.highlight_capped() {
                     return Task::none();
                 }
                 self.start_chunk(ctx, self.bytes_loaded)
@@ -1151,7 +1158,7 @@ impl PreviewInstance for CodeInstance {
                 let content_h = self.content_height;
                 let near_bottom =
                     content_h > 0.0 && self.scroll_y + self.viewport_height >= content_h * 0.85;
-                if near_bottom && !self.loading && !self.eof {
+                if near_bottom && !self.loading && !self.eof && !self.highlight_capped() {
                     return self.start_chunk(ctx, self.bytes_loaded);
                 }
                 Task::none()
@@ -1569,7 +1576,20 @@ impl PreviewInstance for CodeInstance {
         .align_y(Vertical::Center)
         .spacing(8);
 
-        if self.loading && !self.eof {
+        if self.highlight_capped() {
+            bar_row = bar_row
+                .push(
+                    text("Syntax cap (4 MiB)")
+                        .size(12)
+                        .color(to_color(palette.muted_fg)),
+                )
+                .push(
+                    iced::widget::button(text("View full file in Text").size(12))
+                        .padding(Padding::from([2, 8]))
+                        .style(crate::styles::control_button_style(palette))
+                        .on_press(PreviewEvent::SwitchToText),
+                );
+        } else if self.loading && !self.eof {
             bar_row = bar_row.push(
                 text("Streaming…")
                     .size(12)
