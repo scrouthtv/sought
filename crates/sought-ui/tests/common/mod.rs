@@ -123,6 +123,7 @@ impl TestHarness {
             launcher: Arc::new(launcher.clone()),
             app_registry: Arc::new(app_registry.clone()),
             dnd,
+            activation: Arc::new(sought_ui::activation::NoopLaunchActivation),
             gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
             clipboard: Arc::new(clipboard.clone()),
             drive_manager: Arc::clone(&drives) as Arc<dyn sought_drives::DriveManager>,

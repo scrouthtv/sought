@@ -1,3 +1,4 @@
+pub mod activation;
 pub mod app;
 pub mod app_icon;
 pub mod dnd;

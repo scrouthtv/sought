@@ -93,6 +93,7 @@ fn async_mime_sniffing_populates_extensionless_script() {
         launcher: Arc::new(MockLauncher::new()),
         app_registry: Arc::new(sought_apps::MockAppRegistry::new()),
         dnd: Arc::new(NoopDndPlatform),
+        activation: Arc::new(sought_ui::activation::NoopLaunchActivation),
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(clipboard.clone()),
         drive_manager: Arc::clone(&drives) as Arc<dyn sought_drives::DriveManager>,

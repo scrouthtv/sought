@@ -1,4 +1,4 @@
-use crate::{AppIconSource, AppInfo};
+use crate::{AppIconSource, AppInfo, LaunchOutcome};
 use block2::RcBlock;
 use objc2::msg_send;
 use objc2::rc::Retained;
@@ -95,11 +95,17 @@ fn format_ns_error(err: *mut NSError) -> String {
 fn wait_for_open_completion(
     label: &str,
     launch: impl FnOnce(&RcBlock<dyn Fn(*mut NSRunningApplication, *mut NSError)>),
-) -> Result<(), String> {
-    let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
-    let completion = RcBlock::new(move |_app: *mut NSRunningApplication, err: *mut NSError| {
+) -> Result<LaunchOutcome, String> {
+    let (tx, rx) = mpsc::sync_channel::<Result<LaunchOutcome, String>>(1);
+    let completion = RcBlock::new(move |app: *mut NSRunningApplication, err: *mut NSError| {
         let res = if err.is_null() {
-            Ok(())
+            let target_pid = if app.is_null() {
+                None
+            } else {
+                let pid = unsafe { (*app).processIdentifier() };
+                (pid > 0).then_some(pid)
+            };
+            Ok(LaunchOutcome { target_pid })
         } else {
             Err(format_ns_error(err))
         };
@@ -186,7 +192,7 @@ pub fn all_apps() -> Vec<AppInfo> {
 }
 
 /// Open a local file or URI using macOS Launch Services (`NSWorkspace`).
-pub fn open_default(path: &Path) -> Result<(), String> {
+pub fn open_default(path: &Path) -> Result<LaunchOutcome, String> {
     let url = url_from_path_or_uri(path)
         .ok_or_else(|| format!("Cannot convert '{}' to a URL", path.display()))?;
     let ws = NSWorkspace::sharedWorkspace();
@@ -199,7 +205,7 @@ pub fn open_default(path: &Path) -> Result<(), String> {
 }
 
 /// Open `path` with the application bundle at `app_id` using `NSWorkspace`.
-pub fn launch_app(app_id: &str, path: &Path) -> Result<(), String> {
+pub fn launch_app(app_id: &str, path: &Path) -> Result<LaunchOutcome, String> {
     let file_url = url_from_path_or_uri(path)
         .ok_or_else(|| format!("Cannot convert '{}' to a URL", path.display()))?;
     let ns_app = NSString::from_str(app_id);

@@ -1,9 +1,100 @@
-use crate::{AppIconSource, AppInfo, mimeapps};
+use crate::{AppIconSource, AppInfo, LaunchContext, LaunchOutcome, mimeapps};
+use gio::glib;
 use gio::prelude::*;
 use std::collections::HashSet;
+use std::ffi::CString;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+fn startup_id_quark() -> glib::ffi::GQuark {
+    static QUARK: OnceLock<glib::ffi::GQuark> = OnceLock::new();
+    *QUARK.get_or_init(|| unsafe {
+        glib::ffi::g_quark_from_static_string(c"sought-startup-notify-id".as_ptr())
+    })
+}
+
+unsafe extern "C" fn activation_context_class_init(
+    klass: glib::ffi::gpointer,
+    _data: glib::ffi::gpointer,
+) {
+    let launch_klass = unsafe { &mut *klass.cast::<gio::ffi::GAppLaunchContextClass>() };
+    launch_klass.get_startup_notify_id = Some(activation_get_startup_notify_id);
+}
+
+unsafe extern "C" fn activation_get_startup_notify_id(
+    context: *mut gio::ffi::GAppLaunchContext,
+    _info: *mut gio::ffi::GAppInfo,
+    _files: *mut glib::ffi::GList,
+) -> *mut std::ffi::c_char {
+    let ptr = unsafe { glib::gobject_ffi::g_object_get_qdata(context.cast(), startup_id_quark()) };
+    if ptr.is_null() {
+        std::ptr::null_mut()
+    } else {
+        unsafe { glib::ffi::g_strdup(ptr.cast()) }
+    }
+}
+
+fn activation_launch_context_type() -> glib::ffi::GType {
+    static GTYPE: OnceLock<glib::ffi::GType> = OnceLock::new();
+    *GTYPE.get_or_init(|| unsafe {
+        let parent_type = gio::ffi::g_app_launch_context_get_type();
+        glib::gobject_ffi::g_type_register_static_simple(
+            parent_type,
+            c"SoughtActivationLaunchContext".as_ptr(),
+            std::mem::size_of::<gio::ffi::GAppLaunchContextClass>() as u32,
+            Some(activation_context_class_init),
+            std::mem::size_of::<gio::ffi::GAppLaunchContext>() as u32,
+            None,
+            0,
+        )
+    })
+}
+
+fn build_launch_context(ctx: &LaunchContext) -> Option<gio::AppLaunchContext> {
+    let activation_token = ctx
+        .activation_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let startup_id = ctx
+        .startup_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let preferred = activation_token.or(startup_id)?;
+
+    let gtype = activation_launch_context_type();
+    let obj = unsafe {
+        glib::gobject_ffi::g_object_new(gtype, std::ptr::null::<std::ffi::c_char>())
+            .cast::<gio::ffi::GAppLaunchContext>()
+    };
+    if obj.is_null() {
+        return None;
+    }
+
+    if let Ok(c_tok) = CString::new(preferred) {
+        unsafe {
+            let dup = glib::ffi::g_strdup(c_tok.as_ptr());
+            glib::gobject_ffi::g_object_set_qdata_full(
+                obj.cast(),
+                startup_id_quark(),
+                dup.cast(),
+                Some(glib::ffi::g_free),
+            );
+        }
+    }
+
+    let launch_ctx: gio::AppLaunchContext = unsafe { glib::translate::from_glib_full(obj) };
+    if let Some(token) = activation_token {
+        launch_ctx.setenv("XDG_ACTIVATION_TOKEN", token);
+    }
+    if let Some(id) = startup_id {
+        launch_ctx.setenv("DESKTOP_STARTUP_ID", id);
+    }
+    Some(launch_ctx)
+}
 
 fn read_file_sample(path: &Path) -> Vec<u8> {
     let Ok(meta) = fs::symlink_metadata(path) else {
@@ -167,13 +258,15 @@ pub fn all_apps() -> Vec<AppInfo> {
     apps
 }
 
-pub fn launch_app(app_id: &str, path: &Path) -> Result<(), String> {
+pub fn launch_app(app_id: &str, path: &Path, ctx: &LaunchContext) -> Result<LaunchOutcome, String> {
     let app = gio::AppInfo::all()
         .into_iter()
         .find(|a| a.id().as_deref() == Some(app_id))
         .ok_or_else(|| format!("Application '{app_id}' not found"))?;
     let file = gio::File::for_path(path);
-    app.launch(&[file], gio::AppLaunchContext::NONE)
+    let launch_ctx = build_launch_context(ctx);
+    app.launch(&[file], launch_ctx.as_ref())
+        .map(|()| LaunchOutcome::default())
         .map_err(|err| format!("Cannot launch '{}': {err}", app.name()))
 }
 
@@ -195,9 +288,11 @@ fn path_or_uri_to_uri(path: &Path) -> String {
     gio::File::for_path(path).uri().to_string()
 }
 
-pub fn open_default(path: &Path) -> Result<(), String> {
+pub fn open_default(path: &Path, ctx: &LaunchContext) -> Result<LaunchOutcome, String> {
     let uri = path_or_uri_to_uri(path);
-    gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE)
+    let launch_ctx = build_launch_context(ctx);
+    gio::AppInfo::launch_default_for_uri(&uri, launch_ctx.as_ref())
+        .map(|()| LaunchOutcome::default())
         .map_err(|err| format!("Cannot open '{}': {err}", path.display()))
 }
 
@@ -238,5 +333,56 @@ mod tests {
             path_or_uri_to_uri(Path::new("/tmp/my file #1.txt")),
             "file:///tmp/my%20file%20%231.txt"
         );
+    }
+
+    #[test]
+    fn build_launch_context_returns_none_when_empty() {
+        assert!(build_launch_context(&LaunchContext::default()).is_none());
+        assert!(
+            build_launch_context(&LaunchContext {
+                activation_token: Some("   ".to_string()),
+                startup_id: None,
+                owner_hwnd: None,
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn build_launch_context_propagates_wayland_token_and_startup_id() {
+        let ctx = build_launch_context(&LaunchContext {
+            activation_token: Some("wl-tok-123".to_string()),
+            startup_id: Some("sought-1-2_TIME345".to_string()),
+            owner_hwnd: None,
+        })
+        .expect("launch context");
+
+        assert_eq!(
+            ctx.startup_notify_id(gio::AppInfo::NONE, &[])
+                .as_deref(),
+            Some("wl-tok-123")
+        );
+        let env = ctx.environment();
+        assert!(env.iter().any(|e| e == "XDG_ACTIVATION_TOKEN=wl-tok-123"));
+        assert!(env.iter().any(|e| e == "DESKTOP_STARTUP_ID=sought-1-2_TIME345"));
+    }
+
+    #[test]
+    fn build_launch_context_falls_back_to_x11_startup_id() {
+        let ctx = build_launch_context(&LaunchContext {
+            activation_token: None,
+            startup_id: Some("sought-1-9_TIME999".to_string()),
+            owner_hwnd: None,
+        })
+        .expect("launch context");
+
+        assert_eq!(
+            ctx.startup_notify_id(gio::AppInfo::NONE, &[])
+                .as_deref(),
+            Some("sought-1-9_TIME999")
+        );
+        let env = ctx.environment();
+        assert!(env.iter().any(|e| e == "DESKTOP_STARTUP_ID=sought-1-9_TIME999"));
+        assert!(!env.iter().any(|e| e.to_string_lossy().starts_with("XDG_ACTIVATION_TOKEN=")));
     }
 }

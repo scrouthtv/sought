@@ -644,6 +644,7 @@ fn open_with_submenu_launch_and_shift_always_open() {
         vec![sought_apps::AppRegistryEvent::LaunchApp {
             app_id: "code.desktop".to_string(),
             path: PathBuf::from("/home/alex/projects/sought/README.md"),
+            launch_context: sought_apps::LaunchContext::default(),
         }]
     );
 
@@ -668,6 +669,7 @@ fn open_with_submenu_launch_and_shift_always_open() {
             sought_apps::AppRegistryEvent::LaunchApp {
                 app_id: "code.desktop".to_string(),
                 path: PathBuf::from("/home/alex/projects/sought/README.md"),
+                launch_context: sought_apps::LaunchContext::default(),
             },
         ]
     );
@@ -721,6 +723,7 @@ fn open_with_dialog_filter_and_default_checkbox() {
             sought_apps::AppRegistryEvent::LaunchApp {
                 app_id: "org.gimp.GIMP.desktop".to_string(),
                 path: PathBuf::from("/home/alex/projects/sought/README.md"),
+                launch_context: sought_apps::LaunchContext::default(),
             },
         ]
     );
@@ -777,6 +780,7 @@ fn open_with_windows_system_chooser_mode() {
         launcher: Arc::new(sought_ui::launcher::MockLauncher::new()),
         app_registry: Arc::new(app_registry.clone()),
         dnd: Arc::new(sought_ui::dnd::NoopDndPlatform),
+        activation: Arc::new(sought_ui::activation::NoopLaunchActivation),
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(sought_clipboard::MockClipboard::new()),
         drive_manager: Arc::new(sought_drives::MockDriveManager::new(
@@ -827,5 +831,98 @@ fn open_with_windows_system_chooser_mode() {
         vec![sought_apps::AppRegistryEvent::OpenSystemChooser {
             path: PathBuf::from("/home/alex/projects/sought/README.md"),
         }]
+    );
+}
+
+#[test]
+fn launch_actions_forward_activation_context_and_trigger_post_activation() {
+    use std::sync::Arc;
+    let expected_ctx = sought_apps::LaunchContext {
+        activation_token: Some("wl-tok-e2e".to_string()),
+        startup_id: Some("sought-1-2_TIME345".to_string()),
+        owner_hwnd: Some(0x1234),
+    };
+    let expected_outcome = sought_apps::LaunchOutcome {
+        target_pid: Some(4242),
+    };
+    let activation = sought_ui::activation::MockLaunchActivation::new(expected_ctx.clone());
+    let launcher = sought_ui::launcher::MockLauncher::new();
+    launcher.set_next_outcome(expected_outcome.clone());
+    let app_registry = sought_apps::MockAppRegistry::new()
+        .with_recommended_apps(sample_recommended_apps());
+    let fs = Arc::new(crate::common::build_fixture_fs().with_local_paths(true));
+    let fs_dyn: Arc<dyn sought_fs::FileSystem> = Arc::clone(&fs) as Arc<dyn sought_fs::FileSystem>;
+    let (app, init_task) = sought_ui::app::Sought::with_deps(sought_ui::app::AppDeps {
+        left_fs: Arc::clone(&fs_dyn),
+        right_fs: fs_dyn,
+        left_start: PathBuf::from("/home/alex/projects/sought"),
+        right_start: PathBuf::from("/home/alex/Documents"),
+        config_store: Arc::new(sought_config::MemoryConfigStore::new()),
+        session_store: Arc::new(sought_config::MemorySessionStore::new()),
+        launcher: Arc::new(launcher.clone()),
+        app_registry: Arc::new(app_registry.clone()),
+        dnd: Arc::new(sought_ui::dnd::NoopDndPlatform),
+        activation: Arc::new(activation.clone()),
+        gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
+        clipboard: Arc::new(sought_clipboard::MockClipboard::new()),
+        drive_manager: Arc::new(sought_drives::MockDriveManager::new(
+            crate::common::build_fixture_drives(),
+        )),
+        palette: sought_theme::AppPalette::default_dark(),
+        icons: sought_ui::icons::IconSet::embedded(true),
+        window_size: crate::common::TEST_WINDOW_SIZE,
+    });
+    let mut h = TestHarness {
+        app,
+        fs,
+        config_store: sought_config::MemoryConfigStore::new(),
+        session_store: sought_config::MemorySessionStore::new(),
+        launcher: launcher.clone(),
+        app_registry: app_registry.clone(),
+        clipboard: sought_clipboard::MockClipboard::new(),
+        drives: Arc::new(sought_drives::MockDriveManager::new(
+            crate::common::build_fixture_drives(),
+        )),
+        window_size: crate::common::TEST_WINDOW_SIZE,
+    };
+    h.run_task(init_task);
+
+    let readme_idx = h
+        .app
+        .active_panel()
+        .visible_entries()
+        .position(|e| e.display_file_name() == "README.md")
+        .expect("README.md");
+
+    // 1. Enter (view_file)
+    h.update(Message::RowClicked(Side::Left, readme_idx));
+    h.press_named(Named::Enter);
+    // 2. F4 (edit_file)
+    h.press_named(Named::F4);
+    // 3. F9 (open_terminal)
+    h.press_named(Named::F9);
+    // 4. Context menu Open with > VS Code
+    h.open_context_menu_on(Side::Left, readme_idx);
+    h.update(Message::ContextShowOpenWithSubmenu);
+    h.click_main("VS Code");
+
+    assert_eq!(launcher.contexts(), vec![expected_ctx.clone(); 3]);
+    assert_eq!(
+        app_registry.take_events(),
+        vec![sought_apps::AppRegistryEvent::LaunchApp {
+            app_id: "code.desktop".to_string(),
+            path: PathBuf::from("/home/alex/projects/sought/README.md"),
+            launch_context: expected_ctx,
+        }]
+    );
+    assert_eq!(activation.prepare_count(), 4);
+    assert_eq!(
+        activation.activated_outcomes(),
+        vec![
+            expected_outcome.clone(),
+            expected_outcome.clone(),
+            expected_outcome,
+            sought_apps::LaunchOutcome::default(),
+        ]
     );
 }

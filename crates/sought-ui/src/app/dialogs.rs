@@ -402,27 +402,23 @@ impl Sought {
                     let set_default = state.always_use
                         && state.default_support == DefaultAppSupport::Direct;
                     let mime_type = state.mime_type;
-                    let launch_task = spawn_blocking(move || {
-                        if set_default
-                            && let Err(err) = registry.set_default_app(
+                    return self.spawn_launch_then_close(win_id, move |ctx| {
+                        if set_default {
+                            registry.set_default_app(
                                 &app_id,
                                 &local_path,
                                 mime_type.as_deref(),
-                            )
-                        {
-                            return Message::LaunchFinished(Err(err));
+                            )?;
                         }
-                        Message::LaunchFinished(registry.launch_app(&app_id, &local_path))
+                        registry.launch_app(&app_id, &local_path, &ctx)
                     });
-                    return Task::batch([close_task, launch_task]);
                 }
                 let cmd = state.query.trim().to_string();
                 if !cmd.is_empty() {
                     let launcher = Arc::clone(&self.launcher);
-                    let launch_task = spawn_blocking(move || {
-                        Message::LaunchFinished(launcher.open_with(&cmd, &local_path))
+                    return self.spawn_launch_then_close(win_id, move |ctx| {
+                        launcher.open_with(&cmd, &local_path, &ctx)
                     });
-                    return Task::batch([close_task, launch_task]);
                 }
                 close_task
             }

@@ -518,17 +518,13 @@ impl Sought {
         let raw_name = entry.display_file_name();
         let mime_opt = entry.mime_type;
         let is_exec = entry.attr_text.contains('x');
-        super::tasks::spawn_blocking(move || {
+        self.spawn_launch(move |ctx| {
             if always_open {
                 let mime =
                     mime_opt.or_else(|| fs.detect_mime(&path, &raw_name, false, is_exec));
-                if let Err(err) =
-                    registry.set_default_app(&app_id, &local_path, mime.as_deref())
-                {
-                    return Message::LaunchFinished(Err(err));
-                }
+                registry.set_default_app(&app_id, &local_path, mime.as_deref())?;
             }
-            Message::LaunchFinished(registry.launch_app(&app_id, &local_path))
+            registry.launch_app(&app_id, &local_path, &ctx)
         })
     }
 

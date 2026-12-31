@@ -45,7 +45,7 @@ iced_test = "0.14"
 freedesktop-icons = "0.4"
 wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system"] }
-wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 x11rb = { version = "0.13", features = ["xinput"] }
 libc = "0.2"
 
@@ -87,5 +87,6 @@ objc2-app-kit = { version = "0.3", features = [
     "NSEvent",
     "NSView",
     "NSApplication",
+    "NSRunningApplication",
     "NSPasteboard",
 ] }

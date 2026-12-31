@@ -1,6 +1,5 @@
 use super::dialogs::base_window_settings;
 use super::message::Message;
-use super::tasks::spawn_blocking;
 use super::Sought;
 use crate::gestures::GesturePlatform;
 use iced::{window, Size, Task};
@@ -210,6 +209,6 @@ impl Sought {
 
     fn open_preview_url(&self, url: String) -> Task<Message> {
         let launcher = Arc::clone(&self.launcher);
-        spawn_blocking(move || Message::LaunchFinished(launcher.view_file(std::path::Path::new(&url))))
+        self.spawn_launch(move |ctx| launcher.view_file(std::path::Path::new(&url), &ctx))
     }
 }

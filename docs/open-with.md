@@ -36,8 +36,12 @@ Implementations: [`crates/sought-apps/src/linux.rs`](../crates/sought-apps/src/l
 
 ### Launching & App Icons
 
-- **Default open (`sought_apps::open_default`)**: Cross-platform entry point used by `sought-ui`. On Linux, converts local paths to `file://` URIs via `gio::File::for_path` (preserving existing URI schemes such as `https://` or `mailto:`) and invokes `gio::AppInfo::launch_default_for_uri`. On non-Linux platforms, delegates to `open::that_detached`.
-- **Launch specific app (`launch_app`)**: Finds the matching `gio::AppInfo` by `id` from `gio::AppInfo::all()` and calls `app.launch(&[gio::File::for_path(path)], gio::AppLaunchContext::NONE)`, letting GIO handle `Exec=` parsing, field-code expansion, URI encoding, `DBusActivatable`, `Path`, and `Terminal=true`.
+- **Default open (`sought_apps::open_default_with_context`)**: Cross-platform entry point used by `sought-ui` (with `open_default` kept as a convenience wrapper). On Linux, converts local paths to `file://` URIs via `gio::File::for_path` (preserving existing URI schemes such as `https://` or `mailto:`) and invokes `gio::AppInfo::launch_default_for_uri` with a custom `GAppLaunchContext` subclass when activation hints are present. On non-Linux platforms, delegates to `open::that_detached`.
+- **Launch specific app (`launch_app`)**: Finds the matching `gio::AppInfo` by `id` from `gio::AppInfo::all()` and calls `app.launch(&[gio::File::for_path(path)], launch_ctx.as_ref())`, letting GIO handle `Exec=` parsing, field-code expansion, URI encoding, `DBusActivatable`, `Path`, and `Terminal=true`.
+- **Foreground activation hints (`crates/sought-ui/src/activation/`)**:
+  - **Wayland**: A dedicated secondary `wayland-client` queue (`sought-wayland-activation`) binds `wl_seat` + `xdg_activation_v1`, tracks the latest keyboard/pointer/touch `serial` + `wl_surface`, and requests a single-use token (250 ms timeout) *before* closing dialogs or spawning the launch task.
+  - **X11**: On the worker thread, `x11rb` reads `_NET_WM_USER_TIME` on the main window (falling back to an ICCCM zero-length `ChangeProperty` server timestamp) and formats `DESKTOP_STARTUP_ID` as `sought-<pid>-<seq>_TIME<timestamp>`.
+  - **Delivery**: `sought-apps` registers a lightweight `GAppLaunchContext` subclass overriding `get_startup_notify_id` (so `DBusActivatable=true` apps receive `activation-token` / `desktop-startup-id` in D-Bus `platform_data`) and also sets `XDG_ACTIVATION_TOKEN` / `DESKTOP_STARTUP_ID` via `setenv` for standard `Exec=` launches. Custom commands (`open_with`, `edit_file`, `open_terminal`) receive the same environment variables.
 - **Icons (`resolve_linux_app_icon` in `icons.rs`)**: Reads `app.icon()` (`gio::ThemedIcon` name, `gio::FileIcon` path, or `IconExt::to_string`), then resolves it asynchronously via `freedesktop_icons::lookup` and `/usr/share/pixmaps/<icon>.{svg,png}`.
 
 ### Persistently Setting the Default Opener
@@ -69,8 +73,8 @@ Implementation: [`crates/sought-apps/src/windows.rs`](../crates/sought-apps/src/
 
 ### Launching & App Icons
 
-- **Open default (`open_default`)**: Invokes Win32 `ShellExecuteExW` directly (`lpVerb = "open"`, `SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI`, parent directory as `lpDirectory`), avoiding intermediate shells and reporting real Win32 errors.
-- **Launch (`launch_app`)**: Matches `app_id` against `SHAssocEnumHandlers(dot_ext, ASSOC_FILTER_NONE)` and invokes `IAssocHandler::Invoke` with a `SHCreateDataObject` PIDL (supporting Win32, DDE, and MSIX/UWP handlers). Falls back to spawning the env-expanded executable with the file's parent directory as `current_dir`.
+- **Open default (`open_default`)**: Calls `AllowSetForegroundWindow(ASFW_ANY)` (also called synchronously on the UI thread before closing dialogs / spawning workers via `LaunchActivation::prepare_launch_context`) and invokes Win32 `ShellExecuteExW` directly (`hwnd = owner_hwnd`, `lpVerb = "open"`, `SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI`, parent directory as `lpDirectory`), avoiding intermediate shells and reporting real Win32 errors.
+- **Launch (`launch_app`)**: Calls `AllowSetForegroundWindow(ASFW_ANY)`, matches `app_id` against `SHAssocEnumHandlers(dot_ext, ASSOC_FILTER_NONE)` and invokes `IAssocHandler::Invoke` with a `SHCreateDataObject` PIDL (supporting Win32, DDE, and MSIX/UWP handlers). Falls back to spawning the env-expanded executable with the file's parent directory as `current_dir`. Custom commands (`open_with`, `edit_file`, `open_terminal`) also grant `AllowSetForegroundWindow(ASFW_ANY)` before spawning.
 - **Icons**: Uses `icons_win::extract_resource_icon(path, index, 32)` (`SHDefExtractIconW`, supporting both zero-based indices and negative resource IDs returned by `IAssocHandler::GetIconLocation`), falling back to `extract_shell_icon`.
 
 ### Persistently Setting the Default Opener
@@ -98,8 +102,9 @@ Implementation: [`crates/sought-apps/src/macos.rs`](../crates/sought-apps/src/ma
 
 ### Launching & App Icons
 
-- **Open default (`open_default`)**: Calls `NSWorkspace::sharedWorkspace().openURL_configuration_completionHandler` directly (supporting both local paths and URIs without spawning `/usr/bin/open`) and awaits the completion handler on the worker thread to surface `NSError::localizedDescription()` on failure.
-- **Launch (`launch_app`)**: Calls `NSWorkspace::sharedWorkspace().openURLs_withApplicationAtURL_configuration_completionHandler` with `activates = true` (no subprocess spawn) and reports Launch Services errors directly to the UI.
+- **Open default (`open_default`)**: Calls `NSWorkspace::sharedWorkspace().openURL_configuration_completionHandler` with `activates = true` (supporting both local paths and URIs without spawning `/usr/bin/open`), awaits the completion handler on the worker thread to surface `NSError::localizedDescription()` on failure, and returns `LaunchOutcome { target_pid }`.
+- **Launch (`launch_app`)**: Calls `NSWorkspace::sharedWorkspace().openURLs_withApplicationAtURL_configuration_completionHandler` with `activates = true` (no subprocess spawn), reports Launch Services errors directly to the UI, and returns `LaunchOutcome { target_pid }`.
+- **Post-launch cooperative activation (macOS 14+ Sonoma/Sequoia)**: On `Message::LaunchFinished(Ok(outcome))`, `LaunchActivation::activate_after_launch` runs on the main UI thread, looks up `NSRunningApplication::runningApplicationWithProcessIdentifier(pid)`, yields activation via `NSApp.yieldActivationToApplication:` (checked dynamically with `respondsToSelector:`), and calls `activateWithOptions:`.
 - **Icons**: Batches `AppIconSource::BundlePath` entries through `icons_mac::extract_nsworkspace_icons_batch` at 32 px (2× HiDPI for 16 logical px).
 
 ### Persistently Setting the Default Opener

@@ -518,6 +518,56 @@ impl Sought {
         self.start_load_active(side, parent, LoadMode::GoUp { select_name })
     }
 
+    pub(super) fn spawn_launch<F>(&self, work: F) -> Task<Message>
+    where
+        F: FnOnce(sought_apps::LaunchContext) -> Result<sought_apps::LaunchOutcome, String>
+            + Send
+            + 'static,
+    {
+        let activation = Arc::clone(&self.windows.activation);
+        let rx = activation.prepare_launch_context();
+        let work = Arc::new(std::sync::Mutex::new(Some(work)));
+        Task::future(async move { rx.await.unwrap_or_default() }).then(move |mut ctx| {
+            let activation = Arc::clone(&activation);
+            let work = Arc::clone(&work);
+            spawn_blocking(move || {
+                activation.finalize_in_worker(&mut ctx);
+                let Some(f) = work.lock().unwrap().take() else {
+                    return Message::LaunchFinished(Ok(sought_apps::LaunchOutcome::default()));
+                };
+                Message::LaunchFinished(f(ctx))
+            })
+        })
+    }
+
+    pub(super) fn spawn_launch_then_close<F>(
+        &self,
+        win_id: iced::window::Id,
+        work: F,
+    ) -> Task<Message>
+    where
+        F: FnOnce(sought_apps::LaunchContext) -> Result<sought_apps::LaunchOutcome, String>
+            + Send
+            + 'static,
+    {
+        let activation = Arc::clone(&self.windows.activation);
+        let rx = activation.prepare_launch_context();
+        let work = Arc::new(std::sync::Mutex::new(Some(work)));
+        Task::future(async move { rx.await.unwrap_or_default() }).then(move |mut ctx| {
+            let activation = Arc::clone(&activation);
+            let work = Arc::clone(&work);
+            let close_task = iced::window::close(win_id);
+            let launch_task = spawn_blocking(move || {
+                activation.finalize_in_worker(&mut ctx);
+                let Some(f) = work.lock().unwrap().take() else {
+                    return Message::LaunchFinished(Ok(sought_apps::LaunchOutcome::default()));
+                };
+                Message::LaunchFinished(f(ctx))
+            });
+            Task::batch([close_task, launch_task])
+        })
+    }
+
     pub(super) fn enter_selected(&mut self) -> Task<Message> {
         let side = self.active;
         let (entry, fs) = {
@@ -537,7 +587,7 @@ impl Sought {
 
         if let Some(local_path) = fs.local_path(&entry.path) {
             let launcher = Arc::clone(&self.launcher);
-            return spawn_blocking(move || Message::LaunchFinished(launcher.view_file(&local_path)));
+            return self.spawn_launch(move |ctx| launcher.view_file(&local_path, &ctx));
         }
 
         self.active_panel_mut().error =
@@ -681,7 +731,7 @@ impl Sought {
                 let local_target = tab.and_then(|t| t.fs.local_path(&target));
                 let edit_task = if let Some(local_path) = local_target {
                     let launcher = Arc::clone(&self.launcher);
-                    spawn_blocking(move || Message::LaunchFinished(launcher.edit_file(&local_path)))
+                    self.spawn_launch(move |ctx| launcher.edit_file(&local_path, &ctx))
                 } else {
                     Task::none()
                 };

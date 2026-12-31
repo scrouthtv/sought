@@ -29,6 +29,7 @@ pub use watch::{
     WATCH_EVENT_MAX_WAIT, WATCH_EVENT_TICK,
 };
 
+use crate::activation::{LaunchActivation, SystemLaunchActivation};
 use crate::dnd::{DndPlatform, ExternalInboundEvent, SystemDndPlatform};
 use crate::gestures::{GesturePlatform, SystemGesturePlatform};
 use crate::icons::IconSet;
@@ -117,6 +118,7 @@ pub struct AppDeps {
     pub launcher: Arc<dyn Launcher>,
     pub app_registry: Arc<dyn AppRegistry>,
     pub dnd: Arc<dyn DndPlatform>,
+    pub activation: Arc<dyn LaunchActivation>,
     pub gestures: Arc<dyn GesturePlatform>,
     pub clipboard: Arc<dyn Clipboard>,
     pub drive_manager: Arc<dyn DriveManager>,
@@ -170,7 +172,7 @@ impl Sought {
         appearance.apply_color_config(&config.color);
 
         let mut app = Self {
-            windows: WindowState::new(main_window, deps.window_size),
+            windows: WindowState::new(main_window, deps.window_size, deps.activation),
             preview: PreviewState::new(deps.gestures),
             dnd: DndState::new(deps.dnd),
             clipboard: ClipboardState::new(deps.clipboard),
@@ -243,6 +245,8 @@ impl Sought {
 
         let dnd: Arc<dyn DndPlatform> = Arc::new(SystemDndPlatform::new());
         let dnd_attach = Arc::clone(&dnd);
+        let activation: Arc<dyn LaunchActivation> = Arc::new(SystemLaunchActivation::new());
+        let activation_attach = Arc::clone(&activation);
         let gestures: Arc<dyn GesturePlatform> = Arc::new(SystemGesturePlatform::new());
         let gestures_attach = Arc::clone(&gestures);
         let clipboard: Arc<dyn Clipboard> = Arc::new(SystemClipboard::new());
@@ -258,6 +262,7 @@ impl Sought {
                 launcher: Arc::new(SystemLauncher),
                 app_registry: Arc::new(SystemAppRegistry),
                 dnd,
+                activation,
                 gestures,
                 clipboard,
                 drive_manager: Arc::new(SystemDriveManager::new()),
@@ -293,6 +298,7 @@ impl Sought {
                 clipboard_attach.attach_wayland_display(d.display.as_ptr());
             }
             let _ = &clipboard_attach;
+            activation_attach.attach_window(display.as_raw(), handle.as_raw());
             let dnd_rx = dnd_attach.attach_window(display.as_raw(), handle.as_raw());
             let gesture_rx =
                 gestures_attach.attach_window(main_window, display.as_raw(), handle.as_raw());
@@ -1444,7 +1450,9 @@ impl Sought {
                         let owner_hwnd = self.windows.main_hwnd;
                         let task = tasks::spawn_blocking(move || {
                             Message::LaunchFinished(
-                                registry.open_system_default_chooser(&local_path, owner_hwnd),
+                                registry
+                                    .open_system_default_chooser(&local_path, owner_hwnd)
+                                    .map(|()| sought_apps::LaunchOutcome::default()),
                             )
                         });
                         return Task::batch([close_task, task]);
@@ -1611,8 +1619,9 @@ impl Sought {
                 Task::none()
             }
             Message::LaunchFinished(result) => {
-                if let Err(err) = result {
-                    self.active_panel_mut().error = Some(err);
+                match result {
+                    Ok(outcome) => self.windows.activation.activate_after_launch(&outcome),
+                    Err(err) => self.active_panel_mut().error = Some(err),
                 }
                 Task::none()
             }

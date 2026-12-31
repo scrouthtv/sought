@@ -1,7 +1,9 @@
 use super::drives::DriveContextMenuState;
 use super::message::TopMenu;
 use super::pointer::{ContextMenuState, TabContextMenuState};
+use crate::activation::LaunchActivation;
 use crate::icons::IconSet;
+use std::sync::Arc;
 use crate::theme::build_iced_theme;
 use crate::ui::options::CategoryId;
 use crate::ui::panel::ROW_HEIGHT;
@@ -47,6 +49,7 @@ impl OptionsState {
 pub struct WindowState {
     pub(super) main: window::Id,
     pub(super) main_hwnd: Option<isize>,
+    pub(super) activation: Arc<dyn LaunchActivation>,
     pub(super) focused: Option<window::Id>,
     pub(super) about: Option<window::Id>,
     pub(super) command_help: Option<window::Id>,
@@ -57,10 +60,15 @@ pub struct WindowState {
 }
 
 impl WindowState {
-    pub(super) fn new(main: window::Id, size: Size) -> Self {
+    pub(super) fn new(
+        main: window::Id,
+        size: Size,
+        activation: Arc<dyn LaunchActivation>,
+    ) -> Self {
         Self {
             main,
             main_hwnd: None,
+            activation,
             focused: Some(main),
             about: None,
             command_help: None,

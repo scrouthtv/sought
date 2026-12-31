@@ -1,4 +1,4 @@
-use crate::{AppIconSource, AppInfo};
+use crate::{AppIconSource, AppInfo, LaunchContext, LaunchOutcome};
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::iter::once;
@@ -25,7 +25,17 @@ use windows::Win32::UI::Shell::{
     KF_FLAG_DEFAULT, OAIF_EXEC, OPENASINFO, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
     SHELLEXECUTEINFOW, SIGDN_NORMALDISPLAY, SIGDN_PARSING,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, ASFW_ANY, SW_SHOWNORMAL,
+};
+
+/// Hint Windows that the launched (or already-running) target process is allowed
+/// to bring its window to the foreground.
+pub(crate) fn allow_foreground_handoff() {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+}
 
 /// STA COM initialization guard for Shell API calls executed on worker threads.
 struct ComGuard {
@@ -528,8 +538,9 @@ pub fn all_apps() -> Vec<AppInfo> {
 }
 
 /// Open a file or URL using Win32 `ShellExecuteExW` directly (avoiding intermediate shells).
-pub fn open_default(path: &Path) -> Result<(), String> {
+pub fn open_default(path: &Path, ctx: &LaunchContext) -> Result<LaunchOutcome, String> {
     let _com = ComGuard::init();
+    allow_foreground_handoff();
 
     let file_w = path_to_wide(path);
     let dir_w = path.parent().map(path_to_wide);
@@ -537,6 +548,9 @@ pub fn open_default(path: &Path) -> Result<(), String> {
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        hwnd: ctx
+            .owner_hwnd
+            .map_or(HWND::default(), |h| HWND(h as *mut c_void)),
         lpVerb: w!("open"),
         lpFile: PCWSTR(file_w.as_ptr()),
         lpDirectory: dir_w
@@ -551,7 +565,7 @@ pub fn open_default(path: &Path) -> Result<(), String> {
     if !sei.hProcess.is_invalid() && !sei.hProcess.0.is_null() {
         let _ = unsafe { CloseHandle(sei.hProcess) };
     }
-    Ok(())
+    Ok(LaunchOutcome::default())
 }
 
 fn invoke_assoc_handler(app_id: &str, path: &Path) -> Option<Result<(), String>> {
@@ -602,11 +616,12 @@ fn invoke_assoc_handler(app_id: &str, path: &Path) -> Option<Result<(), String>>
 
 /// Launch `path` using `app_id`. Prefers `IAssocHandler::Invoke` (supporting Win32, DDE,
 /// and MSIX/UWP handlers) and falls back to spawning an executable directly.
-pub fn launch_app(app_id: &str, path: &Path) -> Result<(), String> {
+pub fn launch_app(app_id: &str, path: &Path, _ctx: &LaunchContext) -> Result<LaunchOutcome, String> {
     let _com = ComGuard::init();
+    allow_foreground_handoff();
 
     if let Some(res) = invoke_assoc_handler(app_id, path) {
-        return res;
+        return res.map(|()| LaunchOutcome::default());
     }
 
     let resolved = expand_env_vars(app_id);
@@ -619,7 +634,7 @@ pub fn launch_app(app_id: &str, path: &Path) -> Result<(), String> {
         cmd.current_dir(parent);
     }
     cmd.spawn()
-        .map(|_| ())
+        .map(|_| LaunchOutcome::default())
         .map_err(|err| format!("Cannot launch '{app_id}': {err}"))
 }
 

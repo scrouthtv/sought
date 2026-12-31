@@ -346,7 +346,7 @@ pub enum Message {
     },
     SessionSaved(Result<(), String>),
     MainWindowHandleAttached(Option<isize>),
-    LaunchFinished(Result<(), String>),
+    LaunchFinished(Result<sought_apps::LaunchOutcome, String>),
     FsWatchTick,
     FsWatchStarted {
         watch_id: u64,

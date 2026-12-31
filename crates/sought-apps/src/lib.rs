@@ -55,6 +55,24 @@ pub enum DefaultAppSupport {
     Unsupported,
 }
 
+/// Optional platform-specific foreground-activation hints passed from the UI layer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchContext {
+    /// Wayland `xdg_activation_v1` token (Linux Wayland).
+    pub activation_token: Option<String>,
+    /// X11 Freedesktop Startup Notification ID with `_TIME<ts>` suffix (Linux X11).
+    pub startup_id: Option<String>,
+    /// Native owner window handle (`HWND` on Windows).
+    pub owner_hwnd: Option<isize>,
+}
+
+/// Metadata returned after launching an external application.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchOutcome {
+    /// Target application PID reported by the OS (used on macOS for main-thread cooperative activation).
+    pub target_pid: Option<i32>,
+}
+
 /// Trait for discovering applications, launching files with them, and managing
 /// OS-wide default file associations.
 pub trait AppRegistry: Send + Sync {
@@ -66,8 +84,13 @@ pub trait AppRegistry: Send + Sync {
     /// Full list of installed GUI applications (for the "Open With" dialog).
     fn all_apps(&self) -> Vec<AppInfo>;
 
-    /// Launch `path` using a discovered application `app_id`.
-    fn launch_app(&self, app_id: &str, path: &Path) -> Result<(), String>;
+    /// Launch `path` using a discovered application `app_id`, forwarding platform activation hints.
+    fn launch_app(
+        &self,
+        app_id: &str,
+        path: &Path,
+        ctx: &LaunchContext,
+    ) -> Result<LaunchOutcome, String>;
 
     /// Set `app_id` as the OS-wide default application for `path`'s type.
     fn set_default_app(
@@ -87,24 +110,34 @@ pub trait AppRegistry: Send + Sync {
     ) -> Result<(), String>;
 }
 
-/// Open a local file or URI with the platform's default application.
-pub fn open_default(path: &Path) -> Result<(), String> {
+/// Open a local file or URI with the platform's default application, forwarding
+/// optional foreground-activation hints.
+pub fn open_default_with_context(path: &Path, ctx: &LaunchContext) -> Result<LaunchOutcome, String> {
     #[cfg(target_os = "linux")]
     {
-        linux::open_default(path)
+        linux::open_default(path, ctx)
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = ctx;
         macos::open_default(path)
     }
     #[cfg(windows)]
     {
-        windows::open_default(path)
+        windows::open_default(path, ctx)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
-        open::that_detached(path).map_err(|err| format!("Cannot view '{}': {err}", path.display()))
+        let _ = ctx;
+        open::that_detached(path)
+            .map(|()| LaunchOutcome::default())
+            .map_err(|err| format!("Cannot view '{}': {err}", path.display()))
     }
+}
+
+/// Open a local file or URI with the platform's default application.
+pub fn open_default(path: &Path) -> Result<(), String> {
+    open_default_with_context(path, &LaunchContext::default()).map(|_| ())
 }
 
 /// Production [`AppRegistry`] backed by the host operating system.
@@ -172,22 +205,28 @@ impl AppRegistry for SystemAppRegistry {
         }
     }
 
-    fn launch_app(&self, app_id: &str, path: &Path) -> Result<(), String> {
+    fn launch_app(
+        &self,
+        app_id: &str,
+        path: &Path,
+        ctx: &LaunchContext,
+    ) -> Result<LaunchOutcome, String> {
         #[cfg(target_os = "linux")]
         {
-            linux::launch_app(app_id, path)
+            linux::launch_app(app_id, path, ctx)
         }
         #[cfg(windows)]
         {
-            windows::launch_app(app_id, path)
+            windows::launch_app(app_id, path, ctx)
         }
         #[cfg(target_os = "macos")]
         {
+            let _ = ctx;
             macos::launch_app(app_id, path)
         }
         #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         {
-            let _ = (app_id, path);
+            let _ = (app_id, path, ctx);
             Err("Launching applications by ID is not supported on this platform".to_string())
         }
     }
@@ -242,6 +281,7 @@ pub enum AppRegistryEvent {
     LaunchApp {
         app_id: String,
         path: PathBuf,
+        launch_context: LaunchContext,
     },
     SetDefaultApp {
         app_id: String,
@@ -342,7 +382,12 @@ impl AppRegistry for MockAppRegistry {
         }
     }
 
-    fn launch_app(&self, app_id: &str, path: &Path) -> Result<(), String> {
+    fn launch_app(
+        &self,
+        app_id: &str,
+        path: &Path,
+        ctx: &LaunchContext,
+    ) -> Result<LaunchOutcome, String> {
         self.inner
             .lock()
             .unwrap()
@@ -350,8 +395,9 @@ impl AppRegistry for MockAppRegistry {
             .push(AppRegistryEvent::LaunchApp {
                 app_id: app_id.to_string(),
                 path: path.to_path_buf(),
+                launch_context: ctx.clone(),
             });
-        Ok(())
+        Ok(LaunchOutcome::default())
     }
 
     fn set_default_app(

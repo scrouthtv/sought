@@ -1,3 +1,4 @@
+pub use sought_apps::{LaunchContext, LaunchOutcome};
 pub use sought_console::CommandOutput;
 #[cfg(any(target_os = "macos", test))]
 use sought_console::shell_escape_posix;
@@ -8,10 +9,15 @@ use std::sync::{Arc, Mutex};
 /// Abstract external application and terminal launcher so E2E tests can verify
 /// launch actions without spawning real OS processes.
 pub trait Launcher: Send + Sync {
-    fn view_file(&self, path: &Path) -> Result<(), String>;
-    fn open_with(&self, app: &str, path: &Path) -> Result<(), String>;
-    fn edit_file(&self, path: &Path) -> Result<(), String>;
-    fn open_terminal(&self, cwd: &Path) -> Result<(), String>;
+    fn view_file(&self, path: &Path, ctx: &LaunchContext) -> Result<LaunchOutcome, String>;
+    fn open_with(
+        &self,
+        app: &str,
+        path: &Path,
+        ctx: &LaunchContext,
+    ) -> Result<LaunchOutcome, String>;
+    fn edit_file(&self, path: &Path, ctx: &LaunchContext) -> Result<LaunchOutcome, String>;
+    fn open_terminal(&self, cwd: &Path, ctx: &LaunchContext) -> Result<LaunchOutcome, String>;
     fn run_command(
         &self,
         command: &str,
@@ -31,20 +37,25 @@ pub trait Launcher: Send + Sync {
 pub struct SystemLauncher;
 
 impl Launcher for SystemLauncher {
-    fn view_file(&self, path: &Path) -> Result<(), String> {
-        view_file(path)
+    fn view_file(&self, path: &Path, ctx: &LaunchContext) -> Result<LaunchOutcome, String> {
+        view_file(path, ctx)
     }
 
-    fn open_with(&self, app: &str, path: &Path) -> Result<(), String> {
-        open_with(app, path)
+    fn open_with(
+        &self,
+        app: &str,
+        path: &Path,
+        ctx: &LaunchContext,
+    ) -> Result<LaunchOutcome, String> {
+        open_with(app, path, ctx)
     }
 
-    fn edit_file(&self, path: &Path) -> Result<(), String> {
-        edit_file(path)
+    fn edit_file(&self, path: &Path, ctx: &LaunchContext) -> Result<LaunchOutcome, String> {
+        edit_file(path, ctx)
     }
 
-    fn open_terminal(&self, cwd: &Path) -> Result<(), String> {
-        open_terminal(cwd)
+    fn open_terminal(&self, cwd: &Path, ctx: &LaunchContext) -> Result<LaunchOutcome, String> {
+        open_terminal(cwd, ctx)
     }
 
     fn run_command(
@@ -89,7 +100,9 @@ pub enum LaunchEvent {
 #[derive(Debug, Clone, Default)]
 pub struct MockLauncher {
     events: Arc<Mutex<Vec<LaunchEvent>>>,
+    contexts: Arc<Mutex<Vec<LaunchContext>>>,
     next_command_result: Arc<Mutex<Option<Result<CommandOutput, String>>>>,
+    next_outcome: Arc<Mutex<LaunchOutcome>>,
 }
 
 impl MockLauncher {
@@ -105,6 +118,14 @@ impl MockLauncher {
         std::mem::take(&mut *self.events.lock().unwrap())
     }
 
+    pub fn contexts(&self) -> Vec<LaunchContext> {
+        self.contexts.lock().unwrap().clone()
+    }
+
+    pub fn set_next_outcome(&self, outcome: LaunchOutcome) {
+        *self.next_outcome.lock().unwrap() = outcome;
+    }
+
     /// Configure the result returned by the next [`Launcher::run_command`] call.
     pub fn set_next_command_result(&self, result: Result<CommandOutput, String>) {
         *self.next_command_result.lock().unwrap() = Some(result);
@@ -112,15 +133,21 @@ impl MockLauncher {
 }
 
 impl Launcher for MockLauncher {
-    fn view_file(&self, path: &Path) -> Result<(), String> {
+    fn view_file(&self, path: &Path, ctx: &LaunchContext) -> Result<LaunchOutcome, String> {
         self.events
             .lock()
             .unwrap()
             .push(LaunchEvent::View(path.to_path_buf()));
-        Ok(())
+        self.contexts.lock().unwrap().push(ctx.clone());
+        Ok(self.next_outcome.lock().unwrap().clone())
     }
 
-    fn open_with(&self, app: &str, path: &Path) -> Result<(), String> {
+    fn open_with(
+        &self,
+        app: &str,
+        path: &Path,
+        ctx: &LaunchContext,
+    ) -> Result<LaunchOutcome, String> {
         if app.trim().is_empty() {
             return Err("No application command specified".to_string());
         }
@@ -128,23 +155,26 @@ impl Launcher for MockLauncher {
             app: app.to_string(),
             path: path.to_path_buf(),
         });
-        Ok(())
+        self.contexts.lock().unwrap().push(ctx.clone());
+        Ok(self.next_outcome.lock().unwrap().clone())
     }
 
-    fn edit_file(&self, path: &Path) -> Result<(), String> {
+    fn edit_file(&self, path: &Path, ctx: &LaunchContext) -> Result<LaunchOutcome, String> {
         self.events
             .lock()
             .unwrap()
             .push(LaunchEvent::Edit(path.to_path_buf()));
-        Ok(())
+        self.contexts.lock().unwrap().push(ctx.clone());
+        Ok(self.next_outcome.lock().unwrap().clone())
     }
 
-    fn open_terminal(&self, cwd: &Path) -> Result<(), String> {
+    fn open_terminal(&self, cwd: &Path, ctx: &LaunchContext) -> Result<LaunchOutcome, String> {
         self.events
             .lock()
             .unwrap()
             .push(LaunchEvent::Terminal(cwd.to_path_buf()));
-        Ok(())
+        self.contexts.lock().unwrap().push(ctx.clone());
+        Ok(self.next_outcome.lock().unwrap().clone())
     }
 
     fn run_command(
@@ -186,13 +216,45 @@ impl Launcher for MockLauncher {
     }
 }
 
+fn apply_launch_context(cmd: &mut Command, ctx: &LaunchContext) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(token) = ctx
+            .activation_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.env("XDG_ACTIVATION_TOKEN", token);
+        }
+        if let Some(startup_id) = ctx
+            .startup_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.env("DESKTOP_STARTUP_ID", startup_id);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (cmd, ctx);
+}
+
+#[cfg(windows)]
+fn allow_windows_foreground_handoff() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+}
+
 /// Open a file using the OS default application (`Enter`).
-pub fn view_file(path: &Path) -> Result<(), String> {
-    sought_apps::open_default(path)
+pub fn view_file(path: &Path, ctx: &LaunchContext) -> Result<LaunchOutcome, String> {
+    sought_apps::open_default_with_context(path, ctx)
 }
 
 /// Open a path using a user-specified application command (`Open with`).
-pub fn open_with(app: &str, path: &Path) -> Result<(), String> {
+pub fn open_with(app: &str, path: &Path, ctx: &LaunchContext) -> Result<LaunchOutcome, String> {
     let mut parts = app.split_whitespace();
     let Some(program) = parts.next() else {
         return Err("No application command specified".to_string());
@@ -202,11 +264,15 @@ pub fn open_with(app: &str, path: &Path) -> Result<(), String> {
         cmd.arg(arg);
     }
     cmd.arg(path);
-    spawn_detached(&mut cmd).map_err(|err| format!("Cannot launch '{program}': {err}"))
+    apply_launch_context(&mut cmd, ctx);
+    #[cfg(windows)]
+    allow_windows_foreground_handoff();
+    spawn_detached_with_outcome(&mut cmd)
+        .map_err(|err| format!("Cannot launch '{program}': {err}"))
 }
 
 /// Open a file in the user's configured or platform default editor (`F4` / `Shift+F4`).
-pub fn edit_file(path: &Path) -> Result<(), String> {
+pub fn edit_file(path: &Path, ctx: &LaunchContext) -> Result<LaunchOutcome, String> {
     if let Some(editor) = std::env::var_os("VISUAL")
         .or_else(|| std::env::var_os("EDITOR"))
         .and_then(|v| {
@@ -215,42 +281,54 @@ pub fn edit_file(path: &Path) -> Result<(), String> {
         })
     {
         if is_tui_editor(&editor) {
-            return spawn_editor_in_terminal(&editor, path);
+            return spawn_editor_in_terminal(&editor, path, ctx);
         }
-        return spawn_detached(Command::new(&editor).arg(path))
+        let mut cmd = Command::new(&editor);
+        cmd.arg(path);
+        apply_launch_context(&mut cmd, ctx);
+        #[cfg(windows)]
+        allow_windows_foreground_handoff();
+        return spawn_detached_with_outcome(&mut cmd)
             .map_err(|err| format!("Cannot launch editor '{editor}': {err}"));
     }
 
     #[cfg(target_os = "linux")]
     {
         for candidate in ["kate", "kwrite"] {
-            if spawn_detached(Command::new(candidate).arg(path)).is_ok() {
-                return Ok(());
+            let mut cmd = Command::new(candidate);
+            cmd.arg(path);
+            apply_launch_context(&mut cmd, ctx);
+            if let Ok(outcome) = spawn_detached_with_outcome(&mut cmd) {
+                return Ok(outcome);
             }
         }
-        sought_apps::open_default(path).map_err(|err| format!("Cannot edit '{}': {err}", path.display()))
+        sought_apps::open_default_with_context(path, ctx)
+            .map_err(|err| format!("Cannot edit '{}': {err}", path.display()))
     }
 
     #[cfg(target_os = "windows")]
     {
-        spawn_detached(Command::new("notepad").arg(path))
+        allow_windows_foreground_handoff();
+        spawn_detached_with_outcome(Command::new("notepad").arg(path))
             .map_err(|err| format!("Cannot launch notepad: {err}"))
     }
 
     #[cfg(target_os = "macos")]
     {
-        spawn_detached(Command::new("open").arg("-t").arg(path))
+        let _ = ctx;
+        spawn_detached_with_outcome(Command::new("open").arg("-t").arg(path))
             .map_err(|err| format!("Cannot open editor: {err}"))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
-        sought_apps::open_default(path).map_err(|err| format!("Cannot edit '{}': {err}", path.display()))
+        sought_apps::open_default_with_context(path, ctx)
+            .map_err(|err| format!("Cannot edit '{}': {err}", path.display()))
     }
 }
 
 /// Open a terminal emulator in `cwd` (`F9`).
-pub fn open_terminal(cwd: &Path) -> Result<(), String> {
+pub fn open_terminal(cwd: &Path, ctx: &LaunchContext) -> Result<LaunchOutcome, String> {
     #[cfg(target_os = "linux")]
     {
         let mut candidates: Vec<String> = Vec::new();
@@ -275,8 +353,9 @@ pub fn open_terminal(cwd: &Path) -> Result<(), String> {
         for term in candidates {
             let mut cmd = Command::new(&term);
             cmd.current_dir(cwd);
-            if spawn_detached(&mut cmd).is_ok() {
-                return Ok(());
+            apply_launch_context(&mut cmd, ctx);
+            if let Ok(outcome) = spawn_detached_with_outcome(&mut cmd) {
+                return Ok(outcome);
             }
         }
         Err("No supported terminal emulator found".to_string())
@@ -284,21 +363,25 @@ pub fn open_terminal(cwd: &Path) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        if spawn_detached(Command::new("wt").arg("-d").arg(cwd)).is_ok() {
-            return Ok(());
+        let _ = ctx;
+        allow_windows_foreground_handoff();
+        if let Ok(outcome) = spawn_detached_with_outcome(Command::new("wt").arg("-d").arg(cwd)) {
+            return Ok(outcome);
         }
-        spawn_detached(Command::new("cmd").args(["/C", "start", "cmd"]).current_dir(cwd))
+        spawn_detached_with_outcome(Command::new("cmd").args(["/C", "start", "cmd"]).current_dir(cwd))
             .map_err(|err| format!("Cannot launch terminal: {err}"))
     }
 
     #[cfg(target_os = "macos")]
     {
-        spawn_detached(Command::new("open").args(["-a", "Terminal"]).arg(cwd))
+        let _ = ctx;
+        spawn_detached_with_outcome(Command::new("open").args(["-a", "Terminal"]).arg(cwd))
             .map_err(|err| format!("Cannot launch Terminal: {err}"))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
+        let _ = ctx;
         Err("Opening a terminal is not supported on this platform".to_string())
     }
 }
@@ -422,7 +505,11 @@ fn is_tui_editor(editor: &str) -> bool {
     )
 }
 
-fn spawn_editor_in_terminal(editor: &str, path: &Path) -> Result<(), String> {
+fn spawn_editor_in_terminal(
+    editor: &str,
+    path: &Path,
+    ctx: &LaunchContext,
+) -> Result<LaunchOutcome, String> {
     #[cfg(target_os = "linux")]
     {
         let mut candidates: Vec<String> = Vec::new();
@@ -445,8 +532,9 @@ fn spawn_editor_in_terminal(editor: &str, path: &Path) -> Result<(), String> {
         for term in candidates {
             let mut cmd = Command::new(&term);
             cmd.arg("-e").arg(editor).arg(path);
-            if spawn_detached(&mut cmd).is_ok() {
-                return Ok(());
+            apply_launch_context(&mut cmd, ctx);
+            if let Ok(outcome) = spawn_detached_with_outcome(&mut cmd) {
+                return Ok(outcome);
             }
         }
         Err(format!("No terminal found to launch '{editor}'"))
@@ -454,22 +542,30 @@ fn spawn_editor_in_terminal(editor: &str, path: &Path) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        if spawn_detached(Command::new("wt").args(windows_wt_editor_args(editor, path))).is_ok() {
-            return Ok(());
+        let _ = ctx;
+        allow_windows_foreground_handoff();
+        if let Ok(outcome) =
+            spawn_detached_with_outcome(Command::new("wt").args(windows_wt_editor_args(editor, path)))
+        {
+            return Ok(outcome);
         }
-        spawn_detached(Command::new("cmd").args(windows_cmd_editor_args(editor, path)))
-            .map_err(|err| format!("Cannot launch editor '{editor}': {err}"))
+        spawn_detached_with_outcome(
+            Command::new("cmd").args(windows_cmd_editor_args(editor, path)),
+        )
+        .map_err(|err| format!("Cannot launch editor '{editor}': {err}"))
     }
 
     #[cfg(target_os = "macos")]
     {
+        let _ = ctx;
         let script = macos_terminal_editor_script(editor, path);
-        spawn_detached(Command::new("osascript").arg("-e").arg(script))
+        spawn_detached_with_outcome(Command::new("osascript").arg("-e").arg(script))
             .map_err(|err| format!("Cannot launch editor '{editor}' in Terminal: {err}"))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
+        let _ = ctx;
         Err(format!(
             "No terminal integration available to launch '{editor}'"
         ))
@@ -524,6 +620,23 @@ fn spawn_detached(cmd: &mut Command) -> std::io::Result<()> {
         .stderr(Stdio::null())
         .spawn()
         .map(|_| ())
+}
+
+fn spawn_detached_with_outcome(cmd: &mut Command) -> std::io::Result<LaunchOutcome> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|child| {
+            #[cfg(target_os = "macos")]
+            let target_pid = i32::try_from(child.id()).ok();
+            #[cfg(not(target_os = "macos"))]
+            let target_pid = {
+                let _ = child;
+                None
+            };
+            LaunchOutcome { target_pid }
+        })
 }
 
 #[cfg(test)]
