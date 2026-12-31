@@ -1,6 +1,8 @@
 use crate::pan_zoom::{PanZoomState, ZoomMode};
-use crate::registry::{PreviewContext, PreviewEvent, PreviewInstance, PreviewModule};
-use crate::stream::load_document_task;
+use crate::registry::{
+    PreviewContext, PreviewEvent, PreviewInstance, PreviewModule, SearchOutcome, SearchQuery,
+};
+use crate::stream::{load_document_task, search_in_str};
 use crate::styles::{control_button_style, divider_style, to_color};
 use iced::alignment::Vertical;
 use iced::keyboard::key::Named;
@@ -19,6 +21,7 @@ const MAX_FULL_RES_PAGES: usize = 10;
 const LOW_RES_PREFETCH_CAP: usize = 64;
 const PAGE_GAP: f32 = 12.0;
 const PAGE_PADDING: f32 = 16.0;
+const DEFAULT_PDF_SEARCH_MAX_BYTES: u64 = 50 * 1024 * 1024;
 
 /// Built-in pure-Rust PDF viewer powered by `hayro 0.10` with a persistent `RenderCache`.
 ///
@@ -44,6 +47,175 @@ impl PreviewModule for PdfModule {
     fn create(&self) -> Box<dyn PreviewInstance> {
         Box::new(PdfInstance::default())
     }
+
+    fn supports_search(&self, _mime: Option<&str>, _entry: &sought_fs::FileEntry) -> bool {
+        true
+    }
+
+    fn search_text(
+        &self,
+        fs: &dyn sought_fs::FileSystem,
+        entry: &sought_fs::FileEntry,
+        query: &SearchQuery,
+        cancel: &AtomicBool,
+    ) -> Result<SearchOutcome, String> {
+        if query.text.is_empty() || query.max_matches == 0 {
+            return Ok(SearchOutcome::Matches {
+                matches: Vec::new(),
+                truncated: false,
+            });
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("Cancelled".to_string());
+        }
+
+        let max_bytes = query.max_bytes.unwrap_or(DEFAULT_PDF_SEARCH_MAX_BYTES);
+        if let Ok(size) = fs.file_size(&entry.path)
+            && size > max_bytes
+        {
+            return Ok(SearchOutcome::Matches {
+                matches: Vec::new(),
+                truncated: true,
+            });
+        }
+
+        let mut reader = fs.open_read(&entry.path)?;
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err("Cancelled".to_string());
+            }
+            let n = std::io::Read::read(&mut reader, &mut buf)
+                .map_err(|err| format!("Read error: {err}"))?;
+            if n == 0 {
+                break;
+            }
+            if bytes.len() as u64 + n as u64 > max_bytes {
+                return Ok(SearchOutcome::Matches {
+                    matches: Vec::new(),
+                    truncated: true,
+                });
+            }
+            bytes.extend_from_slice(&buf[..n]);
+        }
+
+        search_pdf_bytes(&bytes, query, cancel)
+    }
+}
+
+struct TextExtractDevice {
+    text: String,
+}
+
+impl TextExtractDevice {
+    fn new() -> Self {
+        Self {
+            text: String::new(),
+        }
+    }
+}
+
+impl<'a> hayro::hayro_interpret::Device<'a> for TextExtractDevice {
+    fn draw_path(
+        &mut self,
+        _: &hayro::vello_cpu::kurbo::BezPath,
+        _: hayro::hayro_interpret::DrawProps<'a>,
+        _: &hayro::hayro_interpret::DrawMode,
+    ) {
+    }
+
+    fn push_clip_path(&mut self, _: &hayro::hayro_interpret::ClipPath) {}
+
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<hayro::hayro_interpret::SoftMask<'a>>,
+        _: hayro::hayro_interpret::BlendMode,
+        _: bool,
+        _: bool,
+    ) {
+    }
+
+    fn draw_glyph_run(
+        &mut self,
+        glyph_run: &hayro::hayro_interpret::font::GlyphRun<'_, 'a>,
+        _: hayro::hayro_interpret::DrawProps<'a>,
+        _: &hayro::hayro_interpret::DrawMode,
+    ) {
+        let mut last_y: Option<f64> = None;
+        for glyph in glyph_run.glyphs() {
+            let y = glyph.transform().as_coeffs()[5];
+            if let Some(ly) = last_y
+                && (y - ly).abs() > 2.0
+                && !self.text.ends_with('\n')
+            {
+                self.text.push('\n');
+            }
+            last_y = Some(y);
+
+            if let Some(unicode) = glyph.as_unicode() {
+                match unicode {
+                    hayro::hayro_interpret::hayro_cmap::BfString::Char(c) => self.text.push(c),
+                    hayro::hayro_interpret::hayro_cmap::BfString::String(s) => {
+                        self.text.push_str(&s);
+                    }
+                }
+            }
+        }
+        if !self.text.ends_with('\n') {
+            self.text.push('\n');
+        }
+    }
+
+    fn draw_image(
+        &mut self,
+        _: hayro::hayro_interpret::Image<'a, '_>,
+        _: hayro::hayro_interpret::ImageDrawProps<'a>,
+    ) {
+    }
+
+    fn pop_clip(&mut self) {}
+    fn pop_transparency_group(&mut self) {}
+}
+
+fn search_pdf_bytes(
+    bytes: &[u8],
+    query: &SearchQuery,
+    cancel: &AtomicBool,
+) -> Result<SearchOutcome, String> {
+    let pdf = hayro::hayro_syntax::Pdf::new(Arc::new(bytes.to_vec()))
+        .map_err(|_| "Cannot parse PDF document.".to_string())?;
+    let pages = pdf.pages();
+    let cache = hayro::hayro_interpret::InterpreterCache::new();
+    let settings = hayro::hayro_interpret::InterpreterSettings::default();
+    let xref = pdf.xref();
+
+    let mut matches = Vec::new();
+    let mut truncated = false;
+
+    for (idx, page) in pages.iter().enumerate() {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Cancelled".to_string());
+        }
+        let bbox = page.render_dimensions();
+        let rect = hayro::vello_cpu::kurbo::Rect::new(0.0, 0.0, bbox.0 as f64, bbox.1 as f64);
+        let mut ctx = hayro::hayro_interpret::Context::new(
+            hayro::vello_cpu::kurbo::Affine::IDENTITY,
+            rect,
+            &cache,
+            xref,
+            settings.clone(),
+        );
+        let mut device = TextExtractDevice::new();
+        hayro::hayro_interpret::interpret_page(page, &mut ctx, &mut device);
+        if search_in_str(&device.text, query, Some(idx + 1), &mut matches) {
+            truncated = true;
+            break;
+        }
+    }
+
+    Ok(SearchOutcome::Matches { matches, truncated })
 }
 
 /// Raw unpremultiplied RGBA bitmap returned by a [`PdfBackend`].
@@ -1477,5 +1649,58 @@ mod tests {
         // instead of pinning at top-left (0, 0).
         assert!(ny > 300.0);
         assert!((nx - 16.0).abs() < 20.0);
+    }
+
+    fn minimal_text_pdf(text: &str) -> Vec<u8> {
+        let stream = format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET");
+        let objs = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n".to_string(),
+            "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+            format!(
+                "5 0 obj\n<< /Length {} >>\nstream\n{stream}\nendstream\nendobj\n",
+                stream.len()
+            ),
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = vec![0usize];
+        for obj in &objs {
+            offsets.push(out.len());
+            out.extend_from_slice(obj.as_bytes());
+        }
+        let xref_pos = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for off in &offsets[1..] {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                objs.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn pdf_search_finds_text_on_page_and_respects_cancellation() {
+        let bytes = minimal_text_pdf("Hello Sought PDF Search");
+        let cancel = AtomicBool::new(false);
+        let q = SearchQuery::new("sought pdf");
+
+        match search_pdf_bytes(&bytes, &q, &cancel).unwrap() {
+            SearchOutcome::Matches { matches, truncated } => {
+                assert!(!truncated);
+                assert_eq!(matches.len(), 1);
+                assert_eq!(matches[0].location, Some(1));
+                assert!(matches[0].snippet.contains("Sought PDF"));
+            }
+            SearchOutcome::Unsupported => panic!("expected matches"),
+        }
+
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(search_pdf_bytes(&bytes, &q, &cancelled).unwrap_err(), "Cancelled");
     }
 }

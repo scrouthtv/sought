@@ -1,5 +1,8 @@
-use crate::registry::{PreviewContext, PreviewEvent, PreviewInstance, PreviewModule};
-use crate::stream::read_chunk_task;
+use crate::registry::{
+    is_likely_binary, PreviewContext, PreviewEvent, PreviewInstance, PreviewModule, SearchOutcome,
+    SearchQuery,
+};
+use crate::stream::{read_chunk_task, search_utf8_stream, sniff_binary_sample_ref};
 use crate::styles::{control_button_style, divider_style, tab_button_style, to_color};
 use iced::alignment::Vertical;
 use iced::keyboard::key::Named;
@@ -37,6 +40,25 @@ impl PreviewModule for TextModule {
 
     fn create(&self) -> Box<dyn PreviewInstance> {
         Box::new(TextInstance::default())
+    }
+
+    fn supports_search(&self, _mime: Option<&str>, _entry: &sought_fs::FileEntry) -> bool {
+        true
+    }
+
+    fn search_text(
+        &self,
+        fs: &dyn sought_fs::FileSystem,
+        entry: &sought_fs::FileEntry,
+        query: &SearchQuery,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<SearchOutcome, String> {
+        if let Some(sample) = sniff_binary_sample_ref(fs, &entry.path, 4096)
+            && is_likely_binary(&sample)
+        {
+            return Ok(SearchOutcome::Unsupported);
+        }
+        search_utf8_stream(fs, &entry.path, query, cancel)
     }
 }
 

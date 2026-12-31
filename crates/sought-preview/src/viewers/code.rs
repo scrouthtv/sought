@@ -1,5 +1,7 @@
-use crate::registry::{PreviewContext, PreviewEvent, PreviewInstance, PreviewModule};
-use crate::stream::{read_chunk_sync, run_on_worker};
+use crate::registry::{
+    PreviewContext, PreviewEvent, PreviewInstance, PreviewModule, SearchOutcome, SearchQuery,
+};
+use crate::stream::{read_chunk_sync, run_on_worker, search_utf8_stream};
 use crate::styles::{control_button_style, divider_style, to_color};
 use crate::viewers::text::{
     chars_per_row, is_unsafe_display_char, text_scrollable_direction, wrap_toggle_button,
@@ -466,6 +468,20 @@ impl PreviewModule for CodeModule {
 
     fn create(&self) -> Box<dyn PreviewInstance> {
         Box::new(CodeInstance::default())
+    }
+
+    fn supports_search(&self, _mime: Option<&str>, _entry: &FileEntry) -> bool {
+        true
+    }
+
+    fn search_text(
+        &self,
+        fs: &dyn sought_fs::FileSystem,
+        entry: &FileEntry,
+        query: &SearchQuery,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<SearchOutcome, String> {
+        search_utf8_stream(fs, &entry.path, query, cancel)
     }
 }
 

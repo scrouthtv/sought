@@ -128,6 +128,53 @@ pub trait PreviewInstance {
     }
 }
 
+/// Options controlling a headless [`PreviewModule::search_text`] call.
+#[derive(Debug, Clone)]
+pub struct SearchQuery {
+    /// Needle text to search for (empty queries return `Matches { matches: [], truncated: false }`).
+    pub text: String,
+    /// When `false`, performs case-insensitive matching.
+    pub case_sensitive: bool,
+    /// Stop searching once this many matches have been collected.
+    pub max_matches: usize,
+    /// Maximum bytes read from the file (safety cap for large files).
+    pub max_bytes: Option<u64>,
+}
+
+impl SearchQuery {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            case_sensitive: false,
+            max_matches: 64,
+            max_bytes: None,
+        }
+    }
+}
+
+/// A single match returned by [`PreviewModule::search_text`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchMatch {
+    /// Byte offset within the source file (when known, e.g. text/code/markdown/SVG).
+    pub byte_offset: Option<u64>,
+    /// 1-based line number (text/code/markdown/SVG) or 1-based page number (PDF).
+    pub location: Option<usize>,
+    /// Short human-readable excerpt around the match (control chars sanitized).
+    pub snippet: String,
+}
+
+/// Result of calling [`PreviewModule::search_text`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchOutcome {
+    /// Module does not implement text search for this file type.
+    Unsupported,
+    /// Search completed (or stopped early at `max_matches` / `max_bytes`).
+    Matches {
+        matches: Vec<SearchMatch>,
+        truncated: bool,
+    },
+}
+
 /// Extensible factory trait for a file preview module.
 ///
 /// Modules are registered as `Arc<dyn PreviewModule>` and compared by pointer identity
@@ -154,6 +201,23 @@ pub trait PreviewModule: Send + Sync {
     }
     /// Instantiate a fresh stateful viewer instance.
     fn create(&self) -> Box<dyn PreviewInstance>;
+    /// Returns `true` if this module can perform headless text search on `entry`.
+    fn supports_search(&self, mime: Option<&str>, entry: &FileEntry) -> bool {
+        let _ = (mime, entry);
+        false
+    }
+    /// Search `entry` on `fs` for `query`, checking `cancel` periodically.
+    /// Modules that do not override this return `Ok(SearchOutcome::Unsupported)`.
+    fn search_text(
+        &self,
+        fs: &dyn FileSystem,
+        entry: &FileEntry,
+        query: &SearchQuery,
+        cancel: &AtomicBool,
+    ) -> Result<SearchOutcome, String> {
+        let _ = (fs, entry, query, cancel);
+        Ok(SearchOutcome::Unsupported)
+    }
 }
 
 /// Match a single MIME pattern (`*/*`, `type/*`, or exact `type/subtype`) against `mime`.
@@ -245,6 +309,23 @@ impl PreviewRegistry {
             return idx;
         }
         0
+    }
+
+    /// Search `entry` using the highest-priority matching module that supports search.
+    pub fn search_file(
+        &self,
+        fs: &dyn FileSystem,
+        entry: &FileEntry,
+        query: &SearchQuery,
+        cancel: &AtomicBool,
+    ) -> Result<SearchOutcome, String> {
+        let matched = self.matching_for(entry.mime_type.as_deref(), entry);
+        for module in matched {
+            if module.supports_search(entry.mime_type.as_deref(), entry) {
+                return module.search_text(fs, entry, query, cancel);
+            }
+        }
+        Ok(SearchOutcome::Unsupported)
     }
 }
 
@@ -344,5 +425,35 @@ mod tests {
             let pdf_matches = reg.matching_for(pdf.mime_type.as_deref(), &pdf);
             assert_eq!(pdf_matches[0].label(), "PDF");
         }
+    }
+
+    #[test]
+    fn registry_search_respects_priority_binary_guard_and_hex_unsupported() {
+        let fs = sought_fs::MockFs::new(true);
+        fs.add_file("/notes.txt", b"hello searchable world\n".to_vec());
+        fs.add_file("/bin.dat", vec![0u8, 1, 2, b'h', b'e', b'l', b'l', b'o', 0, 255]);
+        let reg = default_registry();
+        let cancel = AtomicBool::new(false);
+        let query = SearchQuery::new("hello");
+
+        let txt = make_entry("notes", "txt", Some("text/plain"));
+        match reg.search_file(&fs, &txt, &query, &cancel).unwrap() {
+            SearchOutcome::Matches { matches, truncated } => {
+                assert!(!truncated);
+                assert_eq!(matches.len(), 1);
+                assert_eq!(matches[0].location, Some(1));
+            }
+            SearchOutcome::Unsupported => panic!("expected text file to be searchable"),
+        }
+
+        // Binary files must never be searched by TextModule or HexModule.
+        let bin = make_entry("bin", "dat", Some("application/octet-stream"));
+        assert_eq!(
+            reg.search_file(&fs, &bin, &query, &cancel).unwrap(),
+            SearchOutcome::Unsupported
+        );
+
+        let hex_mod = reg.modules().iter().find(|m| m.label() == "Hex").unwrap();
+        assert!(!hex_mod.supports_search(Some("application/octet-stream"), &bin));
     }
 }

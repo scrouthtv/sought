@@ -110,3 +110,23 @@ The `Code` viewer (`crates/sought-preview/src/viewers/code.rs`, priority `50`) p
 - **Markdown & diff scopes:** In addition to standard programming-language scopes, `classify_scope` maps `markup.heading`/`entity.name.section`, `markup.bold`, `markup.italic`, `markup.raw.inline`/`markup.inline.raw`, `markup.underline.link`/`meta.link`/`string.other.link`, `markup.quote`, `markup.list`/`punctuation.definition.*`, `markup.inserted`, and `markup.deleted` so `.md` source files highlight prose structure as well as fenced code blocks.
 - **Safety & layout:** Shares control/bidi character sanitization (`text::is_unsafe_display_char`) and `2048`-character line wrapping with `Text`, skips regex lexing for oversized minified lines, and renders a right-aligned line-number gutter using `palette.muted_fg`.
 - **Default priority:** Recognized code files open in `Code` (priority `50`), while `.md` files default to rendered `Markdown` (`70`), images to `Image` (`80`), and PDFs to `PDF` (`90`). Press `1`–`9` to switch between `Code`, `Text`, and `Hex` at any time.
+
+---
+
+## 6. Headless Content Search (`PreviewModule::search_text`)
+
+To support future file discovery by contents without instantiating GUI widgets or `iced::Task`s, `PreviewModule` exposes two optional headless methods (re-exported from `sought-preview` alongside `SearchQuery`, `SearchMatch`, and `SearchOutcome`):
+
+- `supports_search(&self, mime: Option<&str>, entry: &FileEntry) -> bool` (defaults to `false`)
+- `search_text(&self, fs: &dyn FileSystem, entry: &FileEntry, query: &SearchQuery, cancel: &AtomicBool) -> Result<SearchOutcome, String>` (defaults to `Ok(SearchOutcome::Unsupported)`)
+
+`PreviewRegistry::search_file(...)` selects only the **highest-priority matching module** where `supports_search` returns `true`:
+
+| Module | `supports_search` | Implementation |
+| --- | --- | --- |
+| **Text** | `true` | Sniffs the first 4 KiB with `is_likely_binary` (returning `Unsupported` for binary files); otherwise uses streaming chunked `stream::search_utf8_stream`. |
+| **Code** | `true` | Uses `stream::search_utf8_stream` directly (skips `syntect` regex lexing). |
+| **Markdown** | `true` | Uses `stream::search_utf8_stream` over the raw Markdown source. |
+| **Image** | SVG only (`image/svg+xml` / `.svg`) | Uses `stream::search_utf8_stream` for SVG text; raster images return `Unsupported` (OCR deferred). |
+| **PDF** | `true` | Parses via `hayro` and extracts text page-by-page with a headless `Device` (no rasterization), reporting 1-based page numbers in `SearchMatch::location`. |
+| **Hex** | `false` | Not searchable (`SearchOutcome::Unsupported`). |

@@ -1,5 +1,7 @@
-use crate::registry::{PreviewContext, PreviewEvent, PreviewInstance, PreviewModule};
-use crate::stream::load_document_task;
+use crate::registry::{
+    PreviewContext, PreviewEvent, PreviewInstance, PreviewModule, SearchOutcome, SearchQuery,
+};
+use crate::stream::{load_document_task, search_utf8_stream};
 use crate::styles::{divider_style, to_color};
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
@@ -41,6 +43,20 @@ impl PreviewModule for MarkdownModule {
 
     fn create(&self) -> Box<dyn PreviewInstance> {
         Box::new(MarkdownInstance::default())
+    }
+
+    fn supports_search(&self, _mime: Option<&str>, _entry: &FileEntry) -> bool {
+        true
+    }
+
+    fn search_text(
+        &self,
+        fs: &dyn sought_fs::FileSystem,
+        entry: &FileEntry,
+        query: &SearchQuery,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<SearchOutcome, String> {
+        search_utf8_stream(fs, &entry.path, query, cancel)
     }
 }
 
