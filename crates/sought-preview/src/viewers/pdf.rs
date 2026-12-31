@@ -218,6 +218,22 @@ enum PdfState {
     Error(String),
 }
 
+fn zoom_debounce(
+    generation: u64,
+    seq: u64,
+    cancel: Arc<AtomicBool>,
+) -> Task<PreviewEvent> {
+    crate::stream::run_on_worker(
+        move || {
+            if !cancel.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            PreviewEvent::PdfZoomSettled { generation, seq }
+        },
+        move |_| PreviewEvent::PdfZoomSettled { generation, seq },
+    )
+}
+
 #[derive(Default)]
 struct PdfInstance {
     state: PdfState,
@@ -982,17 +998,7 @@ impl PreviewInstance for PdfInstance {
                     let seq = self.zoom_debounce_seq;
                     let generation = ctx.generation;
                     let cancel = Arc::clone(&ctx.cancel);
-                    let timer_task = crate::stream::run_preview_worker(generation, move || {
-                        std::thread::sleep(std::time::Duration::from_millis(150));
-                        if cancel.load(Ordering::Acquire) {
-                            PreviewEvent::LoadError {
-                                generation,
-                                message: "Cancelled".to_string(),
-                            }
-                        } else {
-                            PreviewEvent::PdfZoomSettled { generation, seq }
-                        }
-                    });
+                    let timer_task = zoom_debounce(generation, seq, cancel);
                     return Task::batch([scroll_task, timer_task]);
                 }
                 scroll_task
@@ -1000,24 +1006,15 @@ impl PreviewInstance for PdfInstance {
             PreviewEvent::PdfZoomSettled { generation, seq }
                 if generation == ctx.generation =>
             {
+                if ctx.cancel.load(Ordering::Acquire) {
+                    self.zoom_timer_active = false;
+                    return Task::none();
+                }
                 if seq != self.zoom_debounce_seq {
                     // User kept zooming while the timer was sleeping; wait one more interval.
                     let next_seq = self.zoom_debounce_seq;
                     let cancel = Arc::clone(&ctx.cancel);
-                    return crate::stream::run_preview_worker(generation, move || {
-                        std::thread::sleep(std::time::Duration::from_millis(150));
-                        if cancel.load(Ordering::Acquire) {
-                            PreviewEvent::LoadError {
-                                generation,
-                                message: "Cancelled".to_string(),
-                            }
-                        } else {
-                            PreviewEvent::PdfZoomSettled {
-                                generation,
-                                seq: next_seq,
-                            }
-                        }
-                    });
+                    return zoom_debounce(generation, next_seq, cancel);
                 }
                 self.zoom_timer_active = false;
                 let next_scale = self.current_render_scale();

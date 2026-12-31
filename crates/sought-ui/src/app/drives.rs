@@ -1,5 +1,5 @@
 use super::message::{LoadMode, Message, Side};
-use super::tasks::spawn_blocking;
+use super::tasks::{spawn_blocking, spawn_blocking_with_failure};
 use super::Sought;
 use iced::futures::channel::mpsc;
 use iced::futures::StreamExt;
@@ -225,12 +225,21 @@ impl Sought {
         if !drive.state.is_mounted() && !self.drives.is_busy(&id) {
             self.drives.busy.insert(id.clone());
             let manager = Arc::clone(&self.drives.manager);
-            return spawn_blocking(move || Message::DriveMountFinished {
-                side,
-                id: id.clone(),
-                open_new_tab,
-                result: manager.mount(&id),
-            });
+            let failed_id = id.clone();
+            return spawn_blocking_with_failure(
+                move || Message::DriveMountFinished {
+                    side,
+                    id: id.clone(),
+                    open_new_tab,
+                    result: manager.mount(&id),
+                },
+                move |error| Message::DriveMountFinished {
+                    side,
+                    id: failed_id,
+                    open_new_tab,
+                    result: Err(error.to_string()),
+                },
+            );
         }
 
         Task::none()
@@ -280,11 +289,20 @@ impl Sought {
             .and_then(|d| d.local_mount_point().cloned());
         self.drives.busy.insert(id.clone());
         let manager = Arc::clone(&self.drives.manager);
-        spawn_blocking(move || Message::DriveUnmountFinished {
-            id: id.clone(),
-            mount_point,
-            result: manager.unmount(&id),
-        })
+        let failed_id = id.clone();
+        let failed_mount_point = mount_point.clone();
+        spawn_blocking_with_failure(
+            move || Message::DriveUnmountFinished {
+                id: id.clone(),
+                mount_point,
+                result: manager.unmount(&id),
+            },
+            move |error| Message::DriveUnmountFinished {
+                id: failed_id,
+                mount_point: failed_mount_point,
+                result: Err(error.to_string()),
+            },
+        )
     }
 
     pub(super) fn handle_drive_unmount_finished(
@@ -318,11 +336,20 @@ impl Sought {
             .and_then(|d| d.local_mount_point().cloned());
         self.drives.busy.insert(id.clone());
         let manager = Arc::clone(&self.drives.manager);
-        spawn_blocking(move || Message::DriveEjectFinished {
-            id: id.clone(),
-            mount_point,
-            result: manager.eject(&id),
-        })
+        let failed_id = id.clone();
+        let failed_mount_point = mount_point.clone();
+        spawn_blocking_with_failure(
+            move || Message::DriveEjectFinished {
+                id: id.clone(),
+                mount_point,
+                result: manager.eject(&id),
+            },
+            move |error| Message::DriveEjectFinished {
+                id: failed_id,
+                mount_point: failed_mount_point,
+                result: Err(error.to_string()),
+            },
+        )
     }
 
     pub(super) fn handle_drive_eject_finished(

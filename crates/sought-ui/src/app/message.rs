@@ -297,6 +297,12 @@ pub enum Message {
         icon_size: u16,
         icons: ResolvedIcons,
     },
+    ViewportIconsFailed {
+        side: Side,
+        tab_id: u64,
+        generation: u64,
+        error: sought_fs::WorkerError,
+    },
     ViewportIconsFinished {
         side: Side,
         tab_id: u64,

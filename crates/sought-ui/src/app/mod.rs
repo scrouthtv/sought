@@ -1461,6 +1461,16 @@ impl Sought {
                     Task::none()
                 }
             }
+            Message::ViewportIconsFailed { side, tab_id, generation, error } => {
+                if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id)
+                    && tab.generation == generation
+                {
+                    tab.icon_work.in_flight = false;
+                    tab.icon_work.checked_viewport = None;
+                    eprintln!("Viewport icon work failed: {error}");
+                }
+                Task::none()
+            }
             Message::ViewportIconsFinished {
                 side,
                 tab_id,

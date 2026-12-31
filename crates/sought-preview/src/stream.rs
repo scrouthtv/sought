@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 const DOCUMENT_READ_STEP: usize = 64 * 1024;
 
-/// Run a one-shot background job on the shared `sought-worker-*` pool from `sought-fs`.
+/// Run a one-shot preview job on the bounded slow I/O lane.
 pub(crate) fn run_on_worker<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
     fallback: impl FnOnce(WorkerError) -> T + Send + 'static,

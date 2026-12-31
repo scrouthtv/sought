@@ -317,6 +317,7 @@ impl Sought {
             let path = key.path.clone();
             let tx = self.watch.event_tx.clone();
             let key_for_task = key.clone();
+            let failed_key = key.clone();
 
             self.watch.in_flight_creates.insert(
                 key,
@@ -326,7 +327,7 @@ impl Sought {
                 },
             );
 
-            tasks.push(super::tasks::spawn_blocking(move || {
+            tasks.push(super::tasks::spawn_blocking_with_failure(move || {
                 let result = fs
                     .watch_directory(
                         &path,
@@ -340,6 +341,10 @@ impl Sought {
                     key: key_for_task,
                     result,
                 }
+            }, move |error| Message::FsWatchStarted {
+                watch_id,
+                key: failed_key,
+                result: Err(error.to_string()),
             }));
         }
 

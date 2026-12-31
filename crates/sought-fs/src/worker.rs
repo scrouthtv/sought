@@ -3,6 +3,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+const SLOW_THREADS: usize = 2;
+const SLOW_QUEUE_CAPACITY: usize = 32;
+
 type BlockingJob = Box<dyn FnOnce() + Send + 'static>;
 
 #[derive(Debug, Clone, Copy)]
@@ -87,7 +90,7 @@ impl Pool {
         self.ready.notify_one();
         Ok(WorkerJob {
             pool: Arc::clone(self),
-            id,
+            queued_id: Some(id),
         })
     }
 }
@@ -97,14 +100,24 @@ impl Pool {
 #[must_use]
 pub struct WorkerJob {
     pool: Arc<Pool>,
-    id: u64,
+    queued_id: Option<u64>,
+}
+
+impl WorkerJob {
+    /// Let accepted work complete even if the caller stops receiving updates.
+    pub fn detach(mut self) {
+        self.queued_id = None;
+    }
 }
 
 impl Drop for WorkerJob {
     fn drop(&mut self) {
+        let Some(queued_id) = self.queued_id else {
+            return;
+        };
         let removed = {
             let mut queue = self.pool.queue.lock().unwrap();
-            let index = queue.iter().position(|(id, _)| *id == self.id);
+            let index = queue.iter().position(|(id, _)| *id == queued_id);
             index.and_then(|index| queue.remove(index))
         };
         // A job can hold other resources with their own drop code.
@@ -129,7 +142,7 @@ pub fn spawn_worker(
 
     let (pool, name, threads, capacity) = match lane {
         WorkerLane::Interactive => (&INTERACTIVE, "worker", 2, 64),
-        WorkerLane::SlowIo => (&SLOW_IO, "slow-io", 2, 32),
+        WorkerLane::SlowIo => (&SLOW_IO, "slow-io", SLOW_THREADS, SLOW_QUEUE_CAPACITY),
         WorkerLane::Persistence => (&PERSISTENCE, "persist", 1, 16),
         WorkerLane::Stream => (&STREAM, "stream", 2, 64),
     };
@@ -146,38 +159,55 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn bounded_slow_queue_releases_cancelled_jobs_and_reserves_other_lanes() {
-        let pool = Pool::start("test-slow", 1, 1).unwrap();
+    fn bounded_slow_queue_leaves_room_for_producers_and_other_work() {
+        let timeout = Duration::from_secs(5);
+        let mut consumers = Vec::new();
+        let mut senders = Vec::new();
         let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let _running = pool
-            .submit(Box::new(move || {
-                entered_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-            }))
-            .unwrap();
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        for _ in 0..SLOW_THREADS {
+            let (send, receive) = mpsc::sync_channel(0);
+            let entered = entered_tx.clone();
+            let finished = finished_tx.clone();
+            consumers.push(
+                spawn_worker(WorkerLane::SlowIo, move || {
+                    entered.send(()).unwrap();
+                    finished.send(receive.recv().unwrap()).unwrap();
+                })
+                .unwrap(),
+            );
+            senders.push(send);
+        }
+        for _ in 0..SLOW_THREADS {
+            entered_rx.recv_timeout(timeout).unwrap();
+        }
 
-        let queued = pool
-            .submit(Box::new(|| unreachable!("cancelled job ran")))
-            .unwrap();
+        let mut queued = Vec::new();
+        for _ in 0..SLOW_QUEUE_CAPACITY {
+            queued.push(spawn_worker(WorkerLane::SlowIo, || {}).unwrap());
+        }
         assert!(matches!(
-            pool.submit(Box::new(|| {})),
+            spawn_worker(WorkerLane::SlowIo, || {}),
             Err(WorkerError::Busy)
         ));
-        drop(queued);
-        let _replacement = pool.submit(Box::new(|| {})).unwrap();
+        drop(queued.pop());
+        queued.push(spawn_worker(WorkerLane::SlowIo, || {}).unwrap());
 
-        for lane in [
-            WorkerLane::Interactive,
-            WorkerLane::Persistence,
-            WorkerLane::Stream,
-        ] {
+        for lane in [WorkerLane::Interactive, WorkerLane::Persistence] {
             let (tx, rx) = mpsc::channel();
             let _task = spawn_worker(lane, move || tx.send(()).unwrap()).unwrap();
-            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            rx.recv_timeout(timeout).unwrap();
         }
-        release_tx.send(()).unwrap();
+
+        let _producer = spawn_worker(WorkerLane::Stream, move || {
+            for sender in senders {
+                sender.send(7).unwrap();
+            }
+        })
+        .unwrap();
+        for _ in 0..SLOW_THREADS {
+            assert_eq!(finished_rx.recv_timeout(timeout).unwrap(), 7);
+        }
     }
 
     #[test]

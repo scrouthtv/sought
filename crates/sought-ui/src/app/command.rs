@@ -1,6 +1,6 @@
 use super::dialogs::base_window_settings;
 use super::message::{FsRef, LoadMode, Message, Side, CONSOLE_INPUT_ID};
-use super::tasks::spawn_blocking;
+use super::tasks::spawn_blocking_with_failure;
 use super::Sought;
 use iced::widget::operation;
 use iced::widget::Id;
@@ -225,7 +225,9 @@ impl Sought {
         let run_id = self.console.start_run(command.clone(), in_terminal);
         let cmd_for_task = command.clone();
 
-        spawn_blocking(move || {
+        let failed_cwd = cwd.clone();
+        let failed_fs = Arc::clone(&fs);
+        spawn_blocking_with_failure(move || {
             let result = if in_terminal {
                 launcher
                     .run_command_in_terminal(&cmd_for_task, &local_cwd, &env)
@@ -245,6 +247,13 @@ impl Sought {
                 reload_fs: FsRef(fs),
                 in_terminal,
             }
+        }, move |error| Message::ConsoleCommandFinished {
+            id: run_id,
+            command,
+            result: Err(error.to_string()),
+            reload_cwd: failed_cwd,
+            reload_fs: FsRef(failed_fs),
+            in_terminal,
         })
     }
 
