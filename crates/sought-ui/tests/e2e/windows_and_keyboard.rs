@@ -727,6 +727,39 @@ fn open_with_dialog_filter_and_default_checkbox() {
 }
 
 #[test]
+fn open_with_default_ini_error_surfaces_and_aborts_launch() {
+    let mut h = TestHarness::new_with_local_mock_fixture();
+    h.app_registry.set_recommended_apps(sample_recommended_apps());
+    let expected_err = "Invalid INI file '/home/alex/.config/kde-mimeapps.list' (2 errors):\n  Line 1:1: unclosed section\n  Line 3:1: missing '='".to_string();
+    h.app_registry.set_next_default_error(expected_err.clone());
+
+    let readme_idx = h
+        .app
+        .active_panel()
+        .visible_entries()
+        .position(|e| e.display_file_name() == "README.md")
+        .expect("README.md");
+
+    h.open_context_menu_on(Side::Left, readme_idx);
+    h.update(Message::ContextShowOpenWithSubmenu);
+    h.click_main("More options...");
+    let (dlg_id, _) = h.app.dialog().expect("OpenWith dialog open");
+    h.update(Message::OpenWithToggleAlwaysUse(true));
+    h.click_window(dlg_id, Size::new(460.0, 480.0), "Open");
+
+    assert_eq!(
+        h.app.active_panel().error.as_deref(),
+        Some(expected_err.as_str())
+    );
+    let events = h.app_registry.take_events();
+    assert_eq!(events.len(), 1, "launch must not run after set_default_app fails: {events:?}");
+    assert!(matches!(
+        events[0],
+        sought_apps::AppRegistryEvent::SetDefaultApp { .. }
+    ));
+}
+
+#[test]
 fn open_with_windows_system_chooser_mode() {
     use std::sync::Arc;
     let fs = Arc::new(crate::common::build_fixture_fs().with_local_paths(true));

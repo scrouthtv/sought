@@ -188,7 +188,7 @@ impl Launcher for MockLauncher {
 
 /// Open a file using the OS default application (`Enter`).
 pub fn view_file(path: &Path) -> Result<(), String> {
-    open::that_detached(path).map_err(|err| format!("Cannot view '{}': {err}", path.display()))
+    sought_apps::open_default(path)
 }
 
 /// Open a path using a user-specified application command (`Open with`).
@@ -228,7 +228,7 @@ pub fn edit_file(path: &Path) -> Result<(), String> {
                 return Ok(());
             }
         }
-        open::that_detached(path).map_err(|err| format!("Cannot edit '{}': {err}", path.display()))
+        sought_apps::open_default(path).map_err(|err| format!("Cannot edit '{}': {err}", path.display()))
     }
 
     #[cfg(target_os = "windows")]
@@ -245,7 +245,7 @@ pub fn edit_file(path: &Path) -> Result<(), String> {
 
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
-        open::that_detached(path).map_err(|err| format!("Cannot edit '{}': {err}", path.display()))
+        sought_apps::open_default(path).map_err(|err| format!("Cannot edit '{}': {err}", path.display()))
     }
 }
 

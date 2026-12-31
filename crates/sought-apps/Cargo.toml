@@ -7,8 +7,11 @@ edition.workspace = true
 dirs = "6"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-mime = "0.3"
-xdg-mime = "0.4"
+gio = "0.22"
+ini-edit = "0.5"
+
+[target.'cfg(not(any(target_os = "linux", target_os = "macos", windows)))'.dependencies]
+open = "5"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
@@ -27,9 +30,15 @@ objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = [
     "NSArray",
     "NSError",
+    "NSFileManager",
     "NSString",
     "NSURL",
 ] }
 objc2-app-kit = { version = "0.3", features = [
+    "NSRunningApplication",
     "NSWorkspace",
+    "block2",
+] }
+objc2-uniform-type-identifiers = { version = "0.3", features = [
+    "UTType",
 ] }

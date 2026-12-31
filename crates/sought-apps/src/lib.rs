@@ -6,6 +6,8 @@
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod mimeapps;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(windows)]
@@ -83,6 +85,26 @@ pub trait AppRegistry: Send + Sync {
         path: &Path,
         owner_hwnd: Option<isize>,
     ) -> Result<(), String>;
+}
+
+/// Open a local file or URI with the platform's default application.
+pub fn open_default(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::open_default(path)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::open_default(path)
+    }
+    #[cfg(windows)]
+    {
+        windows::open_default(path)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        open::that_detached(path).map_err(|err| format!("Cannot view '{}': {err}", path.display()))
+    }
 }
 
 /// Production [`AppRegistry`] backed by the host operating system.
@@ -237,6 +259,7 @@ struct MockAppRegistryInner {
     recommended: Vec<AppInfo>,
     all: Vec<AppInfo>,
     events: Vec<AppRegistryEvent>,
+    next_default_error: Option<String>,
 }
 
 /// In-memory [`AppRegistry`] for hermetic tests and screenshot generation.
@@ -259,6 +282,7 @@ impl MockAppRegistry {
                 recommended: Vec::new(),
                 all: Vec::new(),
                 events: Vec::new(),
+                next_default_error: None,
             })),
         }
     }
@@ -292,6 +316,11 @@ impl MockAppRegistry {
 
     pub fn take_events(&self) -> Vec<AppRegistryEvent> {
         std::mem::take(&mut self.inner.lock().unwrap().events)
+    }
+
+    /// Configure an error to be returned by the next [`AppRegistry::set_default_app`] call.
+    pub fn set_next_default_error(&self, err: impl Into<String>) {
+        self.inner.lock().unwrap().next_default_error = Some(err.into());
     }
 }
 
@@ -331,15 +360,15 @@ impl AppRegistry for MockAppRegistry {
         path: &Path,
         mime_type: Option<&str>,
     ) -> Result<(), String> {
-        self.inner
-            .lock()
-            .unwrap()
-            .events
-            .push(AppRegistryEvent::SetDefaultApp {
-                app_id: app_id.to_string(),
-                path: path.to_path_buf(),
-                mime_type: mime_type.map(ToOwned::to_owned),
-            });
+        let mut guard = self.inner.lock().unwrap();
+        guard.events.push(AppRegistryEvent::SetDefaultApp {
+            app_id: app_id.to_string(),
+            path: path.to_path_buf(),
+            mime_type: mime_type.map(ToOwned::to_owned),
+        });
+        if let Some(err) = guard.next_default_error.take() {
+            return Err(err);
+        }
         Ok(())
     }
 
