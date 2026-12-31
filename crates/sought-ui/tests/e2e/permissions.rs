@@ -1,4 +1,4 @@
-use crate::common::{build_fixture_fs, TestHarness};
+use crate::common::{build_fixture_fs, primary_mod, TestHarness};
 use sought_config::{MemoryConfigStore, MemorySessionStore};
 use sought_fs::FileSystem;
 use sought_ui::app::{Dialog, Message, Side};
@@ -294,7 +294,7 @@ fn late_elevation_auth_after_skip_does_not_apply_to_next_prompt() {
         iced::keyboard::Key::Character("a".into()),
         iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::KeyA),
         iced::keyboard::Location::Standard,
-        iced::keyboard::Modifiers::CTRL,
+        primary_mod(),
     ));
     let _ = app.update(Message::KeyPressed(
         iced::keyboard::Key::Named(iced::keyboard::key::Named::Delete),
@@ -352,7 +352,7 @@ fn late_elevation_auth_after_cancel_is_ignored() {
         iced::keyboard::Key::Character("a".into()),
         iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::KeyA),
         iced::keyboard::Location::Standard,
-        iced::keyboard::Modifiers::CTRL,
+        primary_mod(),
     ));
     let _ = app.update(Message::KeyPressed(
         iced::keyboard::Key::Named(iced::keyboard::key::Named::Delete),
