@@ -1,4 +1,3 @@
-#[cfg(any(feature = "code", feature = "markdown", feature = "pdf"))]
 pub(crate) mod cursor;
 pub mod pan_zoom;
 pub mod previewer;
@@ -9,7 +8,7 @@ pub mod viewers;
 
 pub use previewer::{PreviewAction, PreviewHostMode, PreviewMessage, Previewer};
 pub use registry::{
-    default_registry, is_likely_binary, PreviewContext, PreviewEvent, PreviewInstance,
+    default_registry, is_likely_binary, HexColumn, PreviewContext, PreviewEvent, PreviewInstance,
     PreviewModule, PreviewRegistry, SearchMatch, SearchOutcome, SearchQuery,
 };
 

@@ -148,6 +148,35 @@ pub fn set_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn set_image_png(png_bytes: &[u8]) -> Result<(), String> {
+    let dib_bytes = image_conv::png_to_dib(png_bytes).ok();
+    let _guard = ClipboardGuard::open()?;
+    unsafe {
+        EmptyClipboard();
+    }
+
+    let mut wrote_any = false;
+    let png_fmt = register_format("PNG");
+    if png_fmt != 0 {
+        let h_png = alloc_hglobal(png_bytes)?;
+        if !unsafe { SetClipboardData(png_fmt, h_png as HANDLE) }.is_null() {
+            wrote_any = true;
+        }
+    }
+
+    if let Some(dib) = dib_bytes {
+        let h_dib = alloc_hglobal(&dib)?;
+        if !unsafe { SetClipboardData(CF_DIB as u32, h_dib as HANDLE) }.is_null() {
+            wrote_any = true;
+        }
+    }
+
+    if !wrote_any {
+        return Err("SetClipboardData(PNG/CF_DIB) failed".to_string());
+    }
+    Ok(())
+}
+
 pub fn clear() -> Result<(), String> {
     let _guard = ClipboardGuard::open()?;
     unsafe {

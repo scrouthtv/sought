@@ -41,12 +41,7 @@ impl Sought {
                 PreviewAction::None => Task::none(),
                 PreviewAction::Task(t) => t.map(move |m| Message::PreviewWindow(focused_id, m)),
                 PreviewAction::Close => self.close_preview_window(focused_id),
-                PreviewAction::OpenUrl(url) => {
-                    let launcher = Arc::clone(&self.launcher);
-                    spawn_blocking(move || {
-                        Message::LaunchFinished(launcher.view_file(std::path::Path::new(&url)))
-                    })
-                }
+                PreviewAction::OpenUrl(url) => self.open_preview_url(url),
                 PreviewAction::CopyText(text) => self.copy_preview_text(text),
                 PreviewAction::CopyImagePng(png) => self.copy_preview_image_png(png),
             };
@@ -85,12 +80,7 @@ impl Sought {
                         }
                         Task::none()
                     }
-                    PreviewAction::OpenUrl(url) => {
-                        let launcher = Arc::clone(&self.launcher);
-                        spawn_blocking(move || {
-                            Message::LaunchFinished(launcher.view_file(std::path::Path::new(&url)))
-                        })
-                    }
+                    PreviewAction::OpenUrl(url) => self.open_preview_url(url),
                     PreviewAction::CopyText(text) => self.copy_preview_text(text),
                     PreviewAction::CopyImagePng(png) => self.copy_preview_image_png(png),
                 };

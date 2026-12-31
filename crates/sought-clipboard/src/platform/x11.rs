@@ -187,6 +187,7 @@ fn run_owner_loop(
     let uri_list = intern(&conn, "text/uri-list")?;
     let gnome_copied = intern(&conn, "x-special/gnome-copied-files")?;
     let kde_cut = intern(&conn, "application/x-kde-cutselection")?;
+    let image_png = intern(&conn, "image/png")?;
 
     conn.set_selection_owner(win, clipboard, x11rb::CURRENT_TIME)
         .map_err(|e| format!("X11 set_selection_owner failed: {e}"))?;
@@ -219,6 +220,7 @@ fn run_owner_loop(
                     uri_list,
                     gnome_copied,
                     kde_cut,
+                    image_png,
                 );
                 let _ = conn.flush();
             }
@@ -229,6 +231,33 @@ fn run_owner_loop(
     let _ = conn.destroy_window(win);
     let _ = conn.flush();
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn offered_targets(
+    payload: &OwnedPayload,
+    targets: Atom,
+    utf8_string: Atom,
+    text_plain_utf8: Atom,
+    text_plain: Atom,
+    uri_list: Atom,
+    gnome_copied: Atom,
+    kde_cut: Atom,
+    image_png: Atom,
+) -> Vec<Atom> {
+    match payload {
+        OwnedPayload::Files { .. } => vec![
+            targets,
+            utf8_string,
+            text_plain_utf8,
+            text_plain,
+            uri_list,
+            gnome_copied,
+            kde_cut,
+        ],
+        OwnedPayload::Text(_) => vec![targets, utf8_string, text_plain_utf8, text_plain],
+        OwnedPayload::ImagePng(_) => vec![targets, image_png],
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -243,6 +272,7 @@ fn serve_request(
     uri_list: Atom,
     gnome_copied: Atom,
     kde_cut: Atom,
+    image_png: Atom,
 ) {
     let prop = if req.property == x11rb::NONE {
         req.target
@@ -252,12 +282,17 @@ fn serve_request(
 
     let mut fulfilled = false;
     if req.target == targets {
-        let mut offered = vec![targets, utf8_string, text_plain_utf8, text_plain];
-        if matches!(payload, OwnedPayload::Files { .. }) {
-            offered.push(uri_list);
-            offered.push(gnome_copied);
-            offered.push(kde_cut);
-        }
+        let offered = offered_targets(
+            payload,
+            targets,
+            utf8_string,
+            text_plain_utf8,
+            text_plain,
+            uri_list,
+            gnome_copied,
+            kde_cut,
+            image_png,
+        );
         if conn
             .change_property32(PropMode::REPLACE, req.requestor, prop, AtomEnum::ATOM, &offered)
             .is_ok()
@@ -306,9 +341,7 @@ fn serve_request(
                 }
             }
             OwnedPayload::ImagePng(bytes) => {
-                if let Ok(png_atom) = intern(conn, "image/png")
-                    && req.target == png_atom
-                {
+                if req.target == image_png {
                     Some((req.target, bytes.clone()))
                 } else {
                     None
@@ -536,4 +569,38 @@ fn read_incr(
         }
     }
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offered_targets_advertises_image_png_only_for_png_payload() {
+        let offered = offered_targets(
+            &OwnedPayload::ImagePng(vec![0x89, b'P', b'N', b'G']),
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+        );
+        assert_eq!(offered, vec![1, 8]);
+
+        let text_offered = offered_targets(
+            &OwnedPayload::Text("hi".to_string()),
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+        );
+        assert_eq!(text_offered, vec![1, 2, 3, 4]);
+    }
 }

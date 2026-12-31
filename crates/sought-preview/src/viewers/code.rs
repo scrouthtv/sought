@@ -1,11 +1,11 @@
 use crate::cursor::{
-    is_word_char, primary_modifier, SelectableSpansWidget, StyledRun, TextCursorState, TextPos,
+    primary_modifier, SelectableSpansWidget, StyledRun, TextCursorState, TextPos, Utf8ChunkDecoder,
 };
 use crate::registry::{
     PreviewContext, PreviewEvent, PreviewInstance, PreviewModule, SearchOutcome, SearchQuery,
 };
-use crate::stream::{read_chunk_sync, run_on_worker, search_utf8_stream};
-use crate::styles::{control_button_style, divider_style, to_color};
+use crate::stream::{read_chunk_sync, run_preview_worker, search_utf8_stream};
+use crate::styles::{divider_style, to_color};
 use crate::viewers::text::{
     chars_per_row, is_unsafe_display_char, text_scrollable_direction, wrap_toggle_button,
     wrapped_visible_range,
@@ -14,15 +14,15 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::operation::{self, AbsoluteOffset};
-use iced::widget::{button, column, container, row, scrollable, text, Id, Space};
+use iced::widget::{column, container, row, scrollable, text, Id, Space};
 use iced::{Element, Font, Length, Padding, Task};
 use sought_fs::{format_size, FileEntry};
 use sought_theme::{AppPalette, Rgb, SyntaxPalette};
 use std::path::Path;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use two_face::re_exports::syntect::parsing::{
-    ParseState, ScopeStack, ScopeStackOp, SyntaxReference, SyntaxSet,
+    ParseState, Scope, ScopeStack, ScopeStackOp, SyntaxReference, SyntaxSet,
 };
 
 const LINE_HEIGHT: f32 = 18.0;
@@ -30,11 +30,234 @@ const OVERSCAN_LINES: usize = 20;
 const MAX_DISPLAY_LINE_CHARS: usize = 2048;
 const MONO_CHAR_WIDTH_RATIO: f32 = 0.6;
 const CONTENT_H_PADDING: f32 = 20.0;
+/// Smaller initial chunk (32 KiB) so large code files render their first ~800 lines in
+/// milliseconds instead of waiting for a full 256 KiB upfront `fancy-regex` lexing pass.
+const INITIAL_CODE_CHUNK_BYTES: usize = 32 * 1024;
+const STREAM_CODE_CHUNK_CAP_BYTES: usize = 128 * 1024;
 
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 
 fn syntax_set() -> &'static SyntaxSet {
     SYNTAX_SET.get_or_init(two_face::syntax::extra_newlines)
+}
+
+/// Fast, zero-allocation static check used by `CodeModule::matches` on the UI thread so
+/// browsing directories in `Ctrl+Q` Quick View NEVER triggers `two_face::syntax::extra_newlines()`
+/// decompression on the main thread.
+fn is_known_code_file(path: &Path, ext: &str, mime: Option<&str>) -> bool {
+    if !ext.is_empty() {
+        let lower = ext.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "rs" | "toml"
+                | "ts"
+                | "tsx"
+                | "mts"
+                | "cts"
+                | "js"
+                | "jsx"
+                | "mjs"
+                | "cjs"
+                | "py"
+                | "pyi"
+                | "pyw"
+                | "go"
+                | "c"
+                | "h"
+                | "cc"
+                | "cpp"
+                | "cxx"
+                | "hh"
+                | "hpp"
+                | "hxx"
+                | "m"
+                | "mm"
+                | "java"
+                | "kt"
+                | "kts"
+                | "cs"
+                | "fs"
+                | "fsx"
+                | "rb"
+                | "rake"
+                | "gemspec"
+                | "php"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "fish"
+                | "ksh"
+                | "ps1"
+                | "psm1"
+                | "bat"
+                | "cmd"
+                | "yaml"
+                | "yml"
+                | "json"
+                | "jsonc"
+                | "json5"
+                | "xml"
+                | "xsl"
+                | "xslt"
+                | "plist"
+                | "html"
+                | "htm"
+                | "xhtml"
+                | "css"
+                | "scss"
+                | "sass"
+                | "less"
+                | "sql"
+                | "lua"
+                | "zig"
+                | "nim"
+                | "swift"
+                | "dart"
+                | "ex"
+                | "exs"
+                | "erl"
+                | "hrl"
+                | "hs"
+                | "lhs"
+                | "ml"
+                | "mli"
+                | "scala"
+                | "sbt"
+                | "r"
+                | "jl"
+                | "pl"
+                | "pm"
+                | "md"
+                | "markdown"
+                | "mdown"
+                | "mkd"
+                | "rst"
+                | "tex"
+                | "sty"
+                | "bib"
+                | "diff"
+                | "patch"
+                | "ini"
+                | "cfg"
+                | "conf"
+                | "properties"
+                | "env"
+                | "nix"
+                | "tf"
+                | "tfvars"
+                | "hcl"
+                | "proto"
+                | "graphql"
+                | "gql"
+                | "vue"
+                | "svelte"
+                | "astro"
+                | "cmake"
+                | "gradle"
+                | "groovy"
+                | "vim"
+                | "el"
+                | "lisp"
+                | "clj"
+                | "cljs"
+                | "cljc"
+                | "edn"
+                | "v"
+                | "sv"
+                | "vhd"
+                | "vhdl"
+                | "asm"
+                | "s"
+                | "dockerfile"
+                | "makefile"
+                | "mk"
+                | "awk"
+                | "sed"
+                | "graphqls"
+                | "ron"
+                | "wgsl"
+                | "glsl"
+                | "vert"
+                | "frag"
+                | "hlsl"
+                | "sol"
+                | "prisma"
+                | "lock"
+        ) {
+            return true;
+        }
+    }
+
+    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && matches!(
+            name,
+            "Makefile"
+                | "GNUmakefile"
+                | "makefile"
+                | "Dockerfile"
+                | "Containerfile"
+                | "CMakeLists.txt"
+                | "Justfile"
+                | "justfile"
+                | "Rakefile"
+                | "Gemfile"
+                | "Podfile"
+                | "Vagrantfile"
+                | "BUILD"
+                | "WORKSPACE"
+                | ".bashrc"
+                | ".zshrc"
+                | ".profile"
+                | ".gitignore"
+                | ".gitattributes"
+                | ".editorconfig"
+                | "Cargo.lock"
+                | "flake.lock"
+        )
+    {
+        return true;
+    }
+
+    if let Some(raw) = mime {
+        let clean = raw.split(';').next().unwrap_or(raw).trim().to_ascii_lowercase();
+        if matches!(
+            clean.as_str(),
+            "text/x-rust"
+                | "text/rust"
+                | "text/x-python"
+                | "application/x-python"
+                | "application/json"
+                | "text/json"
+                | "application/toml"
+                | "text/x-toml"
+                | "application/x-yaml"
+                | "text/yaml"
+                | "text/x-yaml"
+                | "text/javascript"
+                | "application/javascript"
+                | "text/typescript"
+                | "application/typescript"
+                | "text/x-shellscript"
+                | "application/x-sh"
+                | "text/x-c"
+                | "text/x-csrc"
+                | "text/x-c++"
+                | "text/x-c++src"
+                | "text/x-go"
+                | "text/html"
+                | "text/css"
+                | "application/xml"
+                | "text/xml"
+                | "application/sql"
+                | "text/x-sql"
+                | "text/x-makefile"
+                | "text/x-diff"
+        ) {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// Semantic syntax role stored per span so theme switches re-color instantaneously
@@ -72,6 +295,96 @@ impl SyntaxRole {
     }
 }
 
+/// Pre-parsed TextMate scope prefixes for zero-allocation `Scope::is_prefix_of` classification.
+struct ScopeMatchers {
+    comment: Scope,
+    invalid: Scope,
+    string: Scope,
+    markup_inline_raw: Scope,
+    markup_raw_inline: Scope,
+    constant_numeric: Scope,
+    constant: Scope,
+    variable_language: Scope,
+    keyword_operator: Scope,
+    punctuation_accessor: Scope,
+    keyword: Scope,
+    storage_type: Scope,
+    storage_modifier: Scope,
+    entity_type: [Scope; 7],
+    entity_fn: [Scope; 4],
+    attr: [Scope; 4],
+    markup_heading: [Scope; 2],
+    markup_bold: Scope,
+    markup_italic: Scope,
+    markup_link: [Scope; 3],
+    markup_quote: Scope,
+    markup_list: [Scope; 5],
+    markup_inserted: Scope,
+    markup_deleted: Scope,
+}
+
+static SCOPE_MATCHERS: OnceLock<ScopeMatchers> = OnceLock::new();
+
+fn scope_matchers() -> &'static ScopeMatchers {
+    SCOPE_MATCHERS.get_or_init(|| {
+        let s = |name: &str| Scope::new(name).expect("valid static scope");
+        ScopeMatchers {
+            comment: s("comment"),
+            invalid: s("invalid"),
+            string: s("string"),
+            markup_inline_raw: s("markup.inline.raw"),
+            markup_raw_inline: s("markup.raw.inline"),
+            constant_numeric: s("constant.numeric"),
+            constant: s("constant"),
+            variable_language: s("variable.language"),
+            keyword_operator: s("keyword.operator"),
+            punctuation_accessor: s("punctuation.accessor"),
+            keyword: s("keyword"),
+            storage_type: s("storage.type"),
+            storage_modifier: s("storage.modifier"),
+            entity_type: [
+                s("entity.name.type"),
+                s("entity.name.struct"),
+                s("entity.name.enum"),
+                s("entity.name.trait"),
+                s("entity.name.class"),
+                s("support.type"),
+                s("support.class"),
+            ],
+            entity_fn: [
+                s("entity.name.function"),
+                s("entity.name.method"),
+                s("support.function"),
+                s("meta.function-call"),
+            ],
+            attr: [
+                s("meta.annotation"),
+                s("entity.other.attribute-name"),
+                s("meta.preprocessor"),
+                s("entity.name.tag"),
+            ],
+            markup_heading: [s("markup.heading"), s("entity.name.section")],
+            markup_bold: s("markup.bold"),
+            markup_italic: s("markup.italic"),
+            markup_link: [
+                s("markup.underline.link"),
+                s("meta.link"),
+                s("string.other.link"),
+            ],
+            markup_quote: s("markup.quote"),
+            markup_list: [
+                s("markup.list"),
+                s("punctuation.definition.list_item"),
+                s("punctuation.definition.heading"),
+                s("punctuation.definition.blockquote"),
+                s("punctuation.definition.raw"),
+            ],
+            markup_inserted: s("markup.inserted"),
+            markup_deleted: s("markup.deleted"),
+        }
+    })
+}
+
 /// A single styled text run within a highlighted line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HighlightedSpan {
@@ -81,91 +394,62 @@ pub struct HighlightedSpan {
     pub italic: bool,
 }
 
-/// Map a TextMate scope stack to a semantic [`SyntaxRole`] plus font emphasis.
+/// Map a TextMate scope stack to a semantic [`SyntaxRole`] plus font emphasis with zero heap
+/// allocations per token (`Scope::is_prefix_of` operates directly on integer scope atoms).
 fn classify_scope(stack: &ScopeStack) -> (SyntaxRole, bool, bool) {
+    let m = scope_matchers();
     let mut role = SyntaxRole::Plain;
     let mut bold = false;
     let mut italic = false;
 
-    for scope in stack.as_slice() {
-        let s = scope.build_string();
-        let s = s.as_str();
-        if starts_with_scope(s, "comment") {
+    for &sc in stack.as_slice() {
+        if m.comment.is_prefix_of(sc) {
             role = SyntaxRole::Comment;
             italic = true;
-        } else if starts_with_scope(s, "invalid") {
+        } else if m.invalid.is_prefix_of(sc) {
             role = SyntaxRole::Error;
             bold = true;
-        } else if starts_with_scope(s, "string")
-            || starts_with_scope(s, "markup.inline.raw")
-            || starts_with_scope(s, "markup.raw.inline")
+        } else if m.string.is_prefix_of(sc)
+            || m.markup_inline_raw.is_prefix_of(sc)
+            || m.markup_raw_inline.is_prefix_of(sc)
         {
             role = SyntaxRole::String;
-        } else if starts_with_scope(s, "constant.numeric") {
+        } else if m.constant_numeric.is_prefix_of(sc) {
             role = SyntaxRole::Number;
-        } else if starts_with_scope(s, "constant")
-            || starts_with_scope(s, "variable.language")
-        {
+        } else if m.constant.is_prefix_of(sc) || m.variable_language.is_prefix_of(sc) {
             role = SyntaxRole::Constant;
-        } else if starts_with_scope(s, "keyword.operator")
-            || starts_with_scope(s, "punctuation.accessor")
-        {
+        } else if m.keyword_operator.is_prefix_of(sc) || m.punctuation_accessor.is_prefix_of(sc) {
             role = SyntaxRole::Operator;
-        } else if starts_with_scope(s, "keyword")
-            || starts_with_scope(s, "storage.type")
-            || starts_with_scope(s, "storage.modifier")
+        } else if m.keyword.is_prefix_of(sc)
+            || m.storage_type.is_prefix_of(sc)
+            || m.storage_modifier.is_prefix_of(sc)
         {
             role = SyntaxRole::Keyword;
-        } else if starts_with_scope(s, "entity.name.type")
-            || starts_with_scope(s, "entity.name.struct")
-            || starts_with_scope(s, "entity.name.enum")
-            || starts_with_scope(s, "entity.name.trait")
-            || starts_with_scope(s, "entity.name.class")
-            || starts_with_scope(s, "support.type")
-            || starts_with_scope(s, "support.class")
-        {
+        } else if m.entity_type.iter().any(|p| p.is_prefix_of(sc)) {
             role = SyntaxRole::Type;
-        } else if starts_with_scope(s, "entity.name.function")
-            || starts_with_scope(s, "entity.name.method")
-            || starts_with_scope(s, "support.function")
-            || starts_with_scope(s, "meta.function-call")
-        {
+        } else if m.entity_fn.iter().any(|p| p.is_prefix_of(sc)) {
             role = SyntaxRole::Function;
-        } else if starts_with_scope(s, "meta.annotation")
-            || starts_with_scope(s, "entity.other.attribute-name")
-            || starts_with_scope(s, "meta.preprocessor")
-            || starts_with_scope(s, "entity.name.tag")
-        {
+        } else if m.attr.iter().any(|p| p.is_prefix_of(sc)) {
             role = SyntaxRole::Attribute;
-        } else if starts_with_scope(s, "markup.heading")
-            || starts_with_scope(s, "entity.name.section")
-        {
+        } else if m.markup_heading.iter().any(|p| p.is_prefix_of(sc)) {
             role = SyntaxRole::Keyword;
             bold = true;
-        } else if starts_with_scope(s, "markup.bold") {
+        } else if m.markup_bold.is_prefix_of(sc) {
             role = SyntaxRole::Constant;
             bold = true;
-        } else if starts_with_scope(s, "markup.italic") {
+        } else if m.markup_italic.is_prefix_of(sc) {
             role = SyntaxRole::Type;
             italic = true;
-        } else if starts_with_scope(s, "markup.underline.link")
-            || starts_with_scope(s, "meta.link")
-            || starts_with_scope(s, "string.other.link")
-        {
+        } else if m.markup_link.iter().any(|p| p.is_prefix_of(sc)) {
             role = SyntaxRole::Function;
-        } else if starts_with_scope(s, "markup.quote") {
+        } else if m.markup_quote.is_prefix_of(sc) {
             role = SyntaxRole::Comment;
             italic = true;
-        } else if starts_with_scope(s, "markup.list")
-            || starts_with_scope(s, "punctuation.definition.list_item")
-            || starts_with_scope(s, "punctuation.definition.heading")
-            || starts_with_scope(s, "punctuation.definition.blockquote")
-            || starts_with_scope(s, "punctuation.definition.raw")
-        {
+        } else if m.markup_list.iter().any(|p| p.is_prefix_of(sc)) {
             role = SyntaxRole::Operator;
-        } else if starts_with_scope(s, "markup.inserted") {
+        } else if m.markup_inserted.is_prefix_of(sc) {
             role = SyntaxRole::String;
-        } else if starts_with_scope(s, "markup.deleted") {
+        } else if m.markup_deleted.is_prefix_of(sc) {
             role = SyntaxRole::Error;
         }
     }
@@ -173,14 +457,8 @@ fn classify_scope(stack: &ScopeStack) -> (SyntaxRole, bool, bool) {
     (role, bold, italic)
 }
 
-fn starts_with_scope(scope: &str, prefix: &str) -> bool {
-    scope == prefix
-        || (scope.len() > prefix.len()
-            && scope.starts_with(prefix)
-            && scope.as_bytes()[prefix.len()] == b'.')
-}
-
 /// Find a syntax definition for `path` / `ext` / `mime` (excluding Plain Text).
+/// Call only on background worker threads (or tests) to avoid `SYNTAX_SET` init on the UI thread.
 pub fn detect_syntax(path: &Path, ext: &str, mime: Option<&str>) -> Option<&'static SyntaxReference> {
     let ss = syntax_set();
     let plain_name = ss.find_syntax_plain_text().name.as_str();
@@ -228,8 +506,10 @@ struct LexerState {
     parse: ParseState,
     scopes: ScopeStack,
     syntax_name: String,
+    utf8: Utf8ChunkDecoder,
     partial_raw: String,
     pending_cr: bool,
+    scratch_line: String,
 }
 
 impl LexerState {
@@ -238,27 +518,29 @@ impl LexerState {
             parse: ParseState::new(syntax),
             scopes: ScopeStack::new(),
             syntax_name: syntax.name.clone(),
+            utf8: Utf8ChunkDecoder::default(),
             partial_raw: String::new(),
             pending_cr: false,
+            scratch_line: String::with_capacity(256),
         }
     }
 
     /// Highlight one logical line (without trailing `\n`) and split long lines into safe chunks.
-    fn highlight_line(&mut self, line: &str) -> Vec<Vec<HighlightedSpan>> {
-        let mut sanitized = String::with_capacity(line.len());
+    fn highlight_line(&mut self, line: &str) -> Vec<(Vec<HighlightedSpan>, String, usize)> {
+        self.scratch_line.clear();
         let mut char_count = 0usize;
         for c in line.chars() {
             match c {
                 '\t' => {
-                    sanitized.push_str("    ");
+                    self.scratch_line.push_str("    ");
                     char_count += 4;
                 }
                 c if is_unsafe_display_char(c) => {
-                    sanitized.push('·');
+                    self.scratch_line.push('·');
                     char_count += 1;
                 }
                 c => {
-                    sanitized.push(c);
+                    self.scratch_line.push(c);
                     char_count += 1;
                 }
             }
@@ -269,37 +551,53 @@ impl LexerState {
             let mut out = Vec::new();
             let mut cur = String::new();
             let mut count = 0usize;
-            for ch in sanitized.chars() {
+            for ch in self.scratch_line.chars() {
                 cur.push(ch);
                 count += 1;
                 if count >= MAX_DISPLAY_LINE_CHARS {
-                    out.push(vec![HighlightedSpan {
-                        text: std::mem::take(&mut cur),
-                        role: SyntaxRole::Plain,
-                        bold: false,
-                        italic: false,
-                    }]);
+                    let text_chunk = std::mem::take(&mut cur);
+                    let plain = text_chunk.clone();
+                    out.push((
+                        vec![HighlightedSpan {
+                            text: text_chunk,
+                            role: SyntaxRole::Plain,
+                            bold: false,
+                            italic: false,
+                        }],
+                        plain,
+                        count,
+                    ));
                     count = 0;
                 }
             }
             if !cur.is_empty() {
-                out.push(vec![HighlightedSpan {
-                    text: cur,
-                    role: SyntaxRole::Plain,
-                    bold: false,
-                    italic: false,
-                }]);
+                let plain = cur.clone();
+                out.push((
+                    vec![HighlightedSpan {
+                        text: cur,
+                        role: SyntaxRole::Plain,
+                        bold: false,
+                        italic: false,
+                    }],
+                    plain,
+                    count,
+                ));
             }
             return out;
         }
 
         let ss = syntax_set();
-        let line_with_nl = format!("{sanitized}\n");
-        let ops = self.parse.parse_line(&line_with_nl, ss).unwrap_or_default();
+        let max_len = self.scratch_line.len();
+        self.scratch_line.push('\n');
+        let ops = self
+            .parse
+            .parse_line(&self.scratch_line, ss)
+            .unwrap_or_default();
+        self.scratch_line.pop();
 
+        let sanitized = &self.scratch_line;
         let mut spans: Vec<HighlightedSpan> = Vec::new();
         let mut cursor = 0usize;
-        let max_len = sanitized.len();
 
         for (byte_idx, op) in ops {
             let clamped = byte_idx.min(max_len);
@@ -308,7 +606,10 @@ impl LexerState {
                 push_span(&mut spans, slice, &self.scopes);
                 cursor = clamped;
             }
-            if matches!(op, ScopeStackOp::Push(_) | ScopeStackOp::Pop(_) | ScopeStackOp::Clear(_)) {
+            if matches!(
+                op,
+                ScopeStackOp::Push(_) | ScopeStackOp::Pop(_) | ScopeStackOp::Clear(_)
+            ) {
                 let _ = self.scopes.apply(&op);
             }
         }
@@ -316,18 +617,33 @@ impl LexerState {
             push_span(&mut spans, &sanitized[cursor..max_len], &self.scopes);
         }
 
-        vec![spans]
+        vec![(spans, sanitized.clone(), char_count)]
     }
 
-    fn push_bytes(&mut self, chunk: &[u8], eof: bool) -> Vec<Vec<HighlightedSpan>> {
+    fn push_bytes_cancellable(
+        &mut self,
+        chunk: &[u8],
+        eof: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<(Vec<HighlightedSpan>, String, usize)>, ()> {
         let mut out = Vec::new();
-        let text = String::from_utf8_lossy(chunk);
-        for c in text.chars() {
+        let mut decoded = String::with_capacity(chunk.len());
+        self.utf8.decode(chunk, eof, &mut decoded);
+
+        let mut lines_since_check = 0usize;
+        for c in decoded.chars() {
             if self.pending_cr {
                 self.pending_cr = false;
                 if c == '\n' {
                     let line = std::mem::take(&mut self.partial_raw);
                     out.extend(self.highlight_line(&line));
+                    lines_since_check += 1;
+                    if lines_since_check >= 32 {
+                        lines_since_check = 0;
+                        if cancel.load(Ordering::Acquire) {
+                            return Err(());
+                        }
+                    }
                     continue;
                 }
                 self.partial_raw.push('·');
@@ -337,18 +653,39 @@ impl LexerState {
                 '\n' => {
                     let line = std::mem::take(&mut self.partial_raw);
                     out.extend(self.highlight_line(&line));
+                    lines_since_check += 1;
+                    if lines_since_check >= 32 {
+                        lines_since_check = 0;
+                        if cancel.load(Ordering::Acquire) {
+                            return Err(());
+                        }
+                    }
                 }
                 '\r' => self.pending_cr = true,
                 other => self.partial_raw.push(other),
             }
         }
 
+        if eof && self.pending_cr {
+            self.pending_cr = false;
+            self.partial_raw.push('·');
+        }
         if eof && !self.partial_raw.is_empty() {
             let line = std::mem::take(&mut self.partial_raw);
             out.extend(self.highlight_line(&line));
         }
 
-        out
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    fn push_bytes(&mut self, chunk: &[u8], eof: bool) -> Vec<Vec<HighlightedSpan>> {
+        let cancel = AtomicBool::new(false);
+        self.push_bytes_cancellable(chunk, eof, &cancel)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(spans, _, _)| spans)
+            .collect()
     }
 }
 
@@ -373,14 +710,23 @@ fn push_span(spans: &mut Vec<HighlightedSpan>, text: &str, scopes: &ScopeStack) 
     });
 }
 
-struct HighlightChunkResult {
-    offset: u64,
-    bytes_len: u64,
-    total_size: Option<u64>,
-    eof: bool,
-    syntax_name: String,
-    lines: Vec<Vec<HighlightedSpan>>,
-    lexer: Option<LexerState>,
+enum CodeChunkPayload {
+    Loaded {
+        offset: u64,
+        bytes_len: u64,
+        total_size: Option<u64>,
+        eof: bool,
+        syntax_name: String,
+        lines: Vec<Vec<HighlightedSpan>>,
+        plain_lines: Vec<String>,
+        char_lens: Vec<usize>,
+        lexer: Option<LexerState>,
+    },
+    Failed {
+        message: String,
+        /// Return `LexerState` on read failure so retries never lose incremental parser state.
+        lexer: Option<LexerState>,
+    },
 }
 
 fn read_and_highlight_task(
@@ -397,14 +743,22 @@ fn read_and_highlight_task(
         .unwrap_or("")
         .to_string();
     let mime = ctx.mime.clone();
-    let chunk_bytes = (ctx.config.clamped_chunk_size_kb() as usize) * 1024;
+    let configured = (ctx.config.clamped_chunk_size_kb() as usize) * 1024;
+    let chunk_bytes = if offset == 0 {
+        configured.min(INITIAL_CODE_CHUNK_BYTES)
+    } else {
+        configured.min(STREAM_CODE_CHUNK_CAP_BYTES)
+    };
     let generation = ctx.generation;
     let cancel = Arc::clone(&ctx.cancel);
-    run_on_worker(move || {
+    run_preview_worker(generation, move || {
         if cancel.load(Ordering::Acquire) {
-            return PreviewEvent::LoadError {
+            return PreviewEvent::Opaque {
                 generation,
-                message: "Cancelled".to_string(),
+                payload: Arc::new(Mutex::new(Some(CodeChunkPayload::Failed {
+                    message: "Cancelled".to_string(),
+                    lexer: existing_lexer,
+                }))),
             };
         }
 
@@ -412,9 +766,12 @@ fn read_and_highlight_task(
             match read_chunk_sync(fs.as_ref(), &path, offset, chunk_bytes, &cancel) {
                 Ok(res) => res,
                 Err(message) => {
-                    return PreviewEvent::LoadError {
+                    return PreviewEvent::Opaque {
                         generation,
-                        message,
+                        payload: Arc::new(Mutex::new(Some(CodeChunkPayload::Failed {
+                            message,
+                            lexer: existing_lexer,
+                        }))),
                     };
                 }
             };
@@ -426,21 +783,43 @@ fn read_and_highlight_task(
             existing_lexer = Some(LexerState::new(syntax));
         }
 
-        let (syntax_name, lines) = if let Some(lexer) = existing_lexer.as_mut() {
-            (lexer.syntax_name.clone(), lexer.push_bytes(&buf, eof))
+        let (syntax_name, entries) = if let Some(lexer) = existing_lexer.as_mut() {
+            match lexer.push_bytes_cancellable(&buf, eof, &cancel) {
+                Ok(entries) => (lexer.syntax_name.clone(), entries),
+                Err(()) => {
+                    return PreviewEvent::Opaque {
+                        generation,
+                        payload: Arc::new(Mutex::new(Some(CodeChunkPayload::Failed {
+                            message: "Cancelled".to_string(),
+                            lexer: existing_lexer,
+                        }))),
+                    };
+                }
+            }
         } else {
             (String::new(), Vec::new())
         };
 
+        let mut lines = Vec::with_capacity(entries.len());
+        let mut plain_lines = Vec::with_capacity(entries.len());
+        let mut char_lens = Vec::with_capacity(entries.len());
+        for (spans, plain, clen) in entries {
+            lines.push(spans);
+            plain_lines.push(plain);
+            char_lens.push(clen);
+        }
+
         PreviewEvent::Opaque {
             generation,
-            payload: Arc::new(std::sync::Mutex::new(Some(HighlightChunkResult {
+            payload: Arc::new(Mutex::new(Some(CodeChunkPayload::Loaded {
                 offset,
                 bytes_len,
                 total_size,
                 eof,
                 syntax_name,
                 lines,
+                plain_lines,
+                char_lens,
                 lexer: existing_lexer,
             }))),
         }
@@ -465,7 +844,7 @@ impl PreviewModule for CodeModule {
     }
 
     fn matches(&self, mime: Option<&str>, entry: &FileEntry) -> bool {
-        detect_syntax(&entry.path, &entry.ext, mime).is_some()
+        is_known_code_file(&entry.path, &entry.ext, mime)
     }
 
     fn create(&self) -> Box<dyn PreviewInstance> {
@@ -481,7 +860,7 @@ impl PreviewModule for CodeModule {
         fs: &dyn sought_fs::FileSystem,
         entry: &FileEntry,
         query: &SearchQuery,
-        cancel: &std::sync::atomic::AtomicBool,
+        cancel: &AtomicBool,
     ) -> Result<SearchOutcome, String> {
         search_utf8_stream(fs, &entry.path, query, cancel)
     }
@@ -496,15 +875,17 @@ struct CodeInstance {
     error: Option<String>,
     syntax_name: String,
     lines: Vec<Vec<HighlightedSpan>>,
+    plain_lines: Vec<String>,
+    line_char_lens: Vec<usize>,
     lexer: Option<LexerState>,
     scroll_x: f32,
     scroll_y: f32,
     viewport_width: f32,
     viewport_height: f32,
     content_width: f32,
+    content_height: f32,
     word_wrap: bool,
     scroll_id: String,
-    plain_lines: Vec<String>,
     cursor: TextCursorState,
 }
 
@@ -526,18 +907,7 @@ impl CodeInstance {
     }
 
     fn line_char_len(&self, idx: usize) -> usize {
-        self.plain_lines
-            .get(idx)
-            .map(|s| s.chars().count())
-            .unwrap_or(0)
-    }
-
-    fn push_highlighted_lines(&mut self, new_lines: Vec<Vec<HighlightedSpan>>) {
-        for spans in new_lines {
-            let plain: String = spans.iter().map(|s| s.text.as_str()).collect();
-            self.plain_lines.push(plain);
-            self.lines.push(spans);
-        }
+        self.line_char_lens.get(idx).copied().unwrap_or(0)
     }
 
     fn ensure_cursor_visible(&mut self, ctx: &PreviewContext) -> Task<PreviewEvent> {
@@ -579,7 +949,8 @@ impl CodeInstance {
         let mut new_x = if self.word_wrap { 0.0 } else { self.scroll_x };
         if !self.word_wrap {
             let char_w = 13.0 * MONO_CHAR_WIDTH_RATIO;
-            let caret_x = 10.0 + self.line_number_width() + 6.0 + self.cursor.cursor.col as f32 * char_w;
+            let caret_x =
+                10.0 + self.line_number_width() + 6.0 + self.cursor.cursor.col as f32 * char_w;
             if caret_x < new_x + 10.0 {
                 new_x = (caret_x - 20.0).max(0.0);
             } else if caret_x > new_x + vp_w - 20.0 {
@@ -602,135 +973,6 @@ impl CodeInstance {
         scroll_task
     }
 
-    fn move_cursor(&mut self, ctx: &PreviewContext, target: TextPos, extend: bool) -> Task<PreviewEvent> {
-        let count = self.lines.len();
-        let lens: Vec<usize> = self.plain_lines.iter().map(|s| s.chars().count()).collect();
-        self.cursor.move_to(target, extend, count, |i| lens.get(i).copied().unwrap_or(0));
-        self.ensure_cursor_visible(ctx)
-    }
-
-    fn step_left(&mut self, ctx: &PreviewContext, extend: bool) -> Task<PreviewEvent> {
-        self.cursor.preferred_col = None;
-        if !extend && let Some((start, _)) = self.cursor.selection_range() {
-            self.cursor.clear_selection();
-            self.cursor.cursor = start;
-            return self.ensure_cursor_visible(ctx);
-        }
-        let next = if self.cursor.cursor.col > 0 {
-            TextPos {
-                line: self.cursor.cursor.line,
-                col: self.cursor.cursor.col - 1,
-            }
-        } else if self.cursor.cursor.line > 0 {
-            let prev = self.cursor.cursor.line - 1;
-            TextPos {
-                line: prev,
-                col: self.line_char_len(prev),
-            }
-        } else {
-            self.cursor.cursor
-        };
-        self.move_cursor(ctx, next, extend)
-    }
-
-    fn step_right(&mut self, ctx: &PreviewContext, extend: bool) -> Task<PreviewEvent> {
-        self.cursor.preferred_col = None;
-        if !extend && let Some((_, end)) = self.cursor.selection_range() {
-            self.cursor.clear_selection();
-            self.cursor.cursor = end;
-            return self.ensure_cursor_visible(ctx);
-        }
-        let count = self.lines.len();
-        if count == 0 {
-            return Task::none();
-        }
-        let line_len = self.line_char_len(self.cursor.cursor.line);
-        let next = if self.cursor.cursor.col < line_len {
-            TextPos {
-                line: self.cursor.cursor.line,
-                col: self.cursor.cursor.col + 1,
-            }
-        } else if self.cursor.cursor.line + 1 < count {
-            TextPos {
-                line: self.cursor.cursor.line + 1,
-                col: 0,
-            }
-        } else {
-            self.cursor.cursor
-        };
-        self.move_cursor(ctx, next, extend)
-    }
-
-    fn step_word_left(&mut self, ctx: &PreviewContext, extend: bool) -> Task<PreviewEvent> {
-        self.cursor.preferred_col = None;
-        if self.cursor.cursor.col == 0 {
-            return self.step_left(ctx, extend);
-        }
-        let chars: Vec<char> = self.plain_lines[self.cursor.cursor.line].chars().collect();
-        let mut col = self.cursor.cursor.col.min(chars.len());
-        while col > 0 && !is_word_char(chars[col - 1]) {
-            col -= 1;
-        }
-        while col > 0 && is_word_char(chars[col - 1]) {
-            col -= 1;
-        }
-        self.move_cursor(
-            ctx,
-            TextPos {
-                line: self.cursor.cursor.line,
-                col,
-            },
-            extend,
-        )
-    }
-
-    fn step_word_right(&mut self, ctx: &PreviewContext, extend: bool) -> Task<PreviewEvent> {
-        self.cursor.preferred_col = None;
-        let line_len = self.line_char_len(self.cursor.cursor.line);
-        if self.cursor.cursor.col >= line_len {
-            return self.step_right(ctx, extend);
-        }
-        let chars: Vec<char> = self.plain_lines[self.cursor.cursor.line].chars().collect();
-        let mut col = self.cursor.cursor.col.min(chars.len());
-        while col < chars.len() && is_word_char(chars[col]) {
-            col += 1;
-        }
-        while col < chars.len() && !is_word_char(chars[col]) {
-            col += 1;
-        }
-        self.move_cursor(
-            ctx,
-            TextPos {
-                line: self.cursor.cursor.line,
-                col,
-            },
-            extend,
-        )
-    }
-
-    fn step_vertical(&mut self, ctx: &PreviewContext, delta: isize, extend: bool) -> Task<PreviewEvent> {
-        let count = self.lines.len();
-        if count == 0 {
-            return Task::none();
-        }
-        let desired_col = self.cursor.preferred_col.unwrap_or(self.cursor.cursor.col);
-        self.cursor.preferred_col = Some(desired_col);
-        let target_line = if delta < 0 {
-            self.cursor.cursor.line.saturating_sub(delta.unsigned_abs())
-        } else {
-            self.cursor.cursor.line.saturating_add(delta as usize).min(count - 1)
-        };
-        let target_col = desired_col.min(self.line_char_len(target_line));
-        self.move_cursor(
-            ctx,
-            TextPos {
-                line: target_line,
-                col: target_col,
-            },
-            extend,
-        )
-    }
-
     fn toggle_word_wrap(&mut self) -> Task<PreviewEvent> {
         self.word_wrap = !self.word_wrap;
         self.scroll_x = 0.0;
@@ -742,6 +984,21 @@ impl CodeInstance {
             },
         )
     }
+
+    fn maybe_autofill_viewport(&mut self, ctx: &PreviewContext) -> Task<PreviewEvent> {
+        if self.loading || self.eof {
+            return Task::none();
+        }
+        let vp_h = if self.viewport_height > 0.0 {
+            self.viewport_height
+        } else {
+            600.0
+        };
+        if (self.lines.len() as f32 * LINE_HEIGHT) < vp_h * 1.5 {
+            return self.start_chunk(ctx, self.bytes_loaded);
+        }
+        Task::none()
+    }
 }
 
 impl PreviewInstance for CodeInstance {
@@ -750,8 +1007,10 @@ impl PreviewInstance for CodeInstance {
         self.error = None;
         self.bytes_loaded = 0;
         self.eof = false;
+        self.content_height = 0.0;
         self.lines.clear();
         self.plain_lines.clear();
+        self.line_char_lens.clear();
         self.cursor.reset();
         self.lexer = None;
         self.syntax_name.clear();
@@ -770,36 +1029,73 @@ impl PreviewInstance for CodeInstance {
             } if generation == ctx.generation => {
                 self.loading = false;
                 let maybe = payload
-                    .downcast_ref::<std::sync::Mutex<Option<HighlightChunkResult>>>()
+                    .downcast_ref::<Mutex<Option<CodeChunkPayload>>>()
                     .and_then(|m| m.lock().ok().and_then(|mut g| g.take()));
                 if let Some(res) = maybe {
-                    if res.offset == 0 {
-                        self.lines.clear();
-                        self.plain_lines.clear();
-                        self.cursor.reset();
-                        self.bytes_loaded = 0;
+                    match res {
+                        CodeChunkPayload::Loaded {
+                            offset,
+                            bytes_len,
+                            total_size,
+                            eof,
+                            syntax_name,
+                            lines,
+                            plain_lines,
+                            char_lens,
+                            lexer,
+                        } => {
+                            if offset == 0 {
+                                self.lines.clear();
+                                self.plain_lines.clear();
+                                self.line_char_lens.clear();
+                                self.cursor.reset();
+                                self.bytes_loaded = 0;
+                            }
+                            self.bytes_loaded = offset + bytes_len;
+                            self.total_size = total_size;
+                            self.eof = eof;
+                            self.syntax_name = syntax_name;
+                            self.lines.extend(lines);
+                            self.plain_lines.extend(plain_lines);
+                            self.line_char_lens.extend(char_lens);
+                            self.lexer = lexer;
+                            return self.maybe_autofill_viewport(ctx);
+                        }
+                        CodeChunkPayload::Failed { message, lexer } => {
+                            // Restore lexer state on transient error so retry stays accurate.
+                            if lexer.is_some() {
+                                self.lexer = lexer;
+                            }
+                            if message != "Cancelled" {
+                                self.error = Some(message);
+                            }
+                        }
                     }
-                    self.bytes_loaded = res.offset + res.bytes_len;
-                    self.total_size = res.total_size;
-                    self.eof = res.eof;
-                    self.syntax_name = res.syntax_name;
-                    self.push_highlighted_lines(res.lines);
-                    self.lexer = res.lexer;
                 }
                 Task::none()
             }
             PreviewEvent::TextCursorPress { line, col, extend } => {
-                let count = self.lines.len();
-                let lens: Vec<usize> = self.plain_lines.iter().map(|s| s.chars().count()).collect();
+                let lens = &self.line_char_lens;
                 self.cursor
-                    .press(line, col, extend, count, |i| lens.get(i).copied().unwrap_or(0));
+                    .press(line, col, extend, lens.len(), |i| lens.get(i).copied().unwrap_or(0));
+                Task::none()
+            }
+            PreviewEvent::TextCursorMultiClick { line, col, clicks } => {
+                if let Some(line_text) = self.plain_lines.get(line) {
+                    self.cursor.select_multi_click(
+                        line,
+                        col,
+                        clicks,
+                        self.plain_lines.len(),
+                        line_text,
+                    );
+                }
                 Task::none()
             }
             PreviewEvent::TextCursorDrag { line, col } => {
-                let count = self.lines.len();
-                let lens: Vec<usize> = self.plain_lines.iter().map(|s| s.chars().count()).collect();
+                let lens = &self.line_char_lens;
                 self.cursor
-                    .drag(line, col, count, |i| lens.get(i).copied().unwrap_or(0));
+                    .drag(line, col, lens.len(), |i| lens.get(i).copied().unwrap_or(0));
                 Task::none()
             }
             PreviewEvent::CursorDragEnd => {
@@ -829,7 +1125,8 @@ impl PreviewInstance for CodeInstance {
                 self.viewport_width = vp.bounds().width;
                 self.viewport_height = vp.bounds().height;
                 self.content_width = vp.content_bounds().width;
-                let content_h = vp.content_bounds().height;
+                self.content_height = vp.content_bounds().height;
+                let content_h = self.content_height;
                 let near_bottom =
                     content_h > 0.0 && self.scroll_y + self.viewport_height >= content_h * 0.85;
                 if near_bottom && !self.loading && !self.eof {
@@ -848,7 +1145,9 @@ impl PreviewInstance for CodeInstance {
         } else {
             600.0
         };
-        let max_scroll = (total_lines as f32 * LINE_HEIGHT + 12.0 - vp_h).max(0.0);
+        let estimated_h = total_lines as f32 * LINE_HEIGHT + 12.0;
+        let effective_h = self.content_height.max(estimated_h);
+        let max_scroll = (effective_h - vp_h).max(0.0);
         let new_y = (self.scroll_y + delta_y).clamp(0.0, max_scroll);
         self.scroll_y = new_y;
         let x = if self.word_wrap { 0.0 } else { self.scroll_x };
@@ -876,6 +1175,9 @@ impl PreviewInstance for CodeInstance {
             600.0
         };
         let page_lines = ((vp_h / LINE_HEIGHT).floor() as isize).saturating_sub(2).max(1);
+        let count = self.lines.len();
+        let lens = &self.line_char_lens;
+        let len_at = |i: usize| lens.get(i).copied().unwrap_or(0);
 
         if modifiers.is_empty() {
             match key {
@@ -886,31 +1188,44 @@ impl PreviewInstance for CodeInstance {
                     }
                     return (false, Task::none());
                 }
-                Key::Named(Named::ArrowLeft) => return (true, self.step_left(ctx, false)),
-                Key::Named(Named::ArrowRight) => return (true, self.step_right(ctx, false)),
-                Key::Named(Named::ArrowUp) => return (true, self.step_vertical(ctx, -1, false)),
-                Key::Named(Named::ArrowDown) => return (true, self.step_vertical(ctx, 1, false)),
+                Key::Named(Named::ArrowLeft) => {
+                    self.cursor.step_left(false, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
+                Key::Named(Named::ArrowRight) => {
+                    self.cursor.step_right(false, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
+                Key::Named(Named::ArrowUp) => {
+                    self.cursor.step_vertical(-1, false, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
+                Key::Named(Named::ArrowDown) => {
+                    self.cursor.step_vertical(1, false, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
                 Key::Named(Named::PageUp) => {
-                    return (true, self.step_vertical(ctx, -page_lines, false));
+                    self.cursor.step_vertical(-page_lines, false, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
                 Key::Named(Named::PageDown) => {
-                    return (true, self.step_vertical(ctx, page_lines, false));
+                    self.cursor.step_vertical(page_lines, false, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
                 Key::Named(Named::Home) => {
                     self.cursor.preferred_col = None;
-                    let target = TextPos {
-                        line: self.cursor.cursor.line,
-                        col: 0,
-                    };
-                    return (true, self.move_cursor(ctx, target, false));
+                    let line = self.cursor.cursor.line;
+                    self.cursor
+                        .move_to(TextPos { line, col: 0 }, false, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
                 Key::Named(Named::End) => {
                     self.cursor.preferred_col = None;
-                    let target = TextPos {
-                        line: self.cursor.cursor.line,
-                        col: self.line_char_len(self.cursor.cursor.line),
-                    };
-                    return (true, self.move_cursor(ctx, target, false));
+                    let line = self.cursor.cursor.line;
+                    let col = len_at(line);
+                    self.cursor
+                        .move_to(TextPos { line, col }, false, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
                 Key::Character(c) if c.eq_ignore_ascii_case("w") => {
                     return (true, self.toggle_word_wrap());
@@ -921,31 +1236,44 @@ impl PreviewInstance for CodeInstance {
 
         if modifiers == Modifiers::SHIFT {
             match key {
-                Key::Named(Named::ArrowLeft) => return (true, self.step_left(ctx, true)),
-                Key::Named(Named::ArrowRight) => return (true, self.step_right(ctx, true)),
-                Key::Named(Named::ArrowUp) => return (true, self.step_vertical(ctx, -1, true)),
-                Key::Named(Named::ArrowDown) => return (true, self.step_vertical(ctx, 1, true)),
+                Key::Named(Named::ArrowLeft) => {
+                    self.cursor.step_left(true, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
+                Key::Named(Named::ArrowRight) => {
+                    self.cursor.step_right(true, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
+                Key::Named(Named::ArrowUp) => {
+                    self.cursor.step_vertical(-1, true, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
+                Key::Named(Named::ArrowDown) => {
+                    self.cursor.step_vertical(1, true, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
                 Key::Named(Named::PageUp) => {
-                    return (true, self.step_vertical(ctx, -page_lines, true));
+                    self.cursor.step_vertical(-page_lines, true, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
                 Key::Named(Named::PageDown) => {
-                    return (true, self.step_vertical(ctx, page_lines, true));
+                    self.cursor.step_vertical(page_lines, true, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
                 Key::Named(Named::Home) => {
                     self.cursor.preferred_col = None;
-                    let target = TextPos {
-                        line: self.cursor.cursor.line,
-                        col: 0,
-                    };
-                    return (true, self.move_cursor(ctx, target, true));
+                    let line = self.cursor.cursor.line;
+                    self.cursor
+                        .move_to(TextPos { line, col: 0 }, true, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
                 Key::Named(Named::End) => {
                     self.cursor.preferred_col = None;
-                    let target = TextPos {
-                        line: self.cursor.cursor.line,
-                        col: self.line_char_len(self.cursor.cursor.line),
-                    };
-                    return (true, self.move_cursor(ctx, target, true));
+                    let line = self.cursor.cursor.line;
+                    let col = len_at(line);
+                    self.cursor
+                        .move_to(TextPos { line, col }, true, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
                 _ => return (false, Task::none()),
             }
@@ -955,24 +1283,44 @@ impl PreviewInstance for CodeInstance {
             match key {
                 Key::Named(Named::Home) => {
                     self.cursor.preferred_col = None;
-                    return (true, self.move_cursor(ctx, TextPos::default(), false));
+                    self.cursor
+                        .move_to(TextPos::default(), false, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
                 Key::Named(Named::End) => {
                     self.cursor.preferred_col = None;
-                    let last = self.lines.len().saturating_sub(1);
-                    let target = TextPos {
-                        line: last,
-                        col: self.line_char_len(last),
-                    };
-                    return (true, self.move_cursor(ctx, target, false));
+                    let last = count.saturating_sub(1);
+                    self.cursor.move_to(
+                        TextPos {
+                            line: last,
+                            col: len_at(last),
+                        },
+                        false,
+                        count,
+                        len_at,
+                    );
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
-                Key::Named(Named::ArrowLeft) => return (true, self.step_word_left(ctx, false)),
-                Key::Named(Named::ArrowRight) => return (true, self.step_word_right(ctx, false)),
+                Key::Named(Named::ArrowLeft) => {
+                    let cur = self
+                        .plain_lines
+                        .get(self.cursor.cursor.line)
+                        .map(|s| s.as_str())
+                        .unwrap_or("");
+                    self.cursor.step_word_left(false, count, cur, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
+                Key::Named(Named::ArrowRight) => {
+                    let cur = self
+                        .plain_lines
+                        .get(self.cursor.cursor.line)
+                        .map(|s| s.as_str())
+                        .unwrap_or("");
+                    self.cursor.step_word_right(false, count, cur, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
                 Key::Character(c) if c.eq_ignore_ascii_case("a") && modifiers == primary => {
-                    let count = self.lines.len();
-                    let lens: Vec<usize> = self.plain_lines.iter().map(|s| s.chars().count()).collect();
-                    self.cursor
-                        .select_all(count, |i| lens.get(i).copied().unwrap_or(0));
+                    self.cursor.select_all(count, len_at);
                     return (true, Task::none());
                 }
                 Key::Character(c) if c.eq_ignore_ascii_case("c") && modifiers == primary => {
@@ -994,19 +1342,41 @@ impl PreviewInstance for CodeInstance {
             match key {
                 Key::Named(Named::Home) => {
                     self.cursor.preferred_col = None;
-                    return (true, self.move_cursor(ctx, TextPos::default(), true));
+                    self.cursor.move_to(TextPos::default(), true, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
                 Key::Named(Named::End) => {
                     self.cursor.preferred_col = None;
-                    let last = self.lines.len().saturating_sub(1);
-                    let target = TextPos {
-                        line: last,
-                        col: self.line_char_len(last),
-                    };
-                    return (true, self.move_cursor(ctx, target, true));
+                    let last = count.saturating_sub(1);
+                    self.cursor.move_to(
+                        TextPos {
+                            line: last,
+                            col: len_at(last),
+                        },
+                        true,
+                        count,
+                        len_at,
+                    );
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
-                Key::Named(Named::ArrowLeft) => return (true, self.step_word_left(ctx, true)),
-                Key::Named(Named::ArrowRight) => return (true, self.step_word_right(ctx, true)),
+                Key::Named(Named::ArrowLeft) => {
+                    let cur = self
+                        .plain_lines
+                        .get(self.cursor.cursor.line)
+                        .map(|s| s.as_str())
+                        .unwrap_or("");
+                    self.cursor.step_word_left(true, count, cur, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
+                Key::Named(Named::ArrowRight) => {
+                    let cur = self
+                        .plain_lines
+                        .get(self.cursor.cursor.line)
+                        .map(|s| s.as_str())
+                        .unwrap_or("");
+                    self.cursor.step_word_right(true, count, cur, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
                 _ => return (false, Task::none()),
             }
         }
@@ -1038,18 +1408,18 @@ impl PreviewInstance for CodeInstance {
         } else {
             600.0
         };
+        let vp_w = if self.viewport_width > 0.0 {
+            self.viewport_width
+        } else {
+            800.0
+        };
 
         let gutter_w = self.line_number_width();
+        let code_min_w = (vp_w - CONTENT_H_PADDING - gutter_w - 6.0).max(1.0);
         let (first, last, top_space, bottom_space) = if self.word_wrap {
-            let vp_w = if self.viewport_width > 0.0 {
-                self.viewport_width
-            } else {
-                800.0
-            };
-            let code_w = vp_w - CONTENT_H_PADDING - gutter_w - 6.0;
-            let cpr = chars_per_row(code_w, font_size);
+            let cpr = chars_per_row(code_min_w, font_size);
             wrapped_visible_range(total_lines, self.scroll_y, vp_h, line_h, cpr, |idx| {
-                self.lines[idx].iter().map(|s| s.text.chars().count()).sum()
+                self.line_char_len(idx)
             })
         } else {
             let first = ((self.scroll_y / line_h).floor() as usize).saturating_sub(OVERSCAN_LINES);
@@ -1126,6 +1496,7 @@ impl PreviewInstance for CodeInstance {
                 self.cursor.dragging,
                 self.cursor.modifiers,
             )
+            .min_width(code_min_w)
             .into();
 
             let row_align = if self.word_wrap {
@@ -1162,25 +1533,18 @@ impl PreviewInstance for CodeInstance {
                 .size(12)
                 .color(to_color(palette.muted_fg)),
             Space::new().width(Length::Fill),
-            wrap_toggle_button(palette, self.word_wrap),
         ]
         .align_y(Vertical::Center)
         .spacing(8);
 
-        if !self.eof {
-            let load_btn = button(
-                text(if self.loading {
-                    "Loading..."
-                } else {
-                    "Load more"
-                })
-                .size(12),
-            )
-            .padding(Padding::from([2, 8]))
-            .style(control_button_style(palette))
-            .on_press_maybe((!self.loading).then_some(PreviewEvent::LoadMore));
-            bar_row = bar_row.push(load_btn);
+        if self.loading && !self.eof {
+            bar_row = bar_row.push(
+                text("Streaming…")
+                    .size(12)
+                    .color(to_color(palette.muted_fg)),
+            );
         }
+        bar_row = bar_row.push(wrap_toggle_button(palette, self.word_wrap));
 
         let bar = container(bar_row)
             .padding(Padding::from([4, 10]))
@@ -1227,7 +1591,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detect_syntax_matches_common_code_extensions_and_rejects_txt() {
+    fn detect_syntax_and_fast_matcher_agree_on_common_files() {
+        assert!(is_known_code_file(Path::new("/a/main.rs"), "rs", None));
+        assert!(is_known_code_file(Path::new("/a/Makefile"), "", None));
+        assert!(!is_known_code_file(Path::new("/a/notes.txt"), "txt", Some("text/plain")));
+        assert!(!is_known_code_file(Path::new("/a/plainfile"), "", None));
+
         assert!(detect_syntax(Path::new("/a/main.rs"), "rs", None).is_some());
         assert!(detect_syntax(Path::new("/a/config.toml"), "toml", None).is_some());
         assert!(detect_syntax(Path::new("/a/app.ts"), "ts", None).is_some());
@@ -1279,11 +1648,9 @@ mod tests {
         let md = "# Title\n\nSome **bold** and *italic* and `code` and [link](https://example.com)\n> quote\n- item\n";
         let lines = lexer.push_bytes(md.as_bytes(), true);
 
-        // Heading
         assert!(lines[0]
             .iter()
             .any(|s| s.role == SyntaxRole::Keyword && s.bold));
-        // Bold, italic, inline code, link
         assert!(lines[2].iter().any(|s| s.bold && s.text.contains("bold")));
         assert!(lines[2].iter().any(|s| s.italic && s.text.contains("italic")));
         assert!(lines[2]
@@ -1292,9 +1659,7 @@ mod tests {
         assert!(lines[2]
             .iter()
             .any(|s| s.role == SyntaxRole::Function && s.text.contains("https://example.com")));
-        // Quote
         assert!(lines[3].iter().any(|s| s.role == SyntaxRole::Comment));
-        // List marker
         assert!(lines[4].iter().any(|s| s.role == SyntaxRole::Operator));
     }
 }

@@ -9,9 +9,14 @@ use sought_preview::{
 };
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const PREVIEW_WINDOW_WIDTH: f32 = 900.0;
 const PREVIEW_WINDOW_HEIGHT: f32 = 680.0;
+const QUICK_VIEW_RAPID_THRESHOLD: Duration = Duration::from_millis(120);
+const QUICK_VIEW_DEBOUNCE_DELAY: Duration = Duration::from_millis(90);
+pub(super) const QUICK_VIEW_DEBOUNCE_TICK: Duration = Duration::from_millis(30);
+pub(super) const PREVIEW_FEEDBACK_TICK: Duration = Duration::from_millis(200);
 
 pub struct QuickViewState {
     pub previewer: Previewer,
@@ -24,6 +29,8 @@ pub struct PreviewState {
     pub gestures: Arc<dyn GesturePlatform>,
     pub windows: HashMap<window::Id, Previewer>,
     pub quick_view: Option<QuickViewState>,
+    last_quick_view_sync: Option<Instant>,
+    quick_view_due: Option<Instant>,
 }
 
 impl PreviewState {
@@ -33,6 +40,8 @@ impl PreviewState {
             gestures,
             windows: HashMap::new(),
             quick_view: None,
+            last_quick_view_sync: None,
+            quick_view_due: None,
         }
     }
 
@@ -52,6 +61,35 @@ impl PreviewState {
 
     pub fn contains_window(&self, id: window::Id) -> bool {
         self.windows.contains_key(&id)
+    }
+
+    pub fn has_pending_quick_view(&self) -> bool {
+        self.quick_view_due.is_some()
+    }
+
+    pub fn any_input_focused(&self) -> bool {
+        self.windows.values().any(Previewer::input_focused)
+            || self
+                .quick_view
+                .as_ref()
+                .is_some_and(|qv| qv.focused && qv.previewer.input_focused())
+    }
+
+    pub fn any_transient_feedback(&self) -> bool {
+        self.windows.values().any(Previewer::has_transient_feedback)
+            || self
+                .quick_view
+                .as_ref()
+                .is_some_and(|qv| qv.previewer.has_transient_feedback())
+    }
+
+    pub fn tick_transient_feedback(&mut self, now: Instant) {
+        for previewer in self.windows.values_mut() {
+            previewer.tick_transient_feedback(now);
+        }
+        if let Some(qv) = &mut self.quick_view {
+            qv.previewer.tick_transient_feedback(now);
+        }
     }
 }
 
@@ -127,6 +165,8 @@ impl Sought {
 
     /// Toggle inline Quick View (`Ctrl+Q`) in the opposite panel.
     pub(super) fn toggle_quick_view(&mut self) -> Task<Message> {
+        self.preview.quick_view_due = None;
+        self.preview.last_quick_view_sync = None;
         if let Some(qv) = self.preview.quick_view.take() {
             qv.previewer.cancel();
             return Task::none();
@@ -153,6 +193,13 @@ impl Sought {
 
     /// Keep inline Quick View synced with the active panel's cursor entry.
     pub(super) fn sync_quick_view(&mut self) -> Task<Message> {
+        self.sync_quick_view_at(Instant::now())
+    }
+
+    /// Keep inline Quick View synced at `now`, debouncing background load startup during
+    /// rapid cursor sweeps (e.g. holding `ArrowDown`) while still updating the displayed
+    /// entry metadata immediately and cancelling stale loads.
+    pub fn sync_quick_view_at(&mut self, now: Instant) -> Task<Message> {
         if self.preview.quick_view.is_none() {
             return Task::none();
         }
@@ -164,11 +211,42 @@ impl Sought {
             return Task::none();
         };
         let config = self.config.preview.clone();
+        let rapid = self
+            .preview
+            .last_quick_view_sync
+            .is_some_and(|prev| now.saturating_duration_since(prev) < QUICK_VIEW_RAPID_THRESHOLD);
         if let Some(qv) = &mut self.preview.quick_view {
+            if rapid {
+                let pending = qv.previewer.set_entry_deferred(fs, entry, config);
+                if pending {
+                    self.preview.quick_view_due = Some(now + QUICK_VIEW_DEBOUNCE_DELAY);
+                } else if !qv.previewer.has_pending_load() {
+                    self.preview.quick_view_due = None;
+                }
+                self.preview.last_quick_view_sync = Some(now);
+                return Task::none();
+            }
+            self.preview.quick_view_due = None;
+            self.preview.last_quick_view_sync = Some(now);
             return qv
                 .previewer
                 .set_entry(fs, entry, config)
                 .map(Message::QuickView);
+        }
+        Task::none()
+    }
+
+    /// Start any debounced Quick View load whose quiet period has elapsed at `now`.
+    pub fn flush_quick_view_debounce_at(&mut self, now: Instant) -> Task<Message> {
+        let Some(due) = self.preview.quick_view_due else {
+            return Task::none();
+        };
+        if now < due {
+            return Task::none();
+        }
+        self.preview.quick_view_due = None;
+        if let Some(qv) = &mut self.preview.quick_view {
+            return qv.previewer.start_pending_load().map(Message::QuickView);
         }
         Task::none()
     }
@@ -226,8 +304,19 @@ impl Sought {
         })
     }
 
-    fn open_preview_url(&self, url: String) -> Task<Message> {
+    pub(super) fn open_preview_url(&self, url: String) -> Task<Message> {
+        let trimmed = url.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let allowed = lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("mailto:");
+        if !allowed {
+            return Task::none();
+        }
+        let safe_url = trimmed.to_string();
         let launcher = Arc::clone(&self.launcher);
-        spawn_blocking(move || Message::LaunchFinished(launcher.view_file(std::path::Path::new(&url))))
+        spawn_blocking(move || {
+            Message::LaunchFinished(launcher.view_file(std::path::Path::new(&safe_url)))
+        })
     }
 }

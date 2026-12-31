@@ -116,10 +116,18 @@ impl Clipboard for SystemClipboard {
                 LinuxClipboard::X11(x) => x.set_image_png(png_bytes),
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            macos::set_image_png(png_bytes)
+        }
+        #[cfg(windows)]
+        {
+            windows::set_image_png(png_bytes)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             let _ = png_bytes;
-            Err("Image clipboard copy is not yet implemented on this platform".to_string())
+            Err("Clipboard is not supported on this platform".to_string())
         }
     }
 

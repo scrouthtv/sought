@@ -8,8 +8,10 @@ use std::sync::Arc;
 
 const DOCUMENT_READ_STEP: usize = 64 * 1024;
 
-/// Run a one-shot background job on the shared `sought-worker-*` pool from `sought-fs`.
-pub(crate) fn run_on_worker<T: Send + 'static>(
+/// Run a one-shot background job on the shared `sought-worker-*` pool from `sought-fs`,
+/// returning `fallback` if the worker panics (preserving `spawn_worker`'s `catch_unwind` isolation).
+pub(crate) fn run_on_worker_or<T: Send + 'static>(
+    fallback: T,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Task<T> {
     Task::future(async move {
@@ -17,8 +19,23 @@ pub(crate) fn run_on_worker<T: Send + 'static>(
         spawn_worker(move || {
             let _ = tx.send(f());
         });
-        rx.await.expect("preview worker task panicked")
+        rx.await.unwrap_or(fallback)
     })
+}
+
+/// Run a one-shot background preview job on the shared `sought-worker-*` pool, converting any
+/// unexpected worker panic into a `PreviewEvent::LoadError`.
+pub(crate) fn run_preview_worker(
+    generation: u64,
+    f: impl FnOnce() -> PreviewEvent + Send + 'static,
+) -> Task<PreviewEvent> {
+    run_on_worker_or(
+        PreviewEvent::LoadError {
+            generation,
+            message: "Background preview task failed unexpectedly".to_string(),
+        },
+        f,
+    )
 }
 
 /// Read an initial chunk for Text or Hex viewers on the shared worker pool.
@@ -31,7 +48,7 @@ pub fn read_chunk_task(
     let path = ctx.path.clone();
     let cancel = Arc::clone(&ctx.cancel);
     let generation = ctx.generation;
-    run_on_worker(move || {
+    run_preview_worker(generation, move || {
         if cancel.load(Ordering::Acquire) {
             return PreviewEvent::LoadError {
                 generation,
@@ -251,7 +268,7 @@ fn sanitize_snippet(raw: &str) -> String {
     out.trim().to_string()
 }
 
-#[cfg(any(feature = "pdf", test))]
+#[cfg(any(feature = "pdf", feature = "html", test))]
 fn excerpt_around(haystack: &str, match_start: usize, match_len: usize) -> String {
     let before = &haystack[..match_start];
     let start = before
@@ -280,8 +297,8 @@ fn excerpt_around(haystack: &str, match_start: usize, match_len: usize) -> Strin
     sanitize_snippet(&haystack[line_start..line_end])
 }
 
-/// Find occurrences of `query` inside an in-memory UTF-8 string (used by PDF page search).
-#[cfg(any(feature = "pdf", test))]
+/// Find occurrences of `query` inside an in-memory UTF-8 string (used by PDF/HTML search).
+#[cfg(any(feature = "pdf", feature = "html", test))]
 pub(crate) fn search_in_str(
     text: &str,
     query: &SearchQuery,
@@ -368,7 +385,13 @@ pub fn search_utf8_stream(
         let max_to_read = match query.max_bytes {
             Some(cap) => {
                 if total_read >= cap {
-                    truncated = true;
+                    // Only mark truncated if unread bytes remain past `cap`.
+                    let mut probe = [0u8; 1];
+                    match reader.read(&mut probe) {
+                        Ok(0) => {}
+                        Ok(_) => truncated = true,
+                        Err(err) => return Err(format!("Read error: {err}")),
+                    }
                     break;
                 }
                 (cap - total_read).min(chunk.len() as u64) as usize
@@ -391,13 +414,19 @@ pub fn search_utf8_stream(
         };
 
         let mut pos = 0usize;
+        let mut nl_scanned_to = 0usize;
+        let mut nl_count_in_window = 0usize;
         while pos + needle.len() <= search_buf.len() {
             if let Some(rel) = find_bytes(&search_buf[pos..], &needle) {
                 let idx = pos + rel;
                 let global_offset = window_file_offset + idx as u64;
                 if global_offset >= last_match_end_global {
-                    let newlines_before = window[..idx].iter().filter(|&&b| b == b'\n').count();
-                    let line_num = line_at_window_start + newlines_before;
+                    nl_count_in_window += window[nl_scanned_to..idx]
+                        .iter()
+                        .filter(|&&b| b == b'\n')
+                        .count();
+                    nl_scanned_to = idx;
+                    let line_num = line_at_window_start + nl_count_in_window;
                     let snippet = snippet_from_bytes(&window, idx, needle.len());
                     matches.push(SearchMatch {
                         byte_offset: Some(global_offset),
@@ -542,6 +571,18 @@ mod tests {
             SearchOutcome::Matches { matches, truncated } => {
                 assert!(truncated);
                 assert!(matches.is_empty());
+            }
+            SearchOutcome::Unsupported => panic!("expected matches"),
+        }
+
+        // max_bytes equal to exact file length must NOT report truncated.
+        let mut q_exact = SearchQuery::new("needle");
+        q_exact.max_bytes = Some((DOCUMENT_READ_STEP - 3 + b"needle\nSecond line Needle here\n".len()) as u64);
+        let outcome = search_utf8_stream(&fs, std::path::Path::new("/big.txt"), &q_exact, &cancel).unwrap();
+        match outcome {
+            SearchOutcome::Matches { matches, truncated } => {
+                assert!(!truncated);
+                assert_eq!(matches.len(), 2);
             }
             SearchOutcome::Unsupported => panic!("expected matches"),
         }

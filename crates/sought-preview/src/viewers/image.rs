@@ -3,8 +3,8 @@ use crate::pan_zoom::{PanZoomArea, PanZoomState};
 use crate::registry::{
     PreviewContext, PreviewEvent, PreviewInstance, PreviewModule, SearchOutcome, SearchQuery,
 };
-use crate::stream::{load_document_task, run_on_worker, search_utf8_stream};
-use crate::styles::{control_button_style, divider_style, to_color};
+use crate::stream::{load_document_task, run_preview_worker, search_utf8_stream};
+use crate::styles::{centered_message, divider_style, to_color, too_large_view};
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
 use iced::advanced::widget::{self, Widget};
@@ -12,7 +12,7 @@ use iced::advanced::{Clipboard, Shell};
 use iced::alignment::Vertical;
 use iced::keyboard::{Key, Modifiers};
 use iced::mouse;
-use iced::widget::{button, column, container, image as iced_image, row, svg, text, Space};
+use iced::widget::{column, container, image as iced_image, row, svg, text, Space};
 use iced::{
     Background, Border, Color, ContentFit, Element, Event, Length, Padding, Point, Rectangle,
     Shadow, Size, Task,
@@ -153,7 +153,11 @@ fn crop_and_encode_png(rgba: &image::RgbaImage, rect: PixelRect) -> Result<Vec<u
 }
 
 enum ImagePayload {
-    Decoded(Arc<image::RgbaImage>),
+    Decoded {
+        rgba: Arc<image::RgbaImage>,
+        handle: iced_image::Handle,
+    },
+    DecodeFailed(String),
 }
 
 struct ImageSelectionOverlay<'a> {
@@ -488,16 +492,30 @@ impl PreviewInstance for ImageInstance {
                     self.state = ImageState::Svg(svg::Handle::from_memory(bytes));
                     Task::none()
                 } else {
-                    self.state = ImageState::Raster(iced_image::Handle::from_bytes(bytes.clone()));
+                    // Decode raster image ONCE off the UI thread so neither the UI/render thread
+                    // nor a duplicate worker pass decodes the same image twice.
                     let generation = ctx.generation;
-                    run_on_worker(move || match image::load_from_memory(&bytes) {
-                        Ok(img) => PreviewEvent::Opaque {
+                    run_preview_worker(generation, move || match image::load_from_memory(&bytes) {
+                        Ok(img) => {
+                            let rgba = img.to_rgba8();
+                            let handle = iced_image::Handle::from_rgba(
+                                rgba.width(),
+                                rgba.height(),
+                                rgba.as_raw().clone(),
+                            );
+                            PreviewEvent::Opaque {
+                                generation,
+                                payload: Arc::new(ImagePayload::Decoded {
+                                    rgba: Arc::new(rgba),
+                                    handle,
+                                }),
+                            }
+                        }
+                        Err(err) => PreviewEvent::Opaque {
                             generation,
-                            payload: Arc::new(ImagePayload::Decoded(Arc::new(img.to_rgba8()))),
-                        },
-                        Err(_) => PreviewEvent::Opaque {
-                            generation,
-                            payload: Arc::new(()),
+                            payload: Arc::new(ImagePayload::DecodeFailed(format!(
+                                "Failed to decode image: {err}"
+                            ))),
                         },
                     })
                 }
@@ -506,9 +524,17 @@ impl PreviewInstance for ImageInstance {
                 generation,
                 payload,
             } if generation == ctx.generation => {
-                if let Some(ImagePayload::Decoded(rgba)) = payload.downcast_ref::<ImagePayload>() {
-                    self.img_size = Some((rgba.width(), rgba.height()));
-                    self.decoded_rgba = Some(Arc::clone(rgba));
+                if let Some(img_payload) = payload.downcast_ref::<ImagePayload>() {
+                    match img_payload {
+                        ImagePayload::Decoded { rgba, handle } => {
+                            self.img_size = Some((rgba.width(), rgba.height()));
+                            self.decoded_rgba = Some(Arc::clone(rgba));
+                            self.state = ImageState::Raster(handle.clone());
+                        }
+                        ImagePayload::DecodeFailed(msg) => {
+                            self.state = ImageState::Error(msg.clone());
+                        }
+                    }
                 }
                 Task::none()
             }
@@ -592,7 +618,7 @@ impl PreviewInstance for ImageInstance {
                         if let (Some(rgba), Some(rect)) =
                             (self.decoded_rgba.clone(), self.active_selection())
                         {
-                            let task = run_on_worker(move || match crop_and_encode_png(&rgba, rect) {
+                            let task = run_preview_worker(0, move || match crop_and_encode_png(&rgba, rect) {
                                 Ok(png) => PreviewEvent::CopyImagePng(png),
                                 Err(_) => PreviewEvent::CursorDragEnd,
                             });
@@ -754,60 +780,6 @@ fn wrap_pan_zoom<'a>(
     ]
     .width(Length::Fill)
     .height(Length::Fill)
-    .into()
-}
-
-pub(crate) fn centered_message<'a>(
-    msg: impl Into<String>,
-    palette: AppPalette,
-) -> Element<'a, PreviewEvent> {
-    container(
-        text(msg.into())
-            .size(13)
-            .color(to_color(palette.muted_fg)),
-    )
-    .center_x(Length::Fill)
-    .center_y(Length::Fill)
-    .into()
-}
-
-pub(crate) fn too_large_view<'a>(
-    file_size: u64,
-    limit_bytes: u64,
-    kind: &str,
-    palette: AppPalette,
-) -> Element<'a, PreviewEvent> {
-    let load_btn = button(text("Load anyway").size(13))
-        .padding(Padding::from([4, 12]))
-        .style(control_button_style(palette))
-        .on_press(PreviewEvent::ForceLoad);
-
-    let text_btn = button(text("View as Text").size(13))
-        .padding(Padding::from([4, 12]))
-        .style(control_button_style(palette))
-        .on_press(PreviewEvent::SwitchToText);
-
-    let hex_btn = button(text("View as Hex").size(13))
-        .padding(Padding::from([4, 12]))
-        .style(control_button_style(palette))
-        .on_press(PreviewEvent::SwitchToHex);
-
-    container(
-        column![
-            text(format!(
-                "This {kind} is {} (auto-load limit is {}).",
-                format_size(file_size),
-                format_size(limit_bytes)
-            ))
-            .size(13)
-            .color(to_color(palette.view_fg)),
-            row![load_btn, text_btn, hex_btn].spacing(8),
-        ]
-        .spacing(12)
-        .align_x(iced::Alignment::Center),
-    )
-    .center_x(Length::Fill)
-    .center_y(Length::Fill)
     .into()
 }
 

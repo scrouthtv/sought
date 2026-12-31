@@ -9,6 +9,14 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+/// Which column is active for cursor/selection/copy inside the Hex viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HexColumn {
+    #[default]
+    Hex,
+    Ascii,
+}
+
 /// Message emitted by a [`PreviewInstance`] and routed back to it by [`crate::Previewer`].
 #[derive(Debug, Clone)]
 pub enum PreviewEvent {
@@ -55,20 +63,34 @@ pub enum PreviewEvent {
     CursorMoved(iced::Point),
     /// Hex viewer offset jump input text changed.
     JumpInputChanged(String),
+    /// Hex viewer offset jump input focus changed.
+    JumpInputFocused(bool),
     /// Hex viewer offset jump submitted.
     JumpSubmit,
-    /// Pointer pressed in Text viewer at `(line, col)`.
+    /// Pointer pressed in Text/Code/Markdown/HTML viewer at `(line, col)`.
     TextCursorPress {
         line: usize,
         col: usize,
         extend: bool,
     },
+    /// Multi-click (double-click word / triple-click line) in Text/Code/Markdown/HTML viewer.
+    TextCursorMultiClick {
+        line: usize,
+        col: usize,
+        clicks: u8,
+    },
     /// Pointer dragged in Text viewer to `(line, col)`.
     TextCursorDrag { line: usize, col: usize },
-    /// Pointer pressed in Hex viewer at `byte_idx`.
-    HexCursorPress { byte_idx: usize, extend: bool },
+    /// Pointer pressed in Hex viewer at `byte_idx` inside `column`.
+    HexCursorPress {
+        byte_idx: usize,
+        column: HexColumn,
+        extend: bool,
+    },
     /// Pointer dragged in Hex viewer to `byte_idx`.
     HexCursorDrag { byte_idx: usize },
+    /// Hex Data Inspector value clicked: copy to clipboard and show transient feedback.
+    HexCopyInspectorValue { label: &'static str, value: String },
     /// Pointer pressed in PDF viewer on a glyph inside `page`.
     PdfCursorPress {
         page: usize,
@@ -162,6 +184,13 @@ pub trait PreviewInstance {
     fn input_focused(&self) -> bool {
         false
     }
+    /// Returns `true` while a transient notification (such as a "Copied" toast) is active
+    /// and needs periodic timer ticks to expire.
+    fn has_transient_feedback(&self) -> bool {
+        false
+    }
+    /// Advance transient notification timers to `now`.
+    fn tick_transient_feedback(&mut self, _now: std::time::Instant) {}
 }
 
 /// Options controlling a headless [`PreviewModule::search_text`] call.

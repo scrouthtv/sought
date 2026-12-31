@@ -1,11 +1,11 @@
 use crate::cursor::{
-    is_word_char, primary_modifier, SelectableSpansWidget, StyledRun, TextCursorState, TextPos,
+    primary_modifier, SelectableSpansWidget, StyledRun, TextCursorState, TextPos,
 };
 use crate::registry::{
     PreviewContext, PreviewEvent, PreviewInstance, PreviewModule, SearchOutcome, SearchQuery,
 };
-use crate::stream::{load_document_task, search_utf8_stream};
-use crate::styles::{divider_style, to_color};
+use crate::stream::{load_document_task, run_preview_worker, search_utf8_stream};
+use crate::styles::{centered_message, to_color, too_large_view};
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::operation::{self, AbsoluteOffset};
@@ -14,6 +14,9 @@ use iced::{Element, Font, Length, Padding, Task};
 use sought_fs::{format_size, FileEntry};
 use sought_theme::AppPalette;
 use std::cell::{Cell, RefCell};
+use std::sync::{Arc, Mutex};
+
+const MD_OVERSCAN_PX: f32 = 600.0;
 
 /// Built-in Markdown viewer accepting `text/markdown`, `text/x-markdown`, and `.md`/`.markdown` files.
 pub struct MarkdownModule;
@@ -64,34 +67,21 @@ impl PreviewModule for MarkdownModule {
     }
 }
 
-#[derive(Default)]
-enum MarkdownState {
-    #[default]
-    Loading,
-    Progress {
-        loaded: u64,
-        total: Option<u64>,
-    },
-    TooLarge {
-        file_size: u64,
-        limit_bytes: u64,
-    },
-    Ready {
-        items: Vec<markdown::Item>,
-        blocks: Vec<String>,
-    },
-    Error(String),
+#[cfg(feature = "image")]
+pub(crate) enum LocalImageHandle {
+    Raster(iced::widget::image::Handle),
+    Svg(iced::widget::svg::Handle),
 }
 
-#[derive(Default)]
-struct MarkdownInstance {
-    state: MarkdownState,
-    bytes_len: u64,
-    scroll_id: String,
-    scroll_y: f32,
-    viewport_height: f32,
-    content_height: f32,
-    cursor: TextCursorState,
+/// Pre-parsed, worker-thread-built Markdown representation with precomputed block lengths and
+/// per-top-level-item offsets/heights so `view()` can virtualize O(visible) items without
+/// blocking the UI thread.
+pub(crate) struct ParsedMarkdownDoc {
+    pub(crate) items: Vec<markdown::Item>,
+    pub(crate) blocks: Vec<String>,
+    pub(crate) block_lens: Vec<usize>,
+    pub(crate) item_start_block: Vec<usize>,
+    pub(crate) item_est_height: Vec<f32>,
 }
 
 fn spans_to_plain(md_text: &markdown::Text, style: markdown::Style) -> String {
@@ -102,7 +92,7 @@ fn spans_to_plain(md_text: &markdown::Text, style: markdown::Style) -> String {
         .collect()
 }
 
-pub(crate) fn collect_markdown_blocks(items: &[markdown::Item], style: markdown::Style) -> Vec<String> {
+fn collect_blocks_for_slice(items: &[markdown::Item], style: markdown::Style) -> Vec<String> {
     struct BlockCollector {
         blocks: RefCell<Vec<String>>,
     }
@@ -159,16 +149,113 @@ pub(crate) fn collect_markdown_blocks(items: &[markdown::Item], style: markdown:
     collector.blocks.into_inner()
 }
 
-#[cfg(feature = "image")]
-pub(crate) enum LocalImageHandle {
-    Raster(iced::widget::image::Handle),
-    Svg(iced::widget::svg::Handle),
+fn estimate_item_height(item: &markdown::Item, item_blocks: &[String]) -> f32 {
+    match item {
+        markdown::Item::Heading(level, _) => {
+            let base = match level {
+                markdown::HeadingLevel::H1 => 42.0,
+                markdown::HeadingLevel::H2 => 34.0,
+                markdown::HeadingLevel::H3 => 30.0,
+                _ => 26.0,
+            };
+            let chars: usize = item_blocks.iter().map(|b| b.chars().count()).sum();
+            base * (chars.max(1).div_ceil(60) as f32) + 12.0
+        }
+        markdown::Item::CodeBlock { lines, .. } => (lines.len().max(1) as f32) * 20.0 + 28.0,
+        markdown::Item::Image { .. } => 180.0,
+        _ => {
+            if item_blocks.is_empty() {
+                24.0
+            } else {
+                let rows: usize = item_blocks
+                    .iter()
+                    .map(|b| b.chars().count().max(1).div_ceil(80))
+                    .sum();
+                rows as f32 * 22.0 + 12.0
+            }
+        }
+    }
+}
+
+/// Parse Markdown source and build precomputed virtualization/cursor metadata off the UI thread.
+pub(crate) fn parse_markdown_off_ui(source: &str) -> ParsedMarkdownDoc {
+    let items: Vec<markdown::Item> = markdown::parse(source).collect();
+    let style = markdown::Style::from_palette(iced::Theme::Dark.palette());
+    let mut blocks = Vec::new();
+    let mut block_lens = Vec::new();
+    let mut item_start_block = Vec::with_capacity(items.len());
+    let mut item_est_height = Vec::with_capacity(items.len());
+
+    for item in &items {
+        item_start_block.push(blocks.len());
+        let sub = collect_blocks_for_slice(std::slice::from_ref(item), style);
+        item_est_height.push(estimate_item_height(item, &sub));
+        for b in sub {
+            block_lens.push(b.chars().count());
+            blocks.push(b);
+        }
+    }
+
+    ParsedMarkdownDoc {
+        items,
+        blocks,
+        block_lens,
+        item_start_block,
+        item_est_height,
+    }
+}
+
+fn visible_item_range(
+    est_heights: &[f32],
+    scroll_y: f32,
+    vp_h: f32,
+) -> (usize, usize, f32, f32) {
+    if est_heights.is_empty() {
+        return (0, 0, 0.0, 0.0);
+    }
+    let start_y = (scroll_y - MD_OVERSCAN_PX).max(0.0);
+    let end_y = scroll_y + vp_h.max(400.0) + MD_OVERSCAN_PX;
+
+    let mut y = 0.0f32;
+    let mut first = 0usize;
+    let mut first_y = 0.0f32;
+    let mut found_first = false;
+    let mut last = est_heights.len();
+    let mut last_y = 0.0f32;
+    let mut found_last = false;
+
+    for (idx, &h) in est_heights.iter().enumerate() {
+        if !found_first && y + h > start_y {
+            first = idx;
+            first_y = y;
+            found_first = true;
+        }
+        y += h;
+        if found_first && !found_last && y >= end_y {
+            last = idx + 1;
+            last_y = y;
+            found_last = true;
+        }
+    }
+
+    if !found_first {
+        first = est_heights.len().saturating_sub(1);
+        first_y = (y - est_heights[first]).max(0.0);
+        last = est_heights.len();
+        last_y = y;
+    } else if !found_last {
+        last = est_heights.len();
+        last_y = y;
+    }
+
+    let bottom_space = (y - last_y).max(0.0);
+    (first, last, first_y, bottom_space)
 }
 
 pub(crate) struct SelectableMarkdownViewer<'b> {
     pub(crate) palette: AppPalette,
     pub(crate) cursor: &'b TextCursorState,
-    pub(crate) block_lens: Vec<usize>,
+    pub(crate) block_lens: &'b [usize],
     pub(crate) next_idx: Cell<usize>,
     #[cfg(feature = "image")]
     pub(crate) local_images: Option<&'b std::collections::HashMap<String, LocalImageHandle>>,
@@ -325,24 +412,93 @@ impl<'a> markdown::Viewer<'a, PreviewEvent> for SelectableMarkdownViewer<'a> {
     }
 }
 
-impl MarkdownInstance {
-    fn blocks(&self) -> &[String] {
-        match &self.state {
-            MarkdownState::Ready { blocks, .. } => blocks.as_slice(),
-            _ => &[],
+/// Shared cursor, keyboard navigation, scrolling, and virtualized view controller used by both
+/// [`MarkdownInstance`] and `HtmlInstance` (avoiding ~300 lines of duplicated logic).
+#[derive(Default)]
+pub(crate) struct MarkdownDocView {
+    pub(crate) scroll_id: String,
+    pub(crate) scroll_y: f32,
+    pub(crate) viewport_height: f32,
+    pub(crate) content_height: f32,
+    pub(crate) cursor: TextCursorState,
+}
+
+impl MarkdownDocView {
+    pub(crate) fn reset(&mut self, scroll_id: String) {
+        self.scroll_id = scroll_id;
+        self.scroll_y = 0.0;
+        self.content_height = 0.0;
+        self.cursor.reset();
+    }
+
+    pub(crate) fn handle_cursor_event(
+        &mut self,
+        doc: Option<&ParsedMarkdownDoc>,
+        event: &PreviewEvent,
+    ) -> bool {
+        match event {
+            PreviewEvent::TextCursorPress { line, col, extend } => {
+                if let Some(d) = doc {
+                    let lens = &d.block_lens;
+                    self.cursor.press(*line, *col, *extend, lens.len(), |i| {
+                        lens.get(i).copied().unwrap_or(0)
+                    });
+                }
+                true
+            }
+            PreviewEvent::TextCursorMultiClick { line, col, clicks } => {
+                if let Some(d) = doc
+                    && let Some(block_text) = d.blocks.get(*line)
+                {
+                    self.cursor
+                        .select_multi_click(*line, *col, *clicks, d.blocks.len(), block_text);
+                }
+                true
+            }
+            PreviewEvent::TextCursorDrag { line, col } => {
+                if let Some(d) = doc {
+                    let lens = &d.block_lens;
+                    self.cursor.drag(*line, *col, lens.len(), |i| {
+                        lens.get(i).copied().unwrap_or(0)
+                    });
+                }
+                true
+            }
+            PreviewEvent::CursorDragEnd => {
+                self.cursor.drag_end();
+                true
+            }
+            PreviewEvent::Scrolled(vp) => {
+                self.scroll_y = vp.absolute_offset().y;
+                self.viewport_height = vp.bounds().height;
+                self.content_height = vp.content_bounds().height;
+                true
+            }
+            _ => false,
         }
     }
 
-    fn block_len(&self, idx: usize) -> usize {
-        self.blocks()
-            .get(idx)
-            .map(|s| s.chars().count())
-            .unwrap_or(0)
+    pub(crate) fn scroll_by(&mut self, delta_y: f32) -> Task<PreviewEvent> {
+        let vp_h = if self.viewport_height > 0.0 {
+            self.viewport_height
+        } else {
+            600.0
+        };
+        let max_scroll = (self.content_height - vp_h).max(0.0);
+        let new_y = if max_scroll > 0.0 {
+            (self.scroll_y + delta_y).clamp(0.0, max_scroll)
+        } else {
+            (self.scroll_y + delta_y).max(0.0)
+        };
+        self.scroll_y = new_y;
+        operation::scroll_to(
+            Id::from(self.scroll_id.clone()),
+            AbsoluteOffset { x: 0.0, y: new_y },
+        )
     }
 
-    fn ensure_cursor_visible(&self) -> Task<PreviewEvent> {
-        let count = self.blocks().len();
-        if count == 0 || self.content_height <= 0.0 {
+    fn ensure_cursor_visible(&self, block_count: usize) -> Task<PreviewEvent> {
+        if block_count == 0 || self.content_height <= 0.0 {
             return Task::none();
         }
         let vp_h = if self.viewport_height > 0.0 {
@@ -351,7 +507,7 @@ impl MarkdownInstance {
             600.0
         };
         let approx_y =
-            (self.cursor.cursor.line as f32 / count.max(1) as f32) * self.content_height;
+            (self.cursor.cursor.line as f32 / block_count.max(1) as f32) * self.content_height;
         let max_scroll = (self.content_height - vp_h).max(0.0);
         let new_y = if approx_y < self.scroll_y {
             approx_y.clamp(0.0, max_scroll)
@@ -366,143 +522,343 @@ impl MarkdownInstance {
         )
     }
 
-    fn move_cursor(&mut self, target: TextPos, extend: bool) -> Task<PreviewEvent> {
-        let lens: Vec<usize> = self.blocks().iter().map(|s| s.chars().count()).collect();
-        self.cursor
-            .move_to(target, extend, lens.len(), |i| lens.get(i).copied().unwrap_or(0));
-        self.ensure_cursor_visible()
-    }
-
-    fn step_left(&mut self, extend: bool) -> Task<PreviewEvent> {
-        self.cursor.preferred_col = None;
-        if !extend && let Some((start, _)) = self.cursor.selection_range() {
-            self.cursor.clear_selection();
-            self.cursor.cursor = start;
-            return self.ensure_cursor_visible();
-        }
-        let next = if self.cursor.cursor.col > 0 {
-            TextPos {
-                line: self.cursor.cursor.line,
-                col: self.cursor.cursor.col - 1,
-            }
-        } else if self.cursor.cursor.line > 0 {
-            let prev = self.cursor.cursor.line - 1;
-            TextPos {
-                line: prev,
-                col: self.block_len(prev),
-            }
-        } else {
-            self.cursor.cursor
+    pub(crate) fn handle_key(
+        &mut self,
+        doc: Option<&ParsedMarkdownDoc>,
+        key: &Key,
+        modifiers: Modifiers,
+    ) -> (bool, Task<PreviewEvent>) {
+        let Some(doc) = doc else {
+            return (false, Task::none());
         };
-        self.move_cursor(next, extend)
-    }
-
-    fn step_right(&mut self, extend: bool) -> Task<PreviewEvent> {
-        self.cursor.preferred_col = None;
-        if !extend && let Some((_, end)) = self.cursor.selection_range() {
-            self.cursor.clear_selection();
-            self.cursor.cursor = end;
-            return self.ensure_cursor_visible();
-        }
-        let count = self.blocks().len();
+        let count = doc.blocks.len();
         if count == 0 {
-            return Task::none();
+            return (false, Task::none());
         }
-        let line_len = self.block_len(self.cursor.cursor.line);
-        let next = if self.cursor.cursor.col < line_len {
-            TextPos {
-                line: self.cursor.cursor.line,
-                col: self.cursor.cursor.col + 1,
+        let lens = &doc.block_lens;
+        let len_fn = |i: usize| lens.get(i).copied().unwrap_or(0);
+        let primary = primary_modifier();
+
+        if modifiers.is_empty() {
+            match key {
+                Key::Named(Named::Escape) => {
+                    if self.cursor.has_selection() {
+                        self.cursor.clear_selection();
+                        return (true, Task::none());
+                    }
+                    return (false, Task::none());
+                }
+                Key::Named(Named::ArrowLeft) => {
+                    self.cursor.step_left(false, count, len_fn);
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                Key::Named(Named::ArrowRight) => {
+                    self.cursor.step_right(false, count, len_fn);
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                Key::Named(Named::ArrowUp) => {
+                    self.cursor.step_vertical(-1, false, count, len_fn);
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                Key::Named(Named::ArrowDown) => {
+                    self.cursor.step_vertical(1, false, count, len_fn);
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                Key::Named(Named::PageUp) => {
+                    self.cursor.step_vertical(-5, false, count, len_fn);
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                Key::Named(Named::PageDown) => {
+                    self.cursor.step_vertical(5, false, count, len_fn);
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                Key::Named(Named::Home) => {
+                    self.cursor.preferred_col = None;
+                    let line = self.cursor.cursor.line;
+                    self.cursor
+                        .move_to(TextPos { line, col: 0 }, false, count, len_fn);
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                Key::Named(Named::End) => {
+                    self.cursor.preferred_col = None;
+                    let line = self.cursor.cursor.line;
+                    let col = len_fn(line);
+                    self.cursor
+                        .move_to(TextPos { line, col }, false, count, len_fn);
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                _ => return (false, Task::none()),
             }
-        } else if self.cursor.cursor.line + 1 < count {
-            TextPos {
-                line: self.cursor.cursor.line + 1,
-                col: 0,
+        }
+
+        if modifiers == Modifiers::SHIFT {
+            match key {
+                Key::Named(Named::ArrowLeft) => {
+                    self.cursor.step_left(true, count, len_fn);
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                Key::Named(Named::ArrowRight) => {
+                    self.cursor.step_right(true, count, len_fn);
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                Key::Named(Named::ArrowUp) => {
+                    self.cursor.step_vertical(-1, true, count, len_fn);
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                Key::Named(Named::ArrowDown) => {
+                    self.cursor.step_vertical(1, true, count, len_fn);
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                Key::Named(Named::PageUp) => {
+                    self.cursor.step_vertical(-5, true, count, len_fn);
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                Key::Named(Named::PageDown) => {
+                    self.cursor.step_vertical(5, true, count, len_fn);
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                Key::Named(Named::Home) => {
+                    self.cursor.preferred_col = None;
+                    let line = self.cursor.cursor.line;
+                    self.cursor
+                        .move_to(TextPos { line, col: 0 }, true, count, len_fn);
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                Key::Named(Named::End) => {
+                    self.cursor.preferred_col = None;
+                    let line = self.cursor.cursor.line;
+                    let col = len_fn(line);
+                    self.cursor
+                        .move_to(TextPos { line, col }, true, count, len_fn);
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                _ => return (false, Task::none()),
             }
+        }
+
+        if modifiers == primary || modifiers == Modifiers::CTRL {
+            match key {
+                Key::Named(Named::Home) => {
+                    self.cursor.preferred_col = None;
+                    self.cursor
+                        .move_to(TextPos::default(), false, count, len_fn);
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                Key::Named(Named::End) => {
+                    self.cursor.preferred_col = None;
+                    let last = count - 1;
+                    self.cursor.move_to(
+                        TextPos {
+                            line: last,
+                            col: len_fn(last),
+                        },
+                        false,
+                        count,
+                        len_fn,
+                    );
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                Key::Named(Named::ArrowLeft) => {
+                    let cur = doc
+                        .blocks
+                        .get(self.cursor.cursor.line)
+                        .map(|s| s.as_str())
+                        .unwrap_or("");
+                    self.cursor.step_word_left(false, count, cur, len_fn);
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                Key::Named(Named::ArrowRight) => {
+                    let cur = doc
+                        .blocks
+                        .get(self.cursor.cursor.line)
+                        .map(|s| s.as_str())
+                        .unwrap_or("");
+                    self.cursor.step_word_right(false, count, cur, len_fn);
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("a") && modifiers == primary => {
+                    self.cursor.select_all(count, len_fn);
+                    return (true, Task::none());
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("c") && modifiers == primary => {
+                    if let Some(selected) =
+                        self.cursor.selected_text(count, |i| doc.blocks[i].as_str())
+                    {
+                        return (true, Task::done(PreviewEvent::CopyText(selected)));
+                    }
+                    return (true, Task::none());
+                }
+                _ => return (false, Task::none()),
+            }
+        }
+
+        if modifiers == (primary | Modifiers::SHIFT)
+            || modifiers == (Modifiers::CTRL | Modifiers::SHIFT)
+        {
+            match key {
+                Key::Named(Named::Home) => {
+                    self.cursor.preferred_col = None;
+                    self.cursor.move_to(TextPos::default(), true, count, len_fn);
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                Key::Named(Named::End) => {
+                    self.cursor.preferred_col = None;
+                    let last = count - 1;
+                    self.cursor.move_to(
+                        TextPos {
+                            line: last,
+                            col: len_fn(last),
+                        },
+                        true,
+                        count,
+                        len_fn,
+                    );
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                Key::Named(Named::ArrowLeft) => {
+                    let cur = doc
+                        .blocks
+                        .get(self.cursor.cursor.line)
+                        .map(|s| s.as_str())
+                        .unwrap_or("");
+                    self.cursor.step_word_left(true, count, cur, len_fn);
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                Key::Named(Named::ArrowRight) => {
+                    let cur = doc
+                        .blocks
+                        .get(self.cursor.cursor.line)
+                        .map(|s| s.as_str())
+                        .unwrap_or("");
+                    self.cursor.step_word_right(true, count, cur, len_fn);
+                    return (true, self.ensure_cursor_visible(count));
+                }
+                _ => return (false, Task::none()),
+            }
+        }
+
+        (false, Task::none())
+    }
+
+    pub(crate) fn view_doc<'a>(
+        &'a self,
+        doc: &'a ParsedMarkdownDoc,
+        palette: AppPalette,
+        font: &sought_config::FontSpec,
+        #[cfg(feature = "image")] local_images: Option<
+            &'a std::collections::HashMap<String, LocalImageHandle>,
+        >,
+    ) -> Element<'a, PreviewEvent> {
+        let md_theme = if palette.is_dark {
+            iced::Theme::Dark
         } else {
-            self.cursor.cursor
+            iced::Theme::Light
         };
-        self.move_cursor(next, extend)
-    }
+        let style = markdown::Style::from_palette(md_theme.palette());
+        let text_size = (font.clamped_size() as f32).max(10.0);
+        let settings = markdown::Settings::with_text_size(text_size, style);
 
-    fn step_word_left(&mut self, extend: bool) -> Task<PreviewEvent> {
-        self.cursor.preferred_col = None;
-        if self.cursor.cursor.col == 0 {
-            return self.step_left(extend);
-        }
-        let chars: Vec<char> = self.blocks()[self.cursor.cursor.line].chars().collect();
-        let mut col = self.cursor.cursor.col.min(chars.len());
-        while col > 0 && !is_word_char(chars[col - 1]) {
-            col -= 1;
-        }
-        while col > 0 && is_word_char(chars[col - 1]) {
-            col -= 1;
-        }
-        self.move_cursor(
-            TextPos {
-                line: self.cursor.cursor.line,
-                col,
-            },
-            extend,
-        )
-    }
-
-    fn step_word_right(&mut self, extend: bool) -> Task<PreviewEvent> {
-        self.cursor.preferred_col = None;
-        let line_len = self.block_len(self.cursor.cursor.line);
-        if self.cursor.cursor.col >= line_len {
-            return self.step_right(extend);
-        }
-        let chars: Vec<char> = self.blocks()[self.cursor.cursor.line].chars().collect();
-        let mut col = self.cursor.cursor.col.min(chars.len());
-        while col < chars.len() && is_word_char(chars[col]) {
-            col += 1;
-        }
-        while col < chars.len() && !is_word_char(chars[col]) {
-            col += 1;
-        }
-        self.move_cursor(
-            TextPos {
-                line: self.cursor.cursor.line,
-                col,
-            },
-            extend,
-        )
-    }
-
-    fn step_vertical(&mut self, delta: isize, extend: bool) -> Task<PreviewEvent> {
-        let count = self.blocks().len();
-        if count == 0 {
-            return Task::none();
-        }
-        let desired_col = self.cursor.preferred_col.unwrap_or(self.cursor.cursor.col);
-        self.cursor.preferred_col = Some(desired_col);
-        let target_line = if delta < 0 {
-            self.cursor.cursor.line.saturating_sub(delta.unsigned_abs())
+        let vp_h = if self.viewport_height > 0.0 {
+            self.viewport_height
         } else {
-            self.cursor.cursor.line.saturating_add(delta as usize).min(count - 1)
+            600.0
         };
-        let target_col = desired_col.min(self.block_len(target_line));
-        self.move_cursor(
-            TextPos {
-                line: target_line,
-                col: target_col,
-            },
-            extend,
-        )
+        let (first, last, top_space, bottom_space) =
+            visible_item_range(&doc.item_est_height, self.scroll_y, vp_h);
+        let start_block = doc.item_start_block.get(first).copied().unwrap_or(0);
+
+        let viewer = SelectableMarkdownViewer {
+            palette,
+            cursor: &self.cursor,
+            block_lens: &doc.block_lens,
+            next_idx: Cell::new(start_block),
+            #[cfg(feature = "image")]
+            local_images,
+        };
+        let visible_content = markdown::view_with(&doc.items[first..last], settings, &viewer);
+
+        let mut list = column![].width(Length::Fill);
+        if top_space > 0.0 {
+            list = list.push(Space::new().height(top_space));
+        }
+        list = list.push(visible_content);
+        if bottom_space > 0.0 {
+            list = list.push(Space::new().height(bottom_space));
+        }
+
+        scrollable(container(list).padding(Padding::from([12, 16])).width(Length::Fill))
+            .id(self.scroll_id.clone())
+            .on_scroll(PreviewEvent::Scrolled)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    pub(crate) fn cursor_status(&self, doc: Option<&ParsedMarkdownDoc>) -> Option<String> {
+        let doc = doc?;
+        if doc.blocks.is_empty() {
+            return None;
+        }
+        let pos = format!(
+            "Blk {}, Col {}",
+            self.cursor.cursor.line + 1,
+            self.cursor.cursor.col + 1
+        );
+        if self.cursor.has_selection() {
+            let sel = self
+                .cursor
+                .selected_char_count(|i| doc.block_lens.get(i).copied().unwrap_or(0));
+            Some(format!("{pos}  |  Sel {sel} chars"))
+        } else {
+            Some(pos)
+        }
+    }
+}
+
+struct MarkdownParsedPayload(Mutex<Option<ParsedMarkdownDoc>>);
+
+#[derive(Default)]
+enum MarkdownState {
+    #[default]
+    Loading,
+    Progress {
+        loaded: u64,
+        total: Option<u64>,
+    },
+    Parsing,
+    TooLarge {
+        file_size: u64,
+        limit_bytes: u64,
+    },
+    Ready(ParsedMarkdownDoc),
+    Error(String),
+}
+
+#[derive(Default)]
+struct MarkdownInstance {
+    state: MarkdownState,
+    bytes_len: u64,
+    doc_view: MarkdownDocView,
+}
+
+impl MarkdownInstance {
+    fn doc(&self) -> Option<&ParsedMarkdownDoc> {
+        match &self.state {
+            MarkdownState::Ready(doc) => Some(doc),
+            _ => None,
+        }
     }
 }
 
 impl PreviewInstance for MarkdownInstance {
     fn start(&mut self, ctx: &PreviewContext) -> Task<PreviewEvent> {
-        self.scroll_id = ctx.scroll_id.clone();
+        self.doc_view.reset(ctx.scroll_id.clone());
         self.state = MarkdownState::Loading;
-        self.cursor.reset();
         load_document_task(ctx, false)
     }
 
     fn set_modifiers(&mut self, modifiers: Modifiers) {
-        self.cursor.modifiers = modifiers;
+        self.doc_view.cursor.modifiers = modifiers;
     }
 
     fn update(&mut self, ctx: &PreviewContext, event: PreviewEvent) -> Task<PreviewEvent> {
@@ -531,28 +887,34 @@ impl PreviewInstance for MarkdownInstance {
             }
             PreviewEvent::DocumentLoaded { generation, bytes } if generation == ctx.generation => {
                 self.bytes_len = bytes.len() as u64;
-                let source = String::from_utf8_lossy(&bytes);
-                let items: Vec<markdown::Item> = markdown::parse(&source).collect();
-                let style = markdown::Style::from_palette(iced::Theme::Dark.palette());
-                let blocks = collect_markdown_blocks(&items, style);
-                self.cursor.reset();
-                self.state = MarkdownState::Ready { items, blocks };
-                Task::none()
+                self.state = MarkdownState::Parsing;
+                let cancel = Arc::clone(&ctx.cancel);
+                run_preview_worker(generation, move || {
+                    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                        return PreviewEvent::LoadError {
+                            generation,
+                            message: "Cancelled".to_string(),
+                        };
+                    }
+                    let source = String::from_utf8_lossy(&bytes);
+                    let doc = parse_markdown_off_ui(&source);
+                    PreviewEvent::Opaque {
+                        generation,
+                        payload: Arc::new(MarkdownParsedPayload(Mutex::new(Some(doc)))),
+                    }
+                })
             }
-            PreviewEvent::TextCursorPress { line, col, extend } => {
-                let lens: Vec<usize> = self.blocks().iter().map(|s| s.chars().count()).collect();
-                self.cursor
-                    .press(line, col, extend, lens.len(), |i| lens.get(i).copied().unwrap_or(0));
-                Task::none()
-            }
-            PreviewEvent::TextCursorDrag { line, col } => {
-                let lens: Vec<usize> = self.blocks().iter().map(|s| s.chars().count()).collect();
-                self.cursor
-                    .drag(line, col, lens.len(), |i| lens.get(i).copied().unwrap_or(0));
-                Task::none()
-            }
-            PreviewEvent::CursorDragEnd => {
-                self.cursor.drag_end();
+            PreviewEvent::Opaque {
+                generation,
+                payload,
+            } if generation == ctx.generation => {
+                if let Some(parsed) = payload
+                    .downcast_ref::<MarkdownParsedPayload>()
+                    .and_then(|p| p.0.lock().ok().and_then(|mut g| g.take()))
+                {
+                    self.doc_view.cursor.reset();
+                    self.state = MarkdownState::Ready(parsed);
+                }
                 Task::none()
             }
             PreviewEvent::LoadError {
@@ -568,33 +930,19 @@ impl PreviewInstance for MarkdownInstance {
                 self.state = MarkdownState::Loading;
                 load_document_task(ctx, true)
             }
-            PreviewEvent::Scrolled(vp) => {
-                self.scroll_y = vp.absolute_offset().y;
-                self.viewport_height = vp.bounds().height;
-                self.content_height = vp.content_bounds().height;
+            other => {
+                let doc = match &self.state {
+                    MarkdownState::Ready(d) => Some(d),
+                    _ => None,
+                };
+                self.doc_view.handle_cursor_event(doc, &other);
                 Task::none()
             }
-            _ => Task::none(),
         }
     }
 
     fn scroll_by(&mut self, _ctx: &PreviewContext, delta_y: f32) -> Task<PreviewEvent> {
-        let vp_h = if self.viewport_height > 0.0 {
-            self.viewport_height
-        } else {
-            600.0
-        };
-        let max_scroll = (self.content_height - vp_h).max(0.0);
-        let new_y = if max_scroll > 0.0 {
-            (self.scroll_y + delta_y).clamp(0.0, max_scroll)
-        } else {
-            (self.scroll_y + delta_y).max(0.0)
-        };
-        self.scroll_y = new_y;
-        operation::scroll_to(
-            Id::from(self.scroll_id.clone()),
-            AbsoluteOffset { x: 0.0, y: new_y },
-        )
+        self.doc_view.scroll_by(delta_y)
     }
 
     fn handle_key(
@@ -603,146 +951,21 @@ impl PreviewInstance for MarkdownInstance {
         key: &Key,
         modifiers: Modifiers,
     ) -> (bool, Task<PreviewEvent>) {
-        if self.blocks().is_empty() {
-            return (false, Task::none());
-        }
-        let primary = primary_modifier();
-
-        if modifiers.is_empty() {
-            match key {
-                Key::Named(Named::Escape) => {
-                    if self.cursor.has_selection() {
-                        self.cursor.clear_selection();
-                        return (true, Task::none());
-                    }
-                    return (false, Task::none());
-                }
-                Key::Named(Named::ArrowLeft) => return (true, self.step_left(false)),
-                Key::Named(Named::ArrowRight) => return (true, self.step_right(false)),
-                Key::Named(Named::ArrowUp) => return (true, self.step_vertical(-1, false)),
-                Key::Named(Named::ArrowDown) => return (true, self.step_vertical(1, false)),
-                Key::Named(Named::PageUp) => return (true, self.step_vertical(-5, false)),
-                Key::Named(Named::PageDown) => return (true, self.step_vertical(5, false)),
-                Key::Named(Named::Home) => {
-                    self.cursor.preferred_col = None;
-                    let target = TextPos {
-                        line: self.cursor.cursor.line,
-                        col: 0,
-                    };
-                    return (true, self.move_cursor(target, false));
-                }
-                Key::Named(Named::End) => {
-                    self.cursor.preferred_col = None;
-                    let target = TextPos {
-                        line: self.cursor.cursor.line,
-                        col: self.block_len(self.cursor.cursor.line),
-                    };
-                    return (true, self.move_cursor(target, false));
-                }
-                _ => return (false, Task::none()),
-            }
-        }
-
-        if modifiers == Modifiers::SHIFT {
-            match key {
-                Key::Named(Named::ArrowLeft) => return (true, self.step_left(true)),
-                Key::Named(Named::ArrowRight) => return (true, self.step_right(true)),
-                Key::Named(Named::ArrowUp) => return (true, self.step_vertical(-1, true)),
-                Key::Named(Named::ArrowDown) => return (true, self.step_vertical(1, true)),
-                Key::Named(Named::PageUp) => return (true, self.step_vertical(-5, true)),
-                Key::Named(Named::PageDown) => return (true, self.step_vertical(5, true)),
-                Key::Named(Named::Home) => {
-                    self.cursor.preferred_col = None;
-                    let target = TextPos {
-                        line: self.cursor.cursor.line,
-                        col: 0,
-                    };
-                    return (true, self.move_cursor(target, true));
-                }
-                Key::Named(Named::End) => {
-                    self.cursor.preferred_col = None;
-                    let target = TextPos {
-                        line: self.cursor.cursor.line,
-                        col: self.block_len(self.cursor.cursor.line),
-                    };
-                    return (true, self.move_cursor(target, true));
-                }
-                _ => return (false, Task::none()),
-            }
-        }
-
-        if modifiers == primary || modifiers == Modifiers::CTRL {
-            match key {
-                Key::Named(Named::Home) => {
-                    self.cursor.preferred_col = None;
-                    return (true, self.move_cursor(TextPos::default(), false));
-                }
-                Key::Named(Named::End) => {
-                    self.cursor.preferred_col = None;
-                    let last = self.blocks().len().saturating_sub(1);
-                    let target = TextPos {
-                        line: last,
-                        col: self.block_len(last),
-                    };
-                    return (true, self.move_cursor(target, false));
-                }
-                Key::Named(Named::ArrowLeft) => return (true, self.step_word_left(false)),
-                Key::Named(Named::ArrowRight) => return (true, self.step_word_right(false)),
-                Key::Character(c) if c.eq_ignore_ascii_case("a") && modifiers == primary => {
-                    let lens: Vec<usize> = self.blocks().iter().map(|s| s.chars().count()).collect();
-                    self.cursor
-                        .select_all(lens.len(), |i| lens.get(i).copied().unwrap_or(0));
-                    return (true, Task::none());
-                }
-                Key::Character(c) if c.eq_ignore_ascii_case("c") && modifiers == primary => {
-                    if let Some(selected) = self
-                        .cursor
-                        .selected_text(self.blocks().len(), |i| self.blocks()[i].as_str())
-                    {
-                        return (true, Task::done(PreviewEvent::CopyText(selected)));
-                    }
-                    return (true, Task::none());
-                }
-                _ => return (false, Task::none()),
-            }
-        }
-
-        if modifiers == (primary | Modifiers::SHIFT)
-            || modifiers == (Modifiers::CTRL | Modifiers::SHIFT)
-        {
-            match key {
-                Key::Named(Named::Home) => {
-                    self.cursor.preferred_col = None;
-                    return (true, self.move_cursor(TextPos::default(), true));
-                }
-                Key::Named(Named::End) => {
-                    self.cursor.preferred_col = None;
-                    let last = self.blocks().len().saturating_sub(1);
-                    let target = TextPos {
-                        line: last,
-                        col: self.block_len(last),
-                    };
-                    return (true, self.move_cursor(target, true));
-                }
-                Key::Named(Named::ArrowLeft) => return (true, self.step_word_left(true)),
-                Key::Named(Named::ArrowRight) => return (true, self.step_word_right(true)),
-                _ => return (false, Task::none()),
-            }
-        }
-
-        (false, Task::none())
+        let doc = match &self.state {
+            MarkdownState::Ready(d) => Some(d),
+            _ => None,
+        };
+        self.doc_view.handle_key(doc, key, modifiers)
     }
 
-    fn view(&self, palette: AppPalette, _font: &sought_config::FontSpec) -> Element<'_, PreviewEvent> {
+    fn view(
+        &self,
+        palette: AppPalette,
+        font: &sought_config::FontSpec,
+    ) -> Element<'_, PreviewEvent> {
         match &self.state {
-            MarkdownState::Loading => container(
-                text("Loading markdown...")
-                    .size(13)
-                    .color(to_color(palette.muted_fg)),
-            )
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .into(),
+            MarkdownState::Loading => centered_message("Loading markdown...", palette),
+            MarkdownState::Parsing => centered_message("Parsing markdown...", palette),
             MarkdownState::Progress { loaded, total } => {
                 let msg = match total {
                     Some(t) => format!(
@@ -752,27 +975,12 @@ impl PreviewInstance for MarkdownInstance {
                     ),
                     None => format!("Loading markdown... {}", format_size(*loaded)),
                 };
-                container(text(msg).size(13).color(to_color(palette.muted_fg)))
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill)
-                    .into()
+                centered_message(msg, palette)
             }
             MarkdownState::TooLarge {
                 file_size,
                 limit_bytes,
-            } => {
-                let msg = format!(
-                    "This markdown file is {} (auto-load limit is {}).",
-                    format_size(*file_size),
-                    format_size(*limit_bytes)
-                );
-                column![
-                    container(text(msg).size(13).color(to_color(palette.view_fg))).padding(12),
-                    container(Space::new().width(Length::Fill).height(1))
-                        .style(divider_style(palette)),
-                ]
-                .into()
-            }
+            } => too_large_view(*file_size, *limit_bytes, "markdown file", palette),
             MarkdownState::Error(err) => container(
                 text(err)
                     .size(13)
@@ -782,30 +990,13 @@ impl PreviewInstance for MarkdownInstance {
             .width(Length::Fill)
             .height(Length::Fill)
             .into(),
-            MarkdownState::Ready { items, blocks } => {
-                let md_theme = if palette.is_dark {
-                    iced::Theme::Dark
-                } else {
-                    iced::Theme::Light
-                };
-                let style = markdown::Style::from_palette(md_theme.palette());
-                let settings = markdown::Settings::with_text_size(14, style);
-                let viewer = SelectableMarkdownViewer {
-                    palette,
-                    cursor: &self.cursor,
-                    block_lens: blocks.iter().map(|s| s.chars().count()).collect(),
-                    next_idx: Cell::new(0),
-                    #[cfg(feature = "image")]
-                    local_images: None,
-                };
-                let content = markdown::view_with(items, settings, &viewer);
-                scrollable(container(content).padding(Padding::from([12, 16])).width(Length::Fill))
-                    .id(self.scroll_id.clone())
-                    .on_scroll(PreviewEvent::Scrolled)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into()
-            }
+            MarkdownState::Ready(doc) => self.doc_view.view_doc(
+                doc,
+                palette,
+                font,
+                #[cfg(feature = "image")]
+                None,
+            ),
         }
     }
 
@@ -815,19 +1006,10 @@ impl PreviewInstance for MarkdownInstance {
         } else {
             String::new()
         };
-        if self.blocks().is_empty() {
-            return base;
-        }
-        let pos = format!(
-            "Blk {}, Col {}",
-            self.cursor.cursor.line + 1,
-            self.cursor.cursor.col + 1
-        );
-        if self.cursor.has_selection() {
-            let sel = self.cursor.selected_char_count(|i| self.block_len(i));
-            format!("{base}  |  {pos}  |  Sel {sel} chars")
-        } else {
-            format!("{base}  |  {pos}")
+        match self.doc_view.cursor_status(self.doc()) {
+            Some(c) if !base.is_empty() => format!("{base}  |  {c}"),
+            Some(c) => c,
+            None => base,
         }
     }
 }
@@ -837,8 +1019,7 @@ mod tests {
     use super::*;
 
     fn test_ctx() -> PreviewContext {
-        let fs: std::sync::Arc<dyn sought_fs::FileSystem> =
-            std::sync::Arc::new(sought_fs::MockFs::new(true));
+        let fs: Arc<dyn sought_fs::FileSystem> = Arc::new(sought_fs::MockFs::new(true));
         PreviewContext {
             fs,
             path: std::path::PathBuf::from("/README.md"),
@@ -846,7 +1027,7 @@ mod tests {
             size_bytes: Some(64),
             config: sought_config::PreviewConfig::default(),
             generation: 1,
-            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             scroll_id: "md-test-scroll".to_string(),
         }
     }
@@ -855,29 +1036,49 @@ mod tests {
     fn markdown_block_extraction_selection_and_escape() {
         let mut inst = MarkdownInstance::default();
         let ctx = test_ctx();
-        let source = b"# Heading\n\nParagraph with [link](https://example.com) text.\n\n- First item\n- Second item\n";
+        let source = "# Heading\n\nParagraph with [link](https://example.com) text.\n\n- First item\n- Second item\n";
+        let parsed = parse_markdown_off_ui(source);
         let _ = inst.update(
             &ctx,
-            PreviewEvent::DocumentLoaded {
+            PreviewEvent::Opaque {
                 generation: 1,
-                bytes: source.to_vec(),
+                payload: Arc::new(MarkdownParsedPayload(Mutex::new(Some(parsed)))),
             },
         );
-        assert!(inst.blocks().len() >= 4);
-        assert_eq!(inst.blocks()[0], "Heading");
+        let doc = inst.doc().expect("ready");
+        assert!(doc.blocks.len() >= 4);
+        assert_eq!(doc.blocks[0], "Heading");
+        assert_eq!(doc.block_lens[0], 7);
 
         let _ = inst.handle_key(&ctx, &Key::Named(Named::End), Modifiers::SHIFT);
+        let doc = inst.doc().unwrap();
         assert_eq!(
-            inst.cursor
-                .selected_text(inst.blocks().len(), |i| inst.blocks()[i].as_str())
+            inst.doc_view
+                .cursor
+                .selected_text(doc.blocks.len(), |i| doc.blocks[i].as_str())
                 .as_deref(),
             Some("Heading")
         );
 
         let (handled, _) = inst.handle_key(&ctx, &Key::Named(Named::Escape), Modifiers::empty());
         assert!(handled);
-        assert!(!inst.cursor.has_selection());
+        assert!(!inst.doc_view.cursor.has_selection());
         let (handled, _) = inst.handle_key(&ctx, &Key::Named(Named::Escape), Modifiers::empty());
         assert!(!handled);
+    }
+
+    #[test]
+    fn markdown_virtualization_bounds_large_document() {
+        let mut big = String::new();
+        for i in 0..500 {
+            big.push_str(&format!("Paragraph number {i} with some sample content.\n\n"));
+        }
+        let doc = parse_markdown_off_ui(&big);
+        assert_eq!(doc.items.len(), 500);
+        let (first, last, top, bottom) = visible_item_range(&doc.item_est_height, 0.0, 600.0);
+        assert_eq!(first, 0);
+        assert!(last < 100, "expected virtualized slice, got 0..{last}");
+        assert_eq!(top, 0.0);
+        assert!(bottom > 0.0);
     }
 }

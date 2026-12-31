@@ -1,9 +1,15 @@
+use crate::cursor::{
+    byte_idx_to_char_idx, char_idx_to_byte_idx, primary_modifier, TextCursorState, TextPos,
+    Utf8ChunkDecoder,
+};
 use crate::registry::{
     is_likely_binary, PreviewContext, PreviewEvent, PreviewInstance, PreviewModule, SearchOutcome,
     SearchQuery,
 };
-use crate::stream::{read_chunk_task, search_utf8_stream, sniff_binary_sample_ref};
-use crate::styles::{control_button_style, divider_style, tab_button_style, to_color};
+use crate::stream::{
+    read_chunk_sync, run_preview_worker, search_utf8_stream, sniff_binary_sample_ref,
+};
+use crate::styles::{divider_style, tab_button_style, to_color};
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
 use iced::advanced::text::{self as adv_text, Paragraph as _, Text as AdvText};
@@ -20,6 +26,10 @@ use iced::{
 };
 use sought_fs::format_size;
 use sought_theme::AppPalette;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const LINE_HEIGHT: f32 = 18.0;
 const OVERSCAN_LINES: usize = 20;
@@ -27,47 +37,11 @@ const MAX_DISPLAY_LINE_CHARS: usize = 2048;
 /// Approximate monospace advance width relative to font size for virtualization estimates.
 const MONO_CHAR_WIDTH_RATIO: f32 = 0.6;
 const CONTENT_H_PADDING: f32 = 20.0;
-
-fn primary_modifier() -> Modifiers {
-    if cfg!(target_os = "macos") {
-        Modifiers::COMMAND
-    } else {
-        Modifiers::CTRL
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub(crate) struct TextPos {
-    pub(crate) line: usize,
-    pub(crate) col: usize,
-}
-
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-fn char_idx_to_byte_idx(s: &str, char_idx: usize) -> usize {
-    if char_idx == 0 {
-        return 0;
-    }
-    s.char_indices()
-        .nth(char_idx)
-        .map(|(b, _)| b)
-        .unwrap_or(s.len())
-}
-
-fn byte_idx_to_char_idx(s: &str, byte_idx: usize) -> usize {
-    let clamped = byte_idx.min(s.len());
-    // Find the nearest valid UTF-8 char boundary <= clamped.
-    let mut b = clamped;
-    while b > 0 && !s.is_char_boundary(b) {
-        b -= 1;
-    }
-    s[..b].chars().count()
-}
+const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
+const MULTI_CLICK_MAX_DIST_SQ: f32 = 36.0;
 
 /// Built-in plain-text viewer accepting all MIME types (`*/*`) with virtualized rendering
-/// and on-demand chunked streaming.
+/// and on-demand chunked streaming decoded off the UI thread into a contiguous buffer.
 pub struct TextModule;
 
 impl PreviewModule for TextModule {
@@ -105,31 +79,6 @@ impl PreviewModule for TextModule {
         }
         search_utf8_stream(fs, &entry.path, query, cancel)
     }
-}
-
-#[derive(Default)]
-struct TextInstance {
-    bytes_loaded: u64,
-    total_size: Option<u64>,
-    eof: bool,
-    loading: bool,
-    error: Option<String>,
-    lines: Vec<String>,
-    partial_line: String,
-    partial_line_chars: usize,
-    pending_cr: bool,
-    scroll_x: f32,
-    scroll_y: f32,
-    viewport_width: f32,
-    viewport_height: f32,
-    content_width: f32,
-    word_wrap: bool,
-    scroll_id: String,
-    cursor: TextPos,
-    anchor: Option<TextPos>,
-    preferred_col: Option<usize>,
-    dragging: bool,
-    modifiers: Modifiers,
 }
 
 pub(crate) fn is_unsafe_display_char(c: char) -> bool {
@@ -229,65 +178,309 @@ pub(crate) fn wrap_toggle_button(palette: AppPalette, active: bool) -> Element<'
         .into()
 }
 
-impl TextInstance {
-    fn flush_partial(&mut self) {
-        self.lines.push(std::mem::take(&mut self.partial_line));
+/// Worker-side streaming decoder that produces sanitized contiguous text + relative line ranges
+/// off the UI thread so `TextInstance::update` does zero per-char decoding on the main thread.
+#[derive(Default, Clone)]
+struct TextStreamState {
+    utf8: Utf8ChunkDecoder,
+    partial_line: String,
+    partial_line_chars: usize,
+    pending_cr: bool,
+}
+
+struct DecodedTextChunk {
+    offset: u64,
+    bytes_len: u64,
+    total_size: Option<u64>,
+    eof: bool,
+    /// Contiguous UTF-8 bytes for all completed lines in this chunk.
+    completed_buf: String,
+    /// `(start_byte, end_byte)` ranges relative to `completed_buf`.
+    completed_ranges: Vec<(usize, usize)>,
+    /// Precomputed char lengths matching `completed_ranges`.
+    completed_char_lens: Vec<usize>,
+    /// Updated partial trailing line and stream carry-over state.
+    partial_line: String,
+    partial_line_chars: usize,
+    stream: TextStreamState,
+}
+
+impl TextStreamState {
+    fn reset(&mut self) {
+        self.utf8.reset();
+        self.partial_line.clear();
         self.partial_line_chars = 0;
+        self.pending_cr = false;
     }
 
-    fn push_display_char(&mut self, c: char) {
-        self.partial_line.push(c);
-        self.partial_line_chars += 1;
-        if self.partial_line_chars >= MAX_DISPLAY_LINE_CHARS {
-            self.flush_partial();
-        }
-    }
+    fn decode_chunk(
+        &mut self,
+        chunk: &[u8],
+        eof: bool,
+    ) -> (String, Vec<(usize, usize)>, Vec<usize>) {
+        let mut decoded = String::with_capacity(chunk.len());
+        self.utf8.decode(chunk, eof, &mut decoded);
 
-    fn append_bytes(&mut self, chunk: &[u8]) {
-        let text = String::from_utf8_lossy(chunk);
-        for c in text.chars() {
+        let mut completed_buf = String::with_capacity(decoded.len());
+        let mut completed_ranges = Vec::new();
+        let mut completed_char_lens = Vec::new();
+
+        let flush = |partial: &mut String,
+                     partial_chars: &mut usize,
+                     buf: &mut String,
+                     ranges: &mut Vec<(usize, usize)>,
+                     lens: &mut Vec<usize>| {
+            let start = buf.len();
+            buf.push_str(partial);
+            let end = buf.len();
+            ranges.push((start, end));
+            lens.push(*partial_chars);
+            partial.clear();
+            *partial_chars = 0;
+        };
+
+        for c in decoded.chars() {
             if self.pending_cr {
                 self.pending_cr = false;
                 if c == '\n' {
-                    self.flush_partial();
+                    flush(
+                        &mut self.partial_line,
+                        &mut self.partial_line_chars,
+                        &mut completed_buf,
+                        &mut completed_ranges,
+                        &mut completed_char_lens,
+                    );
                     continue;
                 }
                 // Bare CR (not followed by LF): sanitize so cosmic-text never sees a
                 // multi-paragraph bidi split inside a single line.
-                self.push_display_char('·');
+                self.partial_line.push('·');
+                self.partial_line_chars += 1;
+                if self.partial_line_chars >= MAX_DISPLAY_LINE_CHARS {
+                    flush(
+                        &mut self.partial_line,
+                        &mut self.partial_line_chars,
+                        &mut completed_buf,
+                        &mut completed_ranges,
+                        &mut completed_char_lens,
+                    );
+                }
             }
 
             match c {
-                '\n' => self.flush_partial(),
+                '\n' => flush(
+                    &mut self.partial_line,
+                    &mut self.partial_line_chars,
+                    &mut completed_buf,
+                    &mut completed_ranges,
+                    &mut completed_char_lens,
+                ),
                 '\r' => self.pending_cr = true,
                 '\t' => {
                     for _ in 0..4 {
-                        self.push_display_char(' ');
+                        self.partial_line.push(' ');
+                        self.partial_line_chars += 1;
+                        if self.partial_line_chars >= MAX_DISPLAY_LINE_CHARS {
+                            flush(
+                                &mut self.partial_line,
+                                &mut self.partial_line_chars,
+                                &mut completed_buf,
+                                &mut completed_ranges,
+                                &mut completed_char_lens,
+                            );
+                        }
                     }
                 }
-                c if is_unsafe_display_char(c) => self.push_display_char('·'),
-                c => self.push_display_char(c),
+                c if is_unsafe_display_char(c) => {
+                    self.partial_line.push('·');
+                    self.partial_line_chars += 1;
+                    if self.partial_line_chars >= MAX_DISPLAY_LINE_CHARS {
+                        flush(
+                            &mut self.partial_line,
+                            &mut self.partial_line_chars,
+                            &mut completed_buf,
+                            &mut completed_ranges,
+                            &mut completed_char_lens,
+                        );
+                    }
+                }
+                c => {
+                    self.partial_line.push(c);
+                    self.partial_line_chars += 1;
+                    if self.partial_line_chars >= MAX_DISPLAY_LINE_CHARS {
+                        flush(
+                            &mut self.partial_line,
+                            &mut self.partial_line_chars,
+                            &mut completed_buf,
+                            &mut completed_ranges,
+                            &mut completed_char_lens,
+                        );
+                    }
+                }
             }
         }
+
+        if eof && self.pending_cr {
+            self.pending_cr = false;
+            self.partial_line.push('·');
+            self.partial_line_chars += 1;
+        }
+
+        (completed_buf, completed_ranges, completed_char_lens)
+    }
+}
+
+fn read_and_decode_text_task(
+    ctx: &PreviewContext,
+    offset: u64,
+    chunk_bytes: usize,
+    mut stream: TextStreamState,
+) -> Task<PreviewEvent> {
+    let fs = Arc::clone(&ctx.fs);
+    let path = ctx.path.clone();
+    let cancel = Arc::clone(&ctx.cancel);
+    let generation = ctx.generation;
+    run_preview_worker(generation, move || {
+        if cancel.load(Ordering::Acquire) {
+            return PreviewEvent::LoadError {
+                generation,
+                message: "Cancelled".to_string(),
+            };
+        }
+        let (bytes, total_size, eof, _seekable) =
+            match read_chunk_sync(fs.as_ref(), &path, offset, chunk_bytes, &cancel) {
+                Ok(res) => res,
+                Err(message) => return PreviewEvent::LoadError { generation, message },
+            };
+        let bytes_len = bytes.len() as u64;
+        if offset == 0 {
+            stream.reset();
+        }
+        let (completed_buf, completed_ranges, completed_char_lens) =
+            stream.decode_chunk(&bytes, eof);
+        let partial_line = stream.partial_line.clone();
+        let partial_line_chars = stream.partial_line_chars;
+
+        PreviewEvent::Opaque {
+            generation,
+            payload: Arc::new(Mutex::new(Some(DecodedTextChunk {
+                offset,
+                bytes_len,
+                total_size,
+                eof,
+                completed_buf,
+                completed_ranges,
+                completed_char_lens,
+                partial_line,
+                partial_line_chars,
+                stream,
+            }))),
+        }
+    })
+}
+
+#[derive(Default)]
+struct TextInstance {
+    bytes_loaded: u64,
+    total_size: Option<u64>,
+    eof: bool,
+    loading: bool,
+    error: Option<String>,
+    /// Single contiguous backing buffer for all completed lines (avoids per-line heap `String`s).
+    buffer: String,
+    /// `(start_byte, end_byte)` slices into `buffer`.
+    line_ranges: Vec<(usize, usize)>,
+    /// Precomputed UTF-8 char length per completed line for O(1) cursor/wrap queries.
+    line_char_lens: Vec<usize>,
+    partial_line: String,
+    partial_line_chars: usize,
+    stream: TextStreamState,
+    scroll_x: f32,
+    scroll_y: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+    content_width: f32,
+    content_height: f32,
+    word_wrap: bool,
+    scroll_id: String,
+    cursor: TextCursorState,
+}
+
+impl TextInstance {
+    fn reset_content(&mut self) {
+        self.buffer.clear();
+        self.line_ranges.clear();
+        self.line_char_lens.clear();
+        self.partial_line.clear();
+        self.partial_line_chars = 0;
+        self.stream.reset();
+        self.bytes_loaded = 0;
+        self.cursor.reset();
+    }
+
+    fn apply_decoded_chunk(&mut self, chunk: DecodedTextChunk) {
+        if chunk.offset == 0 {
+            self.reset_content();
+        }
+        let base = self.buffer.len();
+        self.buffer.push_str(&chunk.completed_buf);
+        self.line_ranges.reserve(chunk.completed_ranges.len());
+        for (s, e) in chunk.completed_ranges {
+            self.line_ranges.push((base + s, base + e));
+        }
+        self.line_char_lens.extend_from_slice(&chunk.completed_char_lens);
+        self.partial_line = chunk.partial_line;
+        self.partial_line_chars = chunk.partial_line_chars;
+        self.stream = chunk.stream;
+        self.bytes_loaded = chunk.offset + chunk.bytes_len;
+        self.total_size = chunk.total_size;
+        self.eof = chunk.eof;
+    }
+
+    /// Synchronous helper retained for direct `PreviewEvent::ChunkLoaded` injection in tests.
+    fn append_bytes(&mut self, chunk: &[u8], eof: bool) {
+        let (completed_buf, completed_ranges, completed_char_lens) =
+            self.stream.decode_chunk(chunk, eof);
+        let base = self.buffer.len();
+        self.buffer.push_str(&completed_buf);
+        for (s, e) in completed_ranges {
+            self.line_ranges.push((base + s, base + e));
+        }
+        self.line_char_lens.extend_from_slice(&completed_char_lens);
+        self.partial_line = self.stream.partial_line.clone();
+        self.partial_line_chars = self.stream.partial_line_chars;
+    }
+
+    fn start_chunk(&mut self, ctx: &PreviewContext, offset: u64) -> Task<PreviewEvent> {
+        self.loading = true;
+        let chunk_bytes = (ctx.config.clamped_chunk_size_kb() as usize) * 1024;
+        let stream = if offset == 0 {
+            TextStreamState::default()
+        } else {
+            self.stream.clone()
+        };
+        read_and_decode_text_task(ctx, offset, chunk_bytes, stream)
     }
 
     fn displayed_line_count(&self) -> usize {
-        self.lines.len() + usize::from(!self.partial_line.is_empty())
+        self.line_ranges.len() + usize::from(!self.partial_line.is_empty())
     }
 
     fn line_at(&self, idx: usize) -> &str {
-        if idx < self.lines.len() {
-            self.lines[idx].as_str()
+        if let Some(&(s, e)) = self.line_ranges.get(idx) {
+            &self.buffer[s..e]
         } else {
             self.partial_line.as_str()
         }
     }
 
     fn line_char_len(&self, idx: usize) -> usize {
-        if idx >= self.displayed_line_count() {
-            0
+        if let Some(&len) = self.line_char_lens.get(idx) {
+            len
+        } else if idx == self.line_ranges.len() && !self.partial_line.is_empty() {
+            self.partial_line_chars
         } else {
-            self.line_at(idx).chars().count()
+            0
         }
     }
 
@@ -302,225 +495,6 @@ impl TextInstance {
                 col: self.line_char_len(last),
             }
         }
-    }
-
-    fn clamp_pos(&self, pos: TextPos) -> TextPos {
-        let count = self.displayed_line_count();
-        if count == 0 {
-            return TextPos::default();
-        }
-        let line = pos.line.min(count - 1);
-        let col = pos.col.min(self.line_char_len(line));
-        TextPos { line, col }
-    }
-
-    fn selection_range(&self) -> Option<(TextPos, TextPos)> {
-        let anchor = self.anchor?;
-        if anchor == self.cursor {
-            None
-        } else if anchor < self.cursor {
-            Some((anchor, self.cursor))
-        } else {
-            Some((self.cursor, anchor))
-        }
-    }
-
-    fn has_selection(&self) -> bool {
-        self.selection_range().is_some()
-    }
-
-    fn selection_char_range_for_line(&self, line: usize) -> Option<(usize, usize)> {
-        let (start, end) = self.selection_range()?;
-        if line < start.line || line > end.line {
-            return None;
-        }
-        let line_len = self.line_char_len(line);
-        let s = if line == start.line {
-            start.col.min(line_len)
-        } else {
-            0
-        };
-        let e = if line == end.line {
-            end.col.min(line_len)
-        } else {
-            line_len
-        };
-        Some((s, e))
-    }
-
-    fn selected_text(&self) -> Option<String> {
-        let (start, end) = self.selection_range()?;
-        if self.displayed_line_count() == 0 {
-            return None;
-        }
-        let mut out = String::new();
-        for line_idx in start.line..=end.line {
-            if line_idx > start.line {
-                out.push('\n');
-            }
-            let s = self.line_at(line_idx);
-            let sc = if line_idx == start.line { start.col } else { 0 };
-            let ec = if line_idx == end.line {
-                end.col
-            } else {
-                s.chars().count()
-            };
-            let sb = char_idx_to_byte_idx(s, sc);
-            let eb = char_idx_to_byte_idx(s, ec);
-            if sb <= eb && eb <= s.len() {
-                out.push_str(&s[sb..eb]);
-            }
-        }
-        (!out.is_empty()).then_some(out)
-    }
-
-    fn selected_char_count(&self) -> usize {
-        let Some((start, end)) = self.selection_range() else {
-            return 0;
-        };
-        if start.line == end.line {
-            return end.col.saturating_sub(start.col);
-        }
-        let mut total = self.line_char_len(start.line).saturating_sub(start.col) + 1;
-        for line in (start.line + 1)..end.line {
-            total += self.line_char_len(line) + 1;
-        }
-        total + end.col
-    }
-
-    fn move_cursor(&mut self, ctx: &PreviewContext, target: TextPos, extend: bool) -> Task<PreviewEvent> {
-        let target = self.clamp_pos(target);
-        if extend {
-            if self.anchor.is_none() {
-                self.anchor = Some(self.cursor);
-            }
-        } else {
-            self.anchor = None;
-        }
-        self.cursor = target;
-        self.ensure_cursor_visible(ctx)
-    }
-
-    fn step_left(&mut self, ctx: &PreviewContext, extend: bool) -> Task<PreviewEvent> {
-        self.preferred_col = None;
-        if !extend && let Some((start, _)) = self.selection_range() {
-            self.anchor = None;
-            self.cursor = start;
-            return self.ensure_cursor_visible(ctx);
-        }
-        let next = if self.cursor.col > 0 {
-            TextPos {
-                line: self.cursor.line,
-                col: self.cursor.col - 1,
-            }
-        } else if self.cursor.line > 0 {
-            let prev = self.cursor.line - 1;
-            TextPos {
-                line: prev,
-                col: self.line_char_len(prev),
-            }
-        } else {
-            self.cursor
-        };
-        self.move_cursor(ctx, next, extend)
-    }
-
-    fn step_right(&mut self, ctx: &PreviewContext, extend: bool) -> Task<PreviewEvent> {
-        self.preferred_col = None;
-        if !extend && let Some((_, end)) = self.selection_range() {
-            self.anchor = None;
-            self.cursor = end;
-            return self.ensure_cursor_visible(ctx);
-        }
-        let count = self.displayed_line_count();
-        if count == 0 {
-            return Task::none();
-        }
-        let line_len = self.line_char_len(self.cursor.line);
-        let next = if self.cursor.col < line_len {
-            TextPos {
-                line: self.cursor.line,
-                col: self.cursor.col + 1,
-            }
-        } else if self.cursor.line + 1 < count {
-            TextPos {
-                line: self.cursor.line + 1,
-                col: 0,
-            }
-        } else {
-            self.cursor
-        };
-        self.move_cursor(ctx, next, extend)
-    }
-
-    fn step_word_left(&mut self, ctx: &PreviewContext, extend: bool) -> Task<PreviewEvent> {
-        self.preferred_col = None;
-        if self.cursor.col == 0 {
-            return self.step_left(ctx, extend);
-        }
-        let chars: Vec<char> = self.line_at(self.cursor.line).chars().collect();
-        let mut col = self.cursor.col.min(chars.len());
-        while col > 0 && !is_word_char(chars[col - 1]) {
-            col -= 1;
-        }
-        while col > 0 && is_word_char(chars[col - 1]) {
-            col -= 1;
-        }
-        self.move_cursor(
-            ctx,
-            TextPos {
-                line: self.cursor.line,
-                col,
-            },
-            extend,
-        )
-    }
-
-    fn step_word_right(&mut self, ctx: &PreviewContext, extend: bool) -> Task<PreviewEvent> {
-        self.preferred_col = None;
-        let line_len = self.line_char_len(self.cursor.line);
-        if self.cursor.col >= line_len {
-            return self.step_right(ctx, extend);
-        }
-        let chars: Vec<char> = self.line_at(self.cursor.line).chars().collect();
-        let mut col = self.cursor.col.min(chars.len());
-        while col < chars.len() && is_word_char(chars[col]) {
-            col += 1;
-        }
-        while col < chars.len() && !is_word_char(chars[col]) {
-            col += 1;
-        }
-        self.move_cursor(
-            ctx,
-            TextPos {
-                line: self.cursor.line,
-                col,
-            },
-            extend,
-        )
-    }
-
-    fn step_vertical(&mut self, ctx: &PreviewContext, delta: isize, extend: bool) -> Task<PreviewEvent> {
-        let count = self.displayed_line_count();
-        if count == 0 {
-            return Task::none();
-        }
-        let desired_col = self.preferred_col.unwrap_or(self.cursor.col);
-        self.preferred_col = Some(desired_col);
-        let target_line = if delta < 0 {
-            self.cursor.line.saturating_sub(delta.unsigned_abs())
-        } else {
-            self.cursor.line.saturating_add(delta as usize).min(count - 1)
-        };
-        let target_col = desired_col.min(self.line_char_len(target_line));
-        self.move_cursor(
-            ctx,
-            TextPos {
-                line: target_line,
-                col: target_col,
-            },
-            extend,
-        )
     }
 
     fn ensure_cursor_visible(&mut self, ctx: &PreviewContext) -> Task<PreviewEvent> {
@@ -543,13 +517,13 @@ impl TextInstance {
             let font_size = 13.0;
             let cpr = chars_per_row(vp_w - CONTENT_H_PADDING, font_size);
             let mut y = top_pad;
-            for idx in 0..self.cursor.line {
+            for idx in 0..self.cursor.cursor.line {
                 y += estimate_visual_rows(self.line_char_len(idx), cpr) as f32 * LINE_HEIGHT;
             }
-            let sub_row = self.cursor.col / cpr.max(1);
+            let sub_row = self.cursor.cursor.col / cpr.max(1);
             y + sub_row as f32 * LINE_HEIGHT
         } else {
-            top_pad + self.cursor.line as f32 * LINE_HEIGHT
+            top_pad + self.cursor.cursor.line as f32 * LINE_HEIGHT
         };
         let line_bottom = line_top + LINE_HEIGHT;
 
@@ -563,7 +537,7 @@ impl TextInstance {
         let mut new_x = if self.word_wrap { 0.0 } else { self.scroll_x };
         if !self.word_wrap {
             let char_w = 13.0 * MONO_CHAR_WIDTH_RATIO;
-            let caret_x = 10.0 + self.cursor.col as f32 * char_w;
+            let caret_x = 10.0 + self.cursor.cursor.col as f32 * char_w;
             if caret_x < new_x + 10.0 {
                 new_x = (caret_x - 20.0).max(0.0);
             } else if caret_x > new_x + vp_w - 20.0 {
@@ -582,11 +556,9 @@ impl TextInstance {
             AbsoluteOffset { x: new_x, y: new_y },
         );
 
-        let near_bottom = self.cursor.line + 40 >= count;
+        let near_bottom = self.cursor.cursor.line + 40 >= count;
         if near_bottom && !self.loading && !self.eof {
-            self.loading = true;
-            let chunk_bytes = (ctx.config.clamped_chunk_size_kb() as usize) * 1024;
-            return Task::batch([scroll_task, read_chunk_task(ctx, self.bytes_loaded, chunk_bytes)]);
+            return Task::batch([scroll_task, self.start_chunk(ctx, self.bytes_loaded)]);
         }
         scroll_task
     }
@@ -602,15 +574,34 @@ impl TextInstance {
             },
         )
     }
+
+    fn maybe_autofill_viewport(&mut self, ctx: &PreviewContext) -> Task<PreviewEvent> {
+        if self.loading || self.eof {
+            return Task::none();
+        }
+        let vp_h = if self.viewport_height > 0.0 {
+            self.viewport_height
+        } else {
+            600.0
+        };
+        let approx_h = self.displayed_line_count() as f32 * LINE_HEIGHT;
+        if approx_h < vp_h * 1.5 {
+            return self.start_chunk(ctx, self.bytes_loaded);
+        }
+        Task::none()
+    }
 }
 
 struct TextLineWidget<'a> {
     line_idx: usize,
     content: &'a str,
+    char_len: usize,
+    content_hash: u64,
     font: Font,
     font_size: f32,
     line_height: f32,
     wrapping: text::Wrapping,
+    min_width: f32,
     palette: AppPalette,
     cursor_col: Option<usize>,
     sel_range: Option<(usize, usize)>,
@@ -619,9 +610,116 @@ struct TextLineWidget<'a> {
     modifiers: Modifiers,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LineOverlayKey {
+    content_hash: u64,
+    sel_range: Option<(usize, usize)>,
+    cursor_col: Option<usize>,
+    bounds_w_bits: u32,
+    bounds_h_bits: u32,
+}
+
 #[derive(Default)]
 struct TextLineState {
     paragraph: adv_text::paragraph::Plain<<iced::Renderer as adv_text::Renderer>::Paragraph>,
+    min_text_width: f32,
+    overlay_key: Option<LineOverlayKey>,
+    sel_rects: Vec<Rectangle>,
+    caret_offset: Option<Point>,
+    last_click: Option<(Instant, Point, u8)>,
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+impl TextLineState {
+    fn ensure_overlays(&mut self, widget: &TextLineWidget<'_>, laid_out_size: Size) {
+        let key = LineOverlayKey {
+            content_hash: widget.content_hash,
+            sel_range: widget.sel_range,
+            cursor_col: widget.cursor_col,
+            bounds_w_bits: laid_out_size.width.to_bits(),
+            bounds_h_bits: laid_out_size.height.to_bits(),
+        };
+        if self.overlay_key == Some(key) {
+            return;
+        }
+        self.overlay_key = Some(key);
+        self.sel_rects.clear();
+        self.caret_offset = None;
+
+        if let Some((sel_start, sel_end)) = widget.sel_range {
+            if widget.content.is_empty() {
+                self.sel_rects.push(Rectangle::new(
+                    Point::ORIGIN,
+                    Size::new(6.0, widget.line_height),
+                ));
+            } else if sel_start < sel_end {
+                let sb = char_idx_to_byte_idx(widget.content, sel_start);
+                let eb = char_idx_to_byte_idx(widget.content, sel_end);
+                let spans = [
+                    adv_text::Span::new(&widget.content[..sb]),
+                    adv_text::Span::new(&widget.content[sb..eb]),
+                    adv_text::Span::new(&widget.content[eb..]),
+                ];
+                let p = <iced::Renderer as adv_text::Renderer>::Paragraph::with_spans::<()>(
+                    AdvText {
+                        content: &spans,
+                        bounds: laid_out_size,
+                        size: widget.font_size.into(),
+                        line_height: adv_text::LineHeight::Absolute(widget.line_height.into()),
+                        font: widget.font,
+                        align_x: adv_text::Alignment::Default,
+                        align_y: Vertical::Top,
+                        shaping: adv_text::Shaping::Auto,
+                        wrapping: widget.wrapping,
+                    },
+                );
+                self.sel_rects.extend(p.span_bounds(1));
+            }
+        }
+
+        if let Some(col) = widget.cursor_col {
+            let offset = if widget.content.is_empty() {
+                Point::ORIGIN
+            } else {
+                let byte_idx = char_idx_to_byte_idx(widget.content, col);
+                let raw = self.paragraph.raw();
+                if let Some(pt) = raw.grapheme_position(0, byte_idx) {
+                    pt
+                } else {
+                    let spans = [
+                        adv_text::Span::new(&widget.content[..byte_idx]),
+                        adv_text::Span::new(&widget.content[byte_idx..]),
+                    ];
+                    let p = <iced::Renderer as adv_text::Renderer>::Paragraph::with_spans::<()>(
+                        AdvText {
+                            content: &spans,
+                            bounds: laid_out_size,
+                            size: widget.font_size.into(),
+                            line_height: adv_text::LineHeight::Absolute(widget.line_height.into()),
+                            font: widget.font,
+                            align_x: adv_text::Alignment::Default,
+                            align_y: Vertical::Top,
+                            shaping: adv_text::Shaping::Auto,
+                            wrapping: widget.wrapping,
+                        },
+                    );
+                    if let Some(last) = p.span_bounds(0).last() {
+                        Point::new(last.x + last.width, last.y)
+                    } else if let Some(first) = p.span_bounds(1).first() {
+                        Point::new(first.x, first.y)
+                    } else {
+                        Point::new(self.min_text_width, 0.0)
+                    }
+                }
+            };
+            self.caret_offset = Some(offset);
+        }
+    }
 }
 
 impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for TextLineWidget<'_> {
@@ -656,7 +754,8 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for TextLineWidget<'_> {
         } else {
             self.content
         };
-        let bounds = if matches!(self.wrapping, text::Wrapping::None) {
+        let unwrapped = matches!(self.wrapping, text::Wrapping::None);
+        let bounds = if unwrapped {
             Size::new(f32::INFINITY, self.line_height)
         } else {
             Size::new(limits.max().width, f32::INFINITY)
@@ -667,19 +766,22 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for TextLineWidget<'_> {
             size: self.font_size.into(),
             line_height: adv_text::LineHeight::Absolute(self.line_height.into()),
             font: self.font,
-            align_x: adv_text::Alignment::Left,
+            align_x: adv_text::Alignment::Default,
             align_y: Vertical::Top,
-            shaping: adv_text::Shaping::Advanced,
+            shaping: adv_text::Shaping::Auto,
             wrapping: self.wrapping,
         });
         let min = state.paragraph.min_bounds();
-        let width = if matches!(self.wrapping, text::Wrapping::None) {
-            min.width.max(1.0)
+        state.min_text_width = min.width;
+        let width = if unwrapped {
+            min.width.max(self.min_width).max(1.0)
         } else {
             limits.max().width
         };
         let height = min.height.max(self.line_height);
-        layout::Node::new(Size::new(width, height))
+        let laid_out = Size::new(width, height);
+        state.ensure_overlays(self, laid_out);
+        layout::Node::new(laid_out)
     }
 
     fn update(
@@ -694,23 +796,27 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for TextLineWidget<'_> {
         _viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        let hit_col = |pos: Point| -> usize {
+        let state = tree.state.downcast_mut::<TextLineState>();
+        let unwrapped = matches!(self.wrapping, text::Wrapping::None);
+        let text_width = state.min_text_width;
+        let hit_col = |raw: &<iced::Renderer as adv_text::Renderer>::Paragraph, pos: Point| -> usize {
             if self.content.is_empty() {
                 return 0;
             }
             let local = Point::new(pos.x - bounds.x, pos.y - bounds.y);
-            if local.x <= 0.0 && local.y <= self.line_height {
+            if local.x <= 0.0 && (unwrapped || local.y <= self.line_height) {
                 return 0;
             }
-            let state = tree.state.downcast_ref::<TextLineState>();
-            let raw = state.paragraph.raw();
+            if unwrapped && local.x >= text_width {
+                return self.char_len;
+            }
             match raw.hit_test(local) {
                 Some(hit) => byte_idx_to_char_idx(self.content, hit.cursor()),
                 None => {
-                    if local.y < 0.0 {
+                    if local.y < 0.0 || local.x <= 0.0 {
                         0
                     } else {
-                        self.content.chars().count()
+                        self.char_len
                     }
                 }
             }
@@ -719,7 +825,30 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for TextLineWidget<'_> {
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(pos) = cursor.position_over(bounds) {
-                    let col = hit_col(pos);
+                    let now = Instant::now();
+                    let clicks = if let Some((prev_t, prev_pos, prev_count)) = state.last_click
+                        && now.duration_since(prev_t) <= MULTI_CLICK_WINDOW
+                        && {
+                            let dx = pos.x - prev_pos.x;
+                            let dy = pos.y - prev_pos.y;
+                            dx * dx + dy * dy <= MULTI_CLICK_MAX_DIST_SQ
+                        } {
+                        if prev_count >= 3 { 1 } else { prev_count + 1 }
+                    } else {
+                        1
+                    };
+                    state.last_click = Some((now, pos, clicks));
+
+                    let col = hit_col(state.paragraph.raw(), pos);
+                    if clicks >= 2 && self.modifiers.is_empty() {
+                        shell.publish(PreviewEvent::TextCursorMultiClick {
+                            line: self.line_idx,
+                            col,
+                            clicks,
+                        });
+                        shell.capture_event();
+                        return;
+                    }
                     shell.publish(PreviewEvent::TextCursorPress {
                         line: self.line_idx,
                         col,
@@ -729,8 +858,19 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for TextLineWidget<'_> {
                 }
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                if self.dragging && bounds.contains(*position) {
-                    let col = hit_col(*position);
+                // Match on vertical band during drag so dragging right of shorter lines
+                // continues selecting through the end of every traversed line.
+                if self.dragging
+                    && position.y >= bounds.y
+                    && position.y < bounds.y + bounds.height
+                {
+                    let col = if position.x <= bounds.x {
+                        0
+                    } else if unwrapped && position.x >= bounds.x + text_width {
+                        self.char_len
+                    } else {
+                        hit_col(state.paragraph.raw(), *position)
+                    };
                     shell.publish(PreviewEvent::TextCursorDrag {
                         line: self.line_idx,
                         col,
@@ -776,7 +916,6 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for TextLineWidget<'_> {
         let state = tree.state.downcast_ref::<TextLineState>();
         use iced::advanced::Renderer as _;
 
-        // Subtle current-line highlight.
         if self.is_current_line {
             renderer.fill_quad(
                 Quad {
@@ -789,56 +928,25 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for TextLineWidget<'_> {
             );
         }
 
-        // Draw selection highlight using span_bounds when a selection intersects this line.
-        if let Some((sel_start, sel_end)) = self.sel_range {
-            let sel_color = Background::Color(to_color(self.palette.selection_bg).scale_alpha(0.5));
-            if self.content.is_empty() {
+        if !state.sel_rects.is_empty() {
+            let sel_color =
+                Background::Color(to_color(self.palette.selection_bg).scale_alpha(0.5));
+            for rect in &state.sel_rects {
                 renderer.fill_quad(
                     Quad {
-                        bounds: Rectangle::new(bounds.position(), Size::new(6.0, self.line_height)),
+                        bounds: Rectangle::new(
+                            Point::new(bounds.x + rect.x, bounds.y + rect.y),
+                            rect.size(),
+                        ),
                         border: Border::default(),
                         shadow: Shadow::default(),
                         snap: true,
                     },
                     sel_color,
                 );
-            } else if sel_start < sel_end {
-                let sb = char_idx_to_byte_idx(self.content, sel_start);
-                let eb = char_idx_to_byte_idx(self.content, sel_end);
-                let spans = [
-                    adv_text::Span::new(&self.content[..sb]),
-                    adv_text::Span::new(&self.content[sb..eb]),
-                    adv_text::Span::new(&self.content[eb..]),
-                ];
-                let p = <iced::Renderer as adv_text::Renderer>::Paragraph::with_spans::<()>(AdvText {
-                    content: &spans,
-                    bounds: bounds.size(),
-                    size: self.font_size.into(),
-                    line_height: adv_text::LineHeight::Absolute(self.line_height.into()),
-                    font: self.font,
-                    align_x: adv_text::Alignment::Left,
-                    align_y: Vertical::Top,
-                    shaping: adv_text::Shaping::Advanced,
-                    wrapping: self.wrapping,
-                });
-                for rect in p.span_bounds(1) {
-                    renderer.fill_quad(
-                        Quad {
-                            bounds: Rectangle::new(
-                                Point::new(bounds.x + rect.x, bounds.y + rect.y),
-                                rect.size(),
-                            ),
-                            border: Border::default(),
-                            shadow: Shadow::default(),
-                            snap: true,
-                        },
-                        sel_color,
-                    );
-                }
             }
         }
 
-        // Draw the text itself.
         adv_text::Renderer::fill_paragraph(
             renderer,
             state.paragraph.raw(),
@@ -847,46 +955,13 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for TextLineWidget<'_> {
             *viewport,
         );
 
-        // Draw read-only caret bar.
-        if let Some(col) = self.cursor_col {
-            let caret_pos = if self.content.is_empty() {
-                Point::new(bounds.x, bounds.y)
-            } else {
-                let byte_idx = char_idx_to_byte_idx(self.content, col);
-                let raw = state.paragraph.raw();
-                if let Some(pt) = raw.grapheme_position(0, byte_idx) {
-                    Point::new(bounds.x + pt.x, bounds.y + pt.y)
-                } else {
-                    // End of line or wrapped fallback using span bounds.
-                    let spans = [
-                        adv_text::Span::new(&self.content[..byte_idx]),
-                        adv_text::Span::new(&self.content[byte_idx..]),
-                    ];
-                    let p = <iced::Renderer as adv_text::Renderer>::Paragraph::with_spans::<()>(
-                        AdvText {
-                            content: &spans,
-                            bounds: bounds.size(),
-                            size: self.font_size.into(),
-                            line_height: adv_text::LineHeight::Absolute(self.line_height.into()),
-                            font: self.font,
-                            align_x: adv_text::Alignment::Left,
-                            align_y: Vertical::Top,
-                            shaping: adv_text::Shaping::Advanced,
-                            wrapping: self.wrapping,
-                        },
-                    );
-                    if let Some(last) = p.span_bounds(0).last() {
-                        Point::new(bounds.x + last.x + last.width, bounds.y + last.y)
-                    } else if let Some(first) = p.span_bounds(1).first() {
-                        Point::new(bounds.x + first.x, bounds.y + first.y)
-                    } else {
-                        Point::new(bounds.x + raw.min_bounds().width, bounds.y)
-                    }
-                }
-            };
+        if let Some(offset) = state.caret_offset {
             renderer.fill_quad(
                 Quad {
-                    bounds: Rectangle::new(caret_pos, Size::new(2.0, self.line_height)),
+                    bounds: Rectangle::new(
+                        Point::new(bounds.x + offset.x, bounds.y + offset.y),
+                        Size::new(2.0, self.line_height),
+                    ),
                     border: Border::default(),
                     shadow: Shadow::default(),
                     snap: true,
@@ -906,28 +981,33 @@ impl<'a> From<TextLineWidget<'a>> for Element<'a, PreviewEvent> {
 impl PreviewInstance for TextInstance {
     fn start(&mut self, ctx: &PreviewContext) -> Task<PreviewEvent> {
         self.scroll_id = ctx.scroll_id.clone();
-        self.loading = true;
         self.error = None;
-        self.bytes_loaded = 0;
         self.eof = false;
-        self.lines.clear();
-        self.partial_line.clear();
-        self.partial_line_chars = 0;
-        self.pending_cr = false;
-        self.cursor = TextPos::default();
-        self.anchor = None;
-        self.preferred_col = None;
-        self.dragging = false;
-        let chunk_bytes = (ctx.config.clamped_chunk_size_kb() as usize) * 1024;
-        read_chunk_task(ctx, 0, chunk_bytes)
+        self.content_height = 0.0;
+        self.reset_content();
+        self.start_chunk(ctx, 0)
     }
 
     fn set_modifiers(&mut self, modifiers: Modifiers) {
-        self.modifiers = modifiers;
+        self.cursor.modifiers = modifiers;
     }
 
     fn update(&mut self, ctx: &PreviewContext, event: PreviewEvent) -> Task<PreviewEvent> {
         match event {
+            PreviewEvent::Opaque {
+                generation,
+                payload,
+            } if generation == ctx.generation => {
+                self.loading = false;
+                let maybe = payload
+                    .downcast_ref::<Mutex<Option<DecodedTextChunk>>>()
+                    .and_then(|m| m.lock().ok().and_then(|mut g| g.take()));
+                if let Some(chunk) = maybe {
+                    self.apply_decoded_chunk(chunk);
+                    return self.maybe_autofill_viewport(ctx);
+                }
+                Task::none()
+            }
             PreviewEvent::ChunkLoaded {
                 generation,
                 offset,
@@ -938,20 +1018,12 @@ impl PreviewInstance for TextInstance {
             } if generation == ctx.generation => {
                 self.loading = false;
                 if offset == 0 {
-                    self.lines.clear();
-                    self.partial_line.clear();
-                    self.partial_line_chars = 0;
-                    self.pending_cr = false;
-                    self.bytes_loaded = 0;
-                    self.cursor = TextPos::default();
-                    self.anchor = None;
-                    self.preferred_col = None;
-                    self.dragging = false;
+                    self.reset_content();
                 }
                 self.bytes_loaded = offset + bytes.len() as u64;
                 self.total_size = total_size;
                 self.eof = eof;
-                self.append_bytes(&bytes);
+                self.append_bytes(&bytes, eof);
                 Task::none()
             }
             PreviewEvent::LoadError {
@@ -968,42 +1040,50 @@ impl PreviewInstance for TextInstance {
                 if self.loading || self.eof {
                     return Task::none();
                 }
-                self.loading = true;
-                let chunk_bytes = (ctx.config.clamped_chunk_size_kb() as usize) * 1024;
-                read_chunk_task(ctx, self.bytes_loaded, chunk_bytes)
+                self.start_chunk(ctx, self.bytes_loaded)
             }
             PreviewEvent::ToggleWordWrap => self.toggle_word_wrap(),
             PreviewEvent::TextCursorPress { line, col, extend } => {
-                self.preferred_col = None;
-                self.dragging = true;
-                let pos = self.clamp_pos(TextPos { line, col });
-                if extend {
-                    if self.anchor.is_none() {
-                        self.anchor = Some(self.cursor);
+                let count = self.displayed_line_count();
+                let lens = &self.line_char_lens;
+                let partial_len = self.partial_line_chars;
+                let has_partial = !self.partial_line.is_empty();
+                self.cursor.press(line, col, extend, count, |i| {
+                    if let Some(&l) = lens.get(i) {
+                        l
+                    } else if has_partial && i == lens.len() {
+                        partial_len
+                    } else {
+                        0
                     }
-                } else {
-                    self.anchor = Some(pos);
-                }
-                self.cursor = pos;
+                });
+                Task::none()
+            }
+            PreviewEvent::TextCursorMultiClick { line, col, clicks } => {
+                let count = self.displayed_line_count();
+                let line_text = self.line_at(line).to_string();
+                self.cursor
+                    .select_multi_click(line, col, clicks, count, &line_text);
                 Task::none()
             }
             PreviewEvent::TextCursorDrag { line, col } => {
-                if !self.dragging {
-                    return Task::none();
-                }
-                let pos = self.clamp_pos(TextPos { line, col });
-                if self.anchor.is_none() {
-                    self.anchor = Some(self.cursor);
-                }
-                self.cursor = pos;
-                self.preferred_col = None;
+                let count = self.displayed_line_count();
+                let lens = &self.line_char_lens;
+                let partial_len = self.partial_line_chars;
+                let has_partial = !self.partial_line.is_empty();
+                self.cursor.drag(line, col, count, |i| {
+                    if let Some(&l) = lens.get(i) {
+                        l
+                    } else if has_partial && i == lens.len() {
+                        partial_len
+                    } else {
+                        0
+                    }
+                });
                 Task::none()
             }
             PreviewEvent::CursorDragEnd => {
-                self.dragging = false;
-                if self.anchor == Some(self.cursor) {
-                    self.anchor = None;
-                }
+                self.cursor.drag_end();
                 Task::none()
             }
             PreviewEvent::Scrolled(vp) => {
@@ -1012,13 +1092,12 @@ impl PreviewInstance for TextInstance {
                 self.viewport_width = vp.bounds().width;
                 self.viewport_height = vp.bounds().height;
                 self.content_width = vp.content_bounds().width;
-                let content_h = vp.content_bounds().height;
+                self.content_height = vp.content_bounds().height;
+                let content_h = self.content_height;
                 let near_bottom =
                     content_h > 0.0 && self.scroll_y + self.viewport_height >= content_h * 0.85;
                 if near_bottom && !self.loading && !self.eof {
-                    self.loading = true;
-                    let chunk_bytes = (ctx.config.clamped_chunk_size_kb() as usize) * 1024;
-                    return read_chunk_task(ctx, self.bytes_loaded, chunk_bytes);
+                    return self.start_chunk(ctx, self.bytes_loaded);
                 }
                 Task::none()
             }
@@ -1033,7 +1112,9 @@ impl PreviewInstance for TextInstance {
         } else {
             600.0
         };
-        let max_scroll = (total_lines as f32 * LINE_HEIGHT + 12.0 - vp_h).max(0.0);
+        let estimated_h = total_lines as f32 * LINE_HEIGHT + 12.0;
+        let effective_h = self.content_height.max(estimated_h);
+        let max_scroll = (effective_h - vp_h).max(0.0);
         let new_y = (self.scroll_y + delta_y).clamp(0.0, max_scroll);
         self.scroll_y = new_y;
         let x = if self.word_wrap { 0.0 } else { self.scroll_x };
@@ -1043,9 +1124,7 @@ impl PreviewInstance for TextInstance {
         );
         let near_bottom = max_scroll > 0.0 && new_y >= max_scroll * 0.85;
         if near_bottom && !self.loading && !self.eof {
-            self.loading = true;
-            let chunk_bytes = (ctx.config.clamped_chunk_size_kb() as usize) * 1024;
-            return Task::batch([scroll_task, read_chunk_task(ctx, self.bytes_loaded, chunk_bytes)]);
+            return Task::batch([scroll_task, self.start_chunk(ctx, self.bytes_loaded)]);
         }
         scroll_task
     }
@@ -1063,42 +1142,67 @@ impl PreviewInstance for TextInstance {
             600.0
         };
         let page_lines = ((vp_h / LINE_HEIGHT).floor() as isize).saturating_sub(2).max(1);
+        let count = self.displayed_line_count();
+        let lens = &self.line_char_lens;
+        let partial_len = self.partial_line_chars;
+        let has_partial = !self.partial_line.is_empty();
+        let len_at = |i: usize| {
+            if let Some(&l) = lens.get(i) {
+                l
+            } else if has_partial && i == lens.len() {
+                partial_len
+            } else {
+                0
+            }
+        };
 
         if modifiers.is_empty() {
             match key {
                 Key::Named(Named::Escape) => {
-                    if self.has_selection() {
-                        self.anchor = None;
-                        self.dragging = false;
+                    if self.cursor.has_selection() {
+                        self.cursor.clear_selection();
                         return (true, Task::none());
                     }
                     return (false, Task::none());
                 }
-                Key::Named(Named::ArrowLeft) => return (true, self.step_left(ctx, false)),
-                Key::Named(Named::ArrowRight) => return (true, self.step_right(ctx, false)),
-                Key::Named(Named::ArrowUp) => return (true, self.step_vertical(ctx, -1, false)),
-                Key::Named(Named::ArrowDown) => return (true, self.step_vertical(ctx, 1, false)),
+                Key::Named(Named::ArrowLeft) => {
+                    self.cursor.step_left(false, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
+                Key::Named(Named::ArrowRight) => {
+                    self.cursor.step_right(false, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
+                Key::Named(Named::ArrowUp) => {
+                    self.cursor.step_vertical(-1, false, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
+                Key::Named(Named::ArrowDown) => {
+                    self.cursor.step_vertical(1, false, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
                 Key::Named(Named::PageUp) => {
-                    return (true, self.step_vertical(ctx, -page_lines, false));
+                    self.cursor.step_vertical(-page_lines, false, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
                 Key::Named(Named::PageDown) => {
-                    return (true, self.step_vertical(ctx, page_lines, false));
+                    self.cursor.step_vertical(page_lines, false, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
                 Key::Named(Named::Home) => {
-                    self.preferred_col = None;
-                    let target = TextPos {
-                        line: self.cursor.line,
-                        col: 0,
-                    };
-                    return (true, self.move_cursor(ctx, target, false));
+                    self.cursor.preferred_col = None;
+                    let line = self.cursor.cursor.line;
+                    self.cursor
+                        .move_to(TextPos { line, col: 0 }, false, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
                 Key::Named(Named::End) => {
-                    self.preferred_col = None;
-                    let target = TextPos {
-                        line: self.cursor.line,
-                        col: self.line_char_len(self.cursor.line),
-                    };
-                    return (true, self.move_cursor(ctx, target, false));
+                    self.cursor.preferred_col = None;
+                    let line = self.cursor.cursor.line;
+                    let col = len_at(line);
+                    self.cursor
+                        .move_to(TextPos { line, col }, false, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
                 Key::Character(c) if c.eq_ignore_ascii_case("w") => {
                     return (true, self.toggle_word_wrap());
@@ -1109,31 +1213,44 @@ impl PreviewInstance for TextInstance {
 
         if modifiers == Modifiers::SHIFT {
             match key {
-                Key::Named(Named::ArrowLeft) => return (true, self.step_left(ctx, true)),
-                Key::Named(Named::ArrowRight) => return (true, self.step_right(ctx, true)),
-                Key::Named(Named::ArrowUp) => return (true, self.step_vertical(ctx, -1, true)),
-                Key::Named(Named::ArrowDown) => return (true, self.step_vertical(ctx, 1, true)),
+                Key::Named(Named::ArrowLeft) => {
+                    self.cursor.step_left(true, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
+                Key::Named(Named::ArrowRight) => {
+                    self.cursor.step_right(true, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
+                Key::Named(Named::ArrowUp) => {
+                    self.cursor.step_vertical(-1, true, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
+                Key::Named(Named::ArrowDown) => {
+                    self.cursor.step_vertical(1, true, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
                 Key::Named(Named::PageUp) => {
-                    return (true, self.step_vertical(ctx, -page_lines, true));
+                    self.cursor.step_vertical(-page_lines, true, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
                 Key::Named(Named::PageDown) => {
-                    return (true, self.step_vertical(ctx, page_lines, true));
+                    self.cursor.step_vertical(page_lines, true, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
                 Key::Named(Named::Home) => {
-                    self.preferred_col = None;
-                    let target = TextPos {
-                        line: self.cursor.line,
-                        col: 0,
-                    };
-                    return (true, self.move_cursor(ctx, target, true));
+                    self.cursor.preferred_col = None;
+                    let line = self.cursor.cursor.line;
+                    self.cursor
+                        .move_to(TextPos { line, col: 0 }, true, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
                 Key::Named(Named::End) => {
-                    self.preferred_col = None;
-                    let target = TextPos {
-                        line: self.cursor.line,
-                        col: self.line_char_len(self.cursor.line),
-                    };
-                    return (true, self.move_cursor(ctx, target, true));
+                    self.cursor.preferred_col = None;
+                    let line = self.cursor.cursor.line;
+                    let col = len_at(line);
+                    self.cursor
+                        .move_to(TextPos { line, col }, true, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
                 _ => return (false, Task::none()),
             }
@@ -1142,25 +1259,66 @@ impl PreviewInstance for TextInstance {
         if modifiers == primary || modifiers == Modifiers::CTRL {
             match key {
                 Key::Named(Named::Home) => {
-                    self.preferred_col = None;
-                    return (true, self.move_cursor(ctx, TextPos::default(), false));
+                    self.cursor.preferred_col = None;
+                    self.cursor
+                        .move_to(TextPos::default(), false, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
                 Key::Named(Named::End) => {
-                    self.preferred_col = None;
+                    self.cursor.preferred_col = None;
                     let end = self.end_pos();
-                    return (true, self.move_cursor(ctx, end, false));
+                    let lens = &self.line_char_lens;
+                    let partial_len = self.partial_line_chars;
+                    let has_partial = !self.partial_line.is_empty();
+                    self.cursor.move_to(end, false, count, |i| {
+                        if let Some(&l) = lens.get(i) {
+                            l
+                        } else if has_partial && i == lens.len() {
+                            partial_len
+                        } else {
+                            0
+                        }
+                    });
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
-                Key::Named(Named::ArrowLeft) => return (true, self.step_word_left(ctx, false)),
-                Key::Named(Named::ArrowRight) => return (true, self.step_word_right(ctx, false)),
+                Key::Named(Named::ArrowLeft) => {
+                    let cur = self.line_at(self.cursor.cursor.line).to_string();
+                    let lens = &self.line_char_lens;
+                    let partial_len = self.partial_line_chars;
+                    let has_partial = !self.partial_line.is_empty();
+                    self.cursor.step_word_left(false, count, &cur, |i| {
+                        if let Some(&l) = lens.get(i) {
+                            l
+                        } else if has_partial && i == lens.len() {
+                            partial_len
+                        } else {
+                            0
+                        }
+                    });
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
+                Key::Named(Named::ArrowRight) => {
+                    let cur = self.line_at(self.cursor.cursor.line).to_string();
+                    let lens = &self.line_char_lens;
+                    let partial_len = self.partial_line_chars;
+                    let has_partial = !self.partial_line.is_empty();
+                    self.cursor.step_word_right(false, count, &cur, |i| {
+                        if let Some(&l) = lens.get(i) {
+                            l
+                        } else if has_partial && i == lens.len() {
+                            partial_len
+                        } else {
+                            0
+                        }
+                    });
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
                 Key::Character(c) if c.eq_ignore_ascii_case("a") && modifiers == primary => {
-                    let end = self.end_pos();
-                    self.anchor = Some(TextPos::default());
-                    self.cursor = end;
-                    self.preferred_col = None;
+                    self.cursor.select_all(count, len_at);
                     return (true, Task::none());
                 }
                 Key::Character(c) if c.eq_ignore_ascii_case("c") && modifiers == primary => {
-                    if let Some(selected) = self.selected_text() {
+                    if let Some(selected) = self.cursor.selected_text(count, |i| self.line_at(i)) {
                         return (true, Task::done(PreviewEvent::CopyText(selected)));
                     }
                     return (true, Task::none());
@@ -1174,16 +1332,59 @@ impl PreviewInstance for TextInstance {
         {
             match key {
                 Key::Named(Named::Home) => {
-                    self.preferred_col = None;
-                    return (true, self.move_cursor(ctx, TextPos::default(), true));
+                    self.cursor.preferred_col = None;
+                    self.cursor.move_to(TextPos::default(), true, count, len_at);
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
                 Key::Named(Named::End) => {
-                    self.preferred_col = None;
+                    self.cursor.preferred_col = None;
                     let end = self.end_pos();
-                    return (true, self.move_cursor(ctx, end, true));
+                    let lens = &self.line_char_lens;
+                    let partial_len = self.partial_line_chars;
+                    let has_partial = !self.partial_line.is_empty();
+                    self.cursor.move_to(end, true, count, |i| {
+                        if let Some(&l) = lens.get(i) {
+                            l
+                        } else if has_partial && i == lens.len() {
+                            partial_len
+                        } else {
+                            0
+                        }
+                    });
+                    return (true, self.ensure_cursor_visible(ctx));
                 }
-                Key::Named(Named::ArrowLeft) => return (true, self.step_word_left(ctx, true)),
-                Key::Named(Named::ArrowRight) => return (true, self.step_word_right(ctx, true)),
+                Key::Named(Named::ArrowLeft) => {
+                    let cur = self.line_at(self.cursor.cursor.line).to_string();
+                    let lens = &self.line_char_lens;
+                    let partial_len = self.partial_line_chars;
+                    let has_partial = !self.partial_line.is_empty();
+                    self.cursor.step_word_left(true, count, &cur, |i| {
+                        if let Some(&l) = lens.get(i) {
+                            l
+                        } else if has_partial && i == lens.len() {
+                            partial_len
+                        } else {
+                            0
+                        }
+                    });
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
+                Key::Named(Named::ArrowRight) => {
+                    let cur = self.line_at(self.cursor.cursor.line).to_string();
+                    let lens = &self.line_char_lens;
+                    let partial_len = self.partial_line_chars;
+                    let has_partial = !self.partial_line.is_empty();
+                    self.cursor.step_word_right(true, count, &cur, |i| {
+                        if let Some(&l) = lens.get(i) {
+                            l
+                        } else if has_partial && i == lens.len() {
+                            partial_len
+                        } else {
+                            0
+                        }
+                    });
+                    return (true, self.ensure_cursor_visible(ctx));
+                }
                 _ => return (false, Task::none()),
             }
         }
@@ -1213,16 +1414,16 @@ impl PreviewInstance for TextInstance {
         } else {
             600.0
         };
+        let vp_w = if self.viewport_width > 0.0 {
+            self.viewport_width
+        } else {
+            800.0
+        };
 
         let (first, last, top_space, bottom_space) = if self.word_wrap {
-            let vp_w = if self.viewport_width > 0.0 {
-                self.viewport_width
-            } else {
-                800.0
-            };
             let cpr = chars_per_row(vp_w - CONTENT_H_PADDING, font_size);
             wrapped_visible_range(total_lines, self.scroll_y, vp_h, line_h, cpr, |idx| {
-                self.line_at(idx).chars().count()
+                self.line_char_len(idx)
             })
         } else {
             let first = ((self.scroll_y / line_h).floor() as usize).saturating_sub(OVERSCAN_LINES);
@@ -1249,25 +1450,30 @@ impl PreviewInstance for TextInstance {
         } else {
             text::Wrapping::None
         };
+        let min_line_w = (vp_w - CONTENT_H_PADDING).max(1.0);
 
         for idx in first..last {
             let line_str = self.line_at(idx);
-            let is_current = idx == self.cursor.line;
-            let cursor_col = is_current.then_some(self.cursor.col);
-            let sel_range = self.selection_char_range_for_line(idx);
+            let char_len = self.line_char_len(idx);
+            let is_current = idx == self.cursor.cursor.line;
+            let cursor_col = is_current.then_some(self.cursor.cursor.col);
+            let sel_range = self.cursor.selection_char_range_for_line(idx, char_len);
             let line_widget = TextLineWidget {
                 line_idx: idx,
                 content: line_str,
+                char_len,
+                content_hash: hash_str(line_str),
                 font,
                 font_size,
                 line_height: line_h,
                 wrapping,
+                min_width: min_line_w,
                 palette,
                 cursor_col,
                 sel_range,
                 is_current_line: is_current,
-                dragging: self.dragging,
-                modifiers: self.modifiers,
+                dragging: self.cursor.dragging,
+                modifiers: self.cursor.modifiers,
             };
             list = list.push(line_widget);
         }
@@ -1288,25 +1494,18 @@ impl PreviewInstance for TextInstance {
                 .size(12)
                 .color(to_color(palette.muted_fg)),
             Space::new().width(Length::Fill),
-            wrap_toggle_button(palette, self.word_wrap),
         ]
         .align_y(Vertical::Center)
         .spacing(8);
 
-        if !self.eof {
-            let load_btn = button(
-                text(if self.loading {
-                    "Loading..."
-                } else {
-                    "Load more"
-                })
-                .size(12),
-            )
-            .padding(Padding::from([2, 8]))
-            .style(control_button_style(palette))
-            .on_press_maybe((!self.loading).then_some(PreviewEvent::LoadMore));
-            bar_row = bar_row.push(load_btn);
+        if self.loading && !self.eof {
+            bar_row = bar_row.push(
+                text("Streaming…")
+                    .size(12)
+                    .color(to_color(palette.muted_fg)),
+            );
         }
+        bar_row = bar_row.push(wrap_toggle_button(palette, self.word_wrap));
 
         let bar = container(bar_row)
             .padding(Padding::from([4, 10]))
@@ -1329,9 +1528,14 @@ impl PreviewInstance for TextInstance {
             Some(total) => format!("{} ({} lines)", format_size(total), self.displayed_line_count()),
             None => format!("{loaded} ({} lines)", self.displayed_line_count()),
         };
-        let pos = format!("Ln {}, Col {}", self.cursor.line + 1, self.cursor.col + 1);
-        if self.has_selection() {
-            format!("{base}  |  {pos}  |  Sel {} chars", self.selected_char_count())
+        let pos = format!(
+            "Ln {}, Col {}",
+            self.cursor.cursor.line + 1,
+            self.cursor.cursor.col + 1
+        );
+        if self.cursor.has_selection() {
+            let sel = self.cursor.selected_char_count(|i| self.line_char_len(i));
+            format!("{base}  |  {pos}  |  Sel {sel} chars")
         } else {
             format!("{base}  |  {pos}")
         }
@@ -1345,27 +1549,33 @@ mod tests {
     #[test]
     fn append_bytes_sanitizes_control_and_bidi_paragraph_separators() {
         let mut inst = TextInstance::default();
-        // Mix RTL Hebrew text with bare CR, ASCII RS (0x1E), NEL (U+0085), and U+2029
-        // — bytes that otherwise crash cosmic-text's single-paragraph bidi assertion.
         let payload = "שלום\x1Ehello\rworld\u{0085}test\u{2029}end\r\nsecond\tline\n";
-        inst.append_bytes(payload.as_bytes());
+        inst.append_bytes(payload.as_bytes(), true);
 
-        assert_eq!(inst.lines.len(), 2);
-        assert_eq!(inst.lines[0], "שלום·hello·world·test·end");
-        assert_eq!(inst.lines[1], "second    line");
-        assert!(inst
-            .lines
-            .iter()
-            .all(|l| !l.chars().any(is_unsafe_display_char)));
+        assert_eq!(inst.line_ranges.len(), 2);
+        assert_eq!(inst.line_at(0), "שלום·hello·world·test·end");
+        assert_eq!(inst.line_at(1), "second    line");
+        assert!((0..inst.displayed_line_count())
+            .all(|i| !inst.line_at(i).chars().any(is_unsafe_display_char)));
     }
 
     #[test]
     fn append_bytes_wraps_very_long_binary_lines() {
         let mut inst = TextInstance::default();
         let blob = vec![b'A'; MAX_DISPLAY_LINE_CHARS * 2 + 5];
-        inst.append_bytes(&blob);
-        assert_eq!(inst.lines.len(), 2);
+        inst.append_bytes(&blob, false);
+        assert_eq!(inst.line_ranges.len(), 2);
         assert_eq!(inst.partial_line.len(), 5);
+    }
+
+    #[test]
+    fn append_bytes_preserves_multibyte_utf8_across_chunks() {
+        let mut inst = TextInstance::default();
+        let raw = "héllo € world\n".as_bytes();
+        // Split right inside the 3-byte '€' character.
+        inst.append_bytes(&raw[..8], false);
+        inst.append_bytes(&raw[8..], true);
+        assert_eq!(inst.line_at(0), "héllo € world");
     }
 
     #[test]
@@ -1378,7 +1588,6 @@ mod tests {
         assert_eq!(top, 0.0);
         assert_eq!(bottom, 0.0);
 
-        // Single lines: 1, 5, 1, 3 rows (total 10 rows).
         assert_eq!(estimate_visual_rows(0, 20), 1);
         assert_eq!(estimate_visual_rows(20, 20), 1);
         assert_eq!(estimate_visual_rows(21, 20), 2);
@@ -1386,8 +1595,7 @@ mod tests {
     }
 
     fn test_ctx() -> PreviewContext {
-        let fs: std::sync::Arc<dyn sought_fs::FileSystem> =
-            std::sync::Arc::new(sought_fs::MockFs::new(true));
+        let fs: Arc<dyn sought_fs::FileSystem> = Arc::new(sought_fs::MockFs::new(true));
         PreviewContext {
             fs,
             path: std::path::PathBuf::from("/long.txt"),
@@ -1395,7 +1603,7 @@ mod tests {
             size_bytes: Some(100),
             config: sought_config::PreviewConfig::default(),
             generation: 1,
-            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             scroll_id: "test-scroll".to_string(),
         }
     }
@@ -1416,51 +1624,53 @@ mod tests {
         assert!(inst.word_wrap);
         assert_eq!(inst.scroll_x, 0.0);
 
-        // Cursor navigation works in word-wrap mode as well.
-        inst.append_bytes(b"hello world");
+        inst.append_bytes(b"hello world", true);
         let (handled, _) =
             inst.handle_key(&ctx, &Key::Named(Named::ArrowRight), Modifiers::empty());
         assert!(handled);
-        assert_eq!(inst.cursor, TextPos { line: 0, col: 1 });
+        assert_eq!(inst.cursor.cursor, TextPos { line: 0, col: 1 });
     }
 
     #[test]
     fn text_cursor_movement_selection_and_escape() {
         let mut inst = TextInstance::default();
-        inst.append_bytes(b"hello world\nhi\nthird line here");
+        inst.append_bytes(b"hello world\nhi\nthird line here", true);
         let ctx = test_ctx();
+        let selected = |inst: &TextInstance| {
+            inst.cursor
+                .selected_text(inst.displayed_line_count(), |i| inst.line_at(i))
+        };
 
-        // Right/Left & word jump
         let _ = inst.handle_key(&ctx, &Key::Named(Named::ArrowRight), Modifiers::empty());
-        assert_eq!(inst.cursor, TextPos { line: 0, col: 1 });
+        assert_eq!(inst.cursor.cursor, TextPos { line: 0, col: 1 });
         let _ = inst.handle_key(&ctx, &Key::Named(Named::ArrowRight), Modifiers::CTRL);
-        assert_eq!(inst.cursor, TextPos { line: 0, col: 6 });
+        assert_eq!(inst.cursor.cursor, TextPos { line: 0, col: 6 });
 
         // Sticky preferred_col across shorter line
         let _ = inst.handle_key(&ctx, &Key::Named(Named::ArrowDown), Modifiers::empty());
-        assert_eq!(inst.cursor, TextPos { line: 1, col: 2 });
+        assert_eq!(inst.cursor.cursor, TextPos { line: 1, col: 2 });
         let _ = inst.handle_key(&ctx, &Key::Named(Named::ArrowDown), Modifiers::empty());
-        assert_eq!(inst.cursor, TextPos { line: 2, col: 6 });
+        assert_eq!(inst.cursor.cursor, TextPos { line: 2, col: 6 });
 
         // Home/End & Ctrl+Home/Ctrl+End
         let _ = inst.handle_key(&ctx, &Key::Named(Named::Home), Modifiers::empty());
-        assert_eq!(inst.cursor, TextPos { line: 2, col: 0 });
+        assert_eq!(inst.cursor.cursor, TextPos { line: 2, col: 0 });
         let _ = inst.handle_key(&ctx, &Key::Named(Named::End), Modifiers::empty());
-        assert_eq!(inst.cursor, TextPos { line: 2, col: 15 });
+        assert_eq!(inst.cursor.cursor, TextPos { line: 2, col: 15 });
         let _ = inst.handle_key(&ctx, &Key::Named(Named::Home), Modifiers::CTRL);
-        assert_eq!(inst.cursor, TextPos { line: 0, col: 0 });
+        assert_eq!(inst.cursor.cursor, TextPos { line: 0, col: 0 });
 
         // Shift selection across multiple lines
         let _ = inst.handle_key(&ctx, &Key::Named(Named::End), Modifiers::SHIFT);
-        assert_eq!(inst.selected_text().as_deref(), Some("hello world"));
+        assert_eq!(selected(&inst).as_deref(), Some("hello world"));
         let _ = inst.handle_key(&ctx, &Key::Named(Named::ArrowRight), Modifiers::SHIFT);
         let _ = inst.handle_key(&ctx, &Key::Named(Named::ArrowRight), Modifiers::SHIFT);
-        assert_eq!(inst.selected_text().as_deref(), Some("hello world\nh"));
+        assert_eq!(selected(&inst).as_deref(), Some("hello world\nh"));
 
-        // First Escape clears selection and is consumed; second Escape is NOT consumed.
+        // First Escape clears selection; second Escape propagates.
         let (handled, _) = inst.handle_key(&ctx, &Key::Named(Named::Escape), Modifiers::empty());
         assert!(handled);
-        assert!(!inst.has_selection());
+        assert!(!inst.cursor.has_selection());
         let (handled, _) = inst.handle_key(&ctx, &Key::Named(Named::Escape), Modifiers::empty());
         assert!(!handled);
 
@@ -1469,7 +1679,7 @@ mod tests {
             inst.handle_key(&ctx, &Key::Character("a".into()), primary_modifier());
         assert!(handled);
         assert_eq!(
-            inst.selected_text().as_deref(),
+            selected(&inst).as_deref(),
             Some("hello world\nhi\nthird line here")
         );
 
@@ -1484,6 +1694,26 @@ mod tests {
         );
         let _ = inst.update(&ctx, PreviewEvent::TextCursorDrag { line: 0, col: 5 });
         let _ = inst.update(&ctx, PreviewEvent::CursorDragEnd);
-        assert_eq!(inst.selected_text().as_deref(), Some("ello"));
+        assert_eq!(selected(&inst).as_deref(), Some("ello"));
+
+        // Double-click word & triple-click line
+        let _ = inst.update(
+            &ctx,
+            PreviewEvent::TextCursorMultiClick {
+                line: 0,
+                col: 7,
+                clicks: 2,
+            },
+        );
+        assert_eq!(selected(&inst).as_deref(), Some("world"));
+        let _ = inst.update(
+            &ctx,
+            PreviewEvent::TextCursorMultiClick {
+                line: 0,
+                col: 7,
+                clicks: 3,
+            },
+        );
+        assert_eq!(selected(&inst).as_deref(), Some("hello world"));
     }
 }

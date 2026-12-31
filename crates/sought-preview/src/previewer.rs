@@ -61,6 +61,7 @@ pub struct Previewer {
     active_idx: usize,
     instance: Option<Box<dyn PreviewInstance>>,
     generation_counter: u64,
+    pending_load: bool,
 }
 
 impl Previewer {
@@ -97,35 +98,68 @@ impl Previewer {
             active_idx: 0,
             instance: None,
             generation_counter: 1,
+            pending_load: false,
         };
         let task = previewer.start_initial_load();
         (previewer, task)
     }
 
-    /// Replace the previewed entry (used by inline Quick View when the active panel cursor moves).
-    /// Returns immediately with `Task::none()` if the entry path and filesystem are unchanged.
+    /// Replace the previewed entry immediately and start background loading.
+    /// Returns `Task::none()` if the entry path, filesystem, and matched viewer modules are unchanged.
     pub fn set_entry(
         &mut self,
         fs: Arc<dyn FileSystem>,
         entry: FileEntry,
         config: PreviewConfig,
     ) -> Task<PreviewMessage> {
-        let same_target = Arc::ptr_eq(&self.ctx.fs, &fs)
-            && self.entry.path == entry.path
-            && self.entry.mime_type == entry.mime_type;
-        if same_target {
-            self.ctx.config = config;
+        if !self.set_entry_deferred(fs, entry, config) {
             return Task::none();
         }
-        self.cancel();
-        self.generation_counter += 1;
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.matching_modules = if entry.kind.is_dir_like() {
+        self.start_pending_load()
+    }
+
+    /// Replace the previewed entry and cancel any in-flight load, deferring the new
+    /// background load until [`Self::start_pending_load`] is called (used to debounce
+    /// rapid cursor movement in inline Quick View).
+    ///
+    /// Returns `true` if a new background load is now pending, or `false` if the target
+    /// and its matched viewer module list did not change.
+    pub fn set_entry_deferred(
+        &mut self,
+        fs: Arc<dyn FileSystem>,
+        entry: FileEntry,
+        config: PreviewConfig,
+    ) -> bool {
+        let same_path = Arc::ptr_eq(&self.ctx.fs, &fs) && self.entry.path == entry.path;
+        if same_path && self.entry.mime_type == entry.mime_type {
+            self.ctx.config = config;
+            return false;
+        }
+        let new_matching = if entry.kind.is_dir_like() {
             Vec::new()
         } else {
             self.registry
                 .matching_for(entry.mime_type.as_deref(), &entry)
         };
+        if same_path
+            && new_matching.len() == self.matching_modules.len()
+            && new_matching
+                .iter()
+                .zip(self.matching_modules.iter())
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            // Background MIME sniffing completed without changing the set of matching viewers;
+            // update metadata in place without cancelling or restarting the active viewer.
+            self.entry = entry;
+            self.ctx.mime = self.entry.mime_type.clone();
+            self.ctx.size_bytes = self.entry.size_bytes;
+            self.ctx.config = config;
+            return false;
+        }
+        self.cancel();
+        self.generation_counter += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.matching_modules = new_matching;
         self.ctx = PreviewContext {
             fs,
             path: entry.path.clone(),
@@ -139,6 +173,21 @@ impl Previewer {
         self.entry = entry;
         self.active_idx = 0;
         self.instance = None;
+        self.pending_load = !self.entry.kind.is_dir_like() && !self.matching_modules.is_empty();
+        self.pending_load
+    }
+
+    /// Returns `true` if a deferred background load is waiting for [`Self::start_pending_load`].
+    pub fn has_pending_load(&self) -> bool {
+        self.pending_load
+    }
+
+    /// Start the background load deferred by [`Self::set_entry_deferred`], if any.
+    pub fn start_pending_load(&mut self) -> Task<PreviewMessage> {
+        if !self.pending_load {
+            return Task::none();
+        }
+        self.pending_load = false;
         self.start_initial_load()
     }
 
@@ -160,6 +209,21 @@ impl Previewer {
     /// Returns `true` if a text input inside the active viewer currently has focus.
     pub fn input_focused(&self) -> bool {
         self.instance.as_ref().is_some_and(|i| i.input_focused())
+    }
+
+    /// Returns `true` while the active viewer has a transient feedback toast that needs
+    /// periodic timer ticks to expire.
+    pub fn has_transient_feedback(&self) -> bool {
+        self.instance
+            .as_ref()
+            .is_some_and(|i| i.has_transient_feedback())
+    }
+
+    /// Advance transient feedback timers in the active viewer.
+    pub fn tick_transient_feedback(&mut self, now: std::time::Instant) {
+        if let Some(instance) = &mut self.instance {
+            instance.tick_transient_feedback(now);
+        }
     }
 
     /// Keep active viewer modifiers synced with the host window.
@@ -220,24 +284,31 @@ impl Previewer {
         let path = self.ctx.path.clone();
         let generation = self.ctx.generation;
         let cancel = Arc::clone(&self.ctx.cancel);
-        crate::stream::run_on_worker(move || {
-            if cancel.load(Ordering::Acquire) {
-                return PreviewMessage::SniffReady {
-                    generation,
-                    binary: false,
-                };
-            }
-            let binary = sniff_binary_sample(&fs, &path, 4096)
-                .map(|b| is_likely_binary(&b))
-                .unwrap_or(false);
-            PreviewMessage::SniffReady { generation, binary }
-        })
+        crate::stream::run_on_worker_or(
+            PreviewMessage::SniffReady {
+                generation,
+                binary: false,
+            },
+            move || {
+                if cancel.load(Ordering::Acquire) {
+                    return PreviewMessage::SniffReady {
+                        generation,
+                        binary: false,
+                    };
+                }
+                let binary = sniff_binary_sample(&fs, &path, 4096)
+                    .map(|b| is_likely_binary(&b))
+                    .unwrap_or(false);
+                PreviewMessage::SniffReady { generation, binary }
+            },
+        )
     }
 
     fn activate_module(&mut self, idx: usize) -> Task<PreviewMessage> {
         let Some(module) = self.matching_modules.get(idx).cloned() else {
             return Task::none();
         };
+        self.pending_load = false;
         self.ctx.cancel.store(true, Ordering::Release);
         self.generation_counter += 1;
         self.ctx.generation = self.generation_counter;

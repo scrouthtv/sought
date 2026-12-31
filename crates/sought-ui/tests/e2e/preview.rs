@@ -426,3 +426,176 @@ fn html_preview_defaults_renders_and_switches_to_code() {
     h.press_char("q");
     assert!(h.app.preview.windows.is_empty());
 }
+
+#[test]
+fn hex_ascii_selection_copy_inspector_toast_and_jump_input_escape() {
+    use sought_clipboard::{ClipboardContent, ClipboardData, ClipboardDataKind};
+    use sought_preview::{HexColumn, PreviewEvent, PreviewMessage};
+    use std::time::{Duration, Instant};
+
+    let mut h = TestHarness::new_with_fixture();
+    h.fs.add_file(
+        "/home/alex/projects/sought/sample.bin",
+        b"Hello\x00World!1234".to_vec(),
+    );
+    h.press_char_with_mods("r", primary_mod());
+
+    let bin_idx = h.cursor_index_of(Side::Left, "sample.bin");
+    h.update(Message::RowClicked(Side::Left, bin_idx));
+    h.press_named(Named::F3);
+    let hex_id = *h.app.preview.windows.keys().next().expect("hex window open");
+    assert_eq!(
+        h.app.preview.windows.get(&hex_id).unwrap().active_module_label(),
+        Some("Hex")
+    );
+
+    // Select "Hello" in the ASCII column and press Ctrl+C -> copies ASCII text.
+    h.update(Message::PreviewWindow(
+        hex_id,
+        PreviewMessage::Event(PreviewEvent::HexCursorPress {
+            byte_idx: 0,
+            column: HexColumn::Ascii,
+            extend: false,
+        }),
+    ));
+    h.update(Message::PreviewWindow(
+        hex_id,
+        PreviewMessage::Event(PreviewEvent::HexCursorDrag { byte_idx: 4 }),
+    ));
+    h.update(Message::PreviewWindow(
+        hex_id,
+        PreviewMessage::Event(PreviewEvent::CursorDragEnd),
+    ));
+    h.press_char_with_mods("c", primary_mod());
+    assert_eq!(
+        h.clipboard.snapshot(),
+        ClipboardContent::Data(ClipboardData::new(
+            ClipboardDataKind::Text,
+            b"Hello".to_vec()
+        ))
+    );
+
+    // Tab switches active column to Hex, so Ctrl+C copies uppercase hex bytes instead.
+    h.press_named(Named::Tab);
+    h.press_char_with_mods("c", primary_mod());
+    assert_eq!(
+        h.clipboard.snapshot(),
+        ClipboardContent::Data(ClipboardData::new(
+            ClipboardDataKind::Text,
+            b"48 65 6C 6C 6F".to_vec()
+        ))
+    );
+
+    // Clicking a Data Inspector value copies it, activates the "Copied" toast, and renders cleanly.
+    h.update(Message::PreviewWindow(
+        hex_id,
+        PreviewMessage::Event(PreviewEvent::HexCopyInspectorValue {
+            label: "int8",
+            value: "72".to_string(),
+        }),
+    ));
+    assert_eq!(
+        h.clipboard.snapshot(),
+        ClipboardContent::Data(ClipboardData::new(
+            ClipboardDataKind::Text,
+            b"72".to_vec()
+        ))
+    );
+    assert!(h.app.preview.any_transient_feedback());
+    h.assert_window_renders(hex_id, Size::new(760.0, 520.0));
+    h.app
+        .preview
+        .tick_transient_feedback(Instant::now() + Duration::from_secs(2));
+    assert!(!h.app.preview.any_transient_feedback());
+
+    // Focusing jump_input isolates 'q' and lets a single Escape unfocus without closing.
+    h.update(Message::PreviewWindow(
+        hex_id,
+        PreviewMessage::Event(PreviewEvent::JumpInputFocused(true)),
+    ));
+    assert!(h.app.preview.any_input_focused());
+    h.press_char("q");
+    assert_eq!(h.app.preview.windows.len(), 1);
+    h.press_named(Named::Escape);
+    assert!(!h.app.preview.any_input_focused());
+    assert_eq!(h.app.preview.windows.len(), 1);
+
+    h.press_char("q");
+    assert!(h.app.preview.windows.is_empty());
+}
+
+#[test]
+fn quick_view_rapid_sweep_debounces_background_load() {
+    use std::time::{Duration, Instant};
+
+    let mut h = TestHarness::new_with_fixture();
+    h.fs.add_file("/home/alex/projects/sought/one.txt", b"first file\n".to_vec());
+    h.fs.add_file("/home/alex/projects/sought/two.txt", b"second file\n".to_vec());
+    h.press_char_with_mods("r", primary_mod());
+
+    h.update(Message::ToggleQuickView);
+    assert!(h.app.preview.is_quick_view_active());
+
+    let one_idx = h.cursor_index_of(Side::Left, "one.txt");
+    let two_idx = h.cursor_index_of(Side::Left, "two.txt");
+
+    // First selection after toggle starts immediately (no pending debounce).
+    h.update(Message::RowClicked(Side::Left, one_idx));
+    assert!(!h.app.preview.has_pending_quick_view());
+
+    // Rapid second move (<120ms later) updates header immediately and defers heavy loading.
+    h.update(Message::RowClicked(Side::Left, two_idx));
+    assert!(h.app.preview.has_pending_quick_view());
+    assert_eq!(
+        h.app
+            .preview
+            .quick_view
+            .as_ref()
+            .unwrap()
+            .previewer
+            .entry()
+            .display_file_name(),
+        "two.txt"
+    );
+
+    // Flushing once the debounce interval elapses starts the deferred load.
+    let flush = h
+        .app
+        .flush_quick_view_debounce_at(Instant::now() + Duration::from_millis(200));
+    h.run_task(flush);
+    assert!(!h.app.preview.has_pending_quick_view());
+    h.assert_window_renders(h.main_window(), TEST_WINDOW_SIZE);
+}
+
+#[test]
+fn preview_open_url_enforces_scheme_allowlist() {
+    use sought_preview::{PreviewEvent, PreviewMessage};
+
+    let mut h = TestHarness::new_with_local_mock_fixture();
+    let idx = h.cursor_index_of(Side::Left, "README.md");
+    h.update(Message::RowClicked(Side::Left, idx));
+    h.press_named(Named::F3);
+    let win_id = *h.app.preview.windows.keys().next().expect("preview open");
+
+    for blocked in [
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "/bin/sh",
+    ] {
+        h.update(Message::PreviewWindow(
+            win_id,
+            PreviewMessage::Event(PreviewEvent::OpenUrl(blocked.to_string())),
+        ));
+    }
+    assert!(
+        h.launch_events().is_empty(),
+        "unsafe URL schemes must never reach OS launcher"
+    );
+
+    h.update(Message::PreviewWindow(
+        win_id,
+        PreviewMessage::Event(PreviewEvent::OpenUrl("https://example.com".to_string())),
+    ));
+    assert_eq!(h.launch_events().len(), 1);
+}
