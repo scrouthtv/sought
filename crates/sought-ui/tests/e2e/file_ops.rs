@@ -393,3 +393,27 @@ fn fs_watch_debounces_listener_creation_and_reloads_active_panel() {
     assert!(left_names.contains(&"shared_update.txt".to_string()));
     assert!(right_names.contains(&"shared_update.txt".to_string()));
 }
+
+#[test]
+fn f6_keeps_source_tree_when_move_listing_fails() {
+    let fs = std::sync::Arc::new(sought_fs::MockFs::new(false));
+    fs.add_file("/left/selected/shown", b"shown".to_vec());
+    fs.add_file("/left/selected/sub/missing", b"must survive".to_vec());
+    fs.add_dir("/right");
+    fs.fail_move_listing("/left/selected/sub");
+    let mut h = TestHarness::with_fs_and_stores(
+        fs,
+        PathBuf::from("/left"),
+        PathBuf::from("/right"),
+        sought_config::MemoryConfigStore::new(),
+        sought_config::MemorySessionStore::new(),
+    );
+    let row = h.cursor_index_of(Side::Left, "selected");
+    h.update(Message::RowClicked(Side::Left, row));
+    h.press_named(Named::F6);
+    h.update(Message::DialogConfirm);
+    h.wait_for_active_op();
+    assert!(h.fs_exists("/left/selected/shown"));
+    assert!(h.fs_exists("/left/selected/sub/missing"));
+    assert!(h.app.active_panel().error.as_deref().is_some_and(|error| error.contains("Source retained")));
+}

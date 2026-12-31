@@ -652,25 +652,28 @@ fn run_operation(
         guard.bytes_total = bytes_total;
     }
 
+    let mut retained_source = None;
     for (src, dest, already_resolved_overwrite) in streaming_sources {
         if ctx.cancelled.load(Ordering::SeqCst) {
             return Ok(());
         }
+        let mut cleanup = MoveCleanup::default();
+        let moving = kind == FileOpKind::Move;
+        let mut skipped = false;
         if src_fs.is_dir(&src) {
-            let mut skipped_any = false;
             copy_dir_recursive(
                 src_fs.as_ref(),
                 dst_fs.as_ref(),
                 &src,
                 &dest,
                 ctx,
-                &mut skipped_any,
+                &mut skipped,
+                moving.then_some(&mut cleanup),
             )?;
-            if kind == FileOpKind::Move && !skipped_any && !ctx.cancelled.load(Ordering::SeqCst) {
-                src_fs.remove_dir_all(&src)?;
-            }
         } else {
-            let mut skipped = false;
+            if moving {
+                cleanup.observe(src_fs.as_ref(), &src)?;
+            }
             copy_single_file(
                 src_fs.as_ref(),
                 dst_fs.as_ref(),
@@ -680,10 +683,22 @@ fn run_operation(
                 ctx,
                 &mut skipped,
             )?;
-            if kind == FileOpKind::Move && !skipped && !ctx.cancelled.load(Ordering::SeqCst) {
-                src_fs.remove_file(&src)?;
+        }
+        if moving && !ctx.cancelled.load(Ordering::SeqCst) {
+            if skipped {
+                retained_source.get_or_insert_with(|| {
+                    format!("Source retained after a skipped item: '{}'", src.display())
+                });
+            } else if let Err(error) = cleanup.remove(src_fs.as_ref(), ctx.cancelled) {
+                retained_source.get_or_insert_with(|| {
+                    format!("Copied with source entries retained in '{}': {error}", src.display())
+                });
             }
         }
+    }
+
+    if let Some(message) = retained_source {
+        return Err(message);
     }
 
     Ok(())
@@ -714,6 +729,40 @@ fn is_same_or_descendant(fs: &dyn FileSystem, dir: &Path, candidate: &Path) -> b
     cand_canon == dir_canon || cand_canon.starts_with(&dir_canon)
 }
 
+/// The transfer records source stamps before copying and defers cleanup until the whole
+/// selected tree has been read successfully. Files and directories are removed in postorder.
+#[derive(Default)]
+struct MoveCleanup {
+    entries: Vec<(PathBuf, Option<crate::MoveSourceStamp>)>,
+}
+
+impl MoveCleanup {
+    fn observe(&mut self, fs: &dyn FileSystem, path: &Path) -> Result<(), String> {
+        self.entries.push((path.to_path_buf(), fs.move_source_stamp(path)?));
+        Ok(())
+    }
+
+    fn remove(self, fs: &dyn FileSystem, cancelled: &AtomicBool) -> Result<(), String> {
+        for (path, expected) in &self.entries {
+            if cancelled.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            if expected.is_none() || fs.move_source_stamp(path)? != *expected {
+                return Err(format!("Source changed or could not be verified: '{}'", path.display()));
+            }
+        }
+        // Observations are recorded before descending, so reverse order is bottom-up.
+        for (path, expected) in self.entries.into_iter().rev() {
+            if cancelled.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let expected = expected.expect("source stamp verified before cleanup");
+            fs.remove_copied_source(&path, &expected)?;
+        }
+        Ok(())
+    }
+}
+
 fn copy_dir_recursive(
     src_fs: &dyn FileSystem,
     dst_fs: &dyn FileSystem,
@@ -721,7 +770,11 @@ fn copy_dir_recursive(
     dest: &Path,
     ctx: &mut OpContext<'_>,
     skipped_any: &mut bool,
+    mut cleanup: Option<&mut MoveCleanup>,
 ) -> Result<(), String> {
+    if let Some(plan) = cleanup.as_deref_mut() {
+        plan.observe(src_fs, src)?;
+    }
     let mut target_dir = dest.to_path_buf();
     if dst_fs.exists(&target_dir) {
         if !dst_fs.is_dir(&target_dir) {
@@ -747,7 +800,13 @@ fn copy_dir_recursive(
         dst_fs.create_dir(&target_dir)?;
     }
 
-    let entries = src_fs.read_directory_unsorted(src)?;
+    let entries = if cleanup.is_some() {
+        src_fs.list_move_source(src).map_err(|error| {
+            format!("Cannot fully enumerate '{}'. Source retained: {error}", src.display())
+        })?
+    } else {
+        src_fs.read_directory_unsorted(src)?
+    };
     for entry in entries {
         if ctx.cancelled.load(Ordering::SeqCst) {
             return Ok(());
@@ -757,8 +816,13 @@ fn copy_dir_recursive(
         }
         let child_dest = target_dir.join(entry.display_file_name());
         if entry.kind.is_dir_like() {
-            copy_dir_recursive(src_fs, dst_fs, &entry.path, &child_dest, ctx, skipped_any)?;
+            copy_dir_recursive(
+                src_fs, dst_fs, &entry.path, &child_dest, ctx, skipped_any, cleanup.as_deref_mut(),
+            )?;
         } else {
+            if let Some(plan) = cleanup.as_deref_mut() {
+                plan.observe(src_fs, &entry.path)?;
+            }
             copy_single_file(
                 src_fs,
                 dst_fs,
@@ -867,6 +931,53 @@ mod tests {
     use crate::MockFs;
     use crate::LocalFs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn incomplete_move_listing_keeps_the_entire_source_tree() {
+        let src = Arc::new(MockFs::new(false));
+        let dst = Arc::new(MockFs::new(false));
+        src.add_file("/source/a", b"shown".to_vec());
+        src.add_file("/source/sub/b", b"unlisted".to_vec());
+        src.fail_move_listing("/source/sub");
+        let state = start_move(src.clone(), dst, vec!["/source".into()], "/".into()).wait().state;
+
+        assert!(matches!(state, FileOpState::Failed(message) if message.contains("Source retained")));
+        assert!(src.exists(Path::new("/source/a")));
+        assert!(src.exists(Path::new("/source/sub/b")));
+    }
+
+    #[test]
+    fn replacement_and_new_child_during_transfer_are_retained() {
+        let src = Arc::new(MockFs::new(false));
+        let dst = Arc::new(MockFs::new(false));
+        src.add_file("/source/original", b"old".to_vec());
+        dst.add_dir("/target/source");
+        let hook_source = Arc::clone(&src);
+        let once = AtomicBool::new(false);
+        let _watch = dst.watch_directory(Path::new("/target/source"), Box::new(move |_| {
+            if !once.swap(true, Ordering::SeqCst) {
+                hook_source.add_file("/source/original", b"new".to_vec());
+                hook_source.add_file("/source/late", b"late".to_vec());
+            }
+        })).unwrap();
+        let state = start_move_interactive(src.clone(), dst.clone(), vec!["/source".into()], "/target".into()).wait().state;
+
+        assert!(matches!(state, FileOpState::Failed(message) if message.contains("retained")));
+        assert_eq!(dst.read_file_bytes(Path::new("/target/source/original")).unwrap(), b"old");
+        assert_eq!(src.read_file_bytes(Path::new("/source/original")).unwrap(), b"new");
+        assert!(src.exists(Path::new("/source/late")));
+    }
+
+    #[test]
+    fn empty_only_cleanup_protects_a_child_created_after_revalidation() {
+        let src = MockFs::new(false);
+        let directory = Path::new("/source");
+        src.add_dir(directory);
+        let stamp = src.move_source_stamp(directory).unwrap().unwrap();
+        src.add_file("/source/new", b"new".to_vec());
+        assert!(src.remove_copied_source(directory, &stamp).is_err());
+        assert!(src.exists(Path::new("/source/new")));
+    }
 
     #[test]
     fn intra_fs_move_uses_fast_rename() {
