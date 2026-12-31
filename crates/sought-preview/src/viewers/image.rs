@@ -292,100 +292,113 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for ImageSelectionOverlay
         let scrim = Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.40));
         use iced::advanced::Renderer as _;
 
-        // Top, bottom, left, right semi-transparent scrims outside the selection.
-        let top_h = (sr.y - displayed.y).max(0.0);
-        if top_h > 0.0 {
-            renderer.fill_quad(
-                Quad {
-                    bounds: Rectangle::new(displayed.position(), Size::new(displayed.width, top_h)),
-                    border: Border::default(),
-                    shadow: Shadow::default(),
-                    snap: true,
-                },
-                scrim,
-            );
-        }
-        let bot_y = sr.y + sr.height;
-        let bot_h = (displayed.y + displayed.height - bot_y).max(0.0);
-        if bot_h > 0.0 {
-            renderer.fill_quad(
-                Quad {
-                    bounds: Rectangle::new(
-                        Point::new(displayed.x, bot_y),
-                        Size::new(displayed.width, bot_h),
-                    ),
-                    border: Border::default(),
-                    shadow: Shadow::default(),
-                    snap: true,
-                },
-                scrim,
-            );
-        }
-        let left_w = (sr.x - displayed.x).max(0.0);
-        if left_w > 0.0 {
-            renderer.fill_quad(
-                Quad {
-                    bounds: Rectangle::new(Point::new(displayed.x, sr.y), Size::new(left_w, sr.height)),
-                    border: Border::default(),
-                    shadow: Shadow::default(),
-                    snap: true,
-                },
-                scrim,
-            );
-        }
-        let right_x = sr.x + sr.width;
-        let right_w = (displayed.x + displayed.width - right_x).max(0.0);
-        if right_w > 0.0 {
-            renderer.fill_quad(
-                Quad {
-                    bounds: Rectangle::new(Point::new(right_x, sr.y), Size::new(right_w, sr.height)),
-                    border: Border::default(),
-                    shadow: Shadow::default(),
-                    snap: true,
-                },
-                scrim,
-            );
-        }
+        // Draw scrim, selection border, and corner handles in a higher layer so `iced_wgpu`
+        // composites them ON TOP OF the raster image (within a single layer, quads draw first).
+        renderer.with_layer(layout.bounds(), |renderer| {
+            // Top, bottom, left, right semi-transparent scrims outside the selection.
+            let top_h = (sr.y - displayed.y).max(0.0);
+            if top_h > 0.0 {
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(
+                            displayed.position(),
+                            Size::new(displayed.width, top_h),
+                        ),
+                        border: Border::default(),
+                        shadow: Shadow::default(),
+                        snap: true,
+                    },
+                    scrim,
+                );
+            }
+            let bot_y = sr.y + sr.height;
+            let bot_h = (displayed.y + displayed.height - bot_y).max(0.0);
+            if bot_h > 0.0 {
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(
+                            Point::new(displayed.x, bot_y),
+                            Size::new(displayed.width, bot_h),
+                        ),
+                        border: Border::default(),
+                        shadow: Shadow::default(),
+                        snap: true,
+                    },
+                    scrim,
+                );
+            }
+            let left_w = (sr.x - displayed.x).max(0.0);
+            if left_w > 0.0 {
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(
+                            Point::new(displayed.x, sr.y),
+                            Size::new(left_w, sr.height),
+                        ),
+                        border: Border::default(),
+                        shadow: Shadow::default(),
+                        snap: true,
+                    },
+                    scrim,
+                );
+            }
+            let right_x = sr.x + sr.width;
+            let right_w = (displayed.x + displayed.width - right_x).max(0.0);
+            if right_w > 0.0 {
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(
+                            Point::new(right_x, sr.y),
+                            Size::new(right_w, sr.height),
+                        ),
+                        border: Border::default(),
+                        shadow: Shadow::default(),
+                        snap: true,
+                    },
+                    scrim,
+                );
+            }
 
-        // Crisp accent selection border.
-        let accent = to_color(self.palette.accent);
-        renderer.fill_quad(
-            Quad {
-                bounds: sr,
-                border: Border {
-                    color: accent,
-                    width: 1.5,
-                    radius: 0.0.into(),
-                },
-                shadow: Shadow::default(),
-                snap: true,
-            },
-            Background::Color(Color::TRANSPARENT),
-        );
-
-        // Corner handle indicators (6x6px).
-        let hs = 6.0;
-        let corners = [
-            Point::new(sr.x - hs * 0.5, sr.y - hs * 0.5),
-            Point::new(sr.x + sr.width - hs * 0.5, sr.y - hs * 0.5),
-            Point::new(sr.x - hs * 0.5, sr.y + sr.height - hs * 0.5),
-            Point::new(sr.x + sr.width - hs * 0.5, sr.y + sr.height - hs * 0.5),
-        ];
-        for c in corners {
+            // Crisp accent selection border.
+            let accent = to_color(self.palette.accent);
             renderer.fill_quad(
                 Quad {
-                    bounds: Rectangle::new(c, Size::new(hs, hs)),
+                    bounds: sr,
                     border: Border {
-                        color: Color::WHITE,
-                        width: 1.0,
-                        radius: 1.0.into(),
+                        color: accent,
+                        width: 1.5,
+                        radius: 0.0.into(),
                     },
                     shadow: Shadow::default(),
                     snap: true,
                 },
-                Background::Color(accent),
+                Background::Color(Color::TRANSPARENT),
             );
-        }
+
+            // Corner handle indicators (6x6px).
+            let hs = 6.0;
+            let corners = [
+                Point::new(sr.x - hs * 0.5, sr.y - hs * 0.5),
+                Point::new(sr.x + sr.width - hs * 0.5, sr.y - hs * 0.5),
+                Point::new(sr.x - hs * 0.5, sr.y + sr.height - hs * 0.5),
+                Point::new(sr.x + sr.width - hs * 0.5, sr.y + sr.height - hs * 0.5),
+            ];
+            for c in corners {
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(c, Size::new(hs, hs)),
+                        border: Border {
+                            color: Color::WHITE,
+                            width: 1.0,
+                            radius: 1.0.into(),
+                        },
+                        shadow: Shadow::default(),
+                        snap: true,
+                    },
+                    Background::Color(accent),
+                );
+            }
+        });
     }
 }
 
@@ -585,6 +598,14 @@ impl PreviewInstance for ImageInstance {
 
     fn set_modifiers(&mut self, modifiers: Modifiers) {
         self.pan_zoom.modifiers = modifiers;
+    }
+
+    fn has_selection(&self) -> bool {
+        !self.is_svg && self.active_selection().is_some()
+    }
+
+    fn clear_selection(&mut self) {
+        ImageInstance::clear_selection(self);
     }
 
     fn handle_key(

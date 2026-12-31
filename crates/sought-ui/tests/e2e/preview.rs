@@ -599,3 +599,70 @@ fn preview_open_url_enforces_scheme_allowlist() {
     ));
     assert_eq!(h.launch_events().len(), 1);
 }
+
+#[test]
+fn quick_view_smart_copy_keeps_panel_focus_and_copies_preview_selection() {
+    use sought_clipboard::{ClipboardContent, ClipboardData, ClipboardDataKind, ClipboardFiles, FileTransferKind};
+    use sought_preview::{PreviewEvent, PreviewMessage};
+    use std::path::PathBuf;
+
+    let mut h = TestHarness::new_with_local_mock_fixture();
+    h.fs.add_file(
+        "/home/alex/projects/sought/snippet.txt",
+        b"hello quick view\nsecond line\n".to_vec(),
+    );
+    h.press_char_with_mods("r", primary_mod());
+
+    let idx = h.cursor_index_of(Side::Left, "snippet.txt");
+    h.update(Message::RowClicked(Side::Left, idx));
+    h.update(Message::ToggleQuickView);
+    assert!(h.app.preview.is_quick_view_active());
+    assert!(!h.app.preview.is_quick_view_focused());
+
+    // Drag-select "hello" inside the unfocused Quick View pane.
+    h.update(Message::QuickView(PreviewMessage::Event(
+        PreviewEvent::TextCursorPress {
+            line: 0,
+            col: 0,
+            extend: false,
+        },
+    )));
+    h.update(Message::QuickView(PreviewMessage::Event(
+        PreviewEvent::TextCursorDrag { line: 0, col: 5 },
+    )));
+    h.update(Message::QuickView(PreviewMessage::Event(
+        PreviewEvent::CursorDragEnd,
+    )));
+    assert!(!h.app.preview.is_quick_view_focused());
+    assert!(h.app.preview.quick_view.as_ref().unwrap().previewer.has_selection());
+
+    // Ctrl+C copies the Quick View text selection (not the file) and shows the "Copied" toast.
+    h.press_char_with_mods("c", primary_mod());
+    assert_eq!(
+        h.clipboard.snapshot(),
+        ClipboardContent::Data(ClipboardData::new(
+            ClipboardDataKind::Text,
+            b"hello".to_vec()
+        ))
+    );
+    assert!(h.app.preview.any_transient_feedback());
+    h.assert_window_renders(h.main_window(), TEST_WINDOW_SIZE);
+
+    // Escape clears the Quick View selection while keeping Quick View open; next Ctrl+C copies the file.
+    h.press_named(Named::Escape);
+    assert!(h.app.preview.is_quick_view_active());
+    assert!(!h.app.preview.quick_view.as_ref().unwrap().previewer.has_selection());
+    h.press_char_with_mods("c", primary_mod());
+    assert_eq!(
+        h.clipboard.snapshot(),
+        ClipboardContent::Files(ClipboardFiles {
+            kind: FileTransferKind::Copy,
+            paths: vec![PathBuf::from("/home/alex/projects/sought/snippet.txt")],
+        })
+    );
+
+    // ArrowUp still navigates the file list immediately because panel focus never left.
+    let before = h.app.active_panel().cursor;
+    h.press_named(Named::ArrowUp);
+    assert_ne!(h.app.active_panel().cursor, before);
+}

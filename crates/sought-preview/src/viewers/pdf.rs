@@ -752,43 +752,48 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for PdfPageOverlay<'_> {
         };
         use iced::advanced::Renderer as _;
 
-        if let Some((start, end)) = self.sel_range {
-            let sel_bg = Background::Color(to_color(self.palette.selection_bg).scale_alpha(0.38));
-            let s = start.min(tl.glyphs.len());
-            let e = end.min(tl.glyphs.len().saturating_sub(1));
-            if s <= e && !tl.glyphs.is_empty() {
-                for g in &tl.glyphs[s..=e] {
-                    let gx = bounds.x + g.x0 * bounds.width;
-                    let gy = bounds.y + g.y0 * bounds.height;
-                    let gw = ((g.x1 - g.x0) * bounds.width).max(1.0);
-                    let gh = ((g.y1 - g.y0) * bounds.height).max(2.0);
-                    renderer.fill_quad(
-                        Quad {
-                            bounds: Rectangle::new(Point::new(gx, gy), Size::new(gw, gh)),
-                            border: Border::default(),
-                            shadow: Shadow::default(),
-                            snap: true,
-                        },
-                        sel_bg,
-                    );
+        // Draw selection/caret in a higher layer so `iced_wgpu` composites them ON TOP OF
+        // the PDF page raster image (within a single layer, quads render underneath images).
+        renderer.with_layer(bounds, |renderer| {
+            if let Some((start, end)) = self.sel_range {
+                let sel_bg =
+                    Background::Color(to_color(self.palette.selection_bg).scale_alpha(0.38));
+                let s = start.min(tl.glyphs.len());
+                let e = end.min(tl.glyphs.len().saturating_sub(1));
+                if s <= e && !tl.glyphs.is_empty() {
+                    for g in &tl.glyphs[s..=e] {
+                        let gx = bounds.x + g.x0 * bounds.width;
+                        let gy = bounds.y + g.y0 * bounds.height;
+                        let gw = ((g.x1 - g.x0) * bounds.width).max(1.0);
+                        let gh = ((g.y1 - g.y0) * bounds.height).max(2.0);
+                        renderer.fill_quad(
+                            Quad {
+                                bounds: Rectangle::new(Point::new(gx, gy), Size::new(gw, gh)),
+                                border: Border::default(),
+                                shadow: Shadow::default(),
+                                snap: true,
+                            },
+                            sel_bg,
+                        );
+                    }
                 }
+            } else if let Some(idx) = self.caret_glyph
+                && let Some(g) = tl.glyphs.get(idx)
+            {
+                let gx = bounds.x + g.x0 * bounds.width;
+                let gy = bounds.y + g.y0 * bounds.height;
+                let gh = ((g.y1 - g.y0) * bounds.height).max(6.0);
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(Point::new(gx, gy), Size::new(2.0, gh)),
+                        border: Border::default(),
+                        shadow: Shadow::default(),
+                        snap: true,
+                    },
+                    Background::Color(to_color(self.palette.accent)),
+                );
             }
-        } else if let Some(idx) = self.caret_glyph
-            && let Some(g) = tl.glyphs.get(idx)
-        {
-            let gx = bounds.x + g.x0 * bounds.width;
-            let gy = bounds.y + g.y0 * bounds.height;
-            let gh = ((g.y1 - g.y0) * bounds.height).max(6.0);
-            renderer.fill_quad(
-                Quad {
-                    bounds: Rectangle::new(Point::new(gx, gy), Size::new(2.0, gh)),
-                    border: Border::default(),
-                    shadow: Shadow::default(),
-                    snap: true,
-                },
-                Background::Color(to_color(self.palette.accent)),
-            );
-        }
+        });
     }
 }
 
@@ -1952,6 +1957,31 @@ impl PreviewInstance for PdfInstance {
 
     fn set_modifiers(&mut self, modifiers: Modifiers) {
         self.pan_zoom.modifiers = modifiers;
+    }
+
+    fn has_selection(&self) -> bool {
+        matches!(
+            &self.state,
+            PdfState::Ready {
+                selection_anchor: Some(a),
+                selection_cursor: Some(c),
+                ..
+            } if a != c
+        )
+    }
+
+    fn clear_selection(&mut self) {
+        if let PdfState::Ready {
+            selection_anchor,
+            selection_cursor,
+            dragging_selection,
+            ..
+        } = &mut self.state
+        {
+            *selection_anchor = None;
+            *selection_cursor = None;
+            *dragging_selection = false;
+        }
     }
 
     fn scroll_by(&mut self, _ctx: &PreviewContext, delta_y: f32) -> Task<PreviewEvent> {

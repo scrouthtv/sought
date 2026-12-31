@@ -7,14 +7,16 @@ use iced::alignment::Vertical;
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::{button, column, container, row, text, Space};
-use iced::{Element, Length, Padding, Task};
+use iced::{Background, Border, Element, Length, Padding, Task};
 use sought_config::{FontSpec, PreviewConfig};
 use sought_fs::{format_size, FileEntry, FileSystem};
 use sought_theme::AppPalette;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 static NEXT_SCROLL_ID: AtomicU64 = AtomicU64::new(1);
+const COPIED_TOAST_DURATION: Duration = Duration::from_millis(1500);
 
 /// Presentation mode of a [`Previewer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +64,7 @@ pub struct Previewer {
     instance: Option<Box<dyn PreviewInstance>>,
     generation_counter: u64,
     pending_load: bool,
+    copied_feedback: Option<(String, Instant)>,
 }
 
 impl Previewer {
@@ -99,6 +102,7 @@ impl Previewer {
             instance: None,
             generation_counter: 1,
             pending_load: false,
+            copied_feedback: None,
         };
         let task = previewer.start_initial_load();
         (previewer, task)
@@ -173,6 +177,7 @@ impl Previewer {
         self.entry = entry;
         self.active_idx = 0;
         self.instance = None;
+        self.copied_feedback = None;
         self.pending_load = !self.entry.kind.is_dir_like() && !self.matching_modules.is_empty();
         self.pending_load
     }
@@ -211,16 +216,48 @@ impl Previewer {
         self.instance.as_ref().is_some_and(|i| i.input_focused())
     }
 
-    /// Returns `true` while the active viewer has a transient feedback toast that needs
-    /// periodic timer ticks to expire.
-    pub fn has_transient_feedback(&self) -> bool {
-        self.instance
-            .as_ref()
-            .is_some_and(|i| i.has_transient_feedback())
+    /// Returns `true` if the active viewer currently has a text, byte, or image selection.
+    pub fn has_selection(&self) -> bool {
+        self.instance.as_ref().is_some_and(|i| i.has_selection())
     }
 
-    /// Advance transient feedback timers in the active viewer.
+    /// Clear any active selection inside the active viewer.
+    pub fn clear_selection(&mut self) {
+        if let Some(instance) = &mut self.instance {
+            instance.clear_selection();
+        }
+    }
+
+    /// Trigger a copy of the active viewer's current selection (used for Smart `Ctrl+C` in Quick View).
+    pub fn copy_selection(&mut self) -> PreviewAction {
+        if !self.has_selection() {
+            return PreviewAction::None;
+        }
+        let primary = if cfg!(target_os = "macos") {
+            Modifiers::COMMAND
+        } else {
+            Modifiers::CTRL
+        };
+        self.handle_key(Key::Character("c".into()), primary)
+    }
+
+    /// Returns `true` while the previewer or active viewer has a transient feedback toast
+    /// that needs periodic timer ticks to expire.
+    pub fn has_transient_feedback(&self) -> bool {
+        self.copied_feedback.is_some()
+            || self
+                .instance
+                .as_ref()
+                .is_some_and(|i| i.has_transient_feedback())
+    }
+
+    /// Advance transient feedback timers in the previewer and active viewer.
     pub fn tick_transient_feedback(&mut self, now: std::time::Instant) {
+        if let Some((_, expires_at)) = &self.copied_feedback
+            && now >= *expires_at
+        {
+            self.copied_feedback = None;
+        }
         if let Some(instance) = &mut self.instance {
             instance.tick_transient_feedback(now);
         }
@@ -343,8 +380,16 @@ impl Previewer {
                 PreviewAction::Task(self.activate_module(idx))
             }
             PreviewMessage::Event(PreviewEvent::OpenUrl(url)) => PreviewAction::OpenUrl(url),
-            PreviewMessage::Event(PreviewEvent::CopyText(text)) => PreviewAction::CopyText(text),
+            PreviewMessage::Event(PreviewEvent::CopyText(text)) => {
+                self.copied_feedback =
+                    Some(("Copied".to_string(), Instant::now() + COPIED_TOAST_DURATION));
+                PreviewAction::CopyText(text)
+            }
             PreviewMessage::Event(PreviewEvent::CopyImagePng(png)) => {
+                self.copied_feedback = Some((
+                    "Copied image".to_string(),
+                    Instant::now() + COPIED_TOAST_DURATION,
+                ));
                 PreviewAction::CopyImagePng(png)
             }
             PreviewMessage::Event(PreviewEvent::SwitchToText) => {
@@ -455,6 +500,27 @@ impl Previewer {
                 mime_text = mime_text.font(f);
             }
             header_row = header_row.push(mime_text);
+        }
+
+        if let Some((feedback, _)) = &self.copied_feedback {
+            let toast = container(
+                text(feedback.as_str())
+                    .size((font_size - 2.0).max(10.0))
+                    .color(to_color(palette.accent)),
+            )
+            .padding(Padding::from([1, 7]))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(
+                    to_color(palette.accent).scale_alpha(0.16),
+                )),
+                border: Border {
+                    color: to_color(palette.accent).scale_alpha(0.55),
+                    width: 1.0,
+                    radius: 10.0.into(),
+                },
+                ..Default::default()
+            });
+            header_row = header_row.push(toast);
         }
 
         header_row = header_row.push(Space::new().width(Length::Fill));

@@ -1105,6 +1105,15 @@ impl PreviewInstance for HexInstance {
         self.modifiers = modifiers;
     }
 
+    fn has_selection(&self) -> bool {
+        HexInstance::has_selection(self)
+    }
+
+    fn clear_selection(&mut self) {
+        self.anchor = None;
+        self.dragging = false;
+    }
+
     fn input_focused(&self) -> bool {
         self.jump_focused
     }

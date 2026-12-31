@@ -876,6 +876,14 @@ impl PreviewInstance for MarkdownInstance {
         self.doc_view.cursor.modifiers = modifiers;
     }
 
+    fn has_selection(&self) -> bool {
+        self.doc_view.cursor.has_selection()
+    }
+
+    fn clear_selection(&mut self) {
+        self.doc_view.cursor.clear_selection();
+    }
+
     fn update(&mut self, ctx: &PreviewContext, event: PreviewEvent) -> Task<PreviewEvent> {
         match event {
             PreviewEvent::DocumentProgress {

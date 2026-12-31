@@ -284,6 +284,10 @@ impl Sought {
             return Task::none();
         };
         let action = qv.previewer.update(msg);
+        self.handle_quick_view_action(action)
+    }
+
+    pub(super) fn handle_quick_view_action(&mut self, action: PreviewAction) -> Task<Message> {
         match action {
             PreviewAction::None => Task::none(),
             PreviewAction::Task(t) => t.map(Message::QuickView),

@@ -184,6 +184,12 @@ pub trait PreviewInstance {
     fn input_focused(&self) -> bool {
         false
     }
+    /// Returns `true` when the viewer currently has an active text, byte, or image selection.
+    fn has_selection(&self) -> bool {
+        false
+    }
+    /// Clear any active selection inside this viewer.
+    fn clear_selection(&mut self) {}
     /// Returns `true` while a transient notification (such as a "Copied" toast) is active
     /// and needs periodic timer ticks to expire.
     fn has_transient_feedback(&self) -> bool {

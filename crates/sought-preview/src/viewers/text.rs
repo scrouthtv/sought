@@ -1004,6 +1004,14 @@ impl PreviewInstance for TextInstance {
         self.cursor.modifiers = modifiers;
     }
 
+    fn has_selection(&self) -> bool {
+        self.cursor.has_selection()
+    }
+
+    fn clear_selection(&mut self) {
+        self.cursor.clear_selection();
+    }
+
     fn update(&mut self, ctx: &PreviewContext, event: PreviewEvent) -> Task<PreviewEvent> {
         match event {
             PreviewEvent::Opaque {
