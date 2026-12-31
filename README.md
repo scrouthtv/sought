@@ -73,6 +73,7 @@ cargo run -p sought-ui --example screenshots --features papirus-icons
 - [Context Menu](docs/context-menu.md)
 - [Drag & Drop](docs/drag-and-drop.md)
 - [OS Icon Retrieval](docs/icons.md)
+- [Permissions & Privilege Elevation](docs/permissions-and-elevation.md)
 - [Tabs](docs/tabs.md)
 - [Testing & Screenshots](docs/testing-and-screenshots.md)
 

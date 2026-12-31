@@ -51,6 +51,7 @@ cargo run -p sought-ui --example screenshots --features papirus-icons --quiet
 | Session persistence (`session_store`) | `Arc<TomlSessionStore>` | `Arc<MemorySessionStore>` (`crates/sought-config/src/session.rs`) |
 | External launchers (`launcher`) | `Arc<SystemLauncher>` | `Arc<MockLauncher>` (`crates/sought-ui/src/launcher.rs`) — records `View`, `OpenWith`, `Edit`, `Terminal` |
 | Platform drag-and-drop (`dnd`) | Platform backend | `Arc<NoopDndPlatform>` (`crates/sought-ui/src/dnd.rs`) |
+| Privilege elevation (`elevation_manager`) | `Arc<SystemElevationManager>` | `Arc<MockElevationManager>` (`crates/sought-elevate/src/lib.rs`) — in-memory, never spawns helpers or prompts OS auth |
 | Theme palette (`palette`) | `detect_theme()` | `AppPalette::default_dark()` / `AppPalette::default_light()` |
 | Icons (`icons`) | `IconSet::load(...)` | `IconSet::embedded(is_dark)` — compiled-in SVGs (+ `papirus-icons` when enabled), zero OS icon lookups |
 
@@ -61,6 +62,7 @@ cargo run -p sought-ui --example screenshots --features papirus-icons --quiet
 - `add_dir_with_meta` / `add_file_with_meta`: attach `MockMeta` (`date_text`, `attr_text`, `modified`, `is_symlink`, `is_executable`) for deterministic sorting and realistic screenshots.
 - `read_file_bytes`: assert transferred file contents after copy/move operations.
 - `with_local_paths(true)`: opt-in flag so `local_path()` returns `Some(path)`. Use this **only** in tests that need to exercise host-guarded paths (such as `Enter`/`F4`/`F9`/`Open with...` with `MockLauncher`). By default `local_path()` returns `None`, matching non-local backends like SFTP or archives.
+- Permission simulation helpers (`deny_read`, `deny_write`, `deny_delete`, `deny_chmod`, `bypass_permissions_clone`, `set_mock_mode`, `set_mock_owner`): exercise `FsError::PermissionDenied`, mid-op elevation prompts, and Properties chmod/owner flows purely in memory without touching real host permissions.
 - MIME detection uses `detect_mime_from_bytes` on the in-memory byte slice, never `std::fs::File::open`.
 
 ---
@@ -69,7 +71,7 @@ cargo run -p sought-ui --example screenshots --features papirus-icons --quiet
 
 The E2E suite lives in:
 - `crates/sought-ui/tests/common/mod.rs` — reusable `TestHarness` and `build_fixture_fs()`.
-- `crates/sought-ui/tests/e2e/` — 45 integration tests split by concern into a single `e2e` test binary (`main.rs` + 10 submodules: `async_fs.rs`, `clipboard.rs`, `console.rs`, `dnd.rs`, `file_ops.rs`, `navigation.rs`, `preview.rs`, `sorting_and_filtering.rs`, `tabs.rs`, `windows_and_keyboard.rs`). Filter by module with e.g. `cargo test --quiet -p sought-ui --test e2e clipboard::`.
+- `crates/sought-ui/tests/e2e/` — integration tests split by concern into a single `e2e` test binary (`main.rs` + 11 submodules: `async_fs.rs`, `clipboard.rs`, `console.rs`, `dnd.rs`, `file_ops.rs`, `navigation.rs`, `permissions.rs`, `preview.rs`, `sorting_and_filtering.rs`, `tabs.rs`, `windows_and_keyboard.rs`). Filter by module with e.g. `cargo test --quiet -p sought-ui --test e2e permissions::`.
 
 ### How `TestHarness` Works
 
@@ -123,6 +125,7 @@ fn my_new_workflow() {
 - **`preview.rs`** (5 tests): standalone `F3` preview window & inline Quick View shortcuts, Rust code viewer default, image-to-text viewer switching, hover-driven Quick View in single-click mode, and native pinch-to-zoom routing
 - **`clipboard.rs`** (5 tests): copy/paste (same-dir duplicate & conflict), cut dimming & clear-on-paste, non-local FS virtual path safety & copy paths, create file from PNG/text clipboard data, and edit/context menu rendering with text-input isolation
 - **`async_fs.rs`** (2 tests): stale async directory-load / MIME-update cancellation and async local MIME sniffing
+- **`permissions.rs`**: interactive elevation confirmation, mid-op Copy/Move/Delete permission prompts, stale auth-completion binding, tab-scoped elevated read grants & revocation on drop/expiry, `F3` preview preflight & grant reuse, inaccessible indicator (`!`), Properties owner & chmod apply, and Properties single-`Escape` dismissal
 
 ### Common Pitfalls
 
@@ -278,5 +281,6 @@ GitHub Actions runs on every push to `main` and every pull request:
 - **Cross-platform Test & Clippy (`ubuntu-latest`, `macos-latest`, `windows-latest`)**: runs `cargo test --workspace --quiet` and `cargo clippy --workspace --quiet --all-targets --no-deps -- -D warnings`.
   - E2E tests use `primary_mod()` (`tests/common/mod.rs`) so primary shortcuts send `Command` on macOS and `Ctrl` on Linux/Windows.
   - `MockFs` overrides `FileSystem::path_separator()` to `"/"` so POSIX-style virtual test paths behave identically on Windows.
+- **Elevation security integration (`elevation-integration`, Linux & Windows)**: explicitly builds and runs the host-touching security examples outside `cargo test` (`cargo run -p sought-elevate --example security_integration` on Linux and `cargo run -p sought-elevate --example windows_security_integration` on Windows).
 - **Screenshot freshness (Linux)**: runs `python3 docs/screenshots/verify.py`, which regenerates screenshots via `cargo run -p sought-ui --quiet --example screenshots --features papirus-icons` and `docs/screenshots/combine.py`, then compares generated PNGs against the committed ones using Pillow (allowing minor cross-distro font-hinting drift while failing on real UI/dimension/missing-file changes and uploading generated PNGs as an artifact on failure).
 - **Documentation metric (PRs)**: verifies that at least 2% of changed non-lockfile, non-test/example text lines touch documentation (`docs/`, `*.md`, or Rust `//` comments). Can be bypassed for pure internal refactors or trivial bug fixes via the `skip-docs-metric` PR label.

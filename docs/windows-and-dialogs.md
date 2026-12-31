@@ -10,7 +10,7 @@ All secondary windows are managed by `Sought` in `crates/sought-ui/src/app/dialo
 
 - **Shared window settings**: Always construct `window::Settings` from `base_window_settings()`, which sets `app_icon::window_icon()` and Linux `application_id` (`"sought"`). See [`docs/icons.md`](icons.md#6-application-icon-integration-app_iconrs--buildrs) for OS-specific taskbar, Dock, and Alt+Tab icon integration.
 - **Centered placement**: Secondary windows open with `position: window::Position::Centered`.
-- **Resizing fixed-size windows**: Some window managers (e.g. KWin on Wayland) ignore `window::resize` on `resizable: false` windows. When a window needs to change size (such as progress `440×160` ↔ conflict `560×290`), open a new window at the target size, store the new `window::Id` in state **first**, and then emit `window::close(old_id)`.
+- **Resizing fixed-size windows**: Some window managers (e.g. KWin on Wayland) ignore `window::resize` on `resizable: false` windows. When a window needs to change size (such as progress `440×160` ↔ conflict `620×290` or permission prompt `620×260`), open a new window at the target size, store the new `window::Id` in state **first**, and then emit `window::close(old_id)`.
 - **Closing safely**: `handle_window_closed(id)` must match against the currently stored `window::Id`. Because the new ID is stored before closing the old window, a late `WindowClosed(old_id)` event will not clear active state or cancel an ongoing operation.
 - **No direct OS exit from secondary windows**: Only closing `self.main_window` calls `iced::exit()`.
 
@@ -67,9 +67,9 @@ All keyboard shortcuts are handled in `Sought::handle_key` (`crates/sought-ui/sr
 - **`Escape`** (`modifiers.is_empty()`):
   - Closes active modal `Dialog`, `About`, `Properties`, or `Options`.
   - **Why double-Escape happens & how to prevent it**: `iced::widget::text_input` captures `Escape` (returning `event::Status::Captured`) to unfocus itself, so `iced::keyboard::listen()` never receives the first press. Therefore:
-    1. `Sought::subscription()` **must** include every state that can hold a focused `text_input` (`self.dialog.is_some()`, `self.active_panel().filter_active && self.filter_focused`, `self.console.focused`, and any future text-input overlay/window) in its `event::listen_with` listener forwarding **captured** unmodified `Escape` presses to `Message::KeyPressed`.
+    1. `Sought::subscription()` **must** include every state that can hold a focused `text_input` (`self.dialog.is_some()`, `self.windows.options.window.is_some()`, `self.windows.properties.is_some()`, `self.active_panel().filter_active && self.filter_focused`, `self.console.focused`, and any future text-input overlay/window — centralized in `Sought::listens_for_captured_escape()`) in its `event::listen_with` listener forwarding **captured** unmodified `Escape` presses to `Message::KeyPressed`.
     2. Clearing an app-side `*_focused = false` flag alone does **not** release focus inside `iced`; the `Escape` handler must also return `command::unfocus_all()` (since `iced` 0.14 does not re-export `operation::unfocus()`, targeting a non-matching `Id` via `operation::focus` unfocuses every widget) or close the window containing the input.
-  - Cancels an active conflict prompt (while leaving a running non-conflicting progress window guarded against accidental dismissal).
+  - Cancels an active conflict or permission prompt (while leaving a running non-prompted progress window guarded against accidental dismissal).
 - **`Enter`** (`modifiers.is_empty()`):
   - Confirms active `Dialog` (both via `text_input::on_submit(Message::DialogConfirm)` and via `handle_key` so non-input dialogs like `Delete` also confirm on Enter).
   - Activates the currently selected option in the **File conflict** dialog (**Overwrite** is pre-selected; `Tab` / `Shift+Tab` cycles through all six options).
@@ -88,10 +88,12 @@ All keyboard shortcuts are handled in `Sought::handle_key` (`crates/sought-ui/sr
 | Text-input dialogs (`CreateDir`, `CreateFile`, `Copy`, `CopyToName`, `Move`, `Rename`, `OpenWith`) | `view_dialog_window` (`ui/chrome.rs`) | `460×150` (fixed) | Cancel (`dialog_button_style`), Confirm (`dialog_primary_button_style`) | Confirms | Closes |
 | `Dialog::CreateFromClipboard` | `view_dialog_window` (`ui/chrome.rs`) | `460×175` (fixed) | Cancel (`dialog_button_style`), Save (`dialog_primary_button_style`) | Confirms | Closes |
 | `Dialog::Delete` | `view_dialog_window` (`ui/chrome.rs`) | `460×150` (fixed) | Cancel (`dialog_button_style`), Delete (`dialog_primary_button_style`) | Confirms | Closes |
+| `Dialog::ElevationConfirm` | `view_dialog_window` (`ui/chrome.rs`) | `540×230` (fixed) | Cancel (`dialog_button_style`), Elevate & Retry (`dialog_primary_button_style`) | Confirms (starts auth) | Closes (clears pending elevation) |
 | File conflict | `view_conflict_window` (`ui/chrome.rs`) | `620×290` (fixed) | Selected action (`dialog_primary_button_style`, default **Overwrite**), other 6 actions (`dialog_button_style`); underlined shortcuts `w`/`o`/`r`/`s`/`a` | Activates selected (`Tab`/`Shift+Tab`/arrow keys move; `w`/`o`/`r`/`s`/`a` act directly) | Cancels op |
+| Permission denied (mid-op) | `view_permission_prompt_window` (`ui/chrome.rs`) | `620×260` (fixed) | Elevate this item (`dialog_primary_button_style`), Elevate entire operation / Skip / Cancel (`dialog_button_style`) | No-op | Cancels op |
 | Progress | `view_progress_window` (`ui/chrome.rs`) | `440×160` (fixed) | Cancel (`dialog_button_style`) | No-op | No-op (close window or click Cancel) |
 | About | `view_about_window` (`ui/chrome.rs`) | `400×190` (fixed) | Close (`dialog_button_style`) | Closes | Closes |
-| Properties | `view_properties_window` (`ui/context_menu.rs`) | `460×260` (fixed) | Close (`dialog_button_style`) | Closes | Closes |
+| Properties | `view_properties_window` (`ui/context_menu.rs`) | `480×390` (fixed) | Apply (`dialog_primary_button_style`), Close (`dialog_button_style`) | Closes | Closes (even when octal `text_input` is focused) |
 | Options | `view_options_window` (`ui/options.rs`) | `820×520` (resizable) | Close (`dialog_button_style`) | No-op | Closes open dropdown, else closes |
 | Preview (`F3`) | `Previewer::view` (`sought-preview`) | `900×680` (resizable) | Viewer tabs (`1`–`9`), viewer controls | Viewer-defined | Closes |
 

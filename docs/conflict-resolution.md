@@ -59,7 +59,7 @@ sequenceDiagram
 
 | Action | `ConflictResolution` | Effect |
 | --- | --- | --- |
-| **Overwrite** | `Overwrite` | Removes the existing destination entry (`remove_file` / `remove_dir_all`) and writes/renames the incoming entry in its place. |
+| **Overwrite** | `Overwrite` | Stages the incoming file into a temporary sibling file first and atomically commits via `try_rename` (backing up a replaced directory until commit succeeds), preserving the existing destination on permission denial, write failure, skip, or cancel. |
 | **Overwrite Older** | `OverwriteOlder` | Replaces the existing destination entry only if its modification time is strictly older than the incoming entry; otherwise skips it. |
 | **Overwrite All** | `OverwriteAll` | Applies **Overwrite** to the current conflict and all remaining conflicts in this operation. |
 | **Skip** | `Skip` | Leaves the existing destination untouched and skips the incoming item (on move, the source file is preserved). |

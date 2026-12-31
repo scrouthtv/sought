@@ -11,6 +11,7 @@ See also:
 - [Drag and Drop](drag-and-drop.md) — in-app and cross-platform (Wayland, X11, Windows, macOS) DnD architecture
 - [Drives & Drive Bar](drives.md) — `sought-drives`, UDisks2/Win32/macOS backends, UUID labeling, and `[drives]` config
 - [OS Icon Retrieval](icons.md) — cross-platform icon lookup, MIME detection, and caching
+- [Permissions & Privilege Elevation](permissions-and-elevation.md) — `FsError` diagnostics, `sought-elevate` helper security model, interactive elevation flows, and `[elevation]` config
 - [File Previewer](previewer.md) — modular streaming `sought-preview` crate (`F3` windows & `Ctrl+Q` Quick View)
 - [Tabs & Session Persistence](tabs.md) — per-panel tab bars, `TabGroup`, shortcuts, and `session.toml` persistence
 - [Testing & Screenshots](testing-and-screenshots.md) — hermetic `MockFs` E2E tests and automated headless screenshot generation
@@ -53,18 +54,19 @@ GUI rendering crates (`iced`, `wgpu`, `tiny-skia`, `cosmic-text`, `resvg`) have 
 
 Every panel owns an `Arc<dyn FileSystem>` (`crates/sought-fs/src/lib.rs`). Implementing a new backend (for example, SFTP, S3, or archive browsing) requires implementing `FileSystem: Send + Sync`:
 
-- **Listing & metadata**: `read_directory`, `read_directory_unsorted`, `scan_totals`, `scan_totals_cancellable`, `exists`, `is_dir`, `file_size`.
-- **Mutations & streams**: `create_dir`, `create_file`, `open_read`, `create_write`, `remove_file`, `remove_dir_all`.
+- **Listing & metadata**: `read_directory`, `read_directory_unsorted`, `exists`, `is_dir`, `file_size`, `get_mode`, `stat_owner`, `stat_entry` (returning `Result<_, FsError>` for fallible operations; `FileEntry` includes `mode`, `readonly`, and `accessible`).
+- **Mutations & streams**: `create_dir`, `create_file`, `open_read`, `open_read_seek`, `create_write`, `remove_file`, `remove_dir_all`, `set_permissions`, `set_readonly`.
 - **Optional hooks**:
-  - `scan_totals` counts files and bytes for transfer progress. `scan_totals_cancellable` also accepts a cancellation callback and returns `None` if interrupted. The default walker uses `read_directory_unsorted`. `LocalFs` reads directory entries and metadata directly, with one open directory handle at a time.
-  - Local transfer pre-scans reject directory links that resolve to an ancestor in the selected source tree. Links to other directories are included in the totals as usual.
-  - `try_rename(&self, src, dest) -> Result<bool, String>`: fast intra-FS move (e.g. `std::fs::rename`). Return `Ok(true)` if handled, or `Ok(false)` to fall back to streaming copy + delete (used by `LocalFs` on cross-device `EXDEV` errors).
+  - `try_rename(&self, src, dest) -> Result<bool, FsError>`: fast intra-FS move (e.g. `std::fs::rename`). Return `Ok(true)` if handled, or `Ok(false)` to fall back to streaming copy + delete (used by `LocalFs` on cross-device `EXDEV` errors).
+  - `try_copy_file(&self, src, dest) -> Result<Option<u64>, FsError>`: optional intra-FS fast single-file copy (e.g. `std::fs::copy` on `LocalFs` for files up to 64 MiB). Defaults to `Ok(None)` (streaming copy).
+  - `set_permissions(&self, path, mode)` / `set_readonly(&self, path, readonly)`: mutate Unix permission bits or cross-platform read-only flags (used by Properties and copy mode preservation).
+  - `get_mode(&self, path) -> Option<u32>` / `stat_owner(&self, path) -> Option<(String, String)>`: read Unix mode bits and lazy `(user, group)` display names (called only in Properties, never during directory listing).
   - `canonicalize(&self, path) -> Option<PathBuf>`: resolves symlinks/relative paths for intra-FS self-descendant safety checks.
   - `local_path(&self, path) -> Option<PathBuf>`: returns `Some(path)` only for host-backed filesystems (`LocalFs`). Guards OS per-path icon extraction, XDG `special_dirs` matching, external app/terminal launching (`Enter`/`F4`/`F9`/`Open with...`), and outbound `file://` drag-and-drop.
   - `path_separator(&self) -> &'static str` and `breadcrumbs(&self, path) -> Vec<(String, PathBuf)>`: backend-defined path display separator and breadcrumb splitting.
   - `detect_mime(&self, path, raw_name, is_dir, is_executable) -> Option<String>`: defaults to zero-I/O filename/extension lookup; overridden by `LocalFs` and `MockFs` for 512-byte magic sniffing.
   - `watch_directory(&self, path, on_event) -> Result<Option<Box<dyn DirWatcher>>, String>`: optional non-recursive directory watcher. `LocalFs` uses `notify` (`inotify` on Linux, `ReadDirectoryChangesW` on Windows, `FSEvents` on macOS) ignoring read-only `Access` events; `MockFs` fires in-memory events on mutations for hermetic tests.
-  - `stat_entry(&self, path) -> Result<FileEntry, String>`: builds a metadata entry for conflict prompts. The default implementation supplies basic name, kind, and size information; `LocalFs` and `MockFs` provide richer backend-specific metadata.
+  - `stat_entry(&self, path) -> Result<FileEntry, FsError>`: builds a metadata entry for conflict prompts. The default implementation supplies basic name, kind, and size information; `LocalFs`, `MockFs`, and `SafeElevatedFs` provide richer backend-specific metadata.
 
 > [!WARNING]
 > **Never assume `FileEntry::path` or `panel.cwd` is a local OS path.**
@@ -76,19 +78,20 @@ Every panel owns an `Arc<dyn FileSystem>` (`crates/sought-fs/src/lib.rs`). Imple
 
 ### Asynchronous File Operations (`crates/sought-fs/src/ops.rs`)
 
-`start_copy` and `start_move` spawn a background `std::thread` and return a lightweight, cloneable `FileOperation` handle immediately so the UI never blocks.
+`start_copy`, `start_move`, and `start_delete_interactive` (along with the `*_interactive` copy/move variants) share a common background worker lifecycle (`spawn_op_with_runner`) and return a lightweight, cloneable `FileOperation` handle immediately so the UI never blocks.
 
 Key design guarantees:
 1. **Intra-FS vs. Inter-FS detection**: Compares `Arc::ptr_eq(&src_fs, &dst_fs)`.
    - When moving within the same `FileSystem` instance, `ops` attempts `try_rename` first. If it returns `Ok(false)` (e.g. cross-device move), it falls back transparently to streaming copy + source removal.
    - Intra-FS single-file copies up to 64 MiB can use an optional `try_copy_file` fast path (`std::fs::copy` on `LocalFs`).
    - Otherwise, files are streamed in **1 MiB chunks** (`open_read` → `create_write`) with atomic byte-progress updates.
-2. **Pre-scan & live progress**: Before streaming, `ops` walks the streaming source items via `FileSystem::scan_totals_cancellable` to compute `files_total` and `bytes_total` (using `LocalFs`'s lightweight stat walk on local paths instead of allocating/formatting full `FileEntry` lists). Items handled by a successful intra-FS `try_rename` are counted as completed moves rather than scanned for bytes. `FileOperation::progress()` returns a snapshot (`FileOpProgress`) with `current_item`, `files_done`, `files_total`, `bytes_done`, `bytes_total`, and `FileOpState`.
-3. **Safety and conflict handling**:
+2. **Best-effort pre-scan & live progress**: Before streaming, `ops` walks source trees via `scan_totals_best_effort` to compute `files_total` and `bytes_total`, ignoring `PermissionDenied` errors during pre-scan so unreadable subtrees are deferred to the transfer phase for interactive elevation/skip handling. Items handled by a successful intra-FS `try_rename` are counted as completed moves rather than scanned for bytes. `FileOperation::progress()` returns a snapshot (`FileOpProgress`) with `current_item`, `files_done`, `files_total`, `bytes_done`, `bytes_total`, `conflict`, `permission_prompt`, and `FileOpState`.
+3. **Safety, staged overwrites, and interactive prompts**:
    - The non-interactive `start_copy` / `start_move` functions return a failed operation if a destination exists; they do not silently overwrite it.
-   - The UI uses `start_copy_interactive` / `start_move_interactive`, which pause on collisions and expose `Overwrite`, `OverwriteAll`, `Skip`, `SkipAll`, `AutoRename`, and `Cancel` choices. Interactive directory-vs-directory merges continue recursively when possible so nested conflicts are reported individually.
+   - The UI uses `start_copy_interactive`, `start_move_interactive`, and `start_delete_interactive`, which pause on collisions (`FileConflict`) and permission failures (`PermissionPrompt` with `ElevateSingle`, `ElevateAllForOp`, `Skip`, `Cancel` resolved via `resolve_permission_for(prompt_id, ...)`). Interactive directory-vs-directory merges continue recursively when possible so nested conflicts are reported individually.
+   - **Staged overwrites**: Overwriting an existing file stages into a temporary sibling file first and atomically commits via `try_rename` (backing up replaced directories until commit succeeds), preserving the original destination on permission denial, write error, skip, or cancel.
    - **Self-descendant guard**: For intra-FS directory operations, canonicalized source and destination paths are checked so a directory cannot be copied or moved into itself or one of its descendants.
-4. **Cancellation**: Calling `FileOperation::cancel()` sets an `Arc<AtomicBool>` checked between files, during directory traversal, on every 1 MiB chunk, and immediately wakes any paused conflict prompt. For streaming move and copy work, a partially written destination file is removed when cancellation is observed; source files are preserved on move. The state transitions to `FileOpState::Cancelled`.
+4. **Cancellation**: Calling `FileOperation::cancel()` sets an `Arc<AtomicBool>` checked between files, during directory traversal, on every 1 MiB chunk, and immediately wakes any paused conflict or permission prompt. For streaming move and copy work, a partially written or staged destination file is removed when cancellation is observed; source files and overwritten destinations are preserved. The state transitions to `FileOpState::Cancelled`.
 
 ---
 
@@ -115,15 +118,15 @@ Spawned `Command` tools are detached with `stdin`/`stdout`/`stderr` redirected t
 - **`about_window: Option<window::Id>`**: Singleton About window (`Help → About`).
 - **`command_help_window: Option<window::Id>`**: Singleton Command Line Help popup (`help` built-in command).
 - **`options_window: Option<window::Id>`**: Singleton Options window (`Configuration → Options`).
-- **`properties_window: Option<(window::Id, FileEntry)>`**: Entry metadata window (context menu → `Properties`).
-- **`dialog: Option<(window::Id, Dialog)>`**: Active prompt/confirmation window (`CreateDir`, `CreateFile`, `Copy`, `Move`, `Rename`, `CopyToName`, `OpenWith`, `Delete`).
-- **`active_op: Option<(window::Id, FileOperation, FileOpProgress)>`**: Live progress window with a **Cancel** button; a collision changes the same state into a `560 × 290` conflict window and closes/reopens the progress window to reflect the prompt. Closing the window requests cancellation of the background operation.
+- **`properties_window: Option<(window::Id, FileEntry)>`**: Entry metadata, owner/group, and interactive permissions editor window (context menu → `Properties`).
+- **`dialog: Option<(window::Id, Dialog)>`**: Active prompt/confirmation window (`CreateDir`, `CreateFile`, `CreateFromClipboard`, `Copy`, `Move`, `Rename`, `CopyToName`, `OpenWith`, `Delete`, `LockedTabNotice`, `ElevationConfirm`).
+- **`active_op: Option<ActiveOp>`**: Live progress window (`440 × 160`) with a **Cancel** button; a collision transitions it to a `620 × 290` conflict window and a permission failure transitions it to a `620 × 260` **Permission denied** window by opening the new window and closing the previous one. Closing the window requests cancellation of the background operation and invalidates any pending elevation requests for that op.
 
 `Sought::title(window)`, `Sought::view(window)`, and `Message::WindowClosed(id)` dispatch by `window::Id`. Closing `main_window` exits the daemon (`iced::exit()`); closing any secondary window cleans up only its own state.
 
 ### Background Tasks & UI Responsiveness
 
-`crates/sought-ui/src/app/` splits state and handlers across focused modules (`mod.rs`, `state.rs`, `command.rs`, `tasks.rs`, `dialogs.rs`, `panel.rs`, `keyboard.rs`, `pointer.rs`, `dnd.rs`, `message.rs`, `view.rs`). Related state is grouped onto dedicated structs on `Sought` (`windows: WindowState`, `dnd: DndState`, `menus: MenuState`, `pointer: PointerState`, `appearance: Appearance`, and `CoalescedWriter<S>`) with public accessors placed directly on those structs (e.g. `sought.windows.options_window()`, `sought.menus.open_menu()`, `sought.dnd.active_drag()`). Future features should extend the matching struct — or introduce a new cohesive struct — instead of adding flat fields directly to `struct Sought`. All blocking work — directory reads, two-phase MIME sniffing and OS icon resolution, file creation/deletion/renaming, config/session persistence, command execution, and external process launching — is dispatched off the UI thread via `spawn_blocking` (bounded worker pool) / `spawn_blocking_stream` (dedicated thread) in `app/tasks.rs` with generation and cancellation guards. Panel file lists are also virtualized in `ui/panel.rs` so only visible rows are built per frame. See [Async Operations & UI Threading](async-operations.md) for the full design and MVU / UI-threading guidelines.
+`crates/sought-ui/src/app/` splits state and handlers across focused modules (`mod.rs`, `state.rs`, `command.rs`, `tasks.rs`, `dialogs.rs`, `elevation.rs`, `panel.rs`, `keyboard.rs`, `pointer.rs`, `dnd.rs`, `clipboard.rs`, `drives.rs`, `preview.rs`, `watch.rs`, `message.rs`, `view.rs`). Related state is grouped onto dedicated structs on `Sought` (`windows: WindowState`, `elevation: ElevationState`, `dnd: DndState`, `clipboard: ClipboardState`, `drives: DriveState`, `preview: PreviewState`, `menus: MenuState`, `watch: WatchState`, `pointer: PointerState`, `appearance: Appearance`, and `CoalescedWriter<S>`) with public accessors placed directly on those structs (e.g. `sought.windows.options_window()`, `sought.menus.open_menu()`, `sought.dnd.active_drag()`). Future features should extend the matching struct — or introduce a new cohesive struct — instead of adding flat fields directly to `struct Sought`. All blocking work — directory reads, two-phase MIME sniffing and OS icon resolution, file creation/deletion/renaming, config/session persistence, command execution, and external process launching — is dispatched off the UI thread via `spawn_blocking` (bounded worker pool) / `spawn_blocking_stream` (dedicated thread) in `app/tasks.rs` with generation and cancellation guards. Panel file lists are also virtualized in `ui/panel.rs` so only visible rows are built per frame. See [Async Operations & UI Threading](async-operations.md) for the full design and MVU / UI-threading guidelines.
 
 ### Command Line & Built-ins (`crates/sought-console`, `app/command.rs`)
 
@@ -135,7 +138,8 @@ Press `>` to focus the command line (`Escape` returns focus to the active panel;
 ### Event Subscriptions & Idle Overhead
 
 `Sought::subscription()` avoids unnecessary background timers when idle:
-- `time::every(50ms)` (`PollActiveOp`) is subscribed **only** while `active_op` is running and `conflict.is_none()` (paused while waiting on user conflict input).
+- `time::every(50ms)` (`PollActiveOp`) is subscribed **only** while `active_op` is running and neither `conflict` nor `permission_prompt` is active (paused while waiting on user input).
+- `time::every(1s)` (`ElevationStatusTick`) is subscribed **only** while `elevation.is_active()` to refresh the toolbar countdown and detect helper expiry off the UI thread.
 - Left-drag release/cursor-leave listeners are subscribed while an in-app drag candidate or active drag exists.
 - `time::every(50ms)` (`DragTabHoverTick`) is subscribed while an active drag is hovering a tab.
 - `time::every(33ms)` (`RightHoldTick`) and right-button release/unfocus listeners are subscribed while `right_drag.is_some()`; the hold tick itself is subscribed only until movement is detected.

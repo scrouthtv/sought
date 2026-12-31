@@ -56,14 +56,50 @@ Background MIME magic sniffing (`LocalFs::detect_mime`) and directory watching (
 8. **Non-Blocking Session Management & Off-Thread Diagnostics**:
    - `ElevationManager::status()` always returns a cached `ElevationStatus` with zero I/O, IPC, or `shutdown()` RPCs; live liveness probes and stale-session eviction run only via `ElevationManager::refresh_status()` on background workers (coalesced by `status_refresh_in_flight`).
    - `SystemElevationManager` never holds its `session` mutex across helper path validation, OS authorization prompts, or `shutdown()` RPCs, and tracks a `generation` counter so an in-flight `ensure_elevated_fs()` never resurrects a session dropped by `drop_privileges()`.
-   - `F3` permission diagnostics (`diagnose_permission_denied`) execute on background workers before opening `Dialog::ElevationConfirm`, and `start_load_tab()` / `open_preview_selected()` perform at most one `active_elevated_fs()` lookup per action.
+   - `F3` preview on local files (`open_preview_selected`) first honors any active tab-scoped elevated read grant, and otherwise probes `open_read` on a background worker (`Message::PreviewPreflightFinished`) so actual read errors drive `Dialog::ElevationConfirm`. `start_load_tab()` and `open_preview_selected()` perform at most one `active_elevated_fs()` lookup per action.
 
 ---
 
-## 3. Configuration (`[elevation]`)
+## 3. Interactive UI Flows & Session Controls (`crates/sought-ui`)
+
+All elevation state lives in `ElevationState` (`crates/sought-ui/src/app/elevation.rs`), injected with `Arc<dyn ElevationManager>` via `AppDeps` (`SystemElevationManager` in production, `MockElevationManager` in hermetic tests).
+
+### Single-Action Confirmation (`Dialog::ElevationConfirm`)
+- Triggered when a user-initiated action fails with `FsError::PermissionDenied`:
+  - **Browsing a folder** (`PendingElevation::BrowseDir`): grants tab-scoped elevated read access to that directory subtree (`PanelState::elevated_read_roots`).
+  - **`F3` file preview** (`PendingElevation::PreviewFile`): opens the preview window backed by `ElevatedFs` when `open_read` preflight fails with permission denied.
+  - **Creating a folder or file** (`PendingElevation::CreateDir` / `PendingElevation::CreateFile`).
+  - **Applying permissions in Properties** (`PendingElevation::SetPermissions`).
+- Displays the action summary, structured permission diagnosis, and raw OS error in a `540 × 230` modal window with **Cancel** and **Elevate & Retry**.
+
+### Mid-Operation Permission Prompt (Copy, Move & Delete)
+- Copy (`start_copy_interactive`), move (`start_move_interactive`), and delete (`start_delete_interactive`) defer pre-scan permission denials (`scan_totals_best_effort`) to the transfer phase and pause on a `Condvar` when any item fails with `PermissionDenied`, reopening the `active_op` window at `620 × 260` (**Permission denied**):
+  - **Elevate this item** (`PermissionResolution::ElevateSingle`): elevates only the failing item.
+  - **Elevate entire operation** (`PermissionResolution::ElevateAllForOp`): reuses the elevated `FileSystem` for the remainder of the current operation without re-prompting.
+  - **Skip** (`PermissionResolution::Skip`): leaves the item untouched (and preserves destinations on staged overwrites) and continues.
+  - **Cancel** (`PermissionResolution::Cancel`): aborts the operation cleanly.
+- **Stale-completion binding**: In-flight authorization requests bind `(request_id, op_id, prompt_id, item_path)` and deliver results via `FileOperation::resolve_permission_for(prompt_id, ...)`. Cancelling, skipping, or finishing an operation invalidates pending/in-flight elevation requests so a late auth completion can never resolve a different prompt or operation.
+
+### Tab-Scoped Read Grants & Toolbar Session Indicator
+- Confirming elevation to enter an unreadable directory records that path in `PanelState::elevated_read_roots` for **that tab only**. Subsequent navigation into child directories and `F3` previews within that subtree reuse the active elevated session without re-prompting.
+- While an elevated session is active, the toolbar (`view_icon_bar`) displays an **`Elevated (MM:SS)`** badge and a **Drop** button, updated once per second via `Message::ElevationStatusTick` (unsubscribed when inactive).
+- Clicking **Drop** (`Message::DropElevatedPrivileges`) — or helper exit/idle timeout detected by `ElevationStatusRefreshed` — immediately revokes all tab-scoped read roots across both panels, invalidates in-flight auth requests, and shuts down the helper.
+
+### Inaccessible Entry Indicator & Properties Permissions Editor
+- When `[elevation].show_inaccessible_indicator = true`, panel rows with `FileEntry::accessible == false` prefix `!` to their attributes column in `palette.warning_fg`.
+- Opening **Properties** (`480 × 390`) asynchronously resolves `(user, group)` via `FileSystem::stat_owner` (`Message::PropertiesOwnerReady`) and exposes an interactive permissions editor (Unix Owner/Group/Other `Read`/`Write`/`Exec` checkboxes synced with an octal `text_input`, or a Windows **Read-only** checkbox) with **Apply** (`set_permissions` / `set_readonly`, prompting for elevation on `PermissionDenied`).
+
+---
+
+## 4. Configuration (`[elevation]`)
 
 ```toml
 [elevation]
 idle_timeout_secs = 300
 show_inaccessible_indicator = true
 ```
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `idle_timeout_secs` | `u64` | `300` | Inactivity timeout in seconds before the elevated helper exits automatically (clamped server-side to `3600`). Set to `0` for strict **one-shot mode** (helper lives only for a single user operation and is never cached across operations). |
+| `show_inaccessible_indicator` | `bool` | `true` | Prefix `!` in warning color on file-list entries that the un-elevated process cannot read or traverse. |
