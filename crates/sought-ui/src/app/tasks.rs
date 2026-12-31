@@ -165,13 +165,10 @@ impl Sought {
         let Some(tab) = self.panel_tabs(side).find_tab(tab_id) else {
             return Task::none();
         };
-        let use_elevated = tab.has_elevated_read_for(&target)
-            && self.elevation.manager.active_elevated_fs().is_some();
-        let fs = if use_elevated {
-            self.elevation
-                .manager
-                .active_elevated_fs()
-                .unwrap_or_else(|| Arc::clone(&tab.fs))
+        let fs = if tab.has_elevated_read_for(&target)
+            && let Some(elev_fs) = self.elevation.manager.active_elevated_fs()
+        {
+            elev_fs
         } else {
             Arc::clone(&tab.fs)
         };

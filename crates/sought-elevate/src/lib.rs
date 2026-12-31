@@ -56,8 +56,13 @@ pub trait ElevationManager: Send + Sync {
     fn ensure_elevated_fs(&self, idle_timeout: Duration) -> Result<Arc<dyn FileSystem>, ElevationError>;
     /// Return the currently warm elevated `FileSystem`, if any, without triggering OS authorization.
     fn active_elevated_fs(&self) -> Option<Arc<dyn FileSystem>>;
-    /// Current session status (active flag and remaining idle timeout).
+    /// Return the cached session status without performing I/O, IPC, or shutdown RPCs.
     fn status(&self) -> ElevationStatus;
+    /// Probe live session state (intended for background workers only), evicting and shutting
+    /// down any disconnected session outside the session lock, and update the cached status.
+    fn refresh_status(&self) -> ElevationStatus {
+        self.status()
+    }
     /// Immediately terminate the helper session and drop elevated privileges.
     fn drop_privileges(&self);
 }
@@ -187,15 +192,43 @@ pub fn resolve_helper_invocation() -> Result<(PathBuf, Vec<&'static str>), Eleva
     Ok((exe, vec!["--elevated-helper"]))
 }
 
+#[derive(Default)]
+struct SessionSlot {
+    client: Option<Arc<IpcClient>>,
+    /// Incremented on every `drop_privileges()` call so an in-flight `ensure_elevated_fs()`
+    /// never resurrects a session that was dropped while OS authorization was running.
+    generation: u64,
+}
+
 /// Production [`ElevationManager`] backed by OS-native caller authentication and the elevated helper.
 #[derive(Default)]
 pub struct SystemElevationManager {
-    session: Mutex<Option<Arc<IpcClient>>>,
+    session: Mutex<SessionSlot>,
+    cached_status: Mutex<ElevationStatus>,
 }
 
 impl SystemElevationManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn set_cached_status(&self, status: ElevationStatus) {
+        *self.cached_status.lock().unwrap() = status;
+    }
+
+    fn clear_if_same(&self, target: &Arc<IpcClient>) -> Option<Arc<IpcClient>> {
+        let mut guard = self.session.lock().unwrap();
+        if guard
+            .client
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, target))
+        {
+            let stale = guard.client.take();
+            self.set_cached_status(ElevationStatus::default());
+            stale
+        } else {
+            None
+        }
     }
 }
 
@@ -210,13 +243,22 @@ impl ElevationManager for SystemElevationManager {
             return Ok(Arc::new(ElevatedFs::new(client)));
         }
 
-        let mut guard = self.session.lock().unwrap();
-        if let Some(client) = guard.as_ref() {
+        // Snapshot existing session and generation under a short lock; perform all I/O,
+        // shutdown RPCs, helper validation, and OS authorization outside the lock.
+        let (start_gen, existing) = {
+            let guard = self.session.lock().unwrap();
+            (guard.generation, guard.client.as_ref().map(Arc::clone))
+        };
+
+        if let Some(client) = existing {
             if client.is_alive() {
-                return Ok(Arc::new(ElevatedFs::new(Arc::clone(client))));
+                self.set_cached_status(ElevationStatus {
+                    active: true,
+                    idle_remaining: client.idle_remaining(),
+                });
+                return Ok(Arc::new(ElevatedFs::new(client)));
             }
-            // Expired or disconnected session: drop cleanly before creating a new one.
-            if let Some(stale) = guard.take() {
+            if let Some(stale) = self.clear_if_same(&client) {
                 stale.shutdown();
             }
         }
@@ -224,40 +266,78 @@ impl ElevationManager for SystemElevationManager {
         let (helper_bin, extra_args) = resolve_helper_invocation()?;
         let stream = transport::spawn_and_connect(&helper_bin, &extra_args, idle_timeout)?;
         let client = IpcClient::new(stream, idle_timeout).into_arc();
-        *guard = Some(Arc::clone(&client));
+
+        let cancelled = {
+            let mut guard = self.session.lock().unwrap();
+            if guard.generation != start_gen {
+                true
+            } else {
+                guard.client = Some(Arc::clone(&client));
+                self.set_cached_status(ElevationStatus {
+                    active: true,
+                    idle_remaining: Some(idle_timeout),
+                });
+                false
+            }
+        };
+
+        if cancelled {
+            client.shutdown();
+            return Err(ElevationError::Cancelled);
+        }
+
         Ok(Arc::new(ElevatedFs::new(client)))
     }
 
     fn active_elevated_fs(&self) -> Option<Arc<dyn FileSystem>> {
-        let guard = self.session.lock().unwrap();
-        let client = guard.as_ref()?;
+        let client = {
+            let guard = self.session.lock().unwrap();
+            guard.client.as_ref().map(Arc::clone)?
+        };
         if client.is_alive() {
-            Some(Arc::new(ElevatedFs::new(Arc::clone(client))))
+            Some(Arc::new(ElevatedFs::new(client)))
         } else {
             None
         }
     }
 
     fn status(&self) -> ElevationStatus {
-        let mut guard = self.session.lock().unwrap();
-        match guard.as_ref() {
-            Some(client) if client.is_alive() => ElevationStatus {
+        *self.cached_status.lock().unwrap()
+    }
+
+    fn refresh_status(&self) -> ElevationStatus {
+        let client = {
+            let guard = self.session.lock().unwrap();
+            guard.client.as_ref().map(Arc::clone)
+        };
+        let Some(client) = client else {
+            let status = ElevationStatus::default();
+            self.set_cached_status(status);
+            return status;
+        };
+        if client.is_alive() {
+            let status = ElevationStatus {
                 active: true,
                 idle_remaining: client.idle_remaining(),
-            },
-            Some(stale) => {
-                let stale = Arc::clone(stale);
-                *guard = None;
-                drop(guard);
+            };
+            self.set_cached_status(status);
+            status
+        } else {
+            if let Some(stale) = self.clear_if_same(&client) {
                 stale.shutdown();
-                ElevationStatus::default()
             }
-            None => ElevationStatus::default(),
+            ElevationStatus::default()
         }
     }
 
     fn drop_privileges(&self) {
-        if let Some(client) = self.session.lock().unwrap().take() {
+        let stale = {
+            let mut guard = self.session.lock().unwrap();
+            guard.generation = guard.generation.wrapping_add(1);
+            self.set_cached_status(ElevationStatus::default());
+            guard.client.take()
+        };
+        if let Some(client) = stale {
             client.shutdown();
         }
     }
@@ -476,5 +556,58 @@ mod tests {
     fn helper_mode_parses_xpc_flag() {
         let mode = server::HelperMode::parse(["--xpc".to_string()]).unwrap();
         assert_eq!(mode, server::HelperMode::Xpc);
+    }
+
+    #[test]
+    fn system_manager_status_returns_cached_value_without_locking_session() {
+        let mgr = SystemElevationManager::new();
+        let expected = ElevationStatus {
+            active: true,
+            idle_remaining: Some(Duration::from_secs(42)),
+        };
+        mgr.set_cached_status(expected);
+
+        // Hold the session mutex to prove `status()` never touches it or performs IPC.
+        let _guard = mgr.session.lock().unwrap();
+        assert_eq!(mgr.status(), expected);
+    }
+
+    #[test]
+    fn system_manager_drop_increments_generation_and_clears_cached_status() {
+        let mgr = SystemElevationManager::new();
+        mgr.set_cached_status(ElevationStatus {
+            active: true,
+            idle_remaining: Some(Duration::from_secs(30)),
+        });
+        assert_eq!(mgr.session.lock().unwrap().generation, 0);
+
+        mgr.drop_privileges();
+
+        assert_eq!(mgr.session.lock().unwrap().generation, 1);
+        assert_eq!(mgr.status(), ElevationStatus::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_manager_refresh_status_evicts_disconnected_session() {
+        let (client_sock, server_sock) = socket_pair();
+        drop(server_sock);
+
+        let client = IpcClient::new(Box::new(client_sock), Duration::from_secs(30)).into_arc();
+        let mgr = SystemElevationManager::new();
+        {
+            let mut guard = mgr.session.lock().unwrap();
+            guard.client = Some(client);
+        }
+        mgr.set_cached_status(ElevationStatus {
+            active: true,
+            idle_remaining: Some(Duration::from_secs(30)),
+        });
+
+        // Cached status stays unchanged until a worker calls `refresh_status()`.
+        assert!(mgr.status().active);
+        assert_eq!(mgr.refresh_status(), ElevationStatus::default());
+        assert!(!mgr.status().active);
+        assert!(mgr.session.lock().unwrap().client.is_none());
     }
 }

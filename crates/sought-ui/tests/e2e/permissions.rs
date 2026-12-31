@@ -489,3 +489,171 @@ fn late_elevation_auth_does_not_hijack_newer_pending_dialog() {
     assert!(!fs.exists(Path::new("/locked/second")));
     assert!(matches!(app.dialog(), Some((_, Dialog::ElevationConfirm { .. }))));
 }
+
+/// Counting `ElevationManager` to assert `status()` is not polled synchronously by ticks
+/// and `active_elevated_fs()` is looked up at most once per action.
+struct CountingElevationManager {
+    elevated_fs: Arc<dyn FileSystem>,
+    active: std::sync::atomic::AtomicBool,
+    refresh_calls: std::sync::atomic::AtomicUsize,
+    active_fs_lookups: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingElevationManager {
+    fn new(elevated_fs: Arc<dyn FileSystem>) -> Self {
+        Self {
+            elevated_fs,
+            active: std::sync::atomic::AtomicBool::new(true),
+            refresh_calls: std::sync::atomic::AtomicUsize::new(0),
+            active_fs_lookups: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl sought_elevate::ElevationManager for CountingElevationManager {
+    fn ensure_elevated_fs(
+        &self,
+        _idle_timeout: std::time::Duration,
+    ) -> Result<Arc<dyn FileSystem>, sought_elevate::ElevationError> {
+        self.active.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(Arc::clone(&self.elevated_fs))
+    }
+
+    fn active_elevated_fs(&self) -> Option<Arc<dyn FileSystem>> {
+        self.active_fs_lookups
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.active
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .then(|| Arc::clone(&self.elevated_fs))
+    }
+
+    fn status(&self) -> sought_elevate::ElevationStatus {
+        sought_elevate::ElevationStatus {
+            active: self.active.load(std::sync::atomic::Ordering::SeqCst),
+            idle_remaining: Some(std::time::Duration::from_secs(60)),
+        }
+    }
+
+    fn refresh_status(&self) -> sought_elevate::ElevationStatus {
+        self.refresh_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let active = self.active.load(std::sync::atomic::Ordering::SeqCst);
+        sought_elevate::ElevationStatus {
+            active,
+            idle_remaining: active.then_some(std::time::Duration::from_secs(59)),
+        }
+    }
+
+    fn drop_privileges(&self) {
+        self.active.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn elevation_status_tick_refreshes_async_and_revokes_grants() {
+    let fs = Arc::new(sought_fs::MockFs::new(true));
+    fs.add_dir("/secret");
+    fs.add_file("/secret/file.txt", b"data".as_slice());
+    fs.deny_read("/secret");
+    let mgr = Arc::new(CountingElevationManager::new(fs.bypass_permissions_clone()));
+    let fs_dyn: Arc<dyn FileSystem> = Arc::clone(&fs) as Arc<dyn FileSystem>;
+    let (mut app, init_task) = sought_ui::app::Sought::with_deps(sought_ui::app::AppDeps {
+        left_fs: Arc::clone(&fs_dyn),
+        right_fs: fs_dyn,
+        left_start: PathBuf::from("/"),
+        right_start: PathBuf::from("/"),
+        config_store: Arc::new(MemoryConfigStore::default()),
+        session_store: Arc::new(MemorySessionStore::default()),
+        launcher: Arc::new(sought_ui::launcher::MockLauncher::new()),
+        dnd: Arc::new(sought_ui::dnd::NoopDndPlatform),
+        gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
+        clipboard: Arc::new(sought_clipboard::MockClipboard::new()),
+        drive_manager: Arc::new(sought_drives::MockDriveManager::new(Vec::new())),
+        elevation_manager: Arc::clone(&mgr) as Arc<dyn sought_elevate::ElevationManager>,
+        palette: sought_theme::AppPalette::default_dark(),
+        icons: sought_ui::icons::IconSet::embedded(true),
+        window_size: iced::Size::new(1024.0, 720.0),
+    });
+    let init_rx = spawn_task_messages(init_task);
+    while let Ok(msg) = init_rx.recv() {
+        let _ = app.update(msg);
+    }
+
+    // Browse denied /secret and accept elevation so the tab receives an elevated read grant.
+    let browse_rx = spawn_task_messages(
+        app.update(Message::BreadcrumbClicked(Side::Left, PathBuf::from("/secret"))),
+    );
+    while let Ok(msg) = browse_rx.recv() {
+        let _ = app.update(msg);
+    }
+    let confirm_rx = spawn_task_messages(app.update(Message::DialogConfirm));
+    while let Ok(msg) = confirm_rx.recv() {
+        let follow_rx = spawn_task_messages(app.update(msg));
+        while let Ok(fmsg) = follow_rx.recv() {
+            let _ = app.update(fmsg);
+        }
+    }
+    assert!(app.elevation.is_active());
+    assert!(app
+        .active_panel()
+        .has_elevated_read_for(Path::new("/secret/file.txt")));
+
+    // Tick schedules background refresh without mutating status synchronously.
+    mgr.active.store(false, std::sync::atomic::Ordering::SeqCst);
+    let rx = spawn_task_messages(app.update(Message::ElevationStatusTick));
+    assert!(app.elevation.is_active(), "tick must not block synchronously");
+    let refreshed_msg = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    assert!(matches!(refreshed_msg, Message::ElevationStatusRefreshed(_)));
+    assert_eq!(mgr.refresh_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let _ = app.update(refreshed_msg);
+    assert!(!app.elevation.is_active());
+    assert!(
+        !app.active_panel()
+            .has_elevated_read_for(Path::new("/secret/file.txt")),
+        "losing active session must revoke tab-scoped elevated read grants"
+    );
+
+    // Reloading uses at most one active_elevated_fs() lookup per action (and zero without grant).
+    let before = mgr
+        .active_fs_lookups
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let _ = app.update(Message::BreadcrumbClicked(Side::Left, PathBuf::from("/")));
+    let after = mgr
+        .active_fs_lookups
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert!(after - before <= 1);
+}
+
+#[test]
+fn f3_inaccessible_file_diagnoses_off_thread_before_prompting() {
+    let fs = Arc::new(sought_fs::MockFs::new(true).with_local_paths(true));
+    fs.add_file("/dir/locked.txt", b"secret".as_slice());
+    fs.deny_read("/dir/locked.txt");
+
+    let (mut app, _mgr, _rx) =
+        build_controllable_app(Arc::clone(&fs), PathBuf::from("/dir"), PathBuf::from("/dir"));
+    let _ = app.update(Message::KeyPressed(
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowDown),
+        iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::ArrowDown),
+        iced::keyboard::Location::Standard,
+        iced::keyboard::Modifiers::empty(),
+    ));
+
+    let rx = spawn_task_messages(app.update(Message::KeyPressed(
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::F3),
+        iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::F3),
+        iced::keyboard::Location::Standard,
+        iced::keyboard::Modifiers::empty(),
+    )));
+    // Dialog is NOT opened synchronously before the background diagnostic completes.
+    assert!(app.dialog().is_none());
+
+    let msg = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    assert!(matches!(msg, Message::PreviewElevationPromptReady { .. }));
+    let _ = app.update(msg);
+    assert!(matches!(
+        app.dialog(),
+        Some((_, Dialog::ElevationConfirm { title, .. })) if title.contains("preview")
+    ));
+}

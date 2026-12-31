@@ -879,10 +879,18 @@ impl Sought {
                     Some("Permissions updated.".to_string());
                 self.reload_all_tabs(false, None)
             }
-            Message::ElevationAuthFinished { request_id, result } => {
-                self.handle_elevation_auth_finished(request_id, result.map(|r| r.0))
-            }
+            Message::ElevationAuthFinished {
+                request_id,
+                result,
+                status,
+            } => self.handle_elevation_auth_finished(request_id, result.map(|r| r.0), status),
             Message::ElevationStatusTick => self.handle_elevation_status_tick(),
+            Message::ElevationStatusRefreshed(status) => {
+                self.handle_elevation_status_refreshed(status)
+            }
+            Message::PreviewElevationPromptReady { entry, detail } => {
+                self.handle_preview_elevation_prompt_ready(entry, detail)
+            }
             Message::DropElevatedPrivileges => self.handle_drop_elevated_privileges(),
             Message::ResolvePermissionSingle => {
                 let Some(active) = &self.active_op else {

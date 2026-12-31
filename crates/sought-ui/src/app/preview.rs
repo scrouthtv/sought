@@ -68,27 +68,44 @@ impl Sought {
         if entry.kind.is_dir_like() {
             return Task::none();
         }
-        if !entry.accessible && self.active_panel().fs.local_path(&entry.path).is_some() {
-            if let Some(elev_fs) = self.elevation.manager.active_elevated_fs()
-                && self.active_panel().has_elevated_read_for(&entry.path)
+        if !entry.accessible && fs.local_path(&entry.path).is_some() {
+            if self.active_panel().has_elevated_read_for(&entry.path)
+                && let Some(elev_fs) = self.elevation.manager.active_elevated_fs()
             {
                 return self.open_preview_entry(entry, elev_fs);
             }
-            let summary = format!("Opening '{}' requires elevated privileges.", entry.path.display());
-            let err = sought_fs::FsError::permission_denied(
-                sought_fs::FsAction::OpenRead,
-                entry.path.clone(),
-                None,
-                sought_fs::diagnose_permission_denied(sought_fs::FsAction::OpenRead, &entry.path, None),
-                "Permission denied",
-            );
-            return self.prompt_elevation(
-                super::elevation::PendingElevation::PreviewFile { entry },
-                summary,
-                &err,
-            );
+            // Compute permission diagnostics on a background worker to keep the UI thread free
+            // of host metadata / user-group lookups.
+            return spawn_blocking(move || {
+                let detail = sought_fs::diagnose_permission_denied(
+                    sought_fs::FsAction::OpenRead,
+                    &entry.path,
+                    None,
+                );
+                Message::PreviewElevationPromptReady { entry, detail }
+            });
         }
         self.open_preview_entry(entry, fs)
+    }
+
+    pub(super) fn handle_preview_elevation_prompt_ready(
+        &mut self,
+        entry: sought_fs::FileEntry,
+        detail: String,
+    ) -> Task<Message> {
+        let summary = format!("Opening '{}' requires elevated privileges.", entry.path.display());
+        let err = sought_fs::FsError::permission_denied(
+            sought_fs::FsAction::OpenRead,
+            entry.path.clone(),
+            None,
+            detail,
+            "Permission denied",
+        );
+        self.prompt_elevation(
+            super::elevation::PendingElevation::PreviewFile { entry },
+            summary,
+            &err,
+        )
     }
 
     pub(super) fn open_preview_entry(

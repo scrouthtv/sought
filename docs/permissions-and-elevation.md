@@ -49,6 +49,10 @@ Background MIME magic sniffing (`LocalFs::detect_mime`) and directory watching (
    - All target filesystem paths travel strictly inside length-prefixed binary RPC frames over the authenticated IPC stream — never on `argv` or interpolated into shell commands.
 7. **Cross-Process Same-User Unauthorized-Connection Integration Tests**:
    - `crates/sought-elevate/tests/security_integration.rs` spawns real separate `sought-helper` OS processes running as the same user to verify `SO_PEERCRED` PID/UID rejection, active idle expiry, disconnect termination, `FD_CLOEXEC` non-inheritance across `execve`, `SafeElevatedFs` symlink/TOCTOU blocking, and admin-protected path validation.
+8. **Non-Blocking Session Management & Off-Thread Diagnostics**:
+   - `ElevationManager::status()` always returns a cached `ElevationStatus` with zero I/O, IPC, or `shutdown()` RPCs; live liveness probes and stale-session eviction run only via `ElevationManager::refresh_status()` on background workers (coalesced by `status_refresh_in_flight`).
+   - `SystemElevationManager` never holds its `session` mutex across helper path validation, OS authorization prompts, or `shutdown()` RPCs, and tracks a `generation` counter so an in-flight `ensure_elevated_fs()` never resurrects a session dropped by `drop_privileges()`.
+   - `F3` permission diagnostics (`diagnose_permission_denied`) execute on background workers before opening `Dialog::ElevationConfirm`, and `start_load_tab()` / `open_preview_selected()` perform at most one `active_elevated_fs()` lookup per action.
 
 ---
 

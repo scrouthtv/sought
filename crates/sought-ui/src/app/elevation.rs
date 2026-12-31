@@ -128,6 +128,7 @@ pub struct ElevationState {
     pub pending: Option<PendingElevation>,
     next_request_id: u64,
     in_flight: HashMap<u64, PendingElevation>,
+    status_refresh_in_flight: bool,
     pub properties_meta: PropertiesMetaState,
 }
 
@@ -140,6 +141,7 @@ impl ElevationState {
             pending: None,
             next_request_id: 1,
             in_flight: HashMap::new(),
+            status_refresh_in_flight: false,
             properties_meta: PropertiesMetaState::default(),
         }
     }
@@ -152,8 +154,8 @@ impl ElevationState {
         !self.in_flight.is_empty()
     }
 
-    pub fn refresh_status(&mut self) {
-        self.status = self.manager.status();
+    pub fn apply_status(&mut self, status: ElevationStatus) {
+        self.status = status;
     }
 
     pub(super) fn invalidate_op(&mut self, op_id: u64) {
@@ -225,9 +227,11 @@ impl Sought {
         let timeout = self.elevation_idle_timeout();
         spawn_blocking(move || {
             let res = mgr.ensure_elevated_fs(timeout).map(FsRef);
+            let status = mgr.status();
             Message::ElevationAuthFinished {
                 request_id,
                 result: res,
+                status,
             }
         })
     }
@@ -236,8 +240,15 @@ impl Sought {
         &mut self,
         request_id: u64,
         result: Result<Arc<dyn FileSystem>, ElevationError>,
+        status: ElevationStatus,
     ) -> Task<Message> {
-        self.elevation.refresh_status();
+        let was_active = self.elevation.status.active;
+        self.elevation.apply_status(status);
+        if was_active && !status.active {
+            for side in [Side::Left, Side::Right] {
+                self.panel_tabs_mut(side).clear_all_elevated_read_roots();
+            }
+        }
         let Some(pending) = self.elevation.in_flight.remove(&request_id) else {
             return Task::none();
         };
@@ -416,18 +427,32 @@ impl Sought {
             self.panel_tabs_mut(side).clear_all_elevated_read_roots();
         }
         self.elevation.status = ElevationStatus::default();
+        self.elevation.status_refresh_in_flight = false;
         self.elevation.invalidate_all();
         let mgr = Arc::clone(&self.elevation.manager);
         spawn_blocking(move || {
             mgr.drop_privileges();
-            Message::ElevationStatusTick
+            Message::ElevationStatusRefreshed(mgr.status())
         })
     }
 
     pub(super) fn handle_elevation_status_tick(&mut self) -> Task<Message> {
+        if self.elevation.status_refresh_in_flight {
+            return Task::none();
+        }
+        self.elevation.status_refresh_in_flight = true;
+        let mgr = Arc::clone(&self.elevation.manager);
+        spawn_blocking(move || Message::ElevationStatusRefreshed(mgr.refresh_status()))
+    }
+
+    pub(super) fn handle_elevation_status_refreshed(
+        &mut self,
+        status: ElevationStatus,
+    ) -> Task<Message> {
+        self.elevation.status_refresh_in_flight = false;
         let was_active = self.elevation.status.active;
-        self.elevation.refresh_status();
-        if was_active && !self.elevation.status.active {
+        self.elevation.apply_status(status);
+        if was_active && !status.active {
             // Helper exited (idle timeout or external termination): revoke tab-scoped read grants.
             for side in [Side::Left, Side::Right] {
                 self.panel_tabs_mut(side).clear_all_elevated_read_roots();

@@ -132,8 +132,14 @@ pub enum Message {
     ElevationAuthFinished {
         request_id: u64,
         result: Result<FsRef, ElevationError>,
+        status: sought_elevate::ElevationStatus,
     },
     ElevationStatusTick,
+    ElevationStatusRefreshed(sought_elevate::ElevationStatus),
+    PreviewElevationPromptReady {
+        entry: sought_fs::FileEntry,
+        detail: String,
+    },
     DropElevatedPrivileges,
     ResolvePermissionSingle,
     ResolvePermissionAllForOp,
