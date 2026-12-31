@@ -27,6 +27,7 @@ enum OwnedPayload {
         kind: FileTransferKind,
     },
     Text(String),
+    ImagePng(Vec<u8>),
 }
 
 struct OwnerState {
@@ -59,6 +60,10 @@ impl X11Clipboard {
 
     pub fn set_text(&self, text: &str) -> Result<(), String> {
         self.spawn_owner(OwnedPayload::Text(text.to_string()))
+    }
+
+    pub fn set_image_png(&self, png_bytes: &[u8]) -> Result<(), String> {
+        self.spawn_owner(OwnedPayload::ImagePng(png_bytes.to_vec()))
     }
 
     pub fn clear(&self) -> Result<(), String> {
@@ -296,6 +301,15 @@ fn serve_request(
                     || req.target == text_plain
                 {
                     Some((req.target, text.as_bytes().to_vec()))
+                } else {
+                    None
+                }
+            }
+            OwnedPayload::ImagePng(bytes) => {
+                if let Ok(png_atom) = intern(conn, "image/png")
+                    && req.target == png_atom
+                {
+                    Some((req.target, bytes.clone()))
                 } else {
                     None
                 }

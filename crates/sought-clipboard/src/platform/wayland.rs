@@ -51,6 +51,7 @@ enum OwnedPayload {
         kind: FileTransferKind,
     },
     Text(String),
+    ImagePng(Vec<u8>),
 }
 
 impl OwnedPayload {
@@ -63,6 +64,10 @@ impl OwnedPayload {
             Self::Text(text) => ClipboardContent::Data(ClipboardData::new(
                 ClipboardDataKind::Text,
                 text.as_bytes().to_vec(),
+            )),
+            Self::ImagePng(bytes) => ClipboardContent::Data(ClipboardData::new(
+                ClipboardDataKind::Png,
+                bytes.clone(),
             )),
         }
     }
@@ -171,6 +176,21 @@ impl WaylandClipboard {
         worker
             .cmd_tx
             .send(Command::SetPayload(OwnedPayload::Text(text.to_string()), tx))
+            .map_err(|_| "Wayland clipboard thread stopped".to_string())?;
+        wake(&worker.wake_fd);
+        rx.recv()
+            .map_err(|_| "Wayland clipboard reply dropped".to_string())?
+    }
+
+    pub fn set_image_png(&self, png_bytes: &[u8]) -> Result<(), String> {
+        let worker = self.ensure_worker()?;
+        let (tx, rx) = mpsc::channel();
+        worker
+            .cmd_tx
+            .send(Command::SetPayload(
+                OwnedPayload::ImagePng(png_bytes.to_vec()),
+                tx,
+            ))
             .map_err(|_| "Wayland clipboard thread stopped".to_string())?;
         wake(&worker.wake_fd);
         rx.recv()
@@ -301,6 +321,7 @@ impl State {
                 "text/plain",
             ],
             OwnedPayload::Text(_) => vec!["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"],
+            OwnedPayload::ImagePng(_) => vec!["image/png"],
         };
 
         // Destroy any previous source cleanly before installing the new one.
@@ -411,6 +432,10 @@ fn encode_payload_for_mime(payload: &OwnedPayload, mime: &str) -> Vec<u8> {
         },
         OwnedPayload::Text(text) => match mime {
             "text/plain;charset=utf-8" | "text/plain" | "UTF8_STRING" => text.as_bytes().to_vec(),
+            _ => Vec::new(),
+        },
+        OwnedPayload::ImagePng(bytes) => match mime {
+            "image/png" => bytes.clone(),
             _ => Vec::new(),
         },
     }

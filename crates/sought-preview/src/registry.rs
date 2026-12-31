@@ -79,6 +79,14 @@ pub enum PreviewEvent {
     PdfCursorDrag { page: usize, glyph_idx: usize },
     /// Pointer released after a cursor/selection drag in Text, Hex, Code, Markdown, or PDF viewer.
     CursorDragEnd,
+    /// Rectangular selection drag started in raster Image viewer at pixel `(x, y)`.
+    ImageSelectionStart { x: u32, y: u32 },
+    /// Rectangular selection drag updated in raster Image viewer to pixel `(x, y)`.
+    ImageSelectionUpdate { x: u32, y: u32 },
+    /// Rectangular selection drag ended in raster Image viewer.
+    ImageSelectionEnd,
+    /// Request copying cropped PNG image bytes to the host clipboard.
+    CopyImagePng(Vec<u8>),
     /// Toggle signed vs. unsigned integer interpretation in the Hex Data Inspector.
     HexSetSigned(bool),
     /// Toggle big-endian vs. little-endian interpretation in the Hex Data Inspector.

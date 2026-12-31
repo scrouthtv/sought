@@ -75,7 +75,7 @@ Both standalone `F3` windows and a focused inline Quick View share the same shor
 - **`PageUp` / `PageDown` / `Home` / `End`**: move by page / line, block, or row bounds (Text, Code, Markdown, Hex), or previous/next/first/last PDF page (PDF keyboard shortcuts remain navigation-only; selection in PDF is mouse-driven).
 - **Hex Data Inspector**: bottom frame inside the Hex viewer displaying the bytes at the current cursor position interpreted as `int8`/`uint8`, `int16`/`uint16`, `int32`/`uint32`, `int64`/`uint64`, `int128`/`uint128`, `float32`, `float64`, and UTF-8 `char` (switching to a lossy UTF-8 `string` inspector when a selection is active), with **Signed / Unsigned** and **LE / BE** (endianness) toggles. Every populated value is clickable to copy to the clipboard; insufficient trailing bytes render as `—`.
 - **`+` / `-` / `0`**: zoom in, zoom out, reset to Fit (Image & PDF).
-- **Mouse / trackpad gestures (Image & PDF)**: two-finger scroll pans 2D, pinch-to-zoom works natively on all platforms via `GesturePlatform` (`crates/sought-ui/src/gestures/`), plus `Ctrl`/`Cmd` + wheel zoom and left-drag pan.
+- **Mouse / trackpad gestures (Image & PDF)**: two-finger scroll pans 2D, pinch-to-zoom works natively on all platforms via `GesturePlatform` (`crates/sought-ui/src/gestures/`), and `Ctrl`/`Cmd` + wheel zooms. For **SVG & PDF**, left-drag pans; for **raster images**, plain left-drag always draws a pixel-exact rectangular selection (`Ctrl+A` selects full image, `Ctrl+C` copies the cropped PNG image to clipboard, `Escape` clears selection before closing on second press), while panning uses arrow keys, `PageUp`/`PageDown`, and trackpad/touch gestures.
 
 ### Native Pinch-to-Zoom (`GesturePlatform`)
 

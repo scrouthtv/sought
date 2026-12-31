@@ -188,6 +188,7 @@ impl Sought {
             PreviewAction::Close => self.close_preview_window(id),
             PreviewAction::OpenUrl(url) => self.open_preview_url(url),
             PreviewAction::CopyText(text) => self.copy_preview_text(text),
+            PreviewAction::CopyImagePng(png) => self.copy_preview_image_png(png),
         }
     }
 
@@ -207,6 +208,7 @@ impl Sought {
             }
             PreviewAction::OpenUrl(url) => self.open_preview_url(url),
             PreviewAction::CopyText(text) => self.copy_preview_text(text),
+            PreviewAction::CopyImagePng(png) => self.copy_preview_image_png(png),
         }
     }
 
@@ -214,6 +216,13 @@ impl Sought {
         let platform = Arc::clone(&self.clipboard.platform);
         spawn_blocking(move || Message::ClipboardWriteFinished {
             error: platform.set_text(&text).err(),
+        })
+    }
+
+    pub(super) fn copy_preview_image_png(&self, png_bytes: Vec<u8>) -> Task<Message> {
+        let platform = Arc::clone(&self.clipboard.platform);
+        spawn_blocking(move || Message::ClipboardWriteFinished {
+            error: platform.set_image_png(&png_bytes).err(),
         })
     }
 

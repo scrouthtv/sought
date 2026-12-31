@@ -108,6 +108,21 @@ impl Clipboard for SystemClipboard {
         }
     }
 
+    fn set_image_png(&self, png_bytes: &[u8]) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            match &self.inner {
+                LinuxClipboard::Wayland(wl) => wl.set_image_png(png_bytes),
+                LinuxClipboard::X11(x) => x.set_image_png(png_bytes),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = png_bytes;
+            Err("Image clipboard copy is not yet implemented on this platform".to_string())
+        }
+    }
+
     fn read(&self) -> Result<ClipboardContent, String> {
         #[cfg(target_os = "linux")]
         {

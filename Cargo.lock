@@ -4694,6 +4694,7 @@ version = "0.1.0"
 dependencies = [
  "hayro",
  "iced",
+ "image",
  "sought-config",
  "sought-fs",
  "sought-theme",

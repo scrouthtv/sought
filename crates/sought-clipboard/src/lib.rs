@@ -120,6 +120,11 @@ pub trait Clipboard: Send + Sync {
     /// Place plain UTF-8 text on the clipboard.
     fn set_text(&self, text: &str) -> Result<(), String>;
 
+    /// Place PNG image bytes on the clipboard.
+    fn set_image_png(&self, _png_bytes: &[u8]) -> Result<(), String> {
+        Err("Image clipboard copy is not implemented on this platform".to_string())
+    }
+
     /// Read the current clipboard contents using priority: Files > Images > Text/HTML.
     fn read(&self) -> Result<ClipboardContent, String>;
 
@@ -165,6 +170,14 @@ impl Clipboard for MockClipboard {
     fn set_text(&self, text: &str) -> Result<(), String> {
         *self.content.lock().unwrap() =
             ClipboardContent::Data(ClipboardData::new(ClipboardDataKind::Text, text.as_bytes().to_vec()));
+        Ok(())
+    }
+
+    fn set_image_png(&self, png_bytes: &[u8]) -> Result<(), String> {
+        *self.content.lock().unwrap() = ClipboardContent::Data(ClipboardData::new(
+            ClipboardDataKind::Png,
+            png_bytes.to_vec(),
+        ));
         Ok(())
     }
 

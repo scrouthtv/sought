@@ -48,6 +48,7 @@ pub enum PreviewAction {
     Close,
     OpenUrl(String),
     CopyText(String),
+    CopyImagePng(Vec<u8>),
 }
 
 /// Self-contained, modular file previewer suitable for both standalone `F3` windows and
@@ -272,6 +273,9 @@ impl Previewer {
             }
             PreviewMessage::Event(PreviewEvent::OpenUrl(url)) => PreviewAction::OpenUrl(url),
             PreviewMessage::Event(PreviewEvent::CopyText(text)) => PreviewAction::CopyText(text),
+            PreviewMessage::Event(PreviewEvent::CopyImagePng(png)) => {
+                PreviewAction::CopyImagePng(png)
+            }
             PreviewMessage::Event(PreviewEvent::SwitchToText) => {
                 if let Some(idx) = self
                     .matching_modules

@@ -1,15 +1,26 @@
+use crate::cursor::primary_modifier;
 use crate::pan_zoom::{PanZoomArea, PanZoomState};
 use crate::registry::{
     PreviewContext, PreviewEvent, PreviewInstance, PreviewModule, SearchOutcome, SearchQuery,
 };
-use crate::stream::{load_document_task, search_utf8_stream};
+use crate::stream::{load_document_task, run_on_worker, search_utf8_stream};
 use crate::styles::{control_button_style, divider_style, to_color};
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::renderer::{self, Quad};
+use iced::advanced::widget::{self, Widget};
+use iced::advanced::{Clipboard, Shell};
 use iced::alignment::Vertical;
 use iced::keyboard::{Key, Modifiers};
+use iced::mouse;
 use iced::widget::{button, column, container, image as iced_image, row, svg, text, Space};
-use iced::{ContentFit, Element, Length, Padding, Task};
+use iced::{
+    Background, Border, Color, ContentFit, Element, Event, Length, Padding, Point, Rectangle,
+    Shadow, Size, Task,
+};
 use sought_fs::format_size;
 use sought_theme::AppPalette;
+use std::io::Cursor;
+use std::sync::Arc;
 
 /// Built-in image viewer accepting `image/*` (including raster formats and SVG).
 pub struct ImageModule;
@@ -62,6 +73,324 @@ fn is_svg_entry(mime: Option<&str>, path: &std::path::Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PixelRect {
+    pub(crate) x: u32,
+    pub(crate) y: u32,
+    pub(crate) w: u32,
+    pub(crate) h: u32,
+}
+
+impl PixelRect {
+    pub(crate) fn from_points(a: (u32, u32), b: (u32, u32)) -> Self {
+        let x0 = a.0.min(b.0);
+        let y0 = a.1.min(b.1);
+        let x1 = a.0.max(b.0);
+        let y1 = a.1.max(b.1);
+        Self {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.w == 0 || self.h == 0
+    }
+}
+
+/// Compute the displayed sub-rectangle of an image fitted with `ContentFit::Contain`
+/// inside `bounds`, avoiding letterbox drift at any aspect ratio or zoom level.
+pub(crate) fn displayed_image_rect(bounds: Rectangle, img_w: u32, img_h: u32) -> Rectangle {
+    if img_w == 0 || img_h == 0 || bounds.width <= 0.0 || bounds.height <= 0.0 {
+        return bounds;
+    }
+    let scale = (bounds.width / img_w as f32).min(bounds.height / img_h as f32);
+    let draw_w = img_w as f32 * scale;
+    let draw_h = img_h as f32 * scale;
+    let x = bounds.x + (bounds.width - draw_w) * 0.5;
+    let y = bounds.y + (bounds.height - draw_h) * 0.5;
+    Rectangle::new(Point::new(x, y), Size::new(draw_w, draw_h))
+}
+
+pub(crate) fn screen_to_pixel(
+    pos: Point,
+    displayed: Rectangle,
+    img_w: u32,
+    img_h: u32,
+) -> (u32, u32) {
+    let nx = ((pos.x - displayed.x) / displayed.width.max(1.0)).clamp(0.0, 1.0);
+    let ny = ((pos.y - displayed.y) / displayed.height.max(1.0)).clamp(0.0, 1.0);
+    let px = (nx * img_w as f32).round().clamp(0.0, img_w as f32) as u32;
+    let py = (ny * img_h as f32).round().clamp(0.0, img_h as f32) as u32;
+    (px, py)
+}
+
+fn pixel_rect_to_screen(rect: PixelRect, displayed: Rectangle, img_w: u32, img_h: u32) -> Rectangle {
+    let sx = displayed.width / img_w.max(1) as f32;
+    let sy = displayed.height / img_h.max(1) as f32;
+    Rectangle::new(
+        Point::new(displayed.x + rect.x as f32 * sx, displayed.y + rect.y as f32 * sy),
+        Size::new(rect.w as f32 * sx, rect.h as f32 * sy),
+    )
+}
+
+fn crop_and_encode_png(rgba: &image::RgbaImage, rect: PixelRect) -> Result<Vec<u8>, String> {
+    let x = rect.x.min(rgba.width());
+    let y = rect.y.min(rgba.height());
+    let w = rect.w.min(rgba.width().saturating_sub(x));
+    let h = rect.h.min(rgba.height().saturating_sub(y));
+    if w == 0 || h == 0 {
+        return Err("Selection is empty".to_string());
+    }
+    let cropped = image::imageops::crop_imm(rgba, x, y, w, h).to_image();
+    let mut buf = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(cropped)
+        .write_to(&mut buf, image::ImageFormat::Png)
+        .map_err(|e| format!("PNG encode failed: {e}"))?;
+    Ok(buf.into_inner())
+}
+
+enum ImagePayload {
+    Decoded(Arc<image::RgbaImage>),
+}
+
+struct ImageSelectionOverlay<'a> {
+    content: Element<'a, PreviewEvent>,
+    img_size: Option<(u32, u32)>,
+    selection: Option<PixelRect>,
+    dragging: bool,
+    palette: AppPalette,
+}
+
+impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for ImageSelectionOverlay<'_> {
+    fn children(&self) -> Vec<widget::Tree> {
+        vec![widget::Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut widget::Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut widget::Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut widget::Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, PreviewEvent>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+
+        let Some((img_w, img_h)) = self.img_size else {
+            return;
+        };
+        let bounds = layout.bounds();
+        let displayed = displayed_image_rect(bounds, img_w, img_h);
+
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(pos) = cursor.position_over(bounds) {
+                    let (x, y) = screen_to_pixel(pos, displayed, img_w, img_h);
+                    shell.publish(PreviewEvent::ImageSelectionStart { x, y });
+                    shell.capture_event();
+                }
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position }) if self.dragging => {
+                let (x, y) = screen_to_pixel(*position, displayed, img_w, img_h);
+                shell.publish(PreviewEvent::ImageSelectionUpdate { x, y });
+                shell.capture_event();
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if self.dragging => {
+                shell.publish(PreviewEvent::ImageSelectionEnd);
+                shell.capture_event();
+            }
+            _ => {}
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        _tree: &widget::Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+        _renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        if let Some((img_w, img_h)) = self.img_size
+            && let Some(pos) = cursor.position_over(layout.bounds())
+        {
+            let displayed = displayed_image_rect(layout.bounds(), img_w, img_h);
+            if displayed.contains(pos) {
+                return mouse::Interaction::Crosshair;
+            }
+        }
+        mouse::Interaction::default()
+    }
+
+    fn draw(
+        &self,
+        tree: &widget::Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+
+        let Some((img_w, img_h)) = self.img_size else {
+            return;
+        };
+        let Some(sel) = self.selection.filter(|r| !r.is_empty()) else {
+            return;
+        };
+
+        let displayed = displayed_image_rect(layout.bounds(), img_w, img_h);
+        let sr = pixel_rect_to_screen(sel, displayed, img_w, img_h);
+        let scrim = Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.40));
+        use iced::advanced::Renderer as _;
+
+        // Top, bottom, left, right semi-transparent scrims outside the selection.
+        let top_h = (sr.y - displayed.y).max(0.0);
+        if top_h > 0.0 {
+            renderer.fill_quad(
+                Quad {
+                    bounds: Rectangle::new(displayed.position(), Size::new(displayed.width, top_h)),
+                    border: Border::default(),
+                    shadow: Shadow::default(),
+                    snap: true,
+                },
+                scrim,
+            );
+        }
+        let bot_y = sr.y + sr.height;
+        let bot_h = (displayed.y + displayed.height - bot_y).max(0.0);
+        if bot_h > 0.0 {
+            renderer.fill_quad(
+                Quad {
+                    bounds: Rectangle::new(
+                        Point::new(displayed.x, bot_y),
+                        Size::new(displayed.width, bot_h),
+                    ),
+                    border: Border::default(),
+                    shadow: Shadow::default(),
+                    snap: true,
+                },
+                scrim,
+            );
+        }
+        let left_w = (sr.x - displayed.x).max(0.0);
+        if left_w > 0.0 {
+            renderer.fill_quad(
+                Quad {
+                    bounds: Rectangle::new(Point::new(displayed.x, sr.y), Size::new(left_w, sr.height)),
+                    border: Border::default(),
+                    shadow: Shadow::default(),
+                    snap: true,
+                },
+                scrim,
+            );
+        }
+        let right_x = sr.x + sr.width;
+        let right_w = (displayed.x + displayed.width - right_x).max(0.0);
+        if right_w > 0.0 {
+            renderer.fill_quad(
+                Quad {
+                    bounds: Rectangle::new(Point::new(right_x, sr.y), Size::new(right_w, sr.height)),
+                    border: Border::default(),
+                    shadow: Shadow::default(),
+                    snap: true,
+                },
+                scrim,
+            );
+        }
+
+        // Crisp accent selection border.
+        let accent = to_color(self.palette.accent);
+        renderer.fill_quad(
+            Quad {
+                bounds: sr,
+                border: Border {
+                    color: accent,
+                    width: 1.5,
+                    radius: 0.0.into(),
+                },
+                shadow: Shadow::default(),
+                snap: true,
+            },
+            Background::Color(Color::TRANSPARENT),
+        );
+
+        // Corner handle indicators (6x6px).
+        let hs = 6.0;
+        let corners = [
+            Point::new(sr.x - hs * 0.5, sr.y - hs * 0.5),
+            Point::new(sr.x + sr.width - hs * 0.5, sr.y - hs * 0.5),
+            Point::new(sr.x - hs * 0.5, sr.y + sr.height - hs * 0.5),
+            Point::new(sr.x + sr.width - hs * 0.5, sr.y + sr.height - hs * 0.5),
+        ];
+        for c in corners {
+            renderer.fill_quad(
+                Quad {
+                    bounds: Rectangle::new(c, Size::new(hs, hs)),
+                    border: Border {
+                        color: Color::WHITE,
+                        width: 1.0,
+                        radius: 1.0.into(),
+                    },
+                    shadow: Shadow::default(),
+                    snap: true,
+                },
+                Background::Color(accent),
+            );
+        }
+    }
+}
+
+impl<'a> From<ImageSelectionOverlay<'a>> for Element<'a, PreviewEvent> {
+    fn from(widget: ImageSelectionOverlay<'a>) -> Self {
+        Element::new(widget)
+    }
+}
+
 #[derive(Default)]
 enum ImageState {
     #[default]
@@ -85,6 +414,26 @@ struct ImageInstance {
     is_svg: bool,
     bytes_len: u64,
     pan_zoom: PanZoomState,
+    decoded_rgba: Option<Arc<image::RgbaImage>>,
+    img_size: Option<(u32, u32)>,
+    sel_anchor: Option<(u32, u32)>,
+    sel_cursor: Option<(u32, u32)>,
+    dragging_selection: bool,
+}
+
+impl ImageInstance {
+    fn active_selection(&self) -> Option<PixelRect> {
+        let a = self.sel_anchor?;
+        let b = self.sel_cursor?;
+        let r = PixelRect::from_points(a, b);
+        (!r.is_empty()).then_some(r)
+    }
+
+    fn clear_selection(&mut self) {
+        self.sel_anchor = None;
+        self.sel_cursor = None;
+        self.dragging_selection = false;
+    }
 }
 
 impl PreviewInstance for ImageInstance {
@@ -100,6 +449,9 @@ impl PreviewInstance for ImageInstance {
                 .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
         self.state = ImageState::Loading;
         self.pan_zoom = PanZoomState::default();
+        self.decoded_rgba = None;
+        self.img_size = None;
+        self.clear_selection();
         load_document_task(ctx, false)
     }
 
@@ -129,10 +481,58 @@ impl PreviewInstance for ImageInstance {
             }
             PreviewEvent::DocumentLoaded { generation, bytes } if generation == ctx.generation => {
                 self.bytes_len = bytes.len() as u64;
+                self.decoded_rgba = None;
+                self.img_size = None;
+                self.clear_selection();
                 if self.is_svg {
                     self.state = ImageState::Svg(svg::Handle::from_memory(bytes));
+                    Task::none()
                 } else {
-                    self.state = ImageState::Raster(iced_image::Handle::from_bytes(bytes));
+                    self.state = ImageState::Raster(iced_image::Handle::from_bytes(bytes.clone()));
+                    let generation = ctx.generation;
+                    run_on_worker(move || match image::load_from_memory(&bytes) {
+                        Ok(img) => PreviewEvent::Opaque {
+                            generation,
+                            payload: Arc::new(ImagePayload::Decoded(Arc::new(img.to_rgba8()))),
+                        },
+                        Err(_) => PreviewEvent::Opaque {
+                            generation,
+                            payload: Arc::new(()),
+                        },
+                    })
+                }
+            }
+            PreviewEvent::Opaque {
+                generation,
+                payload,
+            } if generation == ctx.generation => {
+                if let Some(ImagePayload::Decoded(rgba)) = payload.downcast_ref::<ImagePayload>() {
+                    self.img_size = Some((rgba.width(), rgba.height()));
+                    self.decoded_rgba = Some(Arc::clone(rgba));
+                }
+                Task::none()
+            }
+            PreviewEvent::ImageSelectionStart { x, y } => {
+                if let Some((w, h)) = self.img_size {
+                    let pt = (x.min(w), y.min(h));
+                    self.sel_anchor = Some(pt);
+                    self.sel_cursor = Some(pt);
+                    self.dragging_selection = true;
+                }
+                Task::none()
+            }
+            PreviewEvent::ImageSelectionUpdate { x, y } => {
+                if self.dragging_selection
+                    && let Some((w, h)) = self.img_size
+                {
+                    self.sel_cursor = Some((x.min(w), y.min(h)));
+                }
+                Task::none()
+            }
+            PreviewEvent::ImageSelectionEnd => {
+                self.dragging_selection = false;
+                if self.sel_anchor == self.sel_cursor {
+                    self.clear_selection();
                 }
                 Task::none()
             }
@@ -169,6 +569,41 @@ impl PreviewInstance for ImageInstance {
     ) -> (bool, Task<PreviewEvent>) {
         use crate::pan_zoom::{PanZoomEvent, ZoomMode};
         use iced::keyboard::key::Named;
+        let primary = primary_modifier();
+        if !self.is_svg {
+            if modifiers.is_empty()
+                && matches!(key, Key::Named(Named::Escape))
+                && self.active_selection().is_some()
+            {
+                self.clear_selection();
+                return (true, Task::none());
+            }
+            if modifiers == primary {
+                match key {
+                    Key::Character(c) if c.eq_ignore_ascii_case("a") => {
+                        if let Some((w, h)) = self.img_size {
+                            self.sel_anchor = Some((0, 0));
+                            self.sel_cursor = Some((w, h));
+                            self.dragging_selection = false;
+                            return (true, Task::none());
+                        }
+                    }
+                    Key::Character(c) if c.eq_ignore_ascii_case("c") => {
+                        if let (Some(rgba), Some(rect)) =
+                            (self.decoded_rgba.clone(), self.active_selection())
+                        {
+                            let task = run_on_worker(move || match crop_and_encode_png(&rgba, rect) {
+                                Ok(png) => PreviewEvent::CopyImagePng(png),
+                                Err(_) => PreviewEvent::CursorDragEnd,
+                            });
+                            return (true, task);
+                        }
+                        return (true, Task::none());
+                    }
+                    _ => {}
+                }
+            }
+        }
         if modifiers.is_empty() && matches!(self.pan_zoom.zoom_mode, ZoomMode::Manual(_)) {
             const PAN_STEP: f32 = 48.0;
             match key {
@@ -243,25 +678,35 @@ impl PreviewInstance for ImageInstance {
                     .content_fit(ContentFit::Contain)
                     .width(Length::Fill)
                     .height(Length::Fill);
-                wrap_pan_zoom(img, &self.pan_zoom, palette)
+                let overlay = ImageSelectionOverlay {
+                    content: img.into(),
+                    img_size: self.img_size,
+                    selection: self.active_selection(),
+                    dragging: self.dragging_selection,
+                    palette,
+                };
+                wrap_pan_zoom(overlay, &self.pan_zoom, palette, false, self.img_size, self.active_selection())
             }
             ImageState::Svg(handle) => {
                 let widget = svg(handle.clone())
                     .content_fit(ContentFit::Contain)
                     .width(Length::Fill)
                     .height(Length::Fill);
-                wrap_pan_zoom(widget, &self.pan_zoom, palette)
+                wrap_pan_zoom(widget, &self.pan_zoom, palette, true, None, None)
             }
         }
     }
 
     fn status_text(&self) -> String {
         if self.bytes_len > 0 {
-            format!(
-                "{} • {}",
-                format_size(self.bytes_len),
-                self.pan_zoom.label()
-            )
+            let mut parts = vec![format_size(self.bytes_len), self.pan_zoom.label()];
+            if let Some((w, h)) = self.img_size {
+                parts.push(format!("{w}×{h} px"));
+            }
+            if let Some(sel) = self.active_selection() {
+                parts.push(format!("Sel {}×{} at ({}, {})", sel.w, sel.h, sel.x, sel.y));
+            }
+            parts.join(" • ")
         } else {
             String::new()
         }
@@ -272,18 +717,35 @@ fn wrap_pan_zoom<'a>(
     content: impl Into<Element<'a, PreviewEvent>>,
     pan_zoom: &PanZoomState,
     palette: AppPalette,
+    pan_drag_enabled: bool,
+    img_size: Option<(u32, u32)>,
+    selection: Option<PixelRect>,
 ) -> Element<'a, PreviewEvent> {
-    let toolbar = container(
-        row![
-            Space::new().width(Length::Fill),
-            pan_zoom.controls(palette, PreviewEvent::PanZoom),
-        ]
-        .align_y(Vertical::Center),
-    )
-    .padding(Padding::from([4, 10]))
-    .width(Length::Fill);
+    let mut tb = row![].spacing(10).align_y(Vertical::Center);
+    if let Some((w, h)) = img_size {
+        tb = tb.push(
+            text(format!("{w}×{h} px"))
+                .size(12)
+                .color(to_color(palette.muted_fg)),
+        );
+    }
+    if let Some(sel) = selection {
+        tb = tb.push(
+            text(format!("Sel {}×{} at ({}, {})", sel.w, sel.h, sel.x, sel.y))
+                .size(12)
+                .color(to_color(palette.view_fg)),
+        );
+    }
+    tb = tb
+        .push(Space::new().width(Length::Fill))
+        .push(pan_zoom.controls(palette, PreviewEvent::PanZoom));
 
-    let area = PanZoomArea::new(content, pan_zoom, PreviewEvent::PanZoom);
+    let toolbar = container(tb)
+        .padding(Padding::from([4, 10]))
+        .width(Length::Fill);
+
+    let area = PanZoomArea::new(content, pan_zoom, PreviewEvent::PanZoom)
+        .pan_drag_enabled(pan_drag_enabled);
 
     column![
         toolbar,
@@ -400,5 +862,75 @@ mod tests {
             module.search_text(&fs, &png, &query, &cancel).unwrap(),
             SearchOutcome::Unsupported
         );
+    }
+
+    #[test]
+    fn pixel_rect_mapping_crop_and_escape() {
+        // Wide image (200x100) inside square bounds (100x100) -> letterboxed vertically.
+        let disp = displayed_image_rect(
+            Rectangle::new(Point::new(0.0, 0.0), Size::new(100.0, 100.0)),
+            200,
+            100,
+        );
+        assert_eq!(disp.x, 0.0);
+        assert_eq!(disp.y, 25.0);
+        assert_eq!(disp.width, 100.0);
+        assert_eq!(disp.height, 50.0);
+
+        // Points in letterbox margins clamp to image edge pixels.
+        assert_eq!(screen_to_pixel(Point::new(50.0, 0.0), disp, 200, 100), (100, 0));
+        assert_eq!(screen_to_pixel(Point::new(50.0, 50.0), disp, 200, 100), (100, 50));
+        assert_eq!(screen_to_pixel(Point::new(120.0, 99.0), disp, 200, 100), (200, 100));
+
+        // Reverse drag normalization.
+        assert_eq!(
+            PixelRect::from_points((40, 30), (10, 5)),
+            PixelRect {
+                x: 10,
+                y: 5,
+                w: 30,
+                h: 25
+            }
+        );
+
+        // Crop & PNG encode round-trip.
+        let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 0, 128, 255]));
+        let png = crop_and_encode_png(
+            &img,
+            PixelRect {
+                x: 2,
+                y: 4,
+                w: 6,
+                h: 5,
+            },
+        )
+        .expect("crop png");
+        let decoded = image::load_from_memory(&png).expect("decode cropped png");
+        assert_eq!((decoded.width(), decoded.height()), (6, 5));
+
+        // Two-step Escape clears selection before closing.
+        use iced::keyboard::key::Named;
+        let fs: Arc<dyn sought_fs::FileSystem> = Arc::new(MockFs::new(true));
+        let ctx = PreviewContext {
+            fs,
+            path: PathBuf::from("/photo.png"),
+            mime: Some("image/png".to_string()),
+            size_bytes: Some(128),
+            config: sought_config::PreviewConfig::default(),
+            generation: 1,
+            cancel: Arc::new(AtomicBool::new(false)),
+            scroll_id: "img-test".to_string(),
+        };
+        let mut inst = ImageInstance {
+            img_size: Some((16, 16)),
+            sel_anchor: Some((1, 2)),
+            sel_cursor: Some((8, 9)),
+            ..Default::default()
+        };
+        let (handled, _) = inst.handle_key(&ctx, &Key::Named(Named::Escape), Modifiers::empty());
+        assert!(handled);
+        assert!(inst.active_selection().is_none());
+        let (handled, _) = inst.handle_key(&ctx, &Key::Named(Named::Escape), Modifiers::empty());
+        assert!(!handled);
     }
 }

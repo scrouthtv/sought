@@ -48,6 +48,7 @@ impl Sought {
                     })
                 }
                 PreviewAction::CopyText(text) => self.copy_preview_text(text),
+                PreviewAction::CopyImagePng(png) => self.copy_preview_image_png(png),
             };
         }
 
@@ -91,6 +92,7 @@ impl Sought {
                         })
                     }
                     PreviewAction::CopyText(text) => self.copy_preview_text(text),
+                    PreviewAction::CopyImagePng(png) => self.copy_preview_image_png(png),
                 };
             }
         }
