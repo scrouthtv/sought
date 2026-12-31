@@ -57,6 +57,26 @@ pub enum PreviewEvent {
     JumpInputChanged(String),
     /// Hex viewer offset jump submitted.
     JumpSubmit,
+    /// Pointer pressed in Text viewer at `(line, col)`.
+    TextCursorPress {
+        line: usize,
+        col: usize,
+        extend: bool,
+    },
+    /// Pointer dragged in Text viewer to `(line, col)`.
+    TextCursorDrag { line: usize, col: usize },
+    /// Pointer pressed in Hex viewer at `byte_idx`.
+    HexCursorPress { byte_idx: usize, extend: bool },
+    /// Pointer dragged in Hex viewer to `byte_idx`.
+    HexCursorDrag { byte_idx: usize },
+    /// Pointer released after a cursor/selection drag in Text or Hex viewer.
+    CursorDragEnd,
+    /// Toggle signed vs. unsigned integer interpretation in the Hex Data Inspector.
+    HexSetSigned(bool),
+    /// Toggle big-endian vs. little-endian interpretation in the Hex Data Inspector.
+    HexSetBigEndian(bool),
+    /// Request copying plain text to the host clipboard (e.g. from `Ctrl+C` in Text/Hex).
+    CopyText(String),
     /// Pan/zoom control event shared by Image and PDF viewers.
     PanZoom(crate::pan_zoom::PanZoomEvent),
     /// PDF page navigation event.

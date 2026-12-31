@@ -274,3 +274,100 @@ fn text_and_code_preview_horizontal_scroll_and_word_wrap_toggle_render() {
         h.press_char("q");
     }
 }
+
+#[test]
+fn text_and_hex_cursor_selection_escape_and_inspector_render() {
+    use iced::keyboard::Modifiers;
+    use sought_preview::{PreviewEvent, PreviewMessage};
+
+    let mut h = TestHarness::new_with_fixture();
+    h.fs.add_file(
+        "/home/alex/projects/sought/cursor.txt",
+        b"alpha beta\ngamma delta\n".to_vec(),
+    );
+    h.fs.add_file(
+        "/home/alex/projects/sought/inspector.bin",
+        b"\x00\x01\x02\x03\x41\x42\x43\x44\x00\x00\x00\x00\xFF\xFE\xFD\xFC\x10\x20".to_vec(),
+    );
+    h.press_char_with_mods("r", primary_mod());
+
+    // Text preview: load chunk, select with Shift+End, Escape clears selection then closes.
+    let txt_idx = h.cursor_index_of(Side::Left, "cursor.txt");
+    h.update(Message::RowClicked(Side::Left, txt_idx));
+    h.press_named(Named::F3);
+    let win_id = *h.app.preview.windows.keys().next().expect("text preview open");
+    h.update(Message::PreviewWindow(
+        win_id,
+        PreviewMessage::SniffReady {
+            generation: 1,
+            binary: false,
+        },
+    ));
+    h.update(Message::PreviewWindow(
+        win_id,
+        PreviewMessage::Event(PreviewEvent::ChunkLoaded {
+            generation: 2,
+            offset: 0,
+            bytes: b"alpha beta\ngamma delta\n".to_vec(),
+            total_size: Some(23),
+            eof: true,
+            seekable: true,
+        }),
+    ));
+    h.assert_window_renders(win_id, Size::new(720.0, 480.0));
+
+    h.press_named_with_mods(Named::End, Modifiers::SHIFT);
+    h.assert_window_renders(win_id, Size::new(720.0, 480.0));
+
+    // First Escape clears selection and keeps preview window open.
+    h.press_named(Named::Escape);
+    assert_eq!(h.app.preview.windows.len(), 1);
+    // Second Escape closes the preview window.
+    h.press_named(Named::Escape);
+    assert!(h.app.preview.windows.is_empty());
+
+    // Hex preview: load bytes, render Data Inspector, toggle Signed/Unsigned & LE/BE, test Escape.
+    let bin_idx = h.cursor_index_of(Side::Left, "inspector.bin");
+    h.update(Message::RowClicked(Side::Left, bin_idx));
+    h.press_named(Named::F3);
+    let hex_id = *h.app.preview.windows.keys().next().expect("hex preview open");
+    h.update(Message::PreviewWindow(
+        hex_id,
+        PreviewMessage::SniffReady {
+            generation: 1,
+            binary: true,
+        },
+    ));
+    h.update(Message::PreviewWindow(
+        hex_id,
+        PreviewMessage::Event(PreviewEvent::ChunkLoaded {
+            generation: 2,
+            offset: 0,
+            bytes: b"\x00\x01\x02\x03\x41\x42\x43\x44\x00\x00\x00\x00\xFF\xFE\xFD\xFC\x10\x20"
+                .to_vec(),
+            total_size: Some(18),
+            eof: true,
+            seekable: true,
+        }),
+    ));
+    h.assert_window_renders(hex_id, Size::new(760.0, 520.0));
+
+    // Toggle Unsigned + BE and re-render.
+    h.update(Message::PreviewWindow(
+        hex_id,
+        PreviewMessage::Event(PreviewEvent::HexSetSigned(false)),
+    ));
+    h.update(Message::PreviewWindow(
+        hex_id,
+        PreviewMessage::Event(PreviewEvent::HexSetBigEndian(true)),
+    ));
+    h.press_named_with_mods(Named::ArrowRight, Modifiers::SHIFT);
+    h.press_named_with_mods(Named::ArrowRight, Modifiers::SHIFT);
+    h.assert_window_renders(hex_id, Size::new(760.0, 520.0));
+
+    // First Escape clears byte selection; second Escape closes.
+    h.press_named(Named::Escape);
+    assert_eq!(h.app.preview.windows.len(), 1);
+    h.press_named(Named::Escape);
+    assert!(h.app.preview.windows.is_empty());
+}

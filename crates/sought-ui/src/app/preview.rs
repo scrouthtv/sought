@@ -187,6 +187,7 @@ impl Sought {
             PreviewAction::Task(t) => t.map(move |m| Message::PreviewWindow(id, m)),
             PreviewAction::Close => self.close_preview_window(id),
             PreviewAction::OpenUrl(url) => self.open_preview_url(url),
+            PreviewAction::CopyText(text) => self.copy_preview_text(text),
         }
     }
 
@@ -205,7 +206,15 @@ impl Sought {
                 Task::none()
             }
             PreviewAction::OpenUrl(url) => self.open_preview_url(url),
+            PreviewAction::CopyText(text) => self.copy_preview_text(text),
         }
+    }
+
+    pub(super) fn copy_preview_text(&self, text: String) -> Task<Message> {
+        let platform = Arc::clone(&self.clipboard.platform);
+        spawn_blocking(move || Message::ClipboardWriteFinished {
+            error: platform.set_text(&text).err(),
+        })
     }
 
     fn open_preview_url(&self, url: String) -> Task<Message> {

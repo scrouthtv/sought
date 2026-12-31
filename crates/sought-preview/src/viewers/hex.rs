@@ -1,18 +1,280 @@
 use crate::registry::{PreviewContext, PreviewEvent, PreviewInstance, PreviewModule};
 use crate::stream::read_chunk_task;
-use crate::styles::{control_button_style, divider_style, input_style, to_color};
+use crate::styles::{control_button_style, divider_style, input_style, tab_button_style, to_color};
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::renderer::{self, Quad};
+use iced::advanced::text::{self as adv_text, Text as AdvText};
+use iced::advanced::widget::{self, Widget};
+use iced::advanced::{Clipboard, Shell};
 use iced::alignment::Vertical;
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
+use iced::mouse;
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::widget::{button, column, container, row, scrollable, text, text_input, Id, Space};
-use iced::{Element, Font, Length, Padding, Task};
+use iced::{
+    Background, Border, Element, Event, Font, Length, Padding, Point, Rectangle, Shadow, Size, Task,
+};
 use sought_fs::format_size;
 use sought_theme::AppPalette;
 
 const BYTES_PER_ROW: usize = 16;
 const ROW_HEIGHT: f32 = 18.0;
 const OVERSCAN_ROWS: usize = 20;
+const HEX_ROW_CHARS: usize = 78;
+
+fn primary_modifier() -> Modifiers {
+    if cfg!(target_os = "macos") {
+        Modifiers::COMMAND
+    } else {
+        Modifiers::CTRL
+    }
+}
+
+fn hex_cell_col(col: usize) -> usize {
+    10 + col * 3 + usize::from(col >= 8)
+}
+
+fn ascii_cell_col(col: usize) -> usize {
+    61 + col
+}
+
+fn hit_test_hex_col(local_x: f32, char_w: f32, row_len: usize) -> Option<usize> {
+    if row_len == 0 || char_w <= 0.0 {
+        return None;
+    }
+    let char_col = (local_x / char_w).floor().max(0.0) as usize;
+    let hex_start = 10usize;
+    let hex_end = 59usize;
+    if char_col < hex_start || char_col >= hex_end {
+        return None;
+    }
+    let col = if char_col < 34 {
+        (char_col - 10) / 3
+    } else {
+        (char_col - 11) / 3
+    };
+    Some(col.min(row_len - 1))
+}
+
+fn format_hex_bytes(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let _ = write!(out, "{b:02X}");
+    }
+    out
+}
+
+fn ascii_control_name(b: u8) -> Option<&'static str> {
+    Some(match b {
+        0x00 => "NUL",
+        0x01 => "SOH",
+        0x02 => "STX",
+        0x03 => "ETX",
+        0x04 => "EOT",
+        0x05 => "ENQ",
+        0x06 => "ACK",
+        0x07 => "BEL",
+        0x08 => "BS",
+        0x09 => "TAB",
+        0x0A => "LF",
+        0x0B => "VT",
+        0x0C => "FF",
+        0x0D => "CR",
+        0x0E => "SO",
+        0x0F => "SI",
+        0x10 => "DLE",
+        0x11 => "DC1",
+        0x12 => "DC2",
+        0x13 => "DC3",
+        0x14 => "DC4",
+        0x15 => "NAK",
+        0x16 => "SYN",
+        0x17 => "ETB",
+        0x18 => "CAN",
+        0x19 => "EM",
+        0x1A => "SUB",
+        0x1B => "ESC",
+        0x1C => "FS",
+        0x1D => "GS",
+        0x1E => "RS",
+        0x1F => "US",
+        0x7F => "DEL",
+        _ => return None,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InspectedValues {
+    pub(crate) int8: Option<String>,
+    pub(crate) int16: Option<String>,
+    pub(crate) int32: Option<String>,
+    pub(crate) int64: Option<String>,
+    pub(crate) int128: Option<String>,
+    pub(crate) float32: Option<String>,
+    pub(crate) float64: Option<String>,
+    pub(crate) ch: Option<String>,
+}
+
+impl InspectedValues {
+    pub(crate) fn inspect(bytes: &[u8], signed: bool, big_endian: bool) -> Self {
+        let int8 = bytes.first().map(|&b| {
+            if signed {
+                (b as i8).to_string()
+            } else {
+                b.to_string()
+            }
+        });
+        let int16 = bytes.get(..2).map(|s| {
+            let arr: [u8; 2] = s.try_into().unwrap();
+            match (signed, big_endian) {
+                (true, false) => i16::from_le_bytes(arr).to_string(),
+                (true, true) => i16::from_be_bytes(arr).to_string(),
+                (false, false) => u16::from_le_bytes(arr).to_string(),
+                (false, true) => u16::from_be_bytes(arr).to_string(),
+            }
+        });
+        let int32 = bytes.get(..4).map(|s| {
+            let arr: [u8; 4] = s.try_into().unwrap();
+            match (signed, big_endian) {
+                (true, false) => i32::from_le_bytes(arr).to_string(),
+                (true, true) => i32::from_be_bytes(arr).to_string(),
+                (false, false) => u32::from_le_bytes(arr).to_string(),
+                (false, true) => u32::from_be_bytes(arr).to_string(),
+            }
+        });
+        let int64 = bytes.get(..8).map(|s| {
+            let arr: [u8; 8] = s.try_into().unwrap();
+            match (signed, big_endian) {
+                (true, false) => i64::from_le_bytes(arr).to_string(),
+                (true, true) => i64::from_be_bytes(arr).to_string(),
+                (false, false) => u64::from_le_bytes(arr).to_string(),
+                (false, true) => u64::from_be_bytes(arr).to_string(),
+            }
+        });
+        let int128 = bytes.get(..16).map(|s| {
+            let arr: [u8; 16] = s.try_into().unwrap();
+            match (signed, big_endian) {
+                (true, false) => i128::from_le_bytes(arr).to_string(),
+                (true, true) => i128::from_be_bytes(arr).to_string(),
+                (false, false) => u128::from_le_bytes(arr).to_string(),
+                (false, true) => u128::from_be_bytes(arr).to_string(),
+            }
+        });
+        let float32 = bytes.get(..4).map(|s| {
+            let arr: [u8; 4] = s.try_into().unwrap();
+            let v = if big_endian {
+                f32::from_be_bytes(arr)
+            } else {
+                f32::from_le_bytes(arr)
+            };
+            format_float(v as f64)
+        });
+        let float64 = bytes.get(..8).map(|s| {
+            let arr: [u8; 8] = s.try_into().unwrap();
+            let v = if big_endian {
+                f64::from_be_bytes(arr)
+            } else {
+                f64::from_le_bytes(arr)
+            };
+            format_float(v)
+        });
+        let ch = bytes.first().map(|&b| {
+            if let Some(name) = ascii_control_name(b) {
+                return format!("{name} (0x{b:02X})");
+            }
+            let slice = &bytes[..bytes.len().min(4)];
+            match std::str::from_utf8(slice) {
+                Ok(s) => format_char_opt(s.chars().next(), b),
+                Err(e) if e.valid_up_to() > 0 => {
+                    let valid = &slice[..e.valid_up_to()];
+                    format_char_opt(std::str::from_utf8(valid).ok().and_then(|s| s.chars().next()), b)
+                }
+                Err(_) => format!("invalid UTF-8 (0x{b:02X})"),
+            }
+        });
+
+        Self {
+            int8,
+            int16,
+            int32,
+            int64,
+            int128,
+            float32,
+            float64,
+            ch,
+        }
+    }
+}
+
+fn format_float(v: f64) -> String {
+    if v.is_nan() {
+        "NaN".to_string()
+    } else if v.is_infinite() {
+        if v.is_sign_negative() {
+            "-Inf".to_string()
+        } else {
+            "+Inf".to_string()
+        }
+    } else if v == 0.0 {
+        if v.is_sign_negative() {
+            "-0".to_string()
+        } else {
+            "0".to_string()
+        }
+    } else {
+        let abs = v.abs();
+        if !(1e-4..1e7).contains(&abs) {
+            format!("{v:.4e}")
+        } else {
+            format!("{v:.6}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_string()
+        }
+    }
+}
+
+fn format_string_selection(bytes: &[u8]) -> String {
+    const MAX_PREVIEW_CHARS: usize = 32;
+    let decoded = String::from_utf8_lossy(bytes);
+    let mut out = String::new();
+    let mut truncated = false;
+    for (count, ch) in decoded.chars().enumerate() {
+        if count >= MAX_PREVIEW_CHARS {
+            truncated = true;
+            break;
+        }
+        match ch {
+            '\0' => out.push_str("\\0"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\x{:02X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    if truncated {
+        format!("\"{out}…\"")
+    } else {
+        format!("\"{out}\"")
+    }
+}
+
+fn format_char_opt(ch: Option<char>, raw_first: u8) -> String {
+    match ch {
+        Some(c) if !c.is_control() => format!("'{c}' (U+{:04X})", c as u32),
+        Some(c) => format!("U+{:04X}", c as u32),
+        None => format!("0x{raw_first:02X}"),
+    }
+}
 
 /// Built-in hexadecimal viewer accepting all MIME types (`*/*`) with virtualized 16-byte rows,
 /// streaming chunk loading, and seekable offset jumping.
@@ -40,7 +302,6 @@ impl PreviewModule for HexModule {
     }
 }
 
-#[derive(Default)]
 struct HexInstance {
     base_offset: u64,
     bytes: Vec<u8>,
@@ -54,11 +315,280 @@ struct HexInstance {
     scroll_y: f32,
     viewport_height: f32,
     scroll_id: String,
+    cursor: usize,
+    anchor: Option<usize>,
+    pending_cursor_offset: Option<usize>,
+    dragging: bool,
+    modifiers: Modifiers,
+    inspector_signed: bool,
+    inspector_big_endian: bool,
+}
+
+impl Default for HexInstance {
+    fn default() -> Self {
+        Self {
+            base_offset: 0,
+            bytes: Vec::new(),
+            total_size: None,
+            eof: false,
+            seekable: false,
+            loading: false,
+            error: None,
+            jump_input: String::new(),
+            jump_error: None,
+            scroll_y: 0.0,
+            viewport_height: 0.0,
+            scroll_id: String::new(),
+            cursor: 0,
+            anchor: None,
+            pending_cursor_offset: None,
+            dragging: false,
+            modifiers: Modifiers::empty(),
+            inspector_signed: true,
+            inspector_big_endian: false,
+        }
+    }
 }
 
 impl HexInstance {
     fn row_count(&self) -> usize {
         self.bytes.len().div_ceil(BYTES_PER_ROW)
+    }
+
+    fn selection_range(&self) -> Option<(usize, usize)> {
+        if self.bytes.is_empty() {
+            return None;
+        }
+        let anchor = self.anchor?;
+        let max_idx = self.bytes.len() - 1;
+        let a = anchor.min(max_idx);
+        let c = self.cursor.min(max_idx);
+        if a == c && !self.dragging {
+            None
+        } else {
+            Some((a.min(c), a.max(c)))
+        }
+    }
+
+    fn has_selection(&self) -> bool {
+        self.selection_range().is_some()
+    }
+
+    fn selected_hex_string(&self) -> Option<String> {
+        if self.bytes.is_empty() {
+            return None;
+        }
+        let max_idx = self.bytes.len() - 1;
+        let (start, end) = self
+            .selection_range()
+            .unwrap_or((self.cursor.min(max_idx), self.cursor.min(max_idx)));
+        Some(format_hex_bytes(&self.bytes[start..=end]))
+    }
+
+    fn move_cursor(&mut self, ctx: &PreviewContext, target: usize, extend: bool) -> Task<PreviewEvent> {
+        if self.bytes.is_empty() {
+            return Task::none();
+        }
+        let clamped = target.min(self.bytes.len() - 1);
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some(self.cursor);
+            }
+        } else {
+            self.anchor = None;
+        }
+        self.cursor = clamped;
+        self.ensure_cursor_visible(ctx)
+    }
+
+    fn ensure_cursor_visible(&mut self, ctx: &PreviewContext) -> Task<PreviewEvent> {
+        if self.bytes.is_empty() {
+            return Task::none();
+        }
+        let vp_h = if self.viewport_height > 0.0 {
+            self.viewport_height
+        } else {
+            600.0
+        };
+        let row_idx = self.cursor / BYTES_PER_ROW;
+        let top_pad = 6.0;
+        let row_top = top_pad + row_idx as f32 * ROW_HEIGHT;
+        let row_bottom = row_top + ROW_HEIGHT;
+        let mut new_y = self.scroll_y;
+        if row_top < new_y {
+            new_y = (row_top - top_pad).max(0.0);
+        } else if row_bottom > new_y + vp_h {
+            new_y = (row_bottom - vp_h + top_pad).max(0.0);
+        }
+        let max_scroll = (self.row_count() as f32 * ROW_HEIGHT + 12.0 - vp_h).max(0.0);
+        new_y = new_y.clamp(0.0, max_scroll);
+        self.scroll_y = new_y;
+        let scroll_task = operation::scroll_to(
+            Id::from(self.scroll_id.clone()),
+            AbsoluteOffset { x: 0.0, y: new_y },
+        );
+        let near_bottom = row_idx + 24 >= self.row_count();
+        if near_bottom && !self.loading && !self.eof {
+            self.loading = true;
+            let next_offset = self.base_offset + self.bytes.len() as u64;
+            let chunk_bytes = (ctx.config.clamped_chunk_size_kb() as usize) * 1024;
+            return Task::batch([scroll_task, read_chunk_task(ctx, next_offset, chunk_bytes)]);
+        }
+        scroll_task
+    }
+
+    fn inspector_view(&self, palette: AppPalette, font: Font, font_size: f32) -> Element<'_, PreviewEvent> {
+        let label_size = (font_size - 1.0).max(10.0);
+        let values = if self.bytes.is_empty() {
+            InspectedValues::inspect(&[], self.inspector_signed, self.inspector_big_endian)
+        } else {
+            let idx = self.cursor.min(self.bytes.len() - 1);
+            InspectedValues::inspect(&self.bytes[idx..], self.inspector_signed, self.inspector_big_endian)
+        };
+        let abs_offset = self.base_offset + self.cursor.min(self.bytes.len().saturating_sub(1)) as u64;
+        let offset_label = if self.bytes.is_empty() {
+            "Offset: —".to_string()
+        } else {
+            format!("Offset: 0x{abs_offset:08X} ({abs_offset})")
+        };
+
+        let signed_btn = button(text("Signed").size(11))
+            .padding(Padding::from([1, 6]))
+            .style(tab_button_style(palette, self.inspector_signed))
+            .on_press(PreviewEvent::HexSetSigned(true));
+        let unsigned_btn = button(text("Unsigned").size(11))
+            .padding(Padding::from([1, 6]))
+            .style(tab_button_style(palette, !self.inspector_signed))
+            .on_press(PreviewEvent::HexSetSigned(false));
+        let le_btn = button(text("LE").size(11))
+            .padding(Padding::from([1, 6]))
+            .style(tab_button_style(palette, !self.inspector_big_endian))
+            .on_press(PreviewEvent::HexSetBigEndian(false));
+        let be_btn = button(text("BE").size(11))
+            .padding(Padding::from([1, 6]))
+            .style(tab_button_style(palette, self.inspector_big_endian))
+            .on_press(PreviewEvent::HexSetBigEndian(true));
+
+        let header = row![
+            text("Data Inspector")
+                .size(12)
+                .color(to_color(palette.window_fg)),
+            Space::new().width(10),
+            text(offset_label)
+                .size(11)
+                .font(font)
+                .color(to_color(palette.muted_fg)),
+            Space::new().width(Length::Fill),
+            signed_btn,
+            unsigned_btn,
+            Space::new().width(8),
+            le_btn,
+            be_btn,
+        ]
+        .spacing(4)
+        .align_y(Vertical::Center);
+
+        let cell = |label: &'static str, val: Option<String>| {
+            let value_el: Element<'_, PreviewEvent> = match val {
+                Some(v) => {
+                    let copy_val = v.clone();
+                    button(
+                        text(v)
+                            .font(font)
+                            .size(label_size)
+                            .color(to_color(palette.view_fg))
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .padding(Padding::from([1, 4]))
+                    .style(move |_, status| button::Style {
+                        background: if matches!(
+                            status,
+                            button::Status::Hovered | button::Status::Pressed
+                        ) {
+                            Some(Background::Color(
+                                to_color(palette.accent).scale_alpha(0.14),
+                            ))
+                        } else {
+                            None
+                        },
+                        text_color: to_color(palette.view_fg),
+                        border: Border {
+                            color: if matches!(
+                                status,
+                                button::Status::Hovered | button::Status::Pressed
+                            ) {
+                                to_color(palette.accent).scale_alpha(0.45)
+                            } else {
+                                iced::Color::TRANSPARENT
+                            },
+                            width: 1.0,
+                            radius: 3.0.into(),
+                        },
+                        ..Default::default()
+                    })
+                    .on_press(PreviewEvent::CopyText(copy_val))
+                    .into()
+                }
+                None => container(
+                    text("—")
+                        .font(font)
+                        .size(label_size)
+                        .color(to_color(palette.muted_fg))
+                        .wrapping(text::Wrapping::None),
+                )
+                .padding(Padding::from([1, 4]))
+                .into(),
+            };
+            row![
+                container(
+                    text(label)
+                        .size(label_size)
+                        .color(to_color(palette.muted_fg)),
+                )
+                .width(Length::Fixed(58.0)),
+                value_el,
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center)
+            .width(Length::FillPortion(1))
+        };
+
+        let (char_label, char_value) = if let Some((start, end)) = self.selection_range() {
+            ("string", Some(format_string_selection(&self.bytes[start..=end])))
+        } else {
+            ("char", values.ch)
+        };
+
+        let pfx = if self.inspector_signed { "int" } else { "uint" };
+        let grid = column![
+            row![
+                cell(if self.inspector_signed { "int8" } else { "uint8" }, values.int8),
+                cell(if self.inspector_signed { "int128" } else { "uint128" }, values.int128),
+            ]
+            .spacing(16),
+            row![
+                cell(if self.inspector_signed { "int16" } else { "uint16" }, values.int16),
+                cell("float32", values.float32),
+            ]
+            .spacing(16),
+            row![
+                cell(if self.inspector_signed { "int32" } else { "uint32" }, values.int32),
+                cell("float64", values.float64),
+            ]
+            .spacing(16),
+            row![
+                cell(if self.inspector_signed { "int64" } else { "uint64" }, values.int64),
+                cell(char_label, char_value),
+            ]
+            .spacing(16),
+        ]
+        .spacing(2);
+        let _ = pfx;
+
+        container(column![header, grid].spacing(4))
+            .padding(Padding::from([6, 10]))
+            .width(Length::Fill)
+            .into()
     }
 
     fn format_row(&self, row_idx: usize) -> String {
@@ -108,6 +638,274 @@ impl HexInstance {
     }
 }
 
+struct HexRowWidget {
+    row_idx: usize,
+    row_start: usize,
+    row_len: usize,
+    text: String,
+    font: Font,
+    font_size: f32,
+    row_height: f32,
+    palette: AppPalette,
+    cursor_byte: Option<usize>,
+    sel_range: Option<(usize, usize)>,
+    dragging: bool,
+    modifiers: Modifiers,
+}
+
+#[derive(Default)]
+struct HexRowState {
+    paragraph: adv_text::paragraph::Plain<<iced::Renderer as adv_text::Renderer>::Paragraph>,
+}
+
+impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for HexRowWidget {
+    fn tag(&self) -> widget::tree::Tag {
+        widget::tree::Tag::of::<HexRowState>()
+    }
+
+    fn state(&self) -> widget::tree::State {
+        widget::tree::State::new(HexRowState::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fixed(self.row_height))
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut widget::Tree,
+        _renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let state = tree.state.downcast_mut::<HexRowState>();
+        state.paragraph.update(AdvText {
+            content: self.text.as_str(),
+            bounds: Size::new(f32::INFINITY, self.row_height),
+            size: self.font_size.into(),
+            line_height: adv_text::LineHeight::Absolute(self.row_height.into()),
+            font: self.font,
+            align_x: adv_text::Alignment::Left,
+            align_y: Vertical::Top,
+            shaping: adv_text::Shaping::Basic,
+            wrapping: adv_text::Wrapping::None,
+        });
+        let min = state.paragraph.min_bounds();
+        layout::Node::new(Size::new(
+            limits.max().width.max(min.width),
+            self.row_height,
+        ))
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut widget::Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _renderer: &iced::Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, PreviewEvent>,
+        _viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let char_w = {
+            let state = tree.state.downcast_ref::<HexRowState>();
+            let w = state.paragraph.min_bounds().width;
+            if w > 0.0 {
+                w / HEX_ROW_CHARS as f32
+            } else {
+                self.font_size * 0.6
+            }
+        };
+
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(pos) = cursor.position_over(bounds)
+                    && let Some(col) = hit_test_hex_col(pos.x - bounds.x, char_w, self.row_len)
+                {
+                    shell.publish(PreviewEvent::HexCursorPress {
+                        byte_idx: self.row_start + col,
+                        extend: self.modifiers.shift(),
+                    });
+                    shell.capture_event();
+                }
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                if self.dragging
+                    && bounds.contains(*position)
+                    && let Some(col) = hit_test_hex_col(position.x - bounds.x, char_w, self.row_len)
+                {
+                    shell.publish(PreviewEvent::HexCursorDrag {
+                        byte_idx: self.row_start + col,
+                    });
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if self.dragging => {
+                shell.publish(PreviewEvent::CursorDragEnd);
+            }
+            _ => {}
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &widget::Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+        _renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        let bounds = layout.bounds();
+        if let Some(pos) = cursor.position_over(bounds) {
+            let state = tree.state.downcast_ref::<HexRowState>();
+            let w = state.paragraph.min_bounds().width;
+            let char_w = if w > 0.0 {
+                w / HEX_ROW_CHARS as f32
+            } else {
+                self.font_size * 0.6
+            };
+            if hit_test_hex_col(pos.x - bounds.x, char_w, self.row_len).is_some() {
+                return mouse::Interaction::Pointer;
+            }
+        }
+        mouse::Interaction::default()
+    }
+
+    fn draw(
+        &self,
+        tree: &widget::Tree,
+        renderer: &mut iced::Renderer,
+        _theme: &iced::Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        if !bounds.intersects(viewport) {
+            return;
+        }
+        let state = tree.state.downcast_ref::<HexRowState>();
+        let w = state.paragraph.min_bounds().width;
+        let char_w = if w > 0.0 {
+            w / HEX_ROW_CHARS as f32
+        } else {
+            self.font_size * 0.6
+        };
+        use iced::advanced::Renderer as _;
+
+        // Subtle row highlight for the row containing the cursor.
+        if self.cursor_byte.is_some() {
+            renderer.fill_quad(
+                Quad {
+                    bounds,
+                    border: Border::default(),
+                    shadow: Shadow::default(),
+                    snap: true,
+                },
+                Background::Color(to_color(self.palette.accent).scale_alpha(0.06)),
+            );
+        }
+
+        // Selection highlight in both hex and ASCII columns.
+        if let Some((sel_start, sel_end)) = self.sel_range {
+            let sel_bg = Background::Color(to_color(self.palette.selection_bg).scale_alpha(0.45));
+            for col in 0..self.row_len {
+                let byte_idx = self.row_start + col;
+                if byte_idx >= sel_start && byte_idx <= sel_end {
+                    let hx = bounds.x + hex_cell_col(col) as f32 * char_w;
+                    let width = if col + 1 < self.row_len && byte_idx < sel_end && col != 7 {
+                        char_w * 3.0
+                    } else {
+                        char_w * 2.0
+                    };
+                    renderer.fill_quad(
+                        Quad {
+                            bounds: Rectangle::new(
+                                Point::new(hx, bounds.y),
+                                Size::new(width, self.row_height),
+                            ),
+                            border: Border::default(),
+                            shadow: Shadow::default(),
+                            snap: true,
+                        },
+                        sel_bg,
+                    );
+                    let ax = bounds.x + ascii_cell_col(col) as f32 * char_w;
+                    renderer.fill_quad(
+                        Quad {
+                            bounds: Rectangle::new(
+                                Point::new(ax, bounds.y),
+                                Size::new(char_w, self.row_height),
+                            ),
+                            border: Border::default(),
+                            shadow: Shadow::default(),
+                            snap: true,
+                        },
+                        sel_bg,
+                    );
+                }
+            }
+        }
+
+        // Cursor highlight box in hex column + subtle mirrored outline in ASCII column.
+        if let Some(c_idx) = self.cursor_byte {
+            let col = c_idx.saturating_sub(self.row_start);
+            if col < self.row_len {
+                let hx = bounds.x + hex_cell_col(col) as f32 * char_w;
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(
+                            Point::new(hx - 1.0, bounds.y),
+                            Size::new(char_w * 2.0 + 2.0, self.row_height),
+                        ),
+                        border: Border {
+                            color: to_color(self.palette.accent),
+                            width: 1.5,
+                            radius: 2.0.into(),
+                        },
+                        shadow: Shadow::default(),
+                        snap: true,
+                    },
+                    Background::Color(to_color(self.palette.accent).scale_alpha(0.28)),
+                );
+                let ax = bounds.x + ascii_cell_col(col) as f32 * char_w;
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(
+                            Point::new(ax, bounds.y),
+                            Size::new(char_w, self.row_height),
+                        ),
+                        border: Border {
+                            color: to_color(self.palette.accent).scale_alpha(0.75),
+                            width: 1.0,
+                            radius: 1.0.into(),
+                        },
+                        shadow: Shadow::default(),
+                        snap: true,
+                    },
+                    Background::Color(to_color(self.palette.accent).scale_alpha(0.18)),
+                );
+            }
+        }
+
+        adv_text::Renderer::fill_paragraph(
+            renderer,
+            state.paragraph.raw(),
+            bounds.position(),
+            to_color(self.palette.view_fg),
+            *viewport,
+        );
+        let _ = self.row_idx;
+    }
+}
+
+impl From<HexRowWidget> for Element<'_, PreviewEvent> {
+    fn from(widget: HexRowWidget) -> Self {
+        Element::new(widget)
+    }
+}
+
 impl PreviewInstance for HexInstance {
     fn start(&mut self, ctx: &PreviewContext) -> Task<PreviewEvent> {
         self.scroll_id = ctx.scroll_id.clone();
@@ -117,8 +915,16 @@ impl PreviewInstance for HexInstance {
         self.loading = true;
         self.error = None;
         self.jump_error = None;
+        self.cursor = 0;
+        self.anchor = None;
+        self.pending_cursor_offset = None;
+        self.dragging = false;
         let chunk_bytes = (ctx.config.clamped_chunk_size_kb() as usize) * 1024;
         read_chunk_task(ctx, 0, chunk_bytes)
+    }
+
+    fn set_modifiers(&mut self, modifiers: Modifiers) {
+        self.modifiers = modifiers;
     }
 
     fn update(&mut self, ctx: &PreviewContext, event: PreviewEvent) -> Task<PreviewEvent> {
@@ -142,6 +948,9 @@ impl PreviewInstance for HexInstance {
                     self.base_offset = offset;
                     self.bytes = bytes;
                     self.scroll_y = 0.0;
+                    self.anchor = None;
+                    let target = self.pending_cursor_offset.take().unwrap_or(0);
+                    self.cursor = target.min(self.bytes.len().saturating_sub(1));
                 }
                 Task::none()
             }
@@ -178,6 +987,48 @@ impl PreviewInstance for HexInstance {
                 }
                 Task::none()
             }
+            PreviewEvent::HexCursorPress { byte_idx, extend } => {
+                if self.bytes.is_empty() {
+                    return Task::none();
+                }
+                self.dragging = true;
+                let clamped = byte_idx.min(self.bytes.len() - 1);
+                if extend {
+                    if self.anchor.is_none() {
+                        self.anchor = Some(self.cursor);
+                    }
+                } else {
+                    self.anchor = Some(clamped);
+                }
+                self.cursor = clamped;
+                Task::none()
+            }
+            PreviewEvent::HexCursorDrag { byte_idx } => {
+                if !self.dragging || self.bytes.is_empty() {
+                    return Task::none();
+                }
+                let clamped = byte_idx.min(self.bytes.len() - 1);
+                if self.anchor.is_none() {
+                    self.anchor = Some(self.cursor);
+                }
+                self.cursor = clamped;
+                Task::none()
+            }
+            PreviewEvent::CursorDragEnd => {
+                self.dragging = false;
+                if self.anchor == Some(self.cursor) {
+                    self.anchor = None;
+                }
+                Task::none()
+            }
+            PreviewEvent::HexSetSigned(signed) => {
+                self.inspector_signed = signed;
+                Task::none()
+            }
+            PreviewEvent::HexSetBigEndian(big_endian) => {
+                self.inspector_big_endian = big_endian;
+                Task::none()
+            }
             PreviewEvent::JumpInputChanged(val) => {
                 self.jump_input = val;
                 self.jump_error = None;
@@ -190,11 +1041,13 @@ impl PreviewInstance for HexInstance {
                 match Self::parse_offset(&self.jump_input) {
                     Some(target) => {
                         let aligned = (target / BYTES_PER_ROW as u64) * BYTES_PER_ROW as u64;
+                        self.pending_cursor_offset = Some((target - aligned) as usize);
                         self.loading = true;
                         self.error = None;
                         self.jump_error = None;
                         self.base_offset = aligned;
                         self.bytes.clear();
+                        self.anchor = None;
                         let chunk_bytes = (ctx.config.clamped_chunk_size_kb() as usize) * 1024;
                         read_chunk_task(ctx, aligned, chunk_bytes)
                     }
@@ -238,37 +1091,158 @@ impl PreviewInstance for HexInstance {
         key: &Key,
         modifiers: Modifiers,
     ) -> (bool, Task<PreviewEvent>) {
-        if !modifiers.is_empty() {
-            return (false, Task::none());
-        }
+        let primary = primary_modifier();
         let vp_h = if self.viewport_height > 0.0 {
             self.viewport_height
         } else {
             600.0
         };
-        let page = (vp_h - ROW_HEIGHT * 2.0).max(ROW_HEIGHT * 4.0);
-        match key {
-            Key::Named(Named::ArrowUp) => (true, self.scroll_by(ctx, -ROW_HEIGHT * 3.0)),
-            Key::Named(Named::ArrowDown) => (true, self.scroll_by(ctx, ROW_HEIGHT * 3.0)),
-            Key::Named(Named::PageUp) => (true, self.scroll_by(ctx, -page)),
-            Key::Named(Named::PageDown) => (true, self.scroll_by(ctx, page)),
-            Key::Named(Named::Home) => {
-                self.scroll_y = 0.0;
-                (
-                    true,
-                    operation::scroll_to(
-                        Id::from(self.scroll_id.clone()),
-                        AbsoluteOffset { x: 0.0, y: 0.0 },
-                    ),
-                )
+        let page_rows = ((vp_h / ROW_HEIGHT).floor() as usize).saturating_sub(2).max(1);
+        let page_bytes = page_rows * BYTES_PER_ROW;
+        let last_idx = self.bytes.len().saturating_sub(1);
+
+        if modifiers.is_empty() {
+            match key {
+                Key::Named(Named::Escape) => {
+                    if self.has_selection() {
+                        self.anchor = None;
+                        self.dragging = false;
+                        return (true, Task::none());
+                    }
+                    return (false, Task::none());
+                }
+                Key::Named(Named::ArrowLeft) => {
+                    return (true, self.move_cursor(ctx, self.cursor.saturating_sub(1), false));
+                }
+                Key::Named(Named::ArrowRight) => {
+                    return (true, self.move_cursor(ctx, self.cursor.saturating_add(1), false));
+                }
+                Key::Named(Named::ArrowUp) => {
+                    return (
+                        true,
+                        self.move_cursor(ctx, self.cursor.saturating_sub(BYTES_PER_ROW), false),
+                    );
+                }
+                Key::Named(Named::ArrowDown) => {
+                    return (
+                        true,
+                        self.move_cursor(ctx, self.cursor.saturating_add(BYTES_PER_ROW), false),
+                    );
+                }
+                Key::Named(Named::PageUp) => {
+                    return (
+                        true,
+                        self.move_cursor(ctx, self.cursor.saturating_sub(page_bytes), false),
+                    );
+                }
+                Key::Named(Named::PageDown) => {
+                    return (
+                        true,
+                        self.move_cursor(ctx, self.cursor.saturating_add(page_bytes), false),
+                    );
+                }
+                Key::Named(Named::Home) => {
+                    let row_start = (self.cursor / BYTES_PER_ROW) * BYTES_PER_ROW;
+                    return (true, self.move_cursor(ctx, row_start, false));
+                }
+                Key::Named(Named::End) => {
+                    let row_end = ((self.cursor / BYTES_PER_ROW) * BYTES_PER_ROW + BYTES_PER_ROW - 1)
+                        .min(last_idx);
+                    return (true, self.move_cursor(ctx, row_end, false));
+                }
+                _ => return (false, Task::none()),
             }
-            Key::Named(Named::End) => {
-                let total_rows = self.row_count();
-                let max_scroll = (total_rows as f32 * ROW_HEIGHT + 12.0 - vp_h).max(0.0);
-                (true, self.scroll_by(ctx, max_scroll - self.scroll_y))
-            }
-            _ => (false, Task::none()),
         }
+
+        if modifiers == Modifiers::SHIFT {
+            match key {
+                Key::Named(Named::ArrowLeft) => {
+                    return (true, self.move_cursor(ctx, self.cursor.saturating_sub(1), true));
+                }
+                Key::Named(Named::ArrowRight) => {
+                    return (true, self.move_cursor(ctx, self.cursor.saturating_add(1), true));
+                }
+                Key::Named(Named::ArrowUp) => {
+                    return (
+                        true,
+                        self.move_cursor(ctx, self.cursor.saturating_sub(BYTES_PER_ROW), true),
+                    );
+                }
+                Key::Named(Named::ArrowDown) => {
+                    return (
+                        true,
+                        self.move_cursor(ctx, self.cursor.saturating_add(BYTES_PER_ROW), true),
+                    );
+                }
+                Key::Named(Named::PageUp) => {
+                    return (
+                        true,
+                        self.move_cursor(ctx, self.cursor.saturating_sub(page_bytes), true),
+                    );
+                }
+                Key::Named(Named::PageDown) => {
+                    return (
+                        true,
+                        self.move_cursor(ctx, self.cursor.saturating_add(page_bytes), true),
+                    );
+                }
+                Key::Named(Named::Home) => {
+                    let row_start = (self.cursor / BYTES_PER_ROW) * BYTES_PER_ROW;
+                    return (true, self.move_cursor(ctx, row_start, true));
+                }
+                Key::Named(Named::End) => {
+                    let row_end = ((self.cursor / BYTES_PER_ROW) * BYTES_PER_ROW + BYTES_PER_ROW - 1)
+                        .min(last_idx);
+                    return (true, self.move_cursor(ctx, row_end, true));
+                }
+                _ => return (false, Task::none()),
+            }
+        }
+
+        if modifiers == primary || modifiers == Modifiers::CTRL {
+            match key {
+                Key::Named(Named::Home) => return (true, self.move_cursor(ctx, 0, false)),
+                Key::Named(Named::End) => return (true, self.move_cursor(ctx, last_idx, false)),
+                Key::Named(Named::ArrowLeft) => {
+                    return (true, self.move_cursor(ctx, self.cursor.saturating_sub(8), false));
+                }
+                Key::Named(Named::ArrowRight) => {
+                    return (true, self.move_cursor(ctx, self.cursor.saturating_add(8), false));
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("a") && modifiers == primary => {
+                    if !self.bytes.is_empty() {
+                        self.anchor = Some(0);
+                        self.cursor = last_idx;
+                    }
+                    return (true, Task::none());
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("c") && modifiers == primary => {
+                    if let Some(hex) = self.selected_hex_string() {
+                        return (true, Task::done(PreviewEvent::CopyText(hex)));
+                    }
+                    return (true, Task::none());
+                }
+                _ => return (false, Task::none()),
+            }
+        }
+
+        if modifiers == (primary | Modifiers::SHIFT)
+            || modifiers == (Modifiers::CTRL | Modifiers::SHIFT)
+        {
+            match key {
+                Key::Named(Named::Home) => return (true, self.move_cursor(ctx, 0, true)),
+                Key::Named(Named::End) => return (true, self.move_cursor(ctx, last_idx, true)),
+                Key::Named(Named::ArrowLeft) => {
+                    return (true, self.move_cursor(ctx, self.cursor.saturating_sub(8), true));
+                }
+                Key::Named(Named::ArrowRight) => {
+                    return (true, self.move_cursor(ctx, self.cursor.saturating_add(8), true));
+                }
+                _ => return (false, Task::none()),
+            }
+        }
+
+        (false, Task::none())
     }
 
     fn view(&self, palette: AppPalette, font_spec: &sought_config::FontSpec) -> Element<'_, PreviewEvent> {
@@ -342,18 +1316,29 @@ impl PreviewInstance for HexInstance {
             list = list.push(Space::new().height(top_space));
         }
 
+        let sel_range = self.selection_range();
         for idx in first..last {
-            list = list.push(
-                container(
-                    text(self.format_row(idx))
-                        .font(font)
-                        .size(font_size)
-                        .color(to_color(palette.view_fg))
-                        .wrapping(text::Wrapping::None),
-                )
-                .height(row_h)
-                .align_y(Vertical::Center),
-            );
+            let row_start = idx * BYTES_PER_ROW;
+            let row_end = (row_start + BYTES_PER_ROW).min(self.bytes.len());
+            let row_len = row_end.saturating_sub(row_start);
+            let cursor_byte = (!self.bytes.is_empty()
+                && self.cursor >= row_start
+                && self.cursor < row_end)
+                .then_some(self.cursor);
+            list = list.push(HexRowWidget {
+                row_idx: idx,
+                row_start,
+                row_len,
+                text: self.format_row(idx),
+                font,
+                font_size,
+                row_height: row_h,
+                palette,
+                cursor_byte,
+                sel_range,
+                dragging: self.dragging,
+                modifiers: self.modifiers,
+            });
         }
 
         if bottom_space > 0.0 {
@@ -366,7 +1351,13 @@ impl PreviewInstance for HexInstance {
             .width(Length::Fill)
             .height(Length::Fill);
 
-        root = root.push(body);
+        root = root
+            .push(body)
+            .push(
+                container(Space::new().width(Length::Fill).height(1))
+                    .style(divider_style(palette)),
+            )
+            .push(self.inspector_view(palette, font, font_size));
 
         if !self.eof {
             let load_btn = button(
@@ -417,5 +1408,129 @@ impl PreviewInstance for HexInstance {
             ),
             None => format!("0x{:X}–0x{:X}", self.base_offset, end),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_ctx() -> PreviewContext {
+        let fs: std::sync::Arc<dyn sought_fs::FileSystem> =
+            std::sync::Arc::new(sought_fs::MockFs::new(true));
+        PreviewContext {
+            fs,
+            path: std::path::PathBuf::from("/sample.bin"),
+            mime: Some("application/octet-stream".to_string()),
+            size_bytes: Some(32),
+            config: sought_config::PreviewConfig::default(),
+            generation: 1,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            scroll_id: "hex-test-scroll".to_string(),
+        }
+    }
+
+    #[test]
+    fn data_inspector_handles_signed_unsigned_endianness_and_short_slices() {
+        // 0x80, 0x00, 0x00, 0x3F ...
+        let bytes = [
+            0x41u8, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x40, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+            0x07, 0x08,
+        ];
+        let le_s = InspectedValues::inspect(&bytes, true, false);
+        assert_eq!(le_s.int8.as_deref(), Some("65"));
+        assert_eq!(le_s.int16.as_deref(), Some("65"));
+        assert_eq!(le_s.ch.as_deref(), Some("'A' (U+0041)"));
+        assert!(le_s.int128.is_some());
+        assert!(le_s.float32.is_some());
+        assert!(le_s.float64.is_some());
+
+        // Big endian differs for multi-byte types
+        let be_u = InspectedValues::inspect(&[0xFF, 0x00], false, true);
+        assert_eq!(be_u.int8.as_deref(), Some("255"));
+        assert_eq!(be_u.int16.as_deref(), Some("65280"));
+        assert_eq!(be_u.int32, None);
+        assert_eq!(be_u.int64, None);
+        assert_eq!(be_u.int128, None);
+        assert_eq!(be_u.float32, None);
+        assert_eq!(be_u.float64, None);
+
+        // Signed negative int8/int16
+        let neg_s = InspectedValues::inspect(&[0xFF, 0xFF], true, false);
+        assert_eq!(neg_s.int8.as_deref(), Some("-1"));
+        assert_eq!(neg_s.int16.as_deref(), Some("-1"));
+
+        // Empty slice returns None everywhere
+        let empty = InspectedValues::inspect(&[], true, false);
+        assert_eq!(empty.int8, None);
+        assert_eq!(empty.int16, None);
+        assert_eq!(empty.ch, None);
+
+        // Multi-byte UTF-8 character decoding
+        let utf8 = InspectedValues::inspect("€".as_bytes(), true, false);
+        assert_eq!(utf8.ch.as_deref(), Some("'€' (U+20AC)"));
+
+        // Control byte decoding
+        let ctrl = InspectedValues::inspect(&[0x0A], true, false);
+        assert_eq!(ctrl.ch.as_deref(), Some("LF (0x0A)"));
+
+        // Very small non-zero float uses scientific notation instead of rounding to 0
+        let tiny_f32 = InspectedValues::inspect(&[0x46, 0x02, 0x01, 0x01], true, false);
+        assert!(tiny_f32.float32.as_deref().unwrap().contains('e'));
+
+        // String selection formatting (UTF-8 + escaped control chars + truncation)
+        assert_eq!(
+            format_string_selection(b"\x7FELF"),
+            "\"\\x7FELF\""
+        );
+        assert_eq!(
+            format_string_selection("hi €\n".as_bytes()),
+            "\"hi €\\n\""
+        );
+        let long = vec![b'A'; 40];
+        let formatted_long = format_string_selection(&long);
+        assert!(formatted_long.ends_with("…\""));
+    }
+
+    #[test]
+    fn hex_cursor_movement_selection_copy_and_escape() {
+        let mut inst = HexInstance {
+            bytes: (0u8..32).collect(),
+            ..Default::default()
+        };
+        let ctx = test_ctx();
+
+        assert_eq!(inst.cursor, 0);
+        // Copy with no selection returns current byte
+        assert_eq!(inst.selected_hex_string().as_deref(), Some("00"));
+
+        // Arrow movement
+        let _ = inst.handle_key(&ctx, &Key::Named(Named::ArrowRight), Modifiers::empty());
+        assert_eq!(inst.cursor, 1);
+        let _ = inst.handle_key(&ctx, &Key::Named(Named::ArrowDown), Modifiers::empty());
+        assert_eq!(inst.cursor, 17);
+        let _ = inst.handle_key(&ctx, &Key::Named(Named::Home), Modifiers::empty());
+        assert_eq!(inst.cursor, 16);
+        let _ = inst.handle_key(&ctx, &Key::Named(Named::End), Modifiers::empty());
+        assert_eq!(inst.cursor, 31);
+        let _ = inst.handle_key(&ctx, &Key::Named(Named::Home), Modifiers::CTRL);
+        assert_eq!(inst.cursor, 0);
+
+        // Shift selection
+        let _ = inst.handle_key(&ctx, &Key::Named(Named::ArrowRight), Modifiers::SHIFT);
+        let _ = inst.handle_key(&ctx, &Key::Named(Named::ArrowRight), Modifiers::SHIFT);
+        assert_eq!(inst.selected_hex_string().as_deref(), Some("00 01 02"));
+
+        // First Escape clears selection; second Escape propagates to close previewer.
+        let (handled, _) = inst.handle_key(&ctx, &Key::Named(Named::Escape), Modifiers::empty());
+        assert!(handled);
+        assert!(!inst.has_selection());
+        let (handled, _) = inst.handle_key(&ctx, &Key::Named(Named::Escape), Modifiers::empty());
+        assert!(!handled);
+
+        // Hit-testing hex column
+        assert_eq!(hit_test_hex_col(10.0 * 8.0, 8.0, 16), Some(0));
+        assert_eq!(hit_test_hex_col(35.0 * 8.0, 8.0, 16), Some(8));
+        assert_eq!(hit_test_hex_col(2.0 * 8.0, 8.0, 16), None);
     }
 }

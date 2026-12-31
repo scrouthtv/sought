@@ -47,6 +47,7 @@ pub enum PreviewAction {
     Task(Task<PreviewMessage>),
     Close,
     OpenUrl(String),
+    CopyText(String),
 }
 
 /// Self-contained, modular file previewer suitable for both standalone `F3` windows and
@@ -270,6 +271,7 @@ impl Previewer {
                 PreviewAction::Task(self.activate_module(idx))
             }
             PreviewMessage::Event(PreviewEvent::OpenUrl(url)) => PreviewAction::OpenUrl(url),
+            PreviewMessage::Event(PreviewEvent::CopyText(text)) => PreviewAction::CopyText(text),
             PreviewMessage::Event(PreviewEvent::SwitchToText) => {
                 if let Some(idx) = self
                     .matching_modules

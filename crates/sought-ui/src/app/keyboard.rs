@@ -47,6 +47,7 @@ impl Sought {
                         Message::LaunchFinished(launcher.view_file(std::path::Path::new(&url)))
                     })
                 }
+                PreviewAction::CopyText(text) => self.copy_preview_text(text),
             };
         }
 
@@ -89,6 +90,7 @@ impl Sought {
                             Message::LaunchFinished(launcher.view_file(std::path::Path::new(&url)))
                         })
                     }
+                    PreviewAction::CopyText(text) => self.copy_preview_text(text),
                 };
             }
         }

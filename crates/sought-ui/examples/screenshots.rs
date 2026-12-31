@@ -90,6 +90,14 @@ fn main() {
         AppPalette::default_light(),
         &out_dir.join("color-options-light.png"),
     );
+    capture_preview_hex_window(
+        AppPalette::default_dark(),
+        &out_dir.join("preview-hex-dark.png"),
+    );
+    capture_preview_hex_window(
+        AppPalette::default_light(),
+        &out_dir.join("preview-hex-light.png"),
+    );
 
     let sample_image_path = out_dir.join("assets/beach-fishing.jpg");
     if sample_image_path.is_file() {
@@ -479,6 +487,107 @@ fn capture_preview_image_window(palette: AppPalette, image_bytes: Vec<u8>, outpu
         .keys()
         .next()
         .expect("standalone preview window should open");
+    let preview_title = app.title(preview_id);
+    let snapshot = render_composite_snapshot(
+        &app,
+        palette,
+        app.windows.main_window_id(),
+        SCREENSHOT_SIZE,
+        &[OverlayLayer {
+            window_id: preview_id,
+            size: PREVIEW_WINDOW_SIZE,
+            placement: WindowPlacement::Centered,
+            chrome: WindowChrome::Titled(preview_title),
+            backdrop_alpha: 0.0,
+        }],
+    );
+    save_snapshot(snapshot, output_path);
+}
+
+fn capture_preview_hex_window(palette: AppPalette, output_path: &Path) {
+    let fs = build_showcase_fs();
+    let base = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    // Construct a realistic ELF-style binary sample for the Hex viewer + Data Inspector.
+    let mut sample: Vec<u8> = vec![
+        0x7F, b'E', b'L', b'F', 0x02, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, // ELF64 LE header
+        0x03, 0x00, 0x3E, 0x00, 0x01, 0x00, 0x00, 0x00, 0x40, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, // ET_DYN x86_64
+        0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x48, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00, // e_phoff / e_shoff
+        b's', b'o', b'u', b'g', b'h', b't', 0x00, b'v', b'0', b'.', b'1', b'.', b'0', 0x0A, 0xDB,
+        0x0F,
+    ];
+    for i in 0u8..192 {
+        sample.push(i.wrapping_mul(37).wrapping_add(0x11));
+    }
+    fs.add_file_with_meta(
+        "/home/alex/projects/sought/sought.bin",
+        sample,
+        MockMeta {
+            date_text: "5m ago".to_string(),
+            attr_text: "-rwxr-xr-x".to_string(),
+            modified: Some(base + Duration::from_secs(950)),
+            is_symlink: false,
+            is_executable: true,
+        },
+    );
+    let fs_dyn: Arc<dyn FileSystem> = Arc::new(fs);
+
+    let (mut app, init_task) = Sought::with_deps(AppDeps {
+        left_fs: Arc::clone(&fs_dyn),
+        right_fs: fs_dyn,
+        left_start: PathBuf::from("/home/alex/projects/sought"),
+        right_start: PathBuf::from("/home/alex/Documents"),
+        config_store: Arc::new(MemoryConfigStore::new()),
+        session_store: Arc::new(MemorySessionStore::new()),
+        launcher: Arc::new(MockLauncher::new()),
+        dnd: Arc::new(NoopDndPlatform),
+        gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
+        clipboard: Arc::new(MockClipboard::new()),
+        drive_manager: showcase_drive_manager(),
+        palette,
+        icons: IconSet::embedded(palette.is_dark),
+        window_size: SCREENSHOT_SIZE,
+    });
+    drain_task(&mut app, init_task);
+
+    let left_entries: Vec<_> = app
+        .left_tabs()
+        .active_tab()
+        .visible_entries()
+        .cloned()
+        .collect();
+    let bin_idx = left_entries
+        .iter()
+        .position(|e| e.display_file_name() == "sought.bin")
+        .expect("sought.bin should exist in showcase fixture");
+    let _ = app.update(Message::RowClicked(Side::Left, bin_idx));
+    let f3_task = app.update(Message::KeyPressed(
+        Key::Named(Named::F3),
+        Physical::Unidentified(iced::keyboard::key::NativeCode::Unidentified),
+        Location::Standard,
+        Modifiers::empty(),
+    ));
+    drain_task(&mut app, f3_task);
+
+    // Move cursor to offset 0x00 and select 4 bytes (ELF magic) to showcase both cursor and selection.
+    for _ in 0..3 {
+        let t = app.update(Message::KeyPressed(
+            Key::Named(Named::ArrowRight),
+            Physical::Unidentified(iced::keyboard::key::NativeCode::Unidentified),
+            Location::Standard,
+            Modifiers::SHIFT,
+        ));
+        drain_task(&mut app, t);
+    }
+
+    let preview_id = *app
+        .preview
+        .windows
+        .keys()
+        .next()
+        .expect("standalone hex preview window should open");
     let preview_title = app.title(preview_id);
     let snapshot = render_composite_snapshot(
         &app,
