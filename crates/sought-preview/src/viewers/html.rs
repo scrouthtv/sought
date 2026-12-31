@@ -110,7 +110,7 @@ impl PreviewModule for HtmlModule {
             return Err("Cancelled".to_string());
         }
         let max_bytes = query.max_bytes.unwrap_or(16 * 1024 * 1024);
-        let bytes = read_file_capped(fs, &entry.path, max_bytes)?;
+        let bytes = read_file_capped(fs, &entry.path, None, max_bytes)?;
         let html = String::from_utf8_lossy(&bytes);
         let base_dir = entry.path.parent().unwrap_or_else(|| Path::new("/"));
         let mut visited = HashSet::new();
@@ -187,13 +187,27 @@ fn resolve_local_ref(base_dir: &Path, raw: &str) -> Option<PathBuf> {
     Some(joined)
 }
 
-fn read_file_capped(fs: &dyn FileSystem, path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    // Reject FIFOs, sockets, and device nodes on local filesystems so untrusted HTML cannot
-    // hang a worker thread.
+fn read_file_capped(
+    fs: &dyn FileSystem,
+    path: &Path,
+    contain_within: Option<&Path>,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    // Reject FIFOs, sockets, device nodes, and symlink escapes on local filesystems so untrusted
+    // HTML cannot hang a worker thread or read files outside the document's parent directory.
     if let Some(local) = fs.local_path(path) {
         let meta = std::fs::metadata(&local).map_err(|e| format!("Stat error: {e}"))?;
         if !meta.is_file() {
             return Err("Refusing to read non-regular file".to_string());
+        }
+        if let Some(base_local) = contain_within.and_then(|b| fs.local_path(b)) {
+            let canon_base = std::fs::canonicalize(&base_local)
+                .map_err(|e| format!("Canonicalize base error: {e}"))?;
+            let canon_local = std::fs::canonicalize(&local)
+                .map_err(|e| format!("Canonicalize path error: {e}"))?;
+            if !canon_local.starts_with(&canon_base) {
+                return Err("Refusing to follow symlink outside document directory".to_string());
+            }
         }
     }
     let mut reader = fs.open_read(path)?;
@@ -395,9 +409,9 @@ fn convert_html_safely(
         {
             if let Some(out_imgs) = images.as_deref_mut()
                 && let Some(path) = resolve_local_ref(base_dir, src)
-                && let Ok(bytes) = read_file_capped(fs, &path, MAX_LOCAL_MEDIA_BYTES)
+                && let Ok(bytes) = read_file_capped(fs, &path, Some(base_dir), MAX_LOCAL_MEDIA_BYTES)
             {
-                let key = format!("local-img-{idx}");
+                let key = format!("local-img-{}", out_imgs.len());
                 out_imgs.insert(key.clone(), bytes);
                 let safe_alt = escape_md_inline(alt.trim());
                 md.push_str(&format!("![{safe_alt}]({key})"));
@@ -430,7 +444,9 @@ fn convert_html_safely(
             } else if let Some(target_path) = resolve_local_ref(base_dir, src) {
                 if visited.contains(&target_path) {
                     format!("> \\[Embedded frame cycle skipped: {safe_src}\\]")
-                } else if let Ok(bytes) = read_file_capped(fs, &target_path, MAX_IFRAME_BYTES) {
+                } else if let Ok(bytes) =
+                    read_file_capped(fs, &target_path, Some(base_dir), MAX_IFRAME_BYTES)
+                {
                     visited.insert(target_path.clone());
                     let inner_base = target_path.parent().unwrap_or(base_dir);
                     let inner_text = String::from_utf8_lossy(&bytes);
@@ -822,6 +838,34 @@ mod tests {
         assert_eq!(resolve_local_ref(base, "https://example.com/a.png"), None);
         assert_eq!(resolve_local_ref(base, "//example.com/a.png"), None);
         assert_eq!(resolve_local_ref(base, "data:image/png;base64,AA=="), None);
+    }
+
+    #[test]
+    fn html_iframe_local_images_do_not_collide_with_outer_images() {
+        let fs = MockFs::new(true);
+        fs.add_file("/site/outer.png", b"OUTER_PNG".to_vec());
+        fs.add_file("/site/inner.png", b"INNER_PNG".to_vec());
+        fs.add_file(
+            "/site/child.html",
+            b"<html><body><img src=\"inner.png\" alt=\"Inner\"></body></html>".to_vec(),
+        );
+        let html = r#"<html><body><img src="outer.png" alt="Outer"><iframe src="child.html"></iframe></body></html>"#;
+        let mut visited = HashSet::new();
+        visited.insert(PathBuf::from("/site/index.html"));
+        let mut images = HashMap::new();
+        let (md, _) = convert_html_safely(
+            &fs,
+            Path::new("/site"),
+            html,
+            0,
+            &mut visited,
+            Some(&mut images),
+        );
+        assert_eq!(images.len(), 2);
+        assert_eq!(images.get("local-img-0").map(Vec::as_slice), Some(b"OUTER_PNG".as_slice()));
+        assert_eq!(images.get("local-img-1").map(Vec::as_slice), Some(b"INNER_PNG".as_slice()));
+        assert!(md.contains("![Outer](local-img-0)"));
+        assert!(md.contains("![Inner](local-img-1)"));
     }
 
     #[test]

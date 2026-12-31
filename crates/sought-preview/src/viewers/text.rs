@@ -401,12 +401,23 @@ struct TextInstance {
     viewport_height: f32,
     content_width: f32,
     content_height: f32,
+    last_line_height: std::cell::Cell<f32>,
+    last_font_size: std::cell::Cell<f32>,
     word_wrap: bool,
     scroll_id: String,
     cursor: TextCursorState,
 }
 
 impl TextInstance {
+    fn effective_line_height(&self) -> f32 {
+        let h = self.last_line_height.get();
+        if h > 0.0 { h } else { LINE_HEIGHT }
+    }
+
+    fn effective_font_size(&self) -> f32 {
+        let s = self.last_font_size.get();
+        if s > 0.0 { s } else { 13.0 }
+    }
     fn reset_content(&mut self) {
         self.buffer.clear();
         self.line_ranges.clear();
@@ -512,20 +523,21 @@ impl TextInstance {
         } else {
             800.0
         };
+        let line_h = self.effective_line_height();
+        let font_size = self.effective_font_size();
         let top_pad = 6.0;
         let line_top = if self.word_wrap {
-            let font_size = 13.0;
             let cpr = chars_per_row(vp_w - CONTENT_H_PADDING, font_size);
             let mut y = top_pad;
             for idx in 0..self.cursor.cursor.line {
-                y += estimate_visual_rows(self.line_char_len(idx), cpr) as f32 * LINE_HEIGHT;
+                y += estimate_visual_rows(self.line_char_len(idx), cpr) as f32 * line_h;
             }
             let sub_row = self.cursor.cursor.col / cpr.max(1);
-            y + sub_row as f32 * LINE_HEIGHT
+            y + sub_row as f32 * line_h
         } else {
-            top_pad + self.cursor.cursor.line as f32 * LINE_HEIGHT
+            top_pad + self.cursor.cursor.line as f32 * line_h
         };
-        let line_bottom = line_top + LINE_HEIGHT;
+        let line_bottom = line_top + line_h;
 
         let mut new_y = self.scroll_y;
         if line_top < new_y {
@@ -536,7 +548,7 @@ impl TextInstance {
 
         let mut new_x = if self.word_wrap { 0.0 } else { self.scroll_x };
         if !self.word_wrap {
-            let char_w = 13.0 * MONO_CHAR_WIDTH_RATIO;
+            let char_w = font_size * MONO_CHAR_WIDTH_RATIO;
             let caret_x = 10.0 + self.cursor.cursor.col as f32 * char_w;
             if caret_x < new_x + 10.0 {
                 new_x = (caret_x - 20.0).max(0.0);
@@ -584,7 +596,7 @@ impl TextInstance {
         } else {
             600.0
         };
-        let approx_h = self.displayed_line_count() as f32 * LINE_HEIGHT;
+        let approx_h = self.displayed_line_count() as f32 * self.effective_line_height();
         if approx_h < vp_h * 1.5 {
             return self.start_chunk(ctx, self.bytes_loaded);
         }
@@ -1112,7 +1124,7 @@ impl PreviewInstance for TextInstance {
         } else {
             600.0
         };
-        let estimated_h = total_lines as f32 * LINE_HEIGHT + 12.0;
+        let estimated_h = total_lines as f32 * self.effective_line_height() + 12.0;
         let effective_h = self.content_height.max(estimated_h);
         let max_scroll = (effective_h - vp_h).max(0.0);
         let new_y = (self.scroll_y + delta_y).clamp(0.0, max_scroll);
@@ -1141,7 +1153,9 @@ impl PreviewInstance for TextInstance {
         } else {
             600.0
         };
-        let page_lines = ((vp_h / LINE_HEIGHT).floor() as isize).saturating_sub(2).max(1);
+        let page_lines = ((vp_h / self.effective_line_height()).floor() as isize)
+            .saturating_sub(2)
+            .max(1);
         let count = self.displayed_line_count();
         let lens = &self.line_char_lens;
         let partial_len = self.partial_line_chars;
@@ -1396,6 +1410,8 @@ impl PreviewInstance for TextInstance {
         let font = crate::resolve_font(font_spec, Font::MONOSPACE);
         let font_size = font_spec.clamped_size() as f32;
         let line_h = crate::line_height_for_font_size(font_spec.clamped_size());
+        self.last_font_size.set(font_size);
+        self.last_line_height.set(line_h);
         if let Some(err) = &self.error {
             return container(
                 text(err)

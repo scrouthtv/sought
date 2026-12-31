@@ -12,7 +12,9 @@ use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalFree, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows_sys::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
 
@@ -143,6 +145,9 @@ pub fn set_text(text: &str) -> Result<(), String> {
     let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
     let h = alloc_hglobal(bytes)?;
     if unsafe { SetClipboardData(CF_UNICODETEXT as u32, h as HANDLE) }.is_null() {
+        unsafe {
+            GlobalFree(h);
+        }
         return Err("SetClipboardData(CF_UNICODETEXT) failed".to_string());
     }
     Ok(())
@@ -161,6 +166,10 @@ pub fn set_image_png(png_bytes: &[u8]) -> Result<(), String> {
         let h_png = alloc_hglobal(png_bytes)?;
         if !unsafe { SetClipboardData(png_fmt, h_png as HANDLE) }.is_null() {
             wrote_any = true;
+        } else {
+            unsafe {
+                GlobalFree(h_png);
+            }
         }
     }
 
@@ -168,6 +177,10 @@ pub fn set_image_png(png_bytes: &[u8]) -> Result<(), String> {
         let h_dib = alloc_hglobal(&dib)?;
         if !unsafe { SetClipboardData(CF_DIB as u32, h_dib as HANDLE) }.is_null() {
             wrote_any = true;
+        } else {
+            unsafe {
+                GlobalFree(h_dib);
+            }
         }
     }
 

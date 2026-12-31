@@ -75,9 +75,7 @@ impl Sought {
                     PreviewAction::None => Task::none(),
                     PreviewAction::Task(t) => t.map(Message::QuickView),
                     PreviewAction::Close => {
-                        if let Some(qv) = self.preview.quick_view.take() {
-                            qv.previewer.cancel();
-                        }
+                        self.close_quick_view();
                         Task::none()
                     }
                     PreviewAction::OpenUrl(url) => self.open_preview_url(url),

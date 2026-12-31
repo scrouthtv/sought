@@ -163,14 +163,23 @@ impl Sought {
         Task::none()
     }
 
-    /// Toggle inline Quick View (`Ctrl+Q`) in the opposite panel.
-    pub(super) fn toggle_quick_view(&mut self) -> Task<Message> {
+    /// Close inline Quick View, cancel any in-flight loads, and clear debounce state.
+    pub(super) fn close_quick_view(&mut self) {
         self.preview.quick_view_due = None;
         self.preview.last_quick_view_sync = None;
         if let Some(qv) = self.preview.quick_view.take() {
             qv.previewer.cancel();
+        }
+    }
+
+    /// Toggle inline Quick View (`Ctrl+Q`) in the opposite panel.
+    pub(super) fn toggle_quick_view(&mut self) -> Task<Message> {
+        if self.preview.quick_view.is_some() {
+            self.close_quick_view();
             return Task::none();
         }
+        self.preview.quick_view_due = None;
+        self.preview.last_quick_view_sync = None;
         let (entry, fs) = {
             let panel = self.active_panel();
             (panel.cursor_entry().cloned(), Arc::clone(&panel.fs))
@@ -279,9 +288,7 @@ impl Sought {
             PreviewAction::None => Task::none(),
             PreviewAction::Task(t) => t.map(Message::QuickView),
             PreviewAction::Close => {
-                if let Some(qv) = self.preview.quick_view.take() {
-                    qv.previewer.cancel();
-                }
+                self.close_quick_view();
                 Task::none()
             }
             PreviewAction::OpenUrl(url) => self.open_preview_url(url),

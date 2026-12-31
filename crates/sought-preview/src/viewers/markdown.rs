@@ -17,6 +17,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex};
 
 const MD_OVERSCAN_PX: f32 = 600.0;
+const MD_VIRTUALIZE_THRESHOLD: usize = 80;
 
 /// Built-in Markdown viewer accepting `text/markdown`, `text/x-markdown`, and `.md`/`.markdown` files.
 pub struct MarkdownModule;
@@ -207,14 +208,20 @@ pub(crate) fn parse_markdown_off_ui(source: &str) -> ParsedMarkdownDoc {
 
 fn visible_item_range(
     est_heights: &[f32],
-    scroll_y: f32,
+    scroll_rel_y: f32,
     vp_h: f32,
 ) -> (usize, usize, f32, f32) {
     if est_heights.is_empty() {
         return (0, 0, 0.0, 0.0);
     }
-    let start_y = (scroll_y - MD_OVERSCAN_PX).max(0.0);
-    let end_y = scroll_y + vp_h.max(400.0) + MD_OVERSCAN_PX;
+    if est_heights.len() <= MD_VIRTUALIZE_THRESHOLD {
+        return (0, est_heights.len(), 0.0, 0.0);
+    }
+    let vp_eff = vp_h.max(400.0);
+    let total_est_h: f32 = est_heights.iter().copied().sum();
+    let virtual_scroll_y = scroll_rel_y.clamp(0.0, 1.0) * (total_est_h - vp_eff).max(0.0);
+    let start_y = (virtual_scroll_y - MD_OVERSCAN_PX).max(0.0);
+    let end_y = virtual_scroll_y + vp_eff + MD_OVERSCAN_PX;
 
     let mut y = 0.0f32;
     let mut first = 0usize;
@@ -418,6 +425,7 @@ impl<'a> markdown::Viewer<'a, PreviewEvent> for SelectableMarkdownViewer<'a> {
 pub(crate) struct MarkdownDocView {
     pub(crate) scroll_id: String,
     pub(crate) scroll_y: f32,
+    pub(crate) scroll_rel_y: f32,
     pub(crate) viewport_height: f32,
     pub(crate) content_height: f32,
     pub(crate) cursor: TextCursorState,
@@ -427,6 +435,7 @@ impl MarkdownDocView {
     pub(crate) fn reset(&mut self, scroll_id: String) {
         self.scroll_id = scroll_id;
         self.scroll_y = 0.0;
+        self.scroll_rel_y = 0.0;
         self.content_height = 0.0;
         self.cursor.reset();
     }
@@ -470,6 +479,7 @@ impl MarkdownDocView {
             }
             PreviewEvent::Scrolled(vp) => {
                 self.scroll_y = vp.absolute_offset().y;
+                self.scroll_rel_y = vp.relative_offset().y;
                 self.viewport_height = vp.bounds().height;
                 self.content_height = vp.content_bounds().height;
                 true
@@ -491,6 +501,11 @@ impl MarkdownDocView {
             (self.scroll_y + delta_y).max(0.0)
         };
         self.scroll_y = new_y;
+        self.scroll_rel_y = if max_scroll > 0.0 {
+            (new_y / max_scroll).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         operation::scroll_to(
             Id::from(self.scroll_id.clone()),
             AbsoluteOffset { x: 0.0, y: new_y },
@@ -764,7 +779,7 @@ impl MarkdownDocView {
             600.0
         };
         let (first, last, top_space, bottom_space) =
-            visible_item_range(&doc.item_est_height, self.scroll_y, vp_h);
+            visible_item_range(&doc.item_est_height, self.scroll_rel_y, vp_h);
         let start_block = doc.item_start_block.get(first).copied().unwrap_or(0);
 
         let viewer = SelectableMarkdownViewer {
@@ -1069,6 +1084,12 @@ mod tests {
 
     #[test]
     fn markdown_virtualization_bounds_large_document() {
+        // Small/medium documents bypass virtualization for exact native scrolling.
+        let small = parse_markdown_off_ui("# Title\n\nParagraph.\n");
+        let (sf, sl, st, sb) = visible_item_range(&small.item_est_height, 0.5, 600.0);
+        assert_eq!((sf, sl, st, sb), (0, small.items.len(), 0.0, 0.0));
+
+        // Large documents virtualize cleanly at both top (0.0) and bottom (1.0).
         let mut big = String::new();
         for i in 0..500 {
             big.push_str(&format!("Paragraph number {i} with some sample content.\n\n"));
@@ -1080,5 +1101,11 @@ mod tests {
         assert!(last < 100, "expected virtualized slice, got 0..{last}");
         assert_eq!(top, 0.0);
         assert!(bottom > 0.0);
+
+        let (bf, bl, bt, bb) = visible_item_range(&doc.item_est_height, 1.0, 600.0);
+        assert!(bf > 400, "expected bottom slice near end, got {bf}..{bl}");
+        assert_eq!(bl, 500);
+        assert!(bt > 0.0);
+        assert_eq!(bb, 0.0);
     }
 }

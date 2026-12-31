@@ -884,6 +884,8 @@ struct CodeInstance {
     viewport_height: f32,
     content_width: f32,
     content_height: f32,
+    last_line_height: std::cell::Cell<f32>,
+    last_font_size: std::cell::Cell<f32>,
     word_wrap: bool,
     scroll_id: String,
     cursor: TextCursorState,
@@ -925,20 +927,28 @@ impl CodeInstance {
         } else {
             800.0
         };
+        let line_h = {
+            let h = self.last_line_height.get();
+            if h > 0.0 { h } else { LINE_HEIGHT }
+        };
+        let font_size = {
+            let s = self.last_font_size.get();
+            if s > 0.0 { s } else { 13.0 }
+        };
         let top_pad = 6.0;
         let line_top = if self.word_wrap {
             let gutter_w = self.line_number_width();
-            let cpr = chars_per_row(vp_w - CONTENT_H_PADDING - gutter_w - 6.0, 13.0);
+            let cpr = chars_per_row(vp_w - CONTENT_H_PADDING - gutter_w - 6.0, font_size);
             let mut y = top_pad;
             for idx in 0..self.cursor.cursor.line {
                 let len = self.line_char_len(idx);
-                y += len.max(1).div_ceil(cpr.max(1)) as f32 * LINE_HEIGHT;
+                y += len.max(1).div_ceil(cpr.max(1)) as f32 * line_h;
             }
-            y + (self.cursor.cursor.col / cpr.max(1)) as f32 * LINE_HEIGHT
+            y + (self.cursor.cursor.col / cpr.max(1)) as f32 * line_h
         } else {
-            top_pad + self.cursor.cursor.line as f32 * LINE_HEIGHT
+            top_pad + self.cursor.cursor.line as f32 * line_h
         };
-        let line_bottom = line_top + LINE_HEIGHT;
+        let line_bottom = line_top + line_h;
         let mut new_y = self.scroll_y;
         if line_top < new_y {
             new_y = (line_top - top_pad).max(0.0);
@@ -948,7 +958,7 @@ impl CodeInstance {
 
         let mut new_x = if self.word_wrap { 0.0 } else { self.scroll_x };
         if !self.word_wrap {
-            let char_w = 13.0 * MONO_CHAR_WIDTH_RATIO;
+            let char_w = font_size * MONO_CHAR_WIDTH_RATIO;
             let caret_x =
                 10.0 + self.line_number_width() + 6.0 + self.cursor.cursor.col as f32 * char_w;
             if caret_x < new_x + 10.0 {
@@ -994,7 +1004,11 @@ impl CodeInstance {
         } else {
             600.0
         };
-        if (self.lines.len() as f32 * LINE_HEIGHT) < vp_h * 1.5 {
+        let line_h = {
+            let h = self.last_line_height.get();
+            if h > 0.0 { h } else { LINE_HEIGHT }
+        };
+        if (self.lines.len() as f32 * line_h) < vp_h * 1.5 {
             return self.start_chunk(ctx, self.bytes_loaded);
         }
         Task::none()
@@ -1145,7 +1159,11 @@ impl PreviewInstance for CodeInstance {
         } else {
             600.0
         };
-        let estimated_h = total_lines as f32 * LINE_HEIGHT + 12.0;
+        let line_h = {
+            let h = self.last_line_height.get();
+            if h > 0.0 { h } else { LINE_HEIGHT }
+        };
+        let estimated_h = total_lines as f32 * line_h + 12.0;
         let effective_h = self.content_height.max(estimated_h);
         let max_scroll = (effective_h - vp_h).max(0.0);
         let new_y = (self.scroll_y + delta_y).clamp(0.0, max_scroll);
@@ -1174,7 +1192,11 @@ impl PreviewInstance for CodeInstance {
         } else {
             600.0
         };
-        let page_lines = ((vp_h / LINE_HEIGHT).floor() as isize).saturating_sub(2).max(1);
+        let line_h = {
+            let h = self.last_line_height.get();
+            if h > 0.0 { h } else { LINE_HEIGHT }
+        };
+        let page_lines = ((vp_h / line_h).floor() as isize).saturating_sub(2).max(1);
         let count = self.lines.len();
         let lens = &self.line_char_lens;
         let len_at = |i: usize| lens.get(i).copied().unwrap_or(0);
@@ -1389,6 +1411,8 @@ impl PreviewInstance for CodeInstance {
         let font_size = font_spec.clamped_size() as f32;
         let gutter_size = (font_size - 1.0).max(8.0);
         let line_h = crate::line_height_for_font_size(font_spec.clamped_size());
+        self.last_font_size.set(font_size);
+        self.last_line_height.set(line_h);
         if let Some(err) = &self.error {
             return container(
                 text(err)

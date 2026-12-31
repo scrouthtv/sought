@@ -19,6 +19,7 @@ use iced::{
 };
 use sought_fs::format_size;
 use sought_theme::AppPalette;
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 const BYTES_PER_ROW: usize = 16;
@@ -391,6 +392,7 @@ struct HexInstance {
     scroll_y: f32,
     viewport_height: f32,
     content_height: f32,
+    last_row_height: Cell<f32>,
     scroll_id: String,
     cursor: usize,
     anchor: Option<usize>,
@@ -419,6 +421,7 @@ impl Default for HexInstance {
             scroll_y: 0.0,
             viewport_height: 0.0,
             content_height: 0.0,
+            last_row_height: Cell::new(ROW_HEIGHT),
             scroll_id: String::new(),
             cursor: 0,
             anchor: None,
@@ -472,6 +475,11 @@ impl HexInstance {
         })
     }
 
+    fn effective_row_height(&self) -> f32 {
+        let h = self.last_row_height.get();
+        if h > 0.0 { h } else { ROW_HEIGHT }
+    }
+
     fn maybe_autofill_viewport(&mut self, ctx: &PreviewContext) -> Task<PreviewEvent> {
         if self.loading || self.eof {
             return Task::none();
@@ -481,7 +489,8 @@ impl HexInstance {
         } else {
             600.0
         };
-        let estimated_h = self.row_count() as f32 * ROW_HEIGHT + 12.0;
+        let row_h = self.effective_row_height();
+        let estimated_h = self.row_count() as f32 * row_h + 12.0;
         let content_h = self.content_height.max(estimated_h);
         if self.scroll_y + vp_h >= content_h * 0.85 || estimated_h < vp_h * 1.5 {
             self.loading = true;
@@ -518,16 +527,17 @@ impl HexInstance {
             600.0
         };
         let row_idx = self.cursor / BYTES_PER_ROW;
+        let row_h = self.effective_row_height();
         let top_pad = 6.0;
-        let row_top = top_pad + row_idx as f32 * ROW_HEIGHT;
-        let row_bottom = row_top + ROW_HEIGHT;
+        let row_top = top_pad + row_idx as f32 * row_h;
+        let row_bottom = row_top + row_h;
         let mut new_y = self.scroll_y;
         if row_top < new_y {
             new_y = (row_top - top_pad).max(0.0);
         } else if row_bottom > new_y + vp_h {
             new_y = (row_bottom - vp_h + top_pad).max(0.0);
         }
-        let max_scroll = (self.row_count() as f32 * ROW_HEIGHT + 12.0 - vp_h).max(0.0);
+        let max_scroll = (self.row_count() as f32 * row_h + 12.0 - vp_h).max(0.0);
         new_y = new_y.clamp(0.0, max_scroll);
         self.scroll_y = new_y;
         let scroll_task = operation::scroll_to(
@@ -1282,7 +1292,7 @@ impl PreviewInstance for HexInstance {
         let content_h = if self.content_height > 0.0 {
             self.content_height
         } else {
-            total_rows as f32 * ROW_HEIGHT + 12.0
+            total_rows as f32 * self.effective_row_height() + 12.0
         };
         let max_scroll = (content_h - vp_h).max(0.0);
         let new_y = (self.scroll_y + delta_y).clamp(0.0, max_scroll);
@@ -1321,7 +1331,9 @@ impl PreviewInstance for HexInstance {
         } else {
             600.0
         };
-        let page_rows = ((vp_h / ROW_HEIGHT).floor() as usize).saturating_sub(2).max(1);
+        let page_rows = ((vp_h / self.effective_row_height()).floor() as usize)
+            .saturating_sub(2)
+            .max(1);
         let page_bytes = page_rows * BYTES_PER_ROW;
         let last_idx = self.bytes.len().saturating_sub(1);
 
@@ -1480,6 +1492,7 @@ impl PreviewInstance for HexInstance {
         let font = crate::resolve_font(font_spec, Font::MONOSPACE);
         let font_size = font_spec.clamped_size() as f32;
         let row_h = crate::line_height_for_font_size(font_spec.clamped_size());
+        self.last_row_height.set(row_h);
         let mut root = column![].width(Length::Fill).height(Length::Fill);
 
         if self.seekable {
