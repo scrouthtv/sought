@@ -158,3 +158,10 @@ Press `>` to focus the command line (`Escape` returns focus to the active panel;
 > - Unchecked `match key` arms (such as `Tab`, `F4`, `Home`, `End`, `Enter`) will fire on OS/WM chords like `Alt+Tab`, `Alt+F4`, or text-selection chords like `Shift+Home`.
 >
 > Prefer exact modifier equality (e.g. `modifiers == primary_modifier()`, `modifiers == (primary_modifier() | Modifiers::SHIFT)`, `modifiers.is_empty()`) or an explicit helper for every new keybinding (`primary_modifier()` returns `Modifiers::COMMAND` on macOS and `Modifiers::CTRL` elsewhere), and explicitly allow `Shift` only where intended (such as case-sensitive quick filter triggers).
+
+### Provider metadata and request context
+
+- **Streams** use `open_read`. Mutation methods default to unsupported so read-only providers and restricted wrappers can omit them.
+- **Typed metadata** uses `lookup_metadata(path, context)`. `Ok(None)` means confirmed absence, including neither a regular entry nor a dangling link at that path. Denial, disconnection and unsupported lookup have distinct error kinds. Existing providers may keep using the legacy methods until they implement lookup. A wrapper explicitly chooses which operations it forwards.
+- **Lookup results** carry typed entry flags, size hints, optional identity and revision, timestamp precision, and access hints. A revision hint alone cannot guard a write. Preview reads use exact sizes when available and confirm EOF by reading when the length is unknown. A local path still may involve expensive I/O.
+- **Request context** shares cancellation, progress reporting and optional work limits across cloned contexts. Charge work before starting it and check cancellation between blocking steps. Providers run off the UI thread. The private transfer `ops::OpContext` continues to manage interactive conflicts.

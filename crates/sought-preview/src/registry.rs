@@ -428,6 +428,7 @@ mod tests {
                 format!("/{name}.{ext}")
             }),
             kind: EntryKind::File,
+            flags: sought_fs::EntryFlags::default(),
             size_bytes: Some(128),
             size_text: "128 B".to_string(),
             date_text: String::new(),

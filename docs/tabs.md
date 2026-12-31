@@ -118,6 +118,14 @@ tabs = ["/", "/tmp"]
 
 `locked` holds zero-based indices of locked tabs and is omitted when empty. `history` and `sort` are parallel to `tabs` (`history[i]` stores the visited directory list and current index for `tabs[i]`; `sort[i]` stores `key` — `"name"` | `"ext"` | `"size"` | `"date"` | `"attr"` — and `order` — `"asc"` | `"desc"` for `tabs[i]`) and are omitted when empty. If a saved history entry at `index` does not match the restored tab path, that tab's history resets cleanly to `[cwd]`. Missing `sort` entries default to `name` ascending. `SessionState`, `PanelSession`, `TabHistorySession`, and `TabSortSession` all derive `#[serde(default)]`, so missing or partial tables fall back to empty defaults cleanly.
 
+### Typed saved locations
+
+Existing local tab and history strings still load. The session can also store versioned records for a remote or device root and its sequence of mounted entries. Each saved layer has a provider ID, source path components and an optional entry disambiguator. Provider components use byte arrays so neither the native path parser nor a display label can change their meaning. Native names that cannot be represented as text use a tagged Unix byte or Windows UTF-16 record.
+
+Version 1 mounted records require explicit `layers` and `path` fields. An empty layer list and empty path record describe the provider root. An omitted or malformed field keeps the slot unavailable so an incomplete record cannot silently point to a different directory. Tables for newer versions are preserved as opaque data for future migration. Invalid version 1 records keep their slot and version, and other tabs retain their order and state.
+
+Valid locators for unavailable providers stay in their tabs, and their display labels are never passed to the local filesystem. To leave one of these tabs, choose a local drive or local history entry. The current tab switches providers only after that directory loads successfully. Middle-clicking a local drive opens it in a new tab and preserves the unavailable tab. Navigation inside mounted providers is covered by #77.
+
 ### Storage Trait & Implementations
 
 ```rust

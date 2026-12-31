@@ -162,11 +162,22 @@ impl Sought {
         target: PathBuf,
         mode: LoadMode,
     ) -> Task<Message> {
+        self.start_load_tab_on(side, tab_id, target, mode, None)
+    }
+
+    fn start_load_tab_on(
+        &mut self,
+        side: Side,
+        tab_id: u64,
+        target: PathBuf,
+        mode: LoadMode,
+        provider: Option<Arc<dyn sought_fs::FileSystem>>,
+    ) -> Task<Message> {
         let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) else {
             return Task::none();
         };
         let generation = tab.begin_load();
-        let fs = Arc::clone(&tab.fs);
+        let fs = provider.unwrap_or_else(|| Arc::clone(&tab.fs));
         let sort = tab.sort;
 
         spawn_blocking(move || {
@@ -191,6 +202,28 @@ impl Sought {
         target: PathBuf,
         mode: LoadMode,
     ) -> Task<Message> {
+        self.start_load_active_on(side, target, mode, None)
+    }
+
+    /// Drive targets and resolvable local history entries can leave a placeholder tab.
+    pub(super) fn start_load_local_active(
+        &mut self,
+        side: Side,
+        target: PathBuf,
+        mode: LoadMode,
+    ) -> Task<Message> {
+        let group = self.panel_tabs(side);
+        let provider = group.active_tab().has_unavailable_location().then(|| group.local_fs());
+        self.start_load_active_on(side, target, mode, provider)
+    }
+
+    fn start_load_active_on(
+        &mut self,
+        side: Side,
+        target: PathBuf,
+        mode: LoadMode,
+        provider: Option<Arc<dyn sought_fs::FileSystem>>,
+    ) -> Task<Message> {
         let is_dir_change = matches!(
             mode,
             LoadMode::Navigate | LoadMode::GoUp { .. } | LoadMode::History { .. }
@@ -206,7 +239,7 @@ impl Sought {
             self.console.clear_context();
         }
         let tab_id = self.panel_tabs(side).active_tab().id;
-        self.start_load_tab(side, tab_id, target, mode)
+        self.start_load_tab_on(side, tab_id, target, mode, provider)
     }
 
     /// Schedule one viewport at a time. When it finishes, update checks the latest viewport again.
@@ -283,7 +316,7 @@ impl Sought {
                 None | Some("application/x-executable")
             ) && !tab.icon_work.sniffed_paths.contains(&entry.path)
             {
-                let executable = entry.attr_text.starts_with('-') && entry.attr_text.contains('x');
+                let executable = entry.flags.executable;
                 pending_files.push((entry.path.clone(), entry.display_file_name(), executable));
             }
         }
@@ -481,7 +514,7 @@ impl Sought {
     pub(super) fn history_back(&mut self, side: Side) -> Task<Message> {
         let target = self.panel_tabs(side).active_tab().history.back_target();
         if let Some((index, path)) = target {
-            self.start_load_active(side, path, LoadMode::History { index })
+            self.start_load_local_active(side, path, LoadMode::History { index })
         } else {
             Task::none()
         }
@@ -490,7 +523,7 @@ impl Sought {
     pub(super) fn history_forward(&mut self, side: Side) -> Task<Message> {
         let target = self.panel_tabs(side).active_tab().history.forward_target();
         if let Some((index, path)) = target {
-            self.start_load_active(side, path, LoadMode::History { index })
+            self.start_load_local_active(side, path, LoadMode::History { index })
         } else {
             Task::none()
         }
@@ -499,7 +532,7 @@ impl Sought {
     pub(super) fn history_jump(&mut self, side: Side, index: usize) -> Task<Message> {
         let target = self.panel_tabs(side).active_tab().history.entry_target(index);
         if let Some(path) = target {
-            self.start_load_active(side, path, LoadMode::History { index })
+            self.start_load_local_active(side, path, LoadMode::History { index })
         } else {
             Task::none()
         }
@@ -557,6 +590,7 @@ impl Sought {
         let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
         let fallback_h = self.fallback_viewport_height();
         let is_active_tab = self.panel_tabs(side).active_tab().id == tab_id;
+        let local_fs = self.panel_tabs(side).local_fs();
 
         let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) else {
             return Task::none();
@@ -567,7 +601,13 @@ impl Sought {
 
         match result {
             Ok(entries) => {
-                let session_dirty = match &mode {
+                let leaving_unavailable = tab.has_unavailable_location();
+                if leaving_unavailable {
+                    // A placeholder never produces a listing. Only a successful explicit
+                    // local navigation reaches this branch while the tab is unavailable.
+                    tab.fs = local_fs;
+                }
+                let session_dirty = leaving_unavailable || match &mode {
                     LoadMode::Navigate | LoadMode::GoUp { .. } => tab.cwd != target,
                     LoadMode::History { index } => tab.cwd != target || tab.history.index != *index,
                     LoadMode::Reload { .. } => false,

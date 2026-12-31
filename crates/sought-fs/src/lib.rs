@@ -1,6 +1,9 @@
+mod move_source;
+pub use move_source::MoveSourceStamp;
 pub mod filter;
 pub mod format;
 pub mod local;
+pub mod metadata;
 pub mod mime;
 pub mod mock;
 pub mod ops;
@@ -11,6 +14,10 @@ pub use filter::{CompiledFilter, matches_filter, matches_filter_with_case};
 
 pub use format::{format_attr, format_relative_date, format_size, split_name_ext};
 pub use local::LocalFs;
+pub use metadata::{
+    AccessCost, EntryFlags, EntryId, EntryMetadata, LookupError, LookupErrorKind, RequestContext,
+    RequestIntent, Residency, ResourceLimits, Revision, SizeHint, SpecialKind, WorkProgress,
+};
 pub use mime::{detect_mime_from_bytes, icon_candidates_for_mime};
 pub use mock::{MockFs, MockMeta};
 pub use ops::{
@@ -59,6 +66,7 @@ pub struct FileEntry {
     pub ext: String,
     pub path: PathBuf,
     pub kind: EntryKind,
+    pub flags: EntryFlags,
     pub size_bytes: Option<u64>,
     pub size_text: String,
     pub date_text: String,
@@ -83,6 +91,7 @@ impl FileEntry {
             ext: String::new(),
             path,
             kind: EntryKind::Parent,
+            flags: EntryFlags::default(),
             size_bytes: None,
             size_text: "<UP>".to_string(),
             date_text: String::new(),
@@ -98,6 +107,17 @@ impl FileEntry {
 /// Implementations must be `Send + Sync` so they can be shared across panels via
 /// `Arc<dyn FileSystem>` and used from background worker threads in [`ops`].
 pub trait FileSystem: Send + Sync {
+    /// Look up the entry itself, including dangling links. Only confirmed absence returns
+    /// `Ok(None)`. Providers without typed lookup can retain their legacy methods for now.
+    fn lookup_metadata(
+        &self,
+        _path: &Path,
+        context: &RequestContext,
+    ) -> Result<Option<EntryMetadata>, LookupError> {
+        context.check_cancelled()?;
+        Err(LookupError::new(LookupErrorKind::Unsupported, "Metadata lookup unsupported"))
+    }
+
     /// List all entries in `path`, including a synthetic `..` entry when `path` has a parent.
     fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, String>;
     /// List all entries in `path` without guaranteeing sort order.
@@ -132,9 +152,13 @@ pub trait FileSystem: Send + Sync {
     fn file_size(&self, path: &Path) -> Result<u64, String>;
 
     /// Create a single new directory at `path`, failing if it already exists.
-    fn create_dir(&self, path: &Path) -> Result<(), String>;
+    fn create_dir(&self, _path: &Path) -> Result<(), String> {
+        Err("Filesystem mutation unsupported".into())
+    }
     /// Create a new empty file at `path`, failing if it already exists.
-    fn create_file(&self, path: &Path) -> Result<(), String>;
+    fn create_file(&self, _path: &Path) -> Result<(), String> {
+        Err("Filesystem mutation unsupported".into())
+    }
     /// Open an existing file for streaming reads.
     fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, String>;
     /// Optional seekable read handle for random-access file previewing (e.g. Hex offset jumps).
@@ -143,11 +167,17 @@ pub trait FileSystem: Send + Sync {
         Ok(None)
     }
     /// Create a new file for streaming writes, failing if it already exists.
-    fn create_write(&self, path: &Path) -> Result<Box<dyn Write + Send>, String>;
+    fn create_write(&self, _path: &Path) -> Result<Box<dyn Write + Send>, String> {
+        Err("Filesystem mutation unsupported".into())
+    }
     /// Delete a single file or symlink at `path`.
-    fn remove_file(&self, path: &Path) -> Result<(), String>;
+    fn remove_file(&self, _path: &Path) -> Result<(), String> {
+        Err("Filesystem mutation unsupported".into())
+    }
     /// Recursively delete a directory and all of its contents.
-    fn remove_dir_all(&self, path: &Path) -> Result<(), String>;
+    fn remove_dir_all(&self, _path: &Path) -> Result<(), String> {
+        Err("Filesystem mutation unsupported".into())
+    }
 
     /// Optional intra-FS fast move (e.g. `std::fs::rename`), used when `Arc::ptr_eq(&src_fs, &dst_fs)`.
     /// Returns `Ok(true)` if handled, `Ok(false)` to fall back to streaming copy + delete.
@@ -165,6 +195,22 @@ pub trait FileSystem: Send + Sync {
     /// Optional canonicalization used for intra-FS self-descendant safety checks.
     fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
         Some(path.to_path_buf())
+    }
+
+    /// Enumerate a source for copy-then-delete. A successful result must be complete.
+    fn list_move_source(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
+        self.read_directory_unsorted(path)
+    }
+
+    /// Observe the identity and revision of a source. Unknown identities prevent cleanup.
+    fn move_source_stamp(&self, _path: &Path) -> Result<Option<MoveSourceStamp>, String> {
+        Ok(None)
+    }
+
+    /// Remove the same source if it still matches. Directories must be empty.
+    /// Providers without a safe implementation refuse cleanup.
+    fn remove_copied_source(&self, _path: &Path, _expected: &MoveSourceStamp) -> Result<(), String> {
+        Err("Checked move-source removal unsupported".into())
     }
 
     /// Returns the local OS filesystem path corresponding to `path`, if this backend is backed
@@ -256,6 +302,7 @@ pub trait FileSystem: Send + Sync {
             ext,
             path: path.to_path_buf(),
             kind,
+            flags: EntryFlags::default(),
             size_bytes,
             size_text,
             date_text: String::new(),
@@ -482,6 +529,7 @@ mod tests {
                 ext: "txt".into(),
                 path: PathBuf::from("/b.txt"),
                 kind: EntryKind::File,
+                flags: EntryFlags::default(),
                 size_bytes: Some(200),
                 size_text: "200B".into(),
                 date_text: String::new(),
@@ -494,6 +542,7 @@ mod tests {
                 ext: "rs".into(),
                 path: PathBuf::from("/a.rs"),
                 kind: EntryKind::File,
+                flags: EntryFlags::default(),
                 size_bytes: Some(500),
                 size_text: "500B".into(),
                 date_text: String::new(),
@@ -506,6 +555,7 @@ mod tests {
                 ext: "md".into(),
                 path: PathBuf::from("/c.md"),
                 kind: EntryKind::File,
+                flags: EntryFlags::default(),
                 size_bytes: Some(100),
                 size_text: "100B".into(),
                 date_text: String::new(),

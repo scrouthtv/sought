@@ -1,3 +1,5 @@
+mod saved_location;
+pub use saved_location::{NativePath, SavedLayer, SavedLocation, SavedPath, SavedRoot, UnavailableLocation};
 pub mod session;
 pub use session::{
     MemorySessionStore, NullSessionStore, PanelSession, SessionState, SessionStore,

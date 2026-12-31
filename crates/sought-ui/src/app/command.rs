@@ -161,13 +161,15 @@ impl Sought {
                 let max_back = panel.history.index;
                 let msg = if max_back == 0 {
                     "cd: no earlier directory in history".to_string()
+                } else if steps <= max_back {
+                    format!("cd: history entry -{steps} is unavailable")
                 } else {
                     format!("cd: history offset -{steps} out of range (max -{max_back})")
                 };
                 self.console.set_output(ConsoleOutput::err(raw, msg));
                 return Task::none();
             };
-            if !fs.exists(&target) || !fs.is_dir(&target) {
+            if !panel.has_unavailable_location() && (!fs.exists(&target) || !fs.is_dir(&target)) {
                 self.console.set_output(ConsoleOutput::err(
                     raw,
                     format!("cd: directory not found: {}", target.display()),
@@ -175,7 +177,7 @@ impl Sought {
                 return Task::none();
             }
             self.console.clear_output();
-            return self.start_load_active(side, target, LoadMode::History { index });
+            return self.start_load_local_active(side, target, LoadMode::History { index });
         }
 
         let sep = fs.path_separator();

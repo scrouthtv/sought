@@ -41,7 +41,11 @@ pub fn view_history_dropdown<'a>(
     let mut items = column![].spacing(1).width(Length::Fill);
     for (idx, path) in history.entries.iter().enumerate().rev() {
         let is_current = idx == history.index;
-        let label = path.to_string_lossy().into_owned();
+        let local_path = path.local_path();
+        let label = local_path.as_ref().map_or_else(
+            || "Saved location unavailable".into(),
+            |path| path.to_string_lossy().into_owned(),
+        );
         let marker = if is_current { "●" } else { " " };
         let fg = if is_current {
             to_color(palette.accent)
@@ -68,7 +72,7 @@ pub fn view_history_dropdown<'a>(
         .width(Length::Fill)
         .padding(Padding::from([5, 10]))
         .style(flat_button_style(palette))
-        .on_press(Message::HistoryEntryClicked(side, idx));
+        .on_press_maybe(local_path.map(|_| Message::HistoryEntryClicked(side, idx)));
 
         items = items.push(container(item).width(Length::Fill).clip(true));
     }
