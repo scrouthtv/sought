@@ -1,5 +1,5 @@
 use crate::registry::{PreviewContext, PreviewEvent, PreviewInstance, PreviewModule};
-use crate::stream::{read_chunk_sync, run_on_worker};
+use crate::stream::{read_chunk_sync, run_preview_worker};
 use crate::styles::{control_button_style, divider_style, to_color};
 use crate::viewers::text::is_unsafe_display_char;
 use iced::alignment::{Horizontal, Vertical};
@@ -391,7 +391,7 @@ fn read_and_highlight_task(
     let chunk_bytes = (ctx.config.clamped_chunk_size_kb() as usize) * 1024;
     let generation = ctx.generation;
     let cancel = Arc::clone(&ctx.cancel);
-    run_on_worker(move || {
+    run_preview_worker(generation, move || {
         if cancel.load(Ordering::Acquire) {
             return PreviewEvent::LoadError {
                 generation,

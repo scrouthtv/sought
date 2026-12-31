@@ -27,7 +27,7 @@ pub use ops::{
     FileOpState, FileOperation,
 };
 pub use watch::{DirWatchEvent, DirWatcher, WatchCallback};
-pub use worker::spawn_worker;
+pub use worker::{WorkerError, WorkerJob, WorkerLane, run_worker_job, spawn_worker};
 
 use std::io::{Read, Seek, Write};
 
