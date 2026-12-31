@@ -296,3 +296,6 @@ pub trait ConfigStore: Send + Sync {
 ```
 
 Pass a custom `ConfigStore` implementation to `load_or_init(&store)` (see `MockConfigStore` in `crates/sought-config/src/lib.rs`).
+
+
+Session storage supports versioned VFS location records alongside the existing local path strings. Saved roots contain connection or device references. Providers keep credentials and live access grants outside `session.toml`. See [Tabs](tabs.md#typed-saved-locations) for restore behavior.

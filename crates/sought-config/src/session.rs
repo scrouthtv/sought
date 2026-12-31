@@ -1,3 +1,4 @@
+use crate::SavedLocation;
 use serde::{Deserialize, Serialize};
 use sought_fs::{FileSystem, LocalFs, SortKey, SortOrder, SortSpec};
 use std::fmt;
@@ -88,7 +89,7 @@ impl From<SortSpec> for TabSortSession {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TabHistorySession {
-    pub entries: Vec<PathBuf>,
+    pub entries: Vec<SavedLocation>,
     pub index: usize,
 }
 
@@ -97,7 +98,7 @@ pub struct TabHistorySession {
 #[serde(default)]
 pub struct PanelSession {
     pub active: usize,
-    pub tabs: Vec<PathBuf>,
+    pub tabs: Vec<SavedLocation>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub locked: Vec<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -245,18 +246,18 @@ mod tests {
         let session = SessionState {
             left: PanelSession {
                 active: 1,
-                tabs: vec![PathBuf::from("/home/user"), PathBuf::from("/home/user/work")],
+                tabs: vec![PathBuf::from("/home/user").into(), PathBuf::from("/home/user/work").into()],
                 locked: vec![0],
                 history: vec![
                     TabHistorySession {
-                        entries: vec![PathBuf::from("/"), PathBuf::from("/home/user")],
+                        entries: vec![PathBuf::from("/").into(), PathBuf::from("/home/user").into()],
                         index: 1,
                     },
                     TabHistorySession {
                         entries: vec![
-                            PathBuf::from("/home/user"),
-                            PathBuf::from("/home/user/work"),
-                            PathBuf::from("/home/user/docs"),
+                            PathBuf::from("/home/user").into(),
+                            PathBuf::from("/home/user/work").into(),
+                            PathBuf::from("/home/user/docs").into(),
                         ],
                         index: 1,
                     },
@@ -274,7 +275,7 @@ mod tests {
             },
             right: PanelSession {
                 active: 0,
-                tabs: vec![PathBuf::from("/"), PathBuf::from("/tmp")],
+                tabs: vec![PathBuf::from("/").into(), PathBuf::from("/tmp").into()],
                 locked: Vec::new(),
                 history: Vec::new(),
                 sort: Vec::new(),
@@ -297,7 +298,7 @@ mod tests {
     fn partial_session_toml_uses_defaults() {
         let parsed: SessionState = toml::from_str("[left]\ntabs = [\"/tmp\"]\n").unwrap();
         assert_eq!(parsed.left.active, 0);
-        assert_eq!(parsed.left.tabs, vec![PathBuf::from("/tmp")]);
+        assert_eq!(parsed.left.tabs, vec![SavedLocation::local(Path::new("/tmp"))]);
         assert!(parsed.left.locked.is_empty());
         assert!(parsed.left.history.is_empty());
         assert!(parsed.left.sort.is_empty());
@@ -320,15 +321,15 @@ mod tests {
         let session = SessionState {
             left: PanelSession {
                 active: 0,
-                tabs: vec![PathBuf::from("/a"), PathBuf::from("/b")],
+                tabs: vec![PathBuf::from("/a").into(), PathBuf::from("/b").into()],
                 locked: vec![1],
                 history: vec![
                     TabHistorySession {
-                        entries: vec![PathBuf::from("/"), PathBuf::from("/a")],
+                        entries: vec![PathBuf::from("/").into(), PathBuf::from("/a").into()],
                         index: 1,
                     },
                     TabHistorySession {
-                        entries: vec![PathBuf::from("/b")],
+                        entries: vec![PathBuf::from("/b").into()],
                         index: 0,
                     },
                 ],
@@ -342,7 +343,7 @@ mod tests {
             },
             right: PanelSession {
                 active: 1,
-                tabs: vec![PathBuf::from("/c"), PathBuf::from("/d")],
+                tabs: vec![PathBuf::from("/c").into(), PathBuf::from("/d").into()],
                 locked: Vec::new(),
                 history: Vec::new(),
                 sort: Vec::new(),
@@ -373,14 +374,14 @@ mod tests {
         let first = SessionState {
             left: PanelSession {
                 active: 0,
-                tabs: vec![PathBuf::from("/one")],
+                tabs: vec![PathBuf::from("/one").into()],
                 locked: Vec::new(),
                 history: Vec::new(),
                 sort: Vec::new(),
             },
             right: PanelSession {
                 active: 0,
-                tabs: vec![PathBuf::from("/two")],
+                tabs: vec![PathBuf::from("/two").into()],
                 locked: Vec::new(),
                 history: Vec::new(),
                 sort: Vec::new(),
@@ -392,15 +393,15 @@ mod tests {
         let second = SessionState {
             left: PanelSession {
                 active: 1,
-                tabs: vec![PathBuf::from("/three"), PathBuf::from("/four")],
+                tabs: vec![PathBuf::from("/three").into(), PathBuf::from("/four").into()],
                 locked: vec![0],
                 history: vec![
                     TabHistorySession {
-                        entries: vec![PathBuf::from("/three")],
+                        entries: vec![PathBuf::from("/three").into()],
                         index: 0,
                     },
                     TabHistorySession {
-                        entries: vec![PathBuf::from("/three"), PathBuf::from("/four")],
+                        entries: vec![PathBuf::from("/three").into(), PathBuf::from("/four").into()],
                         index: 1,
                     },
                 ],
@@ -417,7 +418,7 @@ mod tests {
             },
             right: PanelSession {
                 active: 0,
-                tabs: vec![PathBuf::from("/five")],
+                tabs: vec![PathBuf::from("/five").into()],
                 locked: Vec::new(),
                 history: Vec::new(),
                 sort: Vec::new(),

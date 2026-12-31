@@ -265,12 +265,8 @@ fn cd_history_offset_moves_back_without_truncating_forward() {
     h.update(Message::BreadcrumbClicked(Side::Left, root.clone()));
     assert_eq!(
         h.app.active_panel().history.entries,
-        vec![
-            start.clone(),
-            parent.clone(),
-            grandparent.clone(),
-            root.clone()
-        ]
+        [start.clone(), parent.clone(), grandparent.clone(), root.clone()]
+            .map(sought_config::SavedLocation::from)
     );
     assert_eq!(h.app.active_panel().history.index, 3);
 

@@ -149,3 +149,10 @@ pub trait SessionStore: Send + Sync {
   - `crates/sought-ui/src/app/panel.rs`: `TabGroup` open/close/cycle, last-tab guard, index adjustment, and session export/restore (including out-of-bounds `active` clamping).
   - `crates/sought-ui/src/ui/panel.rs`: `tab_title` folder extraction, root paths, exact-length boundary, and Unicode-safe `...` truncation.
 - **Hermetic E2E tests**: Inject `MemorySessionStore` via `AppDeps` so tests never touch `~/.config/sought/session.toml`.
+
+
+### Typed saved locations
+
+Existing local tab and history strings still load. The session can also store versioned records for a remote or device root and its sequence of mounted entries. Each saved layer has a provider ID, source path components and an optional entry disambiguator. Provider components use byte arrays so neither the native path parser nor a display label can change their meaning. Native names that cannot be represented as text use a tagged Unix byte or Windows UTF-16 record.
+
+The current UI restores local paths directly. Saved locations that require a provider stay as unavailable tabs with their typed locators. Their temporary display labels are never passed to the local filesystem. Invalid records retain an unavailable slot so that other tabs, their order, and the active and locked indices remain intact. Navigation through mounted providers is covered by #77.
