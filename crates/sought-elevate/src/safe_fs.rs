@@ -1259,7 +1259,7 @@ mod windows_impl {
     }
 
     fn by_handle_filetime_to_i64(ft: &windows_sys::Win32::Foundation::FILETIME) -> i64 {
-        ((ft.dwHighDateTime as i64) << 32) | (ft.dwLowDateTime as u32 as i64)
+        ((ft.dwHighDateTime as i64) << 32) | (ft.dwLowDateTime as i64)
     }
 
     fn by_handle_size_to_u64(info: &BY_HANDLE_FILE_INFORMATION) -> u64 {
