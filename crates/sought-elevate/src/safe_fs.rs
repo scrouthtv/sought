@@ -7,11 +7,16 @@
 //!   relative to the pinned parent `dirfd` (`openat` with `O_NOFOLLOW`, `fstat` on the opened FD,
 //!   `fchmod` on the opened FD, `mkdirat`, `unlinkat`, `renameat`, and recursive `remove_dir_all`
 //!   using `fdopendir` + `fstatat(AT_SYMLINK_NOFOLLOW)` without ever recursing into symlinks).
-//! - **Windows**: Rejects relative/UNC/device paths, walks every ancestor directory opening
-//!   handles with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` and rejects any
-//!   `FILE_ATTRIBUTE_REPARSE_POINT` (blocking both NTFS symlinks and directory junctions),
-//!   opens leaf files with `FILE_FLAG_OPEN_REPARSE_POINT`, updates attributes by handle via
-//!   `SetFileInformationByHandle`, and never recurses into junctions/symlinks on `remove_dir_all`.
+//! - **Windows**: Rejects relative/UNC/device paths and non-canonical `.`/`..` components,
+//!   pins every ancestor directory from drive root via `NtCreateFile` with
+//!   `OBJECT_ATTRIBUTES.RootDirectory` and `FILE_OPEN_REPARSE_POINT`, verifies
+//!   `FILE_ATTRIBUTE_REPARSE_POINT` is unset on every handle, and keeps the parent handle
+//!   open while performing every read, metadata query, enumeration, and mutation through
+//!   handle-relative / handle-bound primitives (`NtCreateFile(RootDirectory)`,
+//!   `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)`,
+//!   `SetFileInformationByHandle` for `FileDispositionInfoEx`/`FileDispositionInfo`,
+//!   `FileRenameInfo` with `RootDirectory`, and `FileBasicInfo`). No path is ever reopened
+//!   after validation.
 
 /// Hardened local filesystem backend executed inside the elevated helper.
 #[derive(Debug, Default, Clone, Copy)]
@@ -697,89 +702,319 @@ mod unix_impl {
     }
 }
 
+/// Parse and validate a canonical local Windows drive path (`C:\...`).
+///
+/// Rejects relative paths, UNC paths (`\\server\share`), device paths (`\\.\...`, `\\?\...`),
+/// forward slashes, interior NULs, and `.`/`..` components.
+/// Returns `(drive_root, normal_components)` where `drive_root` is e.g. `C:\`.
+#[cfg(any(windows, test))]
+pub(crate) fn parse_local_drive_path(
+    path: &std::path::Path,
+    action: sought_fs::FsAction,
+) -> Result<(String, Vec<String>), sought_fs::FsError> {
+    let raw = path.to_str().ok_or_else(|| {
+        sought_fs::FsError::Other(format!(
+            "Elevated {} path must be valid Unicode: '{}'",
+            action.label(),
+            path.display()
+        ))
+    })?;
+    if raw.starts_with(r"\\") {
+        return Err(sought_fs::FsError::Other(format!(
+            "Refusing elevated {} on UNC or device path: '{}'",
+            action.label(),
+            path.display()
+        )));
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return Err(sought_fs::FsError::Other(format!(
+            "Elevated {} requires an absolute local drive path: '{}'",
+            action.label(),
+            path.display()
+        )));
+    }
+    let drive_root = raw[..3].to_string();
+    let rest = &raw[3..];
+    let mut parts = Vec::new();
+    for seg in rest.split('\\') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." || seg.contains('/') || seg.contains('\0') {
+            return Err(sought_fs::FsError::Other(format!(
+                "Refusing non-canonical path component in '{}'",
+                path.display()
+            )));
+        }
+        parts.push(seg.to_string());
+    }
+    Ok((drive_root, parts))
+}
+
 #[cfg(windows)]
 mod windows_impl {
-    use sought_fs::{FileEntry, FileSystem, FsAction, FsError, LocalFs, ReadSeek};
-    use std::fs::{self, File, OpenOptions};
+    use super::parse_local_drive_path;
+    use sought_fs::{
+        format_relative_date, format_size, sort_entries, split_name_ext, EntryKind, FileEntry,
+        FileSystem, FsAction, FsError, ReadSeek,
+    };
+    use std::ffi::{c_void, OsStr};
+    use std::fs::File;
     use std::io::{self, Read, Write};
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use std::os::windows::io::AsRawHandle;
-    use std::path::{Component, Path, PathBuf};
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use std::os::windows::io::FromRawHandle;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, ERROR_NOT_SAME_DEVICE, ERROR_NO_MORE_FILES,
+        GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FileBasicInfo, GetFileInformationByHandle, SetFileInformationByHandle,
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
+        CreateFileW, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
+        FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FileRenameInfo,
+        GetFileInformationByHandle, GetFileInformationByHandleEx, SetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+        FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, SYNCHRONIZE,
     };
 
-    fn to_wide(s: &std::ffi::OsStr) -> Vec<u16> {
+    const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+    const FILE_OPEN: u32 = 0x0000_0001;
+    const FILE_CREATE: u32 = 0x0000_0002;
+    const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+    const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+    const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+
+    const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    const WINDOWS_TO_UNIX_EPOCH_100NS: i64 = 116_444_736_000_000_000;
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+
+    #[repr(C)]
+    struct ObjectAttributes {
+        length: u32,
+        root_directory: HANDLE,
+        object_name: *const UnicodeString,
+        attributes: u32,
+        security_descriptor: *const c_void,
+        security_quality_of_service: *const c_void,
+    }
+
+    #[repr(C)]
+    union IoStatusBlockStatus {
+        status: i32,
+        pointer: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct IoStatusBlock {
+        status: IoStatusBlockStatus,
+        information: usize,
+    }
+
+    #[repr(C)]
+    struct DispositionInfo {
+        delete_file: u8,
+    }
+
+    #[repr(C)]
+    struct DispositionInfoEx {
+        flags: u32,
+    }
+
+    #[repr(C)]
+    struct RenameInfoLayout {
+        replace_if_exists: u8,
+        root_directory: HANDLE,
+        file_name_length: u32,
+        file_name: [u16; 1],
+    }
+
+    #[repr(C)]
+    struct FileIdBothDirInfo {
+        next_entry_offset: u32,
+        file_index: u32,
+        creation_time: i64,
+        last_access_time: i64,
+        last_write_time: i64,
+        change_time: i64,
+        end_of_file: i64,
+        allocation_size: i64,
+        file_attributes: u32,
+        file_name_length: u32,
+        ea_size: u32,
+        short_name_length: u8,
+        short_name: [u16; 12],
+        file_id: i64,
+        file_name: [u16; 1],
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtCreateFile(
+            file_handle: *mut HANDLE,
+            desired_access: u32,
+            object_attributes: *const ObjectAttributes,
+            io_status_block: *mut IoStatusBlock,
+            allocation_size: *const i64,
+            file_attributes: u32,
+            share_access: u32,
+            create_disposition: u32,
+            create_options: u32,
+            ea_buffer: *const c_void,
+            ea_length: u32,
+        ) -> i32;
+
+        fn RtlNtStatusToDosError(status: i32) -> u32;
+    }
+
+    /// RAII wrapper around a Win32/NT `HANDLE`.
+    struct OwnedHandle(HANDLE);
+
+    impl OwnedHandle {
+        fn new(raw: HANDLE) -> Self {
+            Self(raw)
+        }
+
+        fn as_raw(&self) -> HANDLE {
+            self.0
+        }
+
+        fn into_file(self) -> File {
+            let raw = self.0;
+            std::mem::forget(self);
+            // SAFETY: `raw` is a valid, exclusively owned synchronous file handle.
+            unsafe { File::from_raw_handle(raw) }
+        }
+    }
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide_nul(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    fn validate_local_absolute(path: &Path, action: FsAction) -> Result<(), FsError> {
-        if !path.is_absolute() {
-            return Err(FsError::Other(format!(
-                "Elevated {} requires an absolute path: '{}'",
-                action.label(),
-                path.display()
-            )));
-        }
-        let s = path.to_string_lossy();
-        if s.starts_with(r"\\") {
-            return Err(FsError::Other(format!(
-                "Refusing elevated {} on UNC or device path: '{}'",
-                action.label(),
-                path.display()
-            )));
-        }
-        for comp in path.components() {
-            if matches!(comp, Component::ParentDir | Component::CurDir) {
-                return Err(FsError::Other(format!(
-                    "Refusing non-canonical path component in '{}'",
-                    path.display()
-                )));
-            }
-        }
-        Ok(())
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
     }
 
-    fn open_reparse_safe_handle(path: &Path, access: u32, is_dir: bool) -> io::Result<HANDLE> {
-        let wide = to_wide(path.as_os_str());
-        let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
-        if is_dir {
-            flags |= FILE_FLAG_BACKUP_SEMANTICS;
-        }
+    fn ntstatus_to_io_error(status: i32) -> io::Error {
+        let win32 = unsafe { RtlNtStatusToDosError(status) };
+        io::Error::from_raw_os_error(win32 as i32)
+    }
+
+    fn open_root_handle(drive_root: &str, action: FsAction) -> Result<OwnedHandle, FsError> {
+        let wide = to_wide_nul(OsStr::new(drive_root));
         let h = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                access,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                SHARE_ALL,
                 std::ptr::null(),
                 OPEN_EXISTING,
-                flags,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
                 std::ptr::null_mut(),
             )
         };
         if h == INVALID_HANDLE_VALUE || h.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(h)
-    }
-
-    fn check_handle_not_reparse(h: HANDLE, path: &Path, action: FsAction) -> Result<u32, FsError> {
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        let ok = unsafe { GetFileInformationByHandle(h, &mut info) };
-        if ok == 0 {
             return Err(FsError::from_io(
                 action,
-                path,
+                Path::new(drive_root),
                 None,
                 io::Error::last_os_error(),
             ));
         }
+        let owned = OwnedHandle::new(h);
+        check_handle_not_reparse(&owned, Path::new(drive_root), action)?;
+        Ok(owned)
+    }
+
+    /// Open or create a single path component strictly relative to the pinned `root` directory handle.
+    fn nt_create_relative(
+        root: &OwnedHandle,
+        name_utf16: &[u16],
+        desired_access: u32,
+        share_access: u32,
+        create_disposition: u32,
+        create_options: u32,
+    ) -> io::Result<OwnedHandle> {
+        let byte_len = name_utf16
+            .len()
+            .checked_mul(2)
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Component name too long"))?;
+        let mut unicode = UnicodeString {
+            length: byte_len,
+            maximum_length: byte_len,
+            buffer: name_utf16.as_ptr() as *mut u16,
+        };
+        let obj_attr = ObjectAttributes {
+            length: std::mem::size_of::<ObjectAttributes>() as u32,
+            root_directory: root.as_raw(),
+            object_name: &mut unicode,
+            attributes: OBJ_CASE_INSENSITIVE,
+            security_descriptor: std::ptr::null(),
+            security_quality_of_service: std::ptr::null(),
+        };
+        let mut io_status = IoStatusBlock {
+            status: IoStatusBlockStatus { status: 0 },
+            information: 0,
+        };
+        let mut out_handle: HANDLE = std::ptr::null_mut();
+        let status = unsafe {
+            NtCreateFile(
+                &mut out_handle,
+                desired_access,
+                &obj_attr,
+                &mut io_status,
+                std::ptr::null(),
+                0,
+                share_access,
+                create_disposition,
+                create_options,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if status < 0 {
+            return Err(ntstatus_to_io_error(status));
+        }
+        Ok(OwnedHandle::new(out_handle))
+    }
+
+    fn query_handle_info(h: &OwnedHandle) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(h.as_raw(), &mut info) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info)
+    }
+
+    fn check_handle_not_reparse(
+        h: &OwnedHandle,
+        path: &Path,
+        action: FsAction,
+    ) -> Result<BY_HANDLE_FILE_INFORMATION, FsError> {
+        let info = query_handle_info(h).map_err(|e| FsError::from_io(action, path, None, e))?;
         if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return Err(FsError::Other(format!(
                 "Refusing elevated {} through symlink or NTFS junction: '{}'",
@@ -787,226 +1022,580 @@ mod windows_impl {
                 path.display()
             )));
         }
-        Ok(info.dwFileAttributes)
+        Ok(info)
     }
 
-    /// Walk every ancestor directory of `path` (from drive root down to `path.parent()`),
-    /// opening each with `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS` and
-    /// verifying none is an NTFS symlink or directory junction (`FILE_ATTRIBUTE_REPARSE_POINT`).
-    fn verify_ancestors_no_reparse(path: &Path, action: FsAction) -> Result<(), FsError> {
-        validate_local_absolute(path, action)?;
-        let Some(parent) = path.parent() else {
-            return Ok(());
+    /// Pin every ancestor directory from the drive root down to `path.parent()` using
+    /// `NtCreateFile(RootDirectory, ..., FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT)`.
+    /// Returns the live pinned `parent_handle` and leaf component name (UTF-16, no NUL).
+    fn open_parent_and_leaf(path: &Path, action: FsAction) -> Result<(OwnedHandle, Vec<u16>), FsError> {
+        let (drive_root, parts) = parse_local_drive_path(path, action)?;
+        let Some((leaf, parents)) = parts.split_last() else {
+            return Err(FsError::Other(format!(
+                "Cannot perform {} on drive root '{}'",
+                action.label(),
+                drive_root
+            )));
         };
-        let mut accum = PathBuf::new();
-        for comp in parent.components() {
-            accum.push(comp.as_os_str());
-            if matches!(comp, Component::Normal(_)) {
-                let h = open_reparse_safe_handle(&accum, FILE_READ_ATTRIBUTES, true)
-                    .map_err(|e| FsError::from_io(action, &accum, None, e))?;
-                let res = check_handle_not_reparse(h, &accum, action);
-                unsafe { CloseHandle(h) };
-                res?;
+
+        let mut cur = open_root_handle(&drive_root, action)?;
+        let mut accum = PathBuf::from(&drive_root);
+        for seg in parents {
+            accum.push(seg);
+            let seg_w = to_wide(seg);
+            let next = nt_create_relative(
+                &cur,
+                &seg_w,
+                FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                SHARE_ALL,
+                FILE_OPEN,
+                FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            )
+            .map_err(|e| FsError::from_io(action, &accum, None, e))?;
+            check_handle_not_reparse(&next, &accum, action)?;
+            cur = next;
+        }
+        Ok((cur, to_wide(leaf)))
+    }
+
+    /// Pin every directory component including the leaf directory itself.
+    fn open_dir_handle(path: &Path, action: FsAction) -> Result<OwnedHandle, FsError> {
+        let (drive_root, parts) = parse_local_drive_path(path, action)?;
+        let mut cur = open_root_handle(&drive_root, action)?;
+        let mut accum = PathBuf::from(&drive_root);
+        for seg in parts {
+            accum.push(&seg);
+            let seg_w = to_wide(&seg);
+            let next = nt_create_relative(
+                &cur,
+                &seg_w,
+                FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                SHARE_ALL,
+                FILE_OPEN,
+                FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            )
+            .map_err(|e| FsError::from_io(action, &accum, None, e))?;
+            check_handle_not_reparse(&next, &accum, action)?;
+            cur = next;
+        }
+        Ok(cur)
+    }
+
+    fn delete_by_handle(h: &OwnedHandle, path: &Path, action: FsAction) -> Result<(), FsError> {
+        let disp_ex = DispositionInfoEx {
+            flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        };
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                h.as_raw(),
+                FileDispositionInfoEx,
+                (&disp_ex as *const DispositionInfoEx).cast(),
+                std::mem::size_of::<DispositionInfoEx>() as u32,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            // Fallback for filesystems that do not support POSIX delete semantics (e.g. FAT32).
+            let disp = DispositionInfo { delete_file: 1 };
+            let ok2 = unsafe {
+                SetFileInformationByHandle(
+                    h.as_raw(),
+                    FileDispositionInfo,
+                    (&disp as *const DispositionInfo).cast(),
+                    std::mem::size_of::<DispositionInfo>() as u32,
+                )
+            };
+            if ok2 != 0 {
+                return Ok(());
+            }
+            return Err(FsError::from_io(action, path, None, io::Error::last_os_error()));
+        }
+        Err(FsError::from_io(action, path, None, err))
+    }
+
+    struct DirItem {
+        name_utf16: Vec<u16>,
+        name: String,
+        attrs: u32,
+        size_bytes: u64,
+        last_write_time: i64,
+    }
+
+    /// Enumerate directory entries strictly from the open `dir_handle` via `GetFileInformationByHandleEx`.
+    fn list_dir_by_handle(dir_handle: &OwnedHandle, path: &Path, action: FsAction) -> Result<Vec<DirItem>, FsError> {
+        let mut buf = vec![0u64; 8 * 1024]; // 64 KiB, 8-byte aligned
+        let mut items = Vec::new();
+        let mut first = true;
+        loop {
+            let class = if first {
+                first = false;
+                FileIdBothDirectoryRestartInfo
+            } else {
+                FileIdBothDirectoryInfo
+            };
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    dir_handle.as_raw(),
+                    class,
+                    buf.as_mut_ptr().cast(),
+                    (buf.len() * std::mem::size_of::<u64>()) as u32,
+                )
+            };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                    break;
+                }
+                return Err(FsError::from_io(action, path, None, err));
+            }
+            let base = buf.as_ptr().cast::<u8>();
+            let mut offset = 0usize;
+            loop {
+                let info = unsafe { &*base.add(offset).cast::<FileIdBothDirInfo>() };
+                let name_units = (info.file_name_length as usize) / 2;
+                let name_ptr = unsafe {
+                    base.add(offset + std::mem::offset_of!(FileIdBothDirInfo, file_name))
+                        .cast::<u16>()
+                };
+                let slice = unsafe { std::slice::from_raw_parts(name_ptr, name_units) };
+                let name = String::from_utf16_lossy(slice);
+                if name != "." && name != ".." {
+                    items.push(DirItem {
+                        name_utf16: slice.to_vec(),
+                        name,
+                        attrs: info.file_attributes,
+                        size_bytes: info.end_of_file.max(0) as u64,
+                        last_write_time: info.last_write_time,
+                    });
+                }
+                if info.next_entry_offset == 0 {
+                    break;
+                }
+                offset += info.next_entry_offset as usize;
+            }
+        }
+        Ok(items)
+    }
+
+    fn filetime_to_system_time(ticks: i64) -> Option<SystemTime> {
+        if ticks <= 0 {
+            return None;
+        }
+        let delta = ticks - WINDOWS_TO_UNIX_EPOCH_100NS;
+        if delta >= 0 {
+            let secs = (delta / 10_000_000) as u64;
+            let nanos = ((delta % 10_000_000) * 100) as u32;
+            UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
+        } else {
+            let abs = (-delta) as u64;
+            let secs = abs / 10_000_000;
+            let nanos = ((abs % 10_000_000) * 100) as u32;
+            UNIX_EPOCH.checked_sub(Duration::new(secs, nanos))
+        }
+    }
+
+    fn win_attr_string(attrs: u32) -> String {
+        let mut s = String::with_capacity(4);
+        s.push(if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 { 'd' } else { '-' });
+        s.push(if (attrs & FILE_ATTRIBUTE_READONLY) != 0 { 'r' } else { 'w' });
+        s.push(if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 { 'l' } else { '-' });
+        s
+    }
+
+    fn item_to_entry(
+        entry_path: PathBuf,
+        raw_name: &str,
+        attrs: u32,
+        size: u64,
+        last_write_time: i64,
+        now: SystemTime,
+    ) -> FileEntry {
+        let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        let kind = match (is_reparse, is_dir) {
+            (true, true) => EntryKind::SymlinkDir,
+            (true, false) => EntryKind::SymlinkFile,
+            (false, true) => EntryKind::Dir,
+            (false, false) => EntryKind::File,
+        };
+        let (name, ext) = split_name_ext(raw_name, kind.is_dir_like());
+        let (size_bytes, size_text) = if kind.is_dir_like() {
+            (None, "<DIR>".to_string())
+        } else {
+            (Some(size), format_size(size))
+        };
+        let modified = filetime_to_system_time(last_write_time);
+        let date_text = modified
+            .map(|m| format_relative_date(m, now))
+            .unwrap_or_default();
+        let readonly = (attrs & FILE_ATTRIBUTE_READONLY) != 0;
+        FileEntry {
+            name,
+            ext,
+            path: entry_path,
+            kind,
+            size_bytes,
+            size_text,
+            date_text,
+            attr_text: win_attr_string(attrs),
+            modified,
+            mime_type: None,
+            mode: None,
+            readonly,
+            accessible: true,
+        }
+    }
+
+    fn by_handle_filetime_to_i64(ft: &windows_sys::Win32::Foundation::FILETIME) -> i64 {
+        ((ft.dwHighDateTime as i64) << 32) | (ft.dwLowDateTime as u32 as i64)
+    }
+
+    fn by_handle_size_to_u64(info: &BY_HANDLE_FILE_INFORMATION) -> u64 {
+        ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64)
+    }
+
+    /// Recursively remove directory contents using only handle-relative `NtCreateFile` and
+    /// `GetFileInformationByHandleEx`. Reparse points (symlinks/junctions) are deleted directly
+    /// by handle and NEVER traversed.
+    fn remove_dir_contents_by_handle(dir_handle: &OwnedHandle, path_for_err: &Path) -> Result<(), FsError> {
+        let items = list_dir_by_handle(dir_handle, path_for_err, FsAction::RemoveDir)?;
+        for item in items {
+            let child_path = path_for_err.join(&item.name);
+            let child_is_reparse = (item.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            let child_is_dir = (item.attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+
+            let open_opts = if child_is_dir {
+                FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT
+            } else {
+                FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT
+            };
+            let access = if child_is_dir && !child_is_reparse {
+                FILE_LIST_DIRECTORY | DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+            } else {
+                DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+            };
+            let child_handle = nt_create_relative(
+                dir_handle,
+                &item.name_utf16,
+                access,
+                SHARE_ALL,
+                FILE_OPEN,
+                open_opts,
+            )
+            .map_err(|e| FsError::from_io(FsAction::RemoveDir, &child_path, None, e))?;
+
+            let info = query_handle_info(&child_handle)
+                .map_err(|e| FsError::from_io(FsAction::RemoveDir, &child_path, None, e))?;
+            let actual_reparse = (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            let actual_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+
+            if actual_dir && !actual_reparse {
+                remove_dir_contents_by_handle(&child_handle, &child_path)?;
+                delete_by_handle(&child_handle, &child_path, FsAction::RemoveDir)?;
+            } else {
+                let action = if actual_dir {
+                    FsAction::RemoveDir
+                } else {
+                    FsAction::RemoveFile
+                };
+                delete_by_handle(&child_handle, &child_path, action)?;
             }
         }
         Ok(())
     }
 
-    fn remove_dir_no_reparse(dir: &Path) -> Result<(), FsError> {
-        let h = open_reparse_safe_handle(dir, FILE_READ_ATTRIBUTES, true)
-            .map_err(|e| FsError::from_io(FsAction::RemoveDir, dir, None, e))?;
-        let res = check_handle_not_reparse(h, dir, FsAction::RemoveDir);
-        unsafe { CloseHandle(h) };
-        res?;
-
-        let read_dir = fs::read_dir(dir)
-            .map_err(|e| FsError::from_io(FsAction::RemoveDir, dir, None, e))?;
-        for entry in read_dir {
-            let entry = entry.map_err(|e| FsError::from_io(FsAction::RemoveDir, dir, None, e))?;
-            let child = entry.path();
-            let meta = fs::symlink_metadata(&child)
-                .map_err(|e| FsError::from_io(FsAction::RemoveDir, &child, None, e))?;
-            let attrs = meta.file_attributes();
-            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-            let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
-            if is_reparse {
-                // Never recurse into symlinks or NTFS junctions; remove only the reparse entry itself.
-                if is_dir {
-                    fs::remove_dir(&child)
-                        .map_err(|e| FsError::from_io(FsAction::RemoveDir, &child, None, e))?;
-                } else {
-                    fs::remove_file(&child)
-                        .map_err(|e| FsError::from_io(FsAction::RemoveFile, &child, None, e))?;
-                }
-            } else if is_dir {
-                remove_dir_no_reparse(&child)?;
-            } else {
-                fs::remove_file(&child)
-                    .map_err(|e| FsError::from_io(FsAction::RemoveFile, &child, None, e))?;
-            }
-        }
-        fs::remove_dir(dir).map_err(|e| FsError::from_io(FsAction::RemoveDir, dir, None, e))
-    }
-
     impl FileSystem for super::SafeElevatedFs {
         fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
-            verify_ancestors_no_reparse(path, FsAction::ReadDir)?;
-            if path.parent().is_some() {
-                let h = open_reparse_safe_handle(path, FILE_READ_ATTRIBUTES, true)
-                    .map_err(|e| FsError::from_io(FsAction::ReadDir, path, None, e))?;
-                let res = check_handle_not_reparse(h, path, FsAction::ReadDir);
-                unsafe { CloseHandle(h) };
-                res?;
-            }
-            LocalFs.read_directory(path)
+            let mut entries = self.read_directory_unsorted(path)?;
+            sort_entries(&mut entries);
+            Ok(entries)
         }
 
         fn read_directory_unsorted(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
-            verify_ancestors_no_reparse(path, FsAction::ReadDir)?;
-            if path.parent().is_some() {
-                let h = open_reparse_safe_handle(path, FILE_READ_ATTRIBUTES, true)
-                    .map_err(|e| FsError::from_io(FsAction::ReadDir, path, None, e))?;
-                let res = check_handle_not_reparse(h, path, FsAction::ReadDir);
-                unsafe { CloseHandle(h) };
-                res?;
+            let dir_handle = open_dir_handle(path, FsAction::ReadDir)?;
+            let items = list_dir_by_handle(&dir_handle, path, FsAction::ReadDir)?;
+            let now = SystemTime::now();
+            let mut entries = Vec::with_capacity(items.len() + 1);
+            if let Some(parent) = path.parent() {
+                entries.push(FileEntry::parent(parent.to_path_buf()));
             }
-            LocalFs.read_directory_unsorted(path)
+            for item in items {
+                let entry_path = path.join(&item.name);
+                entries.push(item_to_entry(
+                    entry_path,
+                    &item.name,
+                    item.attrs,
+                    item.size_bytes,
+                    item.last_write_time,
+                    now,
+                ));
+            }
+            Ok(entries)
         }
 
         fn exists(&self, path: &Path) -> bool {
-            verify_ancestors_no_reparse(path, FsAction::Stat).is_ok() && LocalFs.exists(path)
+            let Ok((drive_root, parts)) = parse_local_drive_path(path, FsAction::Stat) else {
+                return false;
+            };
+            if parts.is_empty() {
+                return open_root_handle(&drive_root, FsAction::Stat).is_ok();
+            }
+            let Ok((parent, leaf_w)) = open_parent_and_leaf(path, FsAction::Stat) else {
+                return false;
+            };
+            nt_create_relative(
+                &parent,
+                &leaf_w,
+                FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                SHARE_ALL,
+                FILE_OPEN,
+                FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            )
+            .is_ok()
         }
 
         fn is_dir(&self, path: &Path) -> bool {
-            if verify_ancestors_no_reparse(path, FsAction::Stat).is_err() {
+            let Ok((drive_root, parts)) = parse_local_drive_path(path, FsAction::Stat) else {
                 return false;
+            };
+            if parts.is_empty() {
+                return open_root_handle(&drive_root, FsAction::Stat).is_ok();
             }
-            fs::symlink_metadata(path)
-                .map(|m| {
-                    let a = m.file_attributes();
+            let Ok((parent, leaf_w)) = open_parent_and_leaf(path, FsAction::Stat) else {
+                return false;
+            };
+            let Ok(h) = nt_create_relative(
+                &parent,
+                &leaf_w,
+                FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                SHARE_ALL,
+                FILE_OPEN,
+                FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            ) else {
+                return false;
+            };
+            query_handle_info(&h)
+                .map(|info| {
+                    let a = info.dwFileAttributes;
                     (a & FILE_ATTRIBUTE_DIRECTORY) != 0 && (a & FILE_ATTRIBUTE_REPARSE_POINT) == 0
                 })
                 .unwrap_or(false)
         }
 
         fn file_size(&self, path: &Path) -> Result<u64, FsError> {
-            verify_ancestors_no_reparse(path, FsAction::Stat)?;
-            LocalFs.file_size(path)
+            let (parent, leaf_w) = open_parent_and_leaf(path, FsAction::Stat)?;
+            let h = nt_create_relative(
+                &parent,
+                &leaf_w,
+                FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                SHARE_ALL,
+                FILE_OPEN,
+                FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            )
+            .map_err(|e| FsError::from_io(FsAction::Stat, path, None, e))?;
+            let info = check_handle_not_reparse(&h, path, FsAction::Stat)?;
+            Ok(by_handle_size_to_u64(&info))
         }
 
         fn create_dir(&self, path: &Path) -> Result<(), FsError> {
-            verify_ancestors_no_reparse(path, FsAction::CreateDir)?;
-            LocalFs.create_dir(path)
+            let (parent, leaf_w) = open_parent_and_leaf(path, FsAction::CreateDir)?;
+            let _created = nt_create_relative(
+                &parent,
+                &leaf_w,
+                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                SHARE_ALL,
+                FILE_CREATE,
+                FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            )
+            .map_err(|e| FsError::from_io(FsAction::CreateDir, path, None, e))?;
+            Ok(())
         }
 
         fn create_file(&self, path: &Path) -> Result<(), FsError> {
-            verify_ancestors_no_reparse(path, FsAction::CreateFile)?;
-            let file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(path)
-                .map_err(|e| FsError::from_io(FsAction::CreateFile, path, None, e))?;
-            check_handle_not_reparse(file.as_raw_handle() as HANDLE, path, FsAction::CreateFile)?;
+            let (parent, leaf_w) = open_parent_and_leaf(path, FsAction::CreateFile)?;
+            let _created = nt_create_relative(
+                &parent,
+                &leaf_w,
+                GENERIC_WRITE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                SHARE_ALL,
+                FILE_CREATE,
+                FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            )
+            .map_err(|e| FsError::from_io(FsAction::CreateFile, path, None, e))?;
             Ok(())
         }
 
         fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, FsError> {
-            verify_ancestors_no_reparse(path, FsAction::OpenRead)?;
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(path)
-                .map_err(|e| FsError::from_io(FsAction::OpenRead, path, None, e))?;
-            let attrs =
-                check_handle_not_reparse(file.as_raw_handle() as HANDLE, path, FsAction::OpenRead)?;
-            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            let (parent, leaf_w) = open_parent_and_leaf(path, FsAction::OpenRead)?;
+            let h = nt_create_relative(
+                &parent,
+                &leaf_w,
+                GENERIC_READ | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                SHARE_ALL,
+                FILE_OPEN,
+                FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            )
+            .map_err(|e| FsError::from_io(FsAction::OpenRead, path, None, e))?;
+            let info = check_handle_not_reparse(&h, path, FsAction::OpenRead)?;
+            if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
                 return Err(FsError::Other(format!(
                     "Refusing elevated read on directory '{}'",
                     path.display()
                 )));
             }
-            Ok(Box::new(file))
+            Ok(Box::new(h.into_file()))
         }
 
         fn open_read_seek(&self, path: &Path) -> Result<Option<Box<dyn ReadSeek>>, FsError> {
-            verify_ancestors_no_reparse(path, FsAction::OpenRead)?;
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(path)
-                .map_err(|e| FsError::from_io(FsAction::OpenRead, path, None, e))?;
-            let attrs =
-                check_handle_not_reparse(file.as_raw_handle() as HANDLE, path, FsAction::OpenRead)?;
-            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            let (parent, leaf_w) = open_parent_and_leaf(path, FsAction::OpenRead)?;
+            let h = nt_create_relative(
+                &parent,
+                &leaf_w,
+                GENERIC_READ | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                SHARE_ALL,
+                FILE_OPEN,
+                FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            )
+            .map_err(|e| FsError::from_io(FsAction::OpenRead, path, None, e))?;
+            let info = check_handle_not_reparse(&h, path, FsAction::OpenRead)?;
+            if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
                 return Ok(None);
             }
-            Ok(Some(Box::new(file)))
+            Ok(Some(Box::new(h.into_file())))
         }
 
         fn create_write(&self, path: &Path) -> Result<Box<dyn Write + Send>, FsError> {
-            verify_ancestors_no_reparse(path, FsAction::CreateWrite)?;
-            let file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(path)
-                .map_err(|e| FsError::from_io(FsAction::CreateWrite, path, None, e))?;
-            check_handle_not_reparse(file.as_raw_handle() as HANDLE, path, FsAction::CreateWrite)?;
-            Ok(Box::new(file))
+            let (parent, leaf_w) = open_parent_and_leaf(path, FsAction::CreateWrite)?;
+            let h = nt_create_relative(
+                &parent,
+                &leaf_w,
+                GENERIC_WRITE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                SHARE_ALL,
+                FILE_CREATE,
+                FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            )
+            .map_err(|e| FsError::from_io(FsAction::CreateWrite, path, None, e))?;
+            check_handle_not_reparse(&h, path, FsAction::CreateWrite)?;
+            Ok(Box::new(h.into_file()))
         }
 
         fn remove_file(&self, path: &Path) -> Result<(), FsError> {
-            verify_ancestors_no_reparse(path, FsAction::RemoveFile)?;
-            LocalFs.remove_file(path)
+            let (parent, leaf_w) = open_parent_and_leaf(path, FsAction::RemoveFile)?;
+            let h = nt_create_relative(
+                &parent,
+                &leaf_w,
+                DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                SHARE_ALL,
+                FILE_OPEN,
+                FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            )
+            .map_err(|e| FsError::from_io(FsAction::RemoveFile, path, None, e))?;
+            delete_by_handle(&h, path, FsAction::RemoveFile)
         }
 
         fn remove_dir_all(&self, path: &Path) -> Result<(), FsError> {
-            verify_ancestors_no_reparse(path, FsAction::RemoveDir)?;
-            remove_dir_no_reparse(path)
+            let (parent, leaf_w) = open_parent_and_leaf(path, FsAction::RemoveDir)?;
+            let dir_handle = nt_create_relative(
+                &parent,
+                &leaf_w,
+                FILE_LIST_DIRECTORY | DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                SHARE_ALL,
+                FILE_OPEN,
+                FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            )
+            .map_err(|e| FsError::from_io(FsAction::RemoveDir, path, None, e))?;
+            check_handle_not_reparse(&dir_handle, path, FsAction::RemoveDir)?;
+            remove_dir_contents_by_handle(&dir_handle, path)?;
+            delete_by_handle(&dir_handle, path, FsAction::RemoveDir)
         }
 
         fn try_rename(&self, src: &Path, dest: &Path) -> Result<bool, FsError> {
-            verify_ancestors_no_reparse(src, FsAction::Rename)?;
-            verify_ancestors_no_reparse(dest, FsAction::Rename)?;
-            LocalFs.try_rename(src, dest)
+            let (src_parent, src_leaf_w) = open_parent_and_leaf(src, FsAction::Rename)?;
+            let (dst_parent, dst_leaf_w) = open_parent_and_leaf(dest, FsAction::Rename)?;
+            let src_handle = nt_create_relative(
+                &src_parent,
+                &src_leaf_w,
+                DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                SHARE_ALL,
+                FILE_OPEN,
+                FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            )
+            .map_err(|e| FsError::from_io(FsAction::Rename, src, Some(dest), e))?;
+
+            let name_bytes = dst_leaf_w
+                .len()
+                .checked_mul(2)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| FsError::Other("Destination filename too long".into()))?;
+            let header_size = std::mem::offset_of!(RenameInfoLayout, file_name);
+            let total_bytes = header_size + name_bytes as usize;
+            let words = total_bytes.div_ceil(std::mem::size_of::<u64>());
+            let mut buf = vec![0u64; words];
+            let raw_ptr = buf.as_mut_ptr().cast::<u8>();
+            unsafe {
+                let header = raw_ptr.cast::<RenameInfoLayout>();
+                (*header).replace_if_exists = 0;
+                (*header).root_directory = dst_parent.as_raw();
+                (*header).file_name_length = name_bytes;
+                std::ptr::copy_nonoverlapping(
+                    dst_leaf_w.as_ptr(),
+                    raw_ptr.add(header_size).cast::<u16>(),
+                    dst_leaf_w.len(),
+                );
+            }
+            let ok = unsafe {
+                SetFileInformationByHandle(
+                    src_handle.as_raw(),
+                    FileRenameInfo,
+                    buf.as_ptr().cast(),
+                    total_bytes as u32,
+                )
+            };
+            if ok != 0 {
+                return Ok(true);
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE as i32) {
+                return Ok(false);
+            }
+            Err(FsError::from_io(FsAction::Rename, src, Some(dest), err))
         }
 
         fn try_copy_file(&self, _src: &Path, _dest: &Path) -> Result<Option<u64>, FsError> {
+            // Always fall back to handle-pinned `open_read` -> `create_write` -> `set_readonly`.
             Ok(None)
         }
 
         fn set_readonly(&self, path: &Path, readonly: bool) -> Result<(), FsError> {
-            verify_ancestors_no_reparse(path, FsAction::SetPermissions)?;
-            let h = open_reparse_safe_handle(
-                path,
-                FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
-                true,
+            let (parent, leaf_w) = open_parent_and_leaf(path, FsAction::SetPermissions)?;
+            let h = nt_create_relative(
+                &parent,
+                &leaf_w,
+                FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+                SHARE_ALL,
+                FILE_OPEN,
+                FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
             )
             .map_err(|e| FsError::from_io(FsAction::SetPermissions, path, None, e))?;
-            let attrs = match check_handle_not_reparse(h, path, FsAction::SetPermissions) {
-                Ok(a) => a,
-                Err(e) => {
-                    unsafe { CloseHandle(h) };
-                    return Err(e);
-                }
-            };
+            let info = check_handle_not_reparse(&h, path, FsAction::SetPermissions)?;
             let new_attrs = if readonly {
-                attrs | FILE_ATTRIBUTE_READONLY
+                info.dwFileAttributes | FILE_ATTRIBUTE_READONLY
             } else {
-                attrs & !FILE_ATTRIBUTE_READONLY
+                info.dwFileAttributes & !FILE_ATTRIBUTE_READONLY
             };
             let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
             basic.FileAttributes = new_attrs;
             let ok = unsafe {
                 SetFileInformationByHandle(
-                    h,
+                    h.as_raw(),
                     FileBasicInfo,
                     (&basic as *const FILE_BASIC_INFO).cast(),
                     std::mem::size_of::<FILE_BASIC_INFO>() as u32,
                 )
             };
-            unsafe { CloseHandle(h) };
             if ok == 0 {
                 return Err(FsError::from_io(
                     FsAction::SetPermissions,
@@ -1019,12 +1608,76 @@ mod windows_impl {
         }
 
         fn stat_entry(&self, path: &Path) -> Result<FileEntry, FsError> {
-            verify_ancestors_no_reparse(path, FsAction::Stat)?;
-            LocalFs.stat_entry(path)
+            let (drive_root, parts) = parse_local_drive_path(path, FsAction::Stat)?;
+            let h = if parts.is_empty() {
+                open_root_handle(&drive_root, FsAction::Stat)?
+            } else {
+                let (parent, leaf_w) = open_parent_and_leaf(path, FsAction::Stat)?;
+                nt_create_relative(
+                    &parent,
+                    &leaf_w,
+                    FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    SHARE_ALL,
+                    FILE_OPEN,
+                    FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                )
+                .map_err(|e| FsError::from_io(FsAction::Stat, path, None, e))?
+            };
+            let info = query_handle_info(&h)
+                .map_err(|e| FsError::from_io(FsAction::Stat, path, None, e))?;
+            let raw_name = parts.last().map(String::as_str).unwrap_or(&drive_root);
+            Ok(item_to_entry(
+                path.to_path_buf(),
+                raw_name,
+                info.dwFileAttributes,
+                by_handle_size_to_u64(&info),
+                by_handle_filetime_to_i64(&info.ftLastWriteTime),
+                SystemTime::now(),
+            ))
         }
 
         fn local_path(&self, path: &Path) -> Option<PathBuf> {
             Some(path.to_path_buf())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_local_drive_path;
+    use sought_fs::FsAction;
+    use std::path::Path;
+
+    #[test]
+    fn parse_local_drive_path_accepts_canonical_paths() {
+        assert_eq!(
+            parse_local_drive_path(Path::new(r"C:\"), FsAction::Stat).unwrap(),
+            (r"C:\".to_string(), Vec::<String>::new())
+        );
+        assert_eq!(
+            parse_local_drive_path(Path::new(r"D:\dir\sub\file.txt"), FsAction::CreateWrite)
+                .unwrap(),
+            (
+                r"D:\".to_string(),
+                vec!["dir".to_string(), "sub".to_string(), "file.txt".to_string()]
+            )
+        );
+        assert_eq!(
+            parse_local_drive_path(Path::new(r"C:\folder\"), FsAction::ReadDir).unwrap(),
+            (r"C:\".to_string(), vec!["folder".to_string()])
+        );
+    }
+
+    #[test]
+    fn parse_local_drive_path_rejects_unsafe_paths() {
+        assert!(parse_local_drive_path(Path::new(r"relative\path"), FsAction::Stat).is_err());
+        assert!(parse_local_drive_path(Path::new(r"C:relative"), FsAction::Stat).is_err());
+        assert!(parse_local_drive_path(Path::new(r"\\server\share\file"), FsAction::Stat).is_err());
+        assert!(parse_local_drive_path(Path::new(r"\\.\C:\file"), FsAction::Stat).is_err());
+        assert!(parse_local_drive_path(Path::new(r"\\?\C:\file"), FsAction::Stat).is_err());
+        assert!(parse_local_drive_path(Path::new(r"C:\a\..\b"), FsAction::Stat).is_err());
+        assert!(parse_local_drive_path(Path::new(r"C:\a\.\b"), FsAction::Stat).is_err());
+        assert!(parse_local_drive_path(Path::new(r"C:\a/b"), FsAction::Stat).is_err());
+        assert!(parse_local_drive_path(Path::new("C:\\a\0b"), FsAction::Stat).is_err());
     }
 }
