@@ -772,7 +772,7 @@ mod windows_impl {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
-        FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FileRenameInfo,
+        FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
         GetFileInformationByHandle, GetFileInformationByHandleEx, SetFileInformationByHandle,
         BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
@@ -789,6 +789,7 @@ mod windows_impl {
     const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
     const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+    const FILE_RENAME_INFORMATION: u32 = 10;
 
     const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     const WINDOWS_TO_UNIX_EPOCH_100NS: i64 = 116_444_736_000_000_000;
@@ -873,6 +874,14 @@ mod windows_impl {
             create_options: u32,
             ea_buffer: *const c_void,
             ea_length: u32,
+        ) -> i32;
+
+        fn NtSetInformationFile(
+            file_handle: HANDLE,
+            io_status_block: *mut IoStatusBlock,
+            file_information: *const c_void,
+            length: u32,
+            file_information_class: u32,
         ) -> i32;
 
         fn RtlNtStatusToDosError(status: i32) -> u32;
@@ -1546,18 +1555,25 @@ mod windows_impl {
                     dst_leaf_w.len(),
                 );
             }
-            let ok = unsafe {
-                SetFileInformationByHandle(
+            // Use `NtSetInformationFile(FileRenameInformation)` because Win32
+            // `SetFileInformationByHandle(FileRenameInfo)` rejects non-null `RootDirectory`.
+            let mut io_status = IoStatusBlock {
+                status: IoStatusBlockStatus { status: 0 },
+                information: 0,
+            };
+            let status = unsafe {
+                NtSetInformationFile(
                     src_handle.as_raw(),
-                    FileRenameInfo,
+                    &mut io_status,
                     buf.as_ptr().cast(),
                     total_bytes as u32,
+                    FILE_RENAME_INFORMATION,
                 )
             };
-            if ok != 0 {
+            if status >= 0 {
                 return Ok(true);
             }
-            let err = io::Error::last_os_error();
+            let err = ntstatus_to_io_error(status);
             if err.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE as i32) {
                 return Ok(false);
             }
