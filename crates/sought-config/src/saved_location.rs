@@ -20,6 +20,7 @@ pub enum SavedLocation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnavailableLocation {
     pub version: Option<u32>,
+    // Canonical TOML keeps future records lossless while allowing structural Eq.
     future_record: Option<Box<str>>,
 }
 
@@ -69,6 +70,14 @@ pub enum NativePath {
 }
 
 impl NativePath {
+    fn is_valid(&self) -> bool {
+        match self {
+            Self::Text(text) => !text.is_empty() && !text.contains('\0'),
+            Self::UnixBytes(bytes) => !bytes.is_empty() && !bytes.contains(&0),
+            Self::WindowsWide(units) => !units.is_empty() && !units.contains(&0),
+        }
+    }
+
     pub fn from_path(path: &Path) -> Self {
         if let Some(text) = path.to_str() {
             return Self::Text(text.to_owned());
@@ -88,15 +97,18 @@ impl NativePath {
     }
 
     pub fn to_path(&self) -> Option<PathBuf> {
+        if !self.is_valid() {
+            return None;
+        }
         match self {
-            Self::Text(text) if !text.is_empty() && !text.contains('\0') => Some(text.into()),
+            Self::Text(text) => Some(text.into()),
             #[cfg(unix)]
-            Self::UnixBytes(bytes) if !bytes.is_empty() && !bytes.contains(&0) => {
+            Self::UnixBytes(bytes) => {
                 use std::os::unix::ffi::OsStringExt;
                 Some(std::ffi::OsString::from_vec(bytes.clone()).into())
             }
             #[cfg(windows)]
-            Self::WindowsWide(units) if !units.is_empty() && !units.contains(&0) => {
+            Self::WindowsWide(units) => {
                 use std::os::windows::ffi::OsStringExt;
                 Some(std::ffi::OsString::from_wide(units).into())
             }
@@ -121,6 +133,42 @@ impl SavedLocation {
             Self::Local(path) => path.to_path(),
             _ => None,
         }
+    }
+}
+
+fn valid_reference(value: &str) -> bool {
+    !value.trim().is_empty() && !value.chars().any(char::is_control)
+}
+
+impl SavedRoot {
+    fn is_valid(&self) -> bool {
+        match self {
+            Self::Local { path } => path.is_valid(),
+            Self::Remote {
+                provider,
+                connection_id,
+            } => valid_reference(provider) && valid_reference(connection_id),
+            Self::Device {
+                provider,
+                device_id,
+            } => valid_reference(provider) && valid_reference(device_id),
+        }
+    }
+}
+
+impl SavedPath {
+    fn is_valid(&self) -> bool {
+        self.components
+            .iter()
+            .all(|component| !component.is_empty())
+    }
+}
+
+impl SavedLayer {
+    fn is_valid(&self) -> bool {
+        valid_reference(&self.provider)
+            && !self.source.components.is_empty()
+            && self.source.is_valid()
     }
 }
 
@@ -177,9 +225,6 @@ impl Serialize for SavedLocation {
 impl<'de> Deserialize<'de> for SavedLocation {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = toml::Value::deserialize(deserializer)?;
-        if let Some(text) = value.as_str() {
-            return Ok(Self::Local(NativePath::Text(text.to_owned())));
-        }
         let version = value
             .get("version")
             .and_then(toml::Value::as_integer)
@@ -190,6 +235,14 @@ impl<'de> Deserialize<'de> for SavedLocation {
                 future_record,
             })
         };
+        if let Some(text) = value.as_str() {
+            let path = NativePath::Text(text.to_owned());
+            return Ok(if path.is_valid() {
+                Self::Local(path)
+            } else {
+                unavailable(None, None)
+            });
+        }
         if version != Some(LOCATION_VERSION) {
             let future_record = if version.is_some_and(|version| version > LOCATION_VERSION) {
                 value
@@ -205,10 +258,12 @@ impl<'de> Deserialize<'de> for SavedLocation {
             ));
         }
         match value.try_into::<Record>() {
-            Ok(Record::Local { path, .. }) => Ok(Self::Local(path)),
+            Ok(Record::Local { path, .. }) if path.is_valid() => Ok(Self::Local(path)),
             Ok(Record::Mounted {
                 root, layers, path, ..
-            }) => Ok(Self::Mounted { root, layers, path }),
+            }) if root.is_valid() && path.is_valid() && layers.iter().all(SavedLayer::is_valid) => {
+                Ok(Self::Mounted { root, layers, path })
+            }
             _ => Ok(unavailable(version, None)),
         }
     }
@@ -230,7 +285,7 @@ tabs = ["/local", { kind = "mounted", version = 99, extra_locator = "future-id" 
         )
         .unwrap();
         let same_name = SavedPath {
-            components: vec![b"same:/@\\name.zip".to_vec()],
+            components: vec![b"same:/@\\name-\xff.zip".to_vec()],
         };
         let nested = SavedLocation::Mounted {
             root: SavedRoot::Remote {
@@ -241,7 +296,7 @@ tabs = ["/local", { kind = "mounted", version = 99, extra_locator = "future-id" 
                 .map(|id| SavedLayer {
                     provider: "zip".into(),
                     source: same_name.clone(),
-                    entry_id: Some(vec![id]),
+                    entry_id: Some(vec![id, 0xff]),
                 })
                 .to_vec(),
             path: SavedPath::default(),
@@ -288,5 +343,75 @@ tabs = ["/local", { kind = "mounted", version = 99, extra_locator = "future-id" 
         let output = toml::to_string(&session).unwrap();
         let restored: SessionState = toml::from_str(&output).unwrap();
         assert_eq!(restored.left.tabs[0].local_path(), Some(path));
+    }
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+    use crate::SessionState;
+
+    #[test]
+    fn invalid_records_keep_their_slots_between_valid_tabs() {
+        let session: SessionState = toml::from_str(r#"
+[left]
+active = 2
+tabs = [
+  "/first",
+  "",
+  "a\u0000b",
+  42,
+  { kind = "local", version = 1, path = { encoding = "unix_bytes", units = [0] } },
+  { kind = "local", version = 1, path = { encoding = "text", units = "/no" }, extra = true },
+  { kind = "mounted", version = 1, root = { kind = "remote", provider = "", connection_id = "ref" }, layers = [], path = {} },
+  { kind = "mounted", version = 1, root = { kind = "device", provider = "mtp", device_id = "" }, layers = [], path = {} },
+  { kind = "mounted", version = 1, root = { kind = "local", path = { encoding = "text", units = "" } }, layers = [], path = {} },
+  { kind = "mounted", version = 1, root = { kind = "remote", provider = "sftp", connection_id = "ref" }, layers = [{ provider = "zip", source = {} }], path = {} },
+  { kind = "mounted", version = 1, root = { kind = "device", provider = "mtp", device_id = "device" } },
+  "/last",
+]
+"#).unwrap();
+        assert_eq!(session.left.active, 2);
+        let tabs = &session.left.tabs;
+        assert_eq!(tabs.first().unwrap().local_path(), Some("/first".into()));
+        assert_eq!(tabs.last().unwrap().local_path(), Some("/last".into()));
+        assert!(
+            tabs[1..tabs.len() - 1]
+                .iter()
+                .all(|tab| matches!(tab, SavedLocation::Unavailable(_)))
+        );
+        let written = toml::to_string(&session).unwrap();
+        assert_eq!(toml::from_str::<SessionState>(&written).unwrap(), session);
+    }
+
+    #[test]
+    fn foreign_encodings_and_windows_prefixes_survive_any_host() {
+        let mut session = SessionState::default();
+        for path in [r"C:\", r"\\?\C:\non-standard", r"\\server\share\"] {
+            let mut wide: Vec<u16> = path.encode_utf16().collect();
+            wide.push(0xd800);
+            session
+                .left
+                .tabs
+                .push(SavedLocation::Local(NativePath::WindowsWide(wide)));
+        }
+        session
+            .left
+            .tabs
+            .push(SavedLocation::Local(NativePath::UnixBytes(vec![
+                b'/', 0x80,
+            ])));
+        let output = toml::to_string(&session).unwrap();
+        let reread: SessionState = toml::from_str(&output).unwrap();
+        assert_eq!(reread, session);
+
+        #[cfg(not(windows))]
+        assert!(
+            reread.left.tabs[..3]
+                .iter()
+                .all(|tab| tab.local_path().is_none())
+        );
+        #[cfg(not(unix))]
+        assert!(reread.left.tabs[3].local_path().is_none());
     }
 }

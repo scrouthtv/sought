@@ -281,6 +281,10 @@ pub struct PanelState {
 }
 
 impl PanelState {
+    pub(super) fn has_unavailable_location(&self) -> bool {
+        self.unavailable_location.is_some()
+    }
+
     fn new_empty(fs: Arc<dyn FileSystem>, initial_path: PathBuf, scroll_id: &'static str) -> Self {
         let cached_breadcrumbs = fs.breadcrumbs(&initial_path);
         let history = DirHistory::new(initial_path.clone());
@@ -467,6 +471,7 @@ impl PanelState {
         mode: LoadMode,
         case_mode: QuickFilterCase,
     ) {
+        let leaving_unavailable = self.unavailable_location.take().is_some();
         self.loading = false;
         self.stale = false;
         self.last_page_move = None;
@@ -478,7 +483,7 @@ impl PanelState {
         match mode {
             LoadMode::Navigate => {
                 self.error = None;
-                if self.cwd != target {
+                if self.cwd != target && !leaving_unavailable {
                     self.prev_cwd = Some(self.cwd.clone());
                 }
                 self.cwd = target;
@@ -495,7 +500,7 @@ impl PanelState {
             }
             LoadMode::GoUp { select_name } => {
                 self.error = None;
-                if self.cwd != target {
+                if self.cwd != target && !leaving_unavailable {
                     self.prev_cwd = Some(self.cwd.clone());
                 }
                 self.cwd = target;
@@ -517,7 +522,7 @@ impl PanelState {
             }
             LoadMode::History { index } => {
                 self.error = None;
-                if self.cwd != target {
+                if self.cwd != target && !leaving_unavailable {
                     self.prev_cwd = Some(self.cwd.clone());
                 }
                 self.cwd = target;
@@ -1222,6 +1227,7 @@ impl FileSystem for UnavailableFs {
 /// Collection of open tabs belonging to a single browsing panel (left or right).
 /// Always maintains at least one tab and a valid `active` index.
 pub struct TabGroup {
+    local_fs: Arc<dyn FileSystem>,
     pub tabs: Vec<PanelState>,
     pub active: usize,
 }
@@ -1274,7 +1280,11 @@ impl TabGroup {
             }
         }
         let active = active.min(tabs.len().saturating_sub(1));
-        Self { tabs, active }
+        Self { local_fs: fs, tabs, active }
+    }
+
+    pub(super) fn local_fs(&self) -> Arc<dyn FileSystem> {
+        Arc::clone(&self.local_fs)
     }
 
     pub fn active_tab(&self) -> &PanelState {
@@ -1298,7 +1308,11 @@ impl TabGroup {
     /// Returns the new tab's ID so the caller can trigger an async directory load.
     pub fn open_path(&mut self, path: PathBuf, scroll_id: &'static str) -> u64 {
         let active = self.active_tab();
-        let fs = Arc::clone(&active.fs);
+        let fs = if active.has_unavailable_location() {
+            self.local_fs()
+        } else {
+            Arc::clone(&active.fs)
+        };
         let ignore_leading_dot = active.sort.ignore_leading_dot;
         let mut tab = PanelState::new_empty(fs, path, scroll_id);
         tab.sort.ignore_leading_dot = ignore_leading_dot;

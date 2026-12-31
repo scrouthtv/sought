@@ -18,6 +18,10 @@ The file path is resolved via `dirs::config_dir()` (`TomlFileStore::default_path
 | **macOS** | `~/Library/Application Support/sought/config.toml` |
 | **Windows** | `%APPDATA%\sought\config.toml` |
 
+### Session locations
+
+Session storage supports versioned VFS location records alongside the existing local path strings. Saved roots contain connection or device references. Providers keep credentials and live access grants outside `session.toml`. See [Tabs](tabs.md#typed-saved-locations) for restore behavior.
+
 ### Lifecycle & Error Handling
 
 - **First launch**: If `config.toml` does not exist yet, `sought` automatically creates parent directories and writes the default configuration file.
@@ -296,6 +300,3 @@ pub trait ConfigStore: Send + Sync {
 ```
 
 Pass a custom `ConfigStore` implementation to `load_or_init(&store)` (see `MockConfigStore` in `crates/sought-config/src/lib.rs`).
-
-
-Session storage supports versioned VFS location records alongside the existing local path strings. Saved roots contain connection or device references. Providers keep credentials and live access grants outside `session.toml`. See [Tabs](tabs.md#typed-saved-locations) for restore behavior.
