@@ -27,8 +27,8 @@ See also:
 
 Short-to-medium background work uses two helpers in `crates/sought-ui/src/app/tasks.rs` built on `iced::futures::channel`:
 
-- **`spawn_blocking(f) -> Task<Message>`**: dispatches `f` onto a bounded shared worker pool (`2..=8` named `sought-worker-*` threads with `catch_unwind`) and delivers a single completion `Message` via a `oneshot` channel.
-- **`spawn_blocking_stream(f) -> Task<Message>`**: runs `f` on a dedicated background thread with an `mpsc::UnboundedSender<Message>`, allowing multi-phase updates (such as fast filename MIME/icons first, followed by content-sniffed MIME/icons) without starving short tasks on the worker pool.
+- **`spawn_blocking(f) -> Task<Message>`** submits interactive work and delivers a completion or typed failure through a oneshot. Directory loads and persistence select their lane explicitly.
+- **`spawn_blocking_stream(f) -> Task<Message>`** uses the bounded stream lane and a bounded message channel for multi-phase MIME and icon delivery.
 
 Traits injected via `AppDeps` (`FileSystem`, `ConfigStore`, `SessionStore`, `Launcher`, `DndPlatform`) are all `Send + Sync` and wrapped in `Arc` so they can be cloned cheaply into background closures.
 
@@ -137,12 +137,18 @@ Follow these rules whenever adding features, widgets, subscriptions, or dialogs 
 - `TestHarness::run_task` drains every `Task<Message>` returned from `update()` synchronously to completion before the test can send another message.
 - **Never** return a `Task::stream` from `update()` that waits for future user input (such as resolving a file-copy conflict). Use a `Subscription` for ongoing interactive operations like `FileOperation`, or ensure every `Task::stream` finishes on its own (or via cooperative cancellation).
 
-### F. Worker Pool vs. Dedicated Streaming Threads
-- **Never call `std::thread::spawn` directly for one-shot background jobs.** Use `spawn_blocking` for short, one-shot work (directory reads, file create/delete/rename, config/session saves, launchers). It uses a bounded shared pool (`2..=8` named `sought-worker-*` threads) and wraps jobs in `std::panic::catch_unwind` so a panic does not kill a worker thread.
-- Use a dedicated thread only when the work can stream multiple phases, block indefinitely on a `Condvar` or external IPC pipe, or own a platform event loop: `spawn_blocking_stream` (multi-phase MIME sniffing), `sought-fs::ops` (progress-tracked copy/move with conflict prompts), and `sought-ui/src/dnd/{wayland,x11}.rs` (DnD event loops and pipe reads).
+### F. Worker Pools and Dedicated Threads
+
+Use the task helpers for bounded one-shot and streaming work. Dedicated threads can still own long-lived operation lifecycles and platform event loops, such as transfer conflict resolution and native DnD.
 
 ### G. Common UI-Threading & Multi-Window Pitfalls
 - **Focus after `window::open`**: Always chain `window::gain_focus` and `operation::focus` / `select_all` / `select_range` inside `open_task.then(...)`, never in parallel inside `Task::batch`. See [Windows & Dialogs](windows-and-dialogs.md).
 - **Exact modifier matching**: Always match the full `Modifiers` value in `Sought::handle_key` (never only `modifiers.control()`).
 - **No `std::fs` outside `LocalFs`**: Route all filesystem access, MIME sniffing, separators, and breadcrumbs through `FileSystem` so UI code stays non-blocking on future remote backends and E2E tests stay hermetic.
 - **No `window::resize` on fixed-size windows**: On Wayland/KWin, open a new window at the target size, store the new `window::Id` first, then close the old window.
+
+### Worker admission and task failure
+
+The shared worker service has separate bounded FIFO queues for interactive work, provider I/O, persistence, and stream producers. Admission returns a busy error when a queue is full. A dropped task removes its queued job. Once a provider call is running, cancellation relies on the provider or on checks between calls. Directory loads abort superseded tasks and check the tab generation on delivery.
+
+Stream messages use bounded channels. Producers can apply backpressure without taking a worker from the interactive queue. Producer I/O must make progress without waiting for work queued on its own lane. Failure or panic becomes a typed task error. Directory loads clear the loading state and document preview reports a load error instead of retrying automatically.

@@ -36,43 +36,71 @@ impl<S: ?Sized + Send + Sync + 'static> CoalescedWriter<S> {
         Arc::clone(&self.store)
     }
 
-    pub(super) fn enqueue<M, F>(&self, superseded: M, save: F) -> Task<M>
-    where
-        M: Send + 'static,
-        F: FnOnce(&S) -> M + Send + 'static,
-    {
+    pub(super) fn enqueue(
+        &self,
+        superseded: Message,
+        save: impl FnOnce(&S) -> Message + Send + 'static,
+    ) -> Task<Message> {
         let store = Arc::clone(&self.store);
         let lock = Arc::clone(&self.lock);
         let seq_counter = Arc::clone(&self.seq);
         let my_seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
-        spawn_blocking(move || {
-            let _guard = lock.lock().unwrap();
-            if seq_counter.load(Ordering::Acquire) > my_seq {
-                return superseded;
-            }
-            save(&store)
-        })
+        worker_task(
+            sought_fs::WorkerLane::Persistence,
+            move || {
+                let _guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if seq_counter.load(Ordering::Acquire) > my_seq {
+                    superseded
+                } else {
+                    save(&store)
+                }
+            },
+            Message::BackgroundTaskFailed,
+        )
     }
 }
 
-pub(super) fn spawn_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Task<T> {
+fn worker_task<T: Send + 'static>(
+    lane: sought_fs::WorkerLane,
+    work: impl FnOnce() -> T + Send + 'static,
+    on_error: impl FnOnce(sought_fs::WorkerError) -> T + Send + 'static,
+) -> Task<T> {
     Task::future(async move {
         let (tx, rx) = iced::futures::channel::oneshot::channel();
-        sought_fs::spawn_worker(move || {
-            let _ = tx.send(f());
-        });
-        rx.await.expect("background task panicked")
+        let result = match sought_fs::spawn_worker(lane, move || {
+            let _ = tx.send(sought_fs::run_worker_job(work));
+        }) {
+            Ok(_job) => rx.await.unwrap_or(Err(sought_fs::WorkerError::NoResponse)),
+            Err(error) => Err(error),
+        };
+        result.unwrap_or_else(on_error)
     })
 }
 
-pub(super) fn spawn_blocking_stream<T: Send + 'static>(
-    f: impl FnOnce(iced::futures::channel::mpsc::UnboundedSender<T>) + Send + 'static,
-) -> Task<T> {
-    let (tx, rx) = iced::futures::channel::mpsc::unbounded();
-    std::thread::spawn(move || {
-        f(tx);
-    });
-    Task::stream(rx)
+pub(super) fn spawn_blocking(f: impl FnOnce() -> Message + Send + 'static) -> Task<Message> {
+    worker_task(sought_fs::WorkerLane::Interactive, f, Message::BackgroundTaskFailed)
+}
+
+fn spawn_blocking_stream(
+    work: impl FnOnce(iced::futures::channel::mpsc::Sender<Message>) + Send + 'static,
+) -> Task<Message> {
+    use iced::futures::{SinkExt, StreamExt, executor::block_on, stream};
+
+    Task::stream(stream::once(async move {
+        let (mut tx, rx) = iced::futures::channel::mpsc::channel(4);
+        match sought_fs::spawn_worker(sought_fs::WorkerLane::Stream, move || {
+            let sender = tx.clone();
+            if let Err(error) = sought_fs::run_worker_job(|| work(sender)) {
+                let _ = block_on(tx.send(Message::BackgroundTaskFailed(error)));
+            }
+        }) {
+            Ok(job) => rx.map(move |message| {
+                let _keep_alive = &job;
+                message
+            }).left_stream(),
+            Err(error) => stream::iter([Message::BackgroundTaskFailed(error)]).right_stream(),
+        }
+    }).flatten())
 }
 
 impl Sought {
@@ -169,20 +197,40 @@ impl Sought {
         let fs = Arc::clone(&tab.fs);
         let sort = tab.sort;
 
-        spawn_blocking(move || {
-            let result = fs.read_directory_unsorted(&target).map(|mut entries| {
-                sort_entries_by(&mut entries, sort);
-                LoadedDirectory::from(entries)
-            });
-            Message::DirectoryLoaded {
+        let lane = if fs.local_path(&target).is_some() {
+            sought_fs::WorkerLane::Interactive
+        } else {
+            sought_fs::WorkerLane::SlowIo
+        };
+        let request_target = target.clone();
+        let request_mode = mode.clone();
+        let (task, handle) = worker_task(
+            lane,
+            move || {
+                let result = fs.read_directory_unsorted(&request_target).map(|mut entries| {
+                    sort_entries_by(&mut entries, sort);
+                    LoadedDirectory::from(entries)
+                });
+                Message::DirectoryLoaded {
+                    side,
+                    tab_id,
+                    generation,
+                    target: request_target,
+                    mode: request_mode,
+                    result,
+                }
+            },
+            move |error| Message::DirectoryLoaded {
                 side,
                 tab_id,
                 generation,
                 target,
                 mode,
-                result,
-            }
-        })
+                result: Err(error.to_string()),
+            },
+        ).abortable();
+        tab.load_task = Some(handle.abort_on_drop());
+        task
     }
 
     pub(super) fn start_load_active(
@@ -299,12 +347,14 @@ impl Sought {
         work.in_flight = true;
 
         spawn_blocking_stream(move |tx| {
+            use iced::futures::{SinkExt, executor::block_on};
             let emit =
                 |mimes: Vec<(PathBuf, String)>, sniffed: Vec<PathBuf>, icons: ResolvedIcons| {
                     if !cancel.load(Ordering::Relaxed)
+                        && !tx.is_closed()
                         && (!icons.is_empty() || !mimes.is_empty() || !sniffed.is_empty())
                     {
-                        let _ = tx.unbounded_send(Message::MimeAndIconsReady {
+                        let _ = block_on(tx.clone().send(Message::MimeAndIconsReady {
                             side,
                             tab_id,
                             generation,
@@ -312,7 +362,7 @@ impl Sought {
                             sniffed,
                             icon_size,
                             icons,
-                        });
+                        }));
                     }
                 };
 
@@ -321,7 +371,7 @@ impl Sought {
             let mut sniff_candidates = Vec::new();
             let mut resolved_sniffed = Vec::new();
             for (path, name, executable) in pending_files {
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) || tx.is_closed() {
                     return;
                 }
                 if let Some(mime) = detect_mime_from_bytes(&name, None, false, false) {
@@ -345,7 +395,7 @@ impl Sought {
 
             // Keep each native call short, especially AppKit batches dispatched to the main thread.
             for entries in platform_entries.chunks(NATIVE_ICON_BATCH_SIZE) {
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) || tx.is_closed() {
                     return;
                 }
                 emit(
@@ -360,7 +410,7 @@ impl Sought {
             let mut phase2_sniffed = Vec::new();
             let mut last_flush = Instant::now();
             for (path, name, executable) in sniff_candidates {
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) || tx.is_closed() {
                     return;
                 }
                 if let Some(mime) = fs.detect_mime(&path, &name, false, executable)
@@ -564,6 +614,7 @@ impl Sought {
         if tab.generation != generation {
             return Task::none();
         }
+        tab.load_task = None;
 
         match result {
             Ok(entries) => {

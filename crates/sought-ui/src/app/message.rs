@@ -78,6 +78,7 @@ pub enum LoadMode {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    BackgroundTaskFailed(sought_fs::WorkerError),
     RowClicked(Side, usize),
     RowLeftPressed(Side, usize),
     LeftPointerReleased,

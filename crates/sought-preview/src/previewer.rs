@@ -229,7 +229,7 @@ impl Previewer {
                 .map(|b| is_likely_binary(&b))
                 .unwrap_or(false);
             PreviewMessage::SniffReady { generation, binary }
-        })
+        }, move |_| PreviewMessage::SniffReady { generation, binary: false })
     }
 
     fn activate_module(&mut self, idx: usize) -> Task<PreviewMessage> {

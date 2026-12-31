@@ -982,7 +982,7 @@ impl PreviewInstance for PdfInstance {
                     let seq = self.zoom_debounce_seq;
                     let generation = ctx.generation;
                     let cancel = Arc::clone(&ctx.cancel);
-                    let timer_task = crate::stream::run_on_worker(move || {
+                    let timer_task = crate::stream::run_preview_worker(generation, move || {
                         std::thread::sleep(std::time::Duration::from_millis(150));
                         if cancel.load(Ordering::Acquire) {
                             PreviewEvent::LoadError {
@@ -1004,7 +1004,7 @@ impl PreviewInstance for PdfInstance {
                     // User kept zooming while the timer was sleeping; wait one more interval.
                     let next_seq = self.zoom_debounce_seq;
                     let cancel = Arc::clone(&ctx.cancel);
-                    return crate::stream::run_on_worker(move || {
+                    return crate::stream::run_preview_worker(generation, move || {
                         std::thread::sleep(std::time::Duration::from_millis(150));
                         if cancel.load(Ordering::Acquire) {
                             PreviewEvent::LoadError {
