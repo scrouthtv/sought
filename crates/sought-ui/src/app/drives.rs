@@ -245,7 +245,7 @@ impl Sought {
             return Task::batch([load, save]);
         }
 
-        self.start_load_active(side, target, LoadMode::Navigate)
+        self.start_load_local_active(side, target, LoadMode::Navigate)
     }
 
     pub(super) fn handle_drive_mount_finished(

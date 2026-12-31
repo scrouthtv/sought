@@ -3,7 +3,7 @@ use crate::ui::panel::ROW_HEIGHT;
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::widget::Id;
 use iced::Task;
-use sought_config::{PanelSession, QuickFilterCase, TabHistorySession, TabSortSession};
+use sought_config::{PanelSession, QuickFilterCase, SavedLocation, TabHistorySession, TabSortSession};
 use sought_fs::{
     sort_entries_by, CompiledFilter, EntryKind, FileEntry, FileSystem, SortKey, SortOrder,
     SortSpec,
@@ -22,26 +22,30 @@ pub const MAX_TAB_HISTORY: usize = 50;
 /// Maintains the invariant `entries.len() >= 1` and `index < entries.len()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirHistory {
-    pub entries: Vec<PathBuf>,
+    pub entries: Vec<SavedLocation>,
     pub index: usize,
 }
 
 impl DirHistory {
     pub fn new(initial: PathBuf) -> Self {
         Self {
-            entries: vec![initial],
+            entries: vec![initial.into()],
             index: 0,
         }
     }
 
     pub fn from_session(saved: Option<&TabHistorySession>, cwd: &Path) -> Self {
+        Self::from_saved_location(saved, SavedLocation::local(cwd))
+    }
+
+    fn from_saved_location(saved: Option<&TabHistorySession>, location: SavedLocation) -> Self {
         if let Some(saved) = saved
             && !saved.entries.is_empty()
         {
             let mut entries = saved.entries.clone();
             let mut index = saved.index.min(entries.len() - 1);
-            if entries[index] != cwd {
-                return Self::new(cwd.to_path_buf());
+            if entries[index] != location {
+                return Self { entries: vec![location], index: 0 };
             }
             if entries.len() > MAX_TAB_HISTORY {
                 let overflow = entries.len() - MAX_TAB_HISTORY;
@@ -54,10 +58,11 @@ impl DirHistory {
             }
             return Self { entries, index };
         }
-        Self::new(cwd.to_path_buf())
+        Self { entries: vec![location], index: 0 }
     }
 
     pub fn push(&mut self, path: PathBuf) {
+        let path = SavedLocation::from(path);
         if self.entries.get(self.index) == Some(&path) {
             return;
         }
@@ -71,11 +76,11 @@ impl DirHistory {
     }
 
     pub fn can_go_back(&self) -> bool {
-        self.index > 0
+        self.back_target().is_some()
     }
 
     pub fn can_go_forward(&self) -> bool {
-        self.index + 1 < self.entries.len()
+        self.forward_target().is_some()
     }
 
     pub fn back_by(&self, steps: usize) -> Option<(usize, PathBuf)> {
@@ -83,24 +88,24 @@ impl DirHistory {
             return None;
         }
         let idx = self.index - steps;
-        Some((idx, self.entries[idx].clone()))
+        self.entry_target(idx).map(|path| (idx, path))
     }
 
     pub fn back_target(&self) -> Option<(usize, PathBuf)> {
-        self.back_by(1)
+        (0..self.index).rev().find_map(|idx| self.entry_target(idx).map(|path| (idx, path)))
     }
 
     pub fn forward_target(&self) -> Option<(usize, PathBuf)> {
-        let idx = self.index + 1;
-        self.entries.get(idx).cloned().map(|path| (idx, path))
+        ((self.index + 1)..self.entries.len())
+            .find_map(|idx| self.entry_target(idx).map(|path| (idx, path)))
     }
 
     pub fn entry_target(&self, idx: usize) -> Option<PathBuf> {
-        self.entries.get(idx).cloned()
+        self.entries.get(idx).and_then(SavedLocation::local_path)
     }
 
     pub fn jump_to(&mut self, idx: usize, expected: &Path) {
-        if self.entries.get(idx).map(PathBuf::as_path) == Some(expected) {
+        if self.entry_target(idx).as_deref() == Some(expected) {
             self.index = idx;
         } else {
             self.push(expected.to_path_buf());
@@ -243,6 +248,7 @@ pub struct PanelState {
     pub fs: Arc<dyn FileSystem>,
     pub cwd: PathBuf,
     pub prev_cwd: Option<PathBuf>,
+    unavailable_location: Option<SavedLocation>,
     pub history: DirHistory,
     all_entries: Vec<FileEntry>,
     indices_by_path: HashMap<PathBuf, usize>,
@@ -275,6 +281,10 @@ pub struct PanelState {
 }
 
 impl PanelState {
+    pub(super) fn has_unavailable_location(&self) -> bool {
+        self.unavailable_location.is_some()
+    }
+
     fn new_empty(fs: Arc<dyn FileSystem>, initial_path: PathBuf, scroll_id: &'static str) -> Self {
         let cached_breadcrumbs = fs.breadcrumbs(&initial_path);
         let history = DirHistory::new(initial_path.clone());
@@ -283,6 +293,7 @@ impl PanelState {
             fs,
             cwd: initial_path,
             prev_cwd: None,
+            unavailable_location: None,
             history,
             all_entries: Vec::new(),
             indices_by_path: HashMap::new(),
@@ -321,6 +332,7 @@ impl PanelState {
             fs: Arc::clone(&other.fs),
             cwd: other.cwd.clone(),
             prev_cwd: other.prev_cwd.clone(),
+            unavailable_location: other.unavailable_location.clone(),
             history: other.history.clone(),
             all_entries: other.all_entries.clone(),
             indices_by_path: other.indices_by_path.clone(),
@@ -459,6 +471,7 @@ impl PanelState {
         mode: LoadMode,
         case_mode: QuickFilterCase,
     ) {
+        let leaving_unavailable = self.unavailable_location.take().is_some();
         self.loading = false;
         self.stale = false;
         self.last_page_move = None;
@@ -470,7 +483,7 @@ impl PanelState {
         match mode {
             LoadMode::Navigate => {
                 self.error = None;
-                if self.cwd != target {
+                if self.cwd != target && !leaving_unavailable {
                     self.prev_cwd = Some(self.cwd.clone());
                 }
                 self.cwd = target;
@@ -487,7 +500,7 @@ impl PanelState {
             }
             LoadMode::GoUp { select_name } => {
                 self.error = None;
-                if self.cwd != target {
+                if self.cwd != target && !leaving_unavailable {
                     self.prev_cwd = Some(self.cwd.clone());
                 }
                 self.cwd = target;
@@ -509,7 +522,7 @@ impl PanelState {
             }
             LoadMode::History { index } => {
                 self.error = None;
-                if self.cwd != target {
+                if self.cwd != target && !leaving_unavailable {
                     self.prev_cwd = Some(self.cwd.clone());
                 }
                 self.cwd = target;
@@ -1189,9 +1202,32 @@ impl PanelState {
     }
 }
 
+/// No OS paths or mutations are available while a saved provider is unresolved.
+struct UnavailableFs;
+
+const UNAVAILABLE_LOCATION: &str = "Saved location unavailable";
+
+fn unavailable<T>() -> Result<T, String> {
+    Err(UNAVAILABLE_LOCATION.into())
+}
+
+impl FileSystem for UnavailableFs {
+    fn read_directory(&self, _path: &Path) -> Result<Vec<FileEntry>, String> { unavailable() }
+    fn exists(&self, _path: &Path) -> bool { false }
+    fn is_dir(&self, _path: &Path) -> bool { false }
+    fn file_size(&self, _path: &Path) -> Result<u64, String> { unavailable() }
+    fn open_read(&self, _path: &Path) -> Result<Box<dyn std::io::Read + Send>, String> { unavailable() }
+    fn create_dir(&self, _path: &Path) -> Result<(), String> { unavailable() }
+    fn create_file(&self, _path: &Path) -> Result<(), String> { unavailable() }
+    fn create_write(&self, _path: &Path) -> Result<Box<dyn std::io::Write + Send>, String> { unavailable() }
+    fn remove_file(&self, _path: &Path) -> Result<(), String> { unavailable() }
+    fn remove_dir_all(&self, _path: &Path) -> Result<(), String> { unavailable() }
+}
+
 /// Collection of open tabs belonging to a single browsing panel (left or right).
 /// Always maintains at least one tab and a valid `active` index.
 pub struct TabGroup {
+    local_fs: Arc<dyn FileSystem>,
     pub tabs: Vec<PanelState>,
     pub active: usize,
 }
@@ -1211,14 +1247,26 @@ impl TabGroup {
                 s.history.as_slice(),
                 s.sort.as_slice(),
             ),
-            _ => (vec![default_path], 0, &[][..], &[][..], &[][..]),
+            _ => (vec![default_path.into()], 0, &[][..], &[][..], &[][..]),
         };
         let mut tabs: Vec<PanelState> = paths
             .into_iter()
             .enumerate()
-            .map(|(i, p)| {
-                let mut tab = PanelState::new_empty(Arc::clone(&fs), p, scroll_id);
-                tab.history = DirHistory::from_session(saved_history.get(i), &tab.cwd);
+            .map(|(i, location)| {
+                let mut tab = match location.local_path() {
+                    Some(path) => PanelState::new_empty(Arc::clone(&fs), path, scroll_id),
+                    None => {
+                        let mut tab = PanelState::new_empty(
+                            Arc::new(UnavailableFs),
+                            PathBuf::from(UNAVAILABLE_LOCATION),
+                            scroll_id,
+                        );
+                        tab.unavailable_location = Some(location.clone());
+                        tab.error = Some(UNAVAILABLE_LOCATION.into());
+                        tab
+                    }
+                };
+                tab.history = DirHistory::from_saved_location(saved_history.get(i), location);
                 if let Some(sort) = saved_sort.get(i) {
                     tab.sort.key = sort.key.into();
                     tab.sort.order = sort.order.into();
@@ -1232,7 +1280,11 @@ impl TabGroup {
             }
         }
         let active = active.min(tabs.len().saturating_sub(1));
-        Self { tabs, active }
+        Self { local_fs: fs, tabs, active }
+    }
+
+    pub(super) fn local_fs(&self) -> Arc<dyn FileSystem> {
+        Arc::clone(&self.local_fs)
     }
 
     pub fn active_tab(&self) -> &PanelState {
@@ -1256,7 +1308,11 @@ impl TabGroup {
     /// Returns the new tab's ID so the caller can trigger an async directory load.
     pub fn open_path(&mut self, path: PathBuf, scroll_id: &'static str) -> u64 {
         let active = self.active_tab();
-        let fs = Arc::clone(&active.fs);
+        let fs = if active.has_unavailable_location() {
+            self.local_fs()
+        } else {
+            Arc::clone(&active.fs)
+        };
         let ignore_leading_dot = active.sort.ignore_leading_dot;
         let mut tab = PanelState::new_empty(fs, path, scroll_id);
         tab.sort.ignore_leading_dot = ignore_leading_dot;
@@ -1353,7 +1409,9 @@ impl TabGroup {
             .collect();
         PanelSession {
             active: self.active,
-            tabs: self.tabs.iter().map(|t| t.cwd.clone()).collect(),
+            tabs: self.tabs.iter().map(|tab| {
+                tab.unavailable_location.clone().unwrap_or_else(|| SavedLocation::local(&tab.cwd))
+            }).collect(),
             locked,
             history: self.tabs.iter().map(|t| t.history.to_session()).collect(),
             sort: self
@@ -1929,7 +1987,7 @@ mod tests {
         h.push(PathBuf::from("/d"));
         assert_eq!(
             h.entries,
-            vec![PathBuf::from("/a"), PathBuf::from("/b"), PathBuf::from("/d")]
+            ["/a", "/b", "/d"].map(|path| SavedLocation::local(Path::new(path)))
         );
         assert_eq!(h.index, 2);
         assert!(!h.can_go_forward());
@@ -1946,9 +2004,9 @@ mod tests {
     fn dir_history_from_session_validates_against_cwd() {
         let saved = TabHistorySession {
             entries: vec![
-                PathBuf::from("/a"),
-                PathBuf::from("/b"),
-                PathBuf::from("/c"),
+                PathBuf::from("/a").into(),
+                PathBuf::from("/b").into(),
+                PathBuf::from("/c").into(),
             ],
             index: 1,
         };
@@ -1958,7 +2016,7 @@ mod tests {
 
         // If cwd disagrees with saved entry at index, reset cleanly to cwd.
         let mismatched = DirHistory::from_session(Some(&saved), Path::new("/elsewhere"));
-        assert_eq!(mismatched.entries, vec![PathBuf::from("/elsewhere")]);
+        assert_eq!(mismatched.entries, vec![SavedLocation::local(Path::new("/elsewhere"))]);
         assert_eq!(mismatched.index, 0);
     }
 }

@@ -224,8 +224,8 @@ fn capture_main_screen(palette: AppPalette, output_path: &Path) {
         left: PanelSession {
             active: 0,
             tabs: vec![
-                PathBuf::from("/home/alex/projects/sought"),
-                PathBuf::from("/home/alex/projects/sought/crates"),
+                PathBuf::from("/home/alex/projects/sought").into(),
+                PathBuf::from("/home/alex/projects/sought/crates").into(),
             ],
             locked: Vec::new(),
             history: Vec::new(),
@@ -234,8 +234,8 @@ fn capture_main_screen(palette: AppPalette, output_path: &Path) {
         right: PanelSession {
             active: 0,
             tabs: vec![
-                PathBuf::from("/home/alex/Documents"),
-                PathBuf::from("/home/alex/Downloads"),
+                PathBuf::from("/home/alex/Documents").into(),
+                PathBuf::from("/home/alex/Downloads").into(),
             ],
             locked: Vec::new(),
             history: Vec::new(),
@@ -352,8 +352,8 @@ fn capture_quick_view_code(palette: AppPalette, output_path: &Path) {
         left: PanelSession {
             active: 0,
             tabs: vec![
-                PathBuf::from("/home/alex/projects/sought"),
-                PathBuf::from("/home/alex/projects/sought/crates"),
+                PathBuf::from("/home/alex/projects/sought").into(),
+                PathBuf::from("/home/alex/projects/sought/crates").into(),
             ],
             locked: Vec::new(),
             history: Vec::new(),
@@ -362,8 +362,8 @@ fn capture_quick_view_code(palette: AppPalette, output_path: &Path) {
         right: PanelSession {
             active: 0,
             tabs: vec![
-                PathBuf::from("/home/alex/Documents"),
-                PathBuf::from("/home/alex/Downloads"),
+                PathBuf::from("/home/alex/Documents").into(),
+                PathBuf::from("/home/alex/Downloads").into(),
             ],
             locked: Vec::new(),
             history: Vec::new(),
