@@ -8,7 +8,10 @@ pub mod ops;
 pub mod watch;
 pub mod worker;
 
-pub use error::{diagnose_permission_denied, is_io_permission_denied, FsAction, FsError};
+pub use error::{
+    diagnose_permission_denied, diagnose_permission_denied_with, is_io_permission_denied, FsAction,
+    FsError,
+};
 pub use filter::{CompiledFilter, matches_filter, matches_filter_with_case};
 
 pub use format::{format_attr, format_relative_date, format_size, split_name_ext};

@@ -175,12 +175,7 @@ pub fn diagnose_permission_denied(
     path: &Path,
     secondary_path: Option<&Path>,
 ) -> String {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    let sec_parent = secondary_path
-        .and_then(Path::parent)
-        .filter(|p| !p.as_os_str().is_empty());
-
-    let meta_note = |p: &Path| -> String {
+    diagnose_permission_denied_with(action, path, secondary_path, |p| {
         #[cfg(unix)]
         {
             if let Ok(m) = std::fs::symlink_metadata(p) {
@@ -195,7 +190,23 @@ pub fn diagnose_permission_denied(
         }
         let _ = p;
         String::new()
-    };
+    })
+}
+
+/// Pure, host-I/O-free permission-denied explanation formatter.
+///
+/// Callers supply `meta_note` to attach backend-appropriate metadata (e.g. `MockFs` reads only
+/// in-memory `MockMeta`, while `LocalFs` probes the host OS via `diagnose_permission_denied`).
+pub fn diagnose_permission_denied_with(
+    action: FsAction,
+    path: &Path,
+    secondary_path: Option<&Path>,
+    meta_note: impl Fn(&Path) -> String,
+) -> String {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let sec_parent = secondary_path
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty());
 
     match action {
         FsAction::ReadDir => format!(

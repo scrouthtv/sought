@@ -1,7 +1,7 @@
 use crate::{
-    diagnose_permission_denied, detect_mime_from_bytes, format_size, sort_entries, split_name_ext,
-    DirWatchEvent, DirWatcher, EntryKind, FileEntry, FileSystem, FsAction, FsError, ReadSeek,
-    WatchCallback,
+    diagnose_permission_denied_with, detect_mime_from_bytes, format_size, sort_entries,
+    split_name_ext, DirWatchEvent, DirWatcher, EntryKind, FileEntry, FileSystem, FsAction, FsError,
+    ReadSeek, WatchCallback,
 };
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
@@ -156,8 +156,27 @@ impl MockFs {
         entry.owner = Some((user.into(), group.into()));
     }
 
-    fn denied(&self, action: FsAction, path: &Path, secondary: Option<&Path>) -> FsError {
-        let detail = diagnose_permission_denied(action, path, secondary);
+    fn denied(
+        state: &MockState,
+        action: FsAction,
+        path: &Path,
+        secondary: Option<&Path>,
+    ) -> FsError {
+        let detail = diagnose_permission_denied_with(action, path, secondary, |p| {
+            let Some(meta) = state.meta.get(p) else {
+                return String::new();
+            };
+            #[cfg(unix)]
+            let mode_str = meta.mode.map(unix_mode::to_string);
+            #[cfg(not(unix))]
+            let mode_str = meta.mode.map(|m| format!("{m:04o}"));
+            match (mode_str, &meta.owner) {
+                (Some(mode), Some((u, g))) => format!(" (mode {mode}, owned by {u}:{g})"),
+                (Some(mode), None) => format!(" (mode {mode})"),
+                (None, Some((u, g))) => format!(" (owned by {u}:{g})"),
+                (None, None) => String::new(),
+            }
+        });
         FsError::permission_denied(
             action,
             path.to_path_buf(),
@@ -312,7 +331,7 @@ impl FileSystem for MockFs {
         }
         let state = self.state.lock().unwrap();
         if !self.elevated && state.denied_read.contains(path) {
-            return Err(self.denied(FsAction::ReadDir, path, None));
+            return Err(Self::denied(&state, FsAction::ReadDir, path, None));
         }
         if !state.dirs.contains(path) {
             return Err(FsError::NotFound {
@@ -427,7 +446,7 @@ impl FileSystem for MockFs {
             && (state.denied_write.contains(path)
                 || path.parent().is_some_and(|p| state.denied_write.contains(p)))
         {
-            return Err(self.denied(FsAction::CreateDir, path, None));
+            return Err(Self::denied(&state, FsAction::CreateDir, path, None));
         }
         if state.dirs.contains(path) || state.files.contains_key(path) {
             return Err(FsError::AlreadyExists {
@@ -449,7 +468,7 @@ impl FileSystem for MockFs {
             && (state.denied_write.contains(path)
                 || path.parent().is_some_and(|p| state.denied_write.contains(p)))
         {
-            return Err(self.denied(FsAction::CreateFile, path, None));
+            return Err(Self::denied(&state, FsAction::CreateFile, path, None));
         }
         if state.dirs.contains(path) || state.files.contains_key(path) {
             return Err(FsError::AlreadyExists {
@@ -468,7 +487,7 @@ impl FileSystem for MockFs {
     fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, FsError> {
         let state = self.state.lock().unwrap();
         if !self.elevated && state.denied_read.contains(path) {
-            return Err(self.denied(FsAction::OpenRead, path, None));
+            return Err(Self::denied(&state, FsAction::OpenRead, path, None));
         }
         let data = state
             .files
@@ -484,7 +503,7 @@ impl FileSystem for MockFs {
     fn open_read_seek(&self, path: &Path) -> Result<Option<Box<dyn ReadSeek>>, FsError> {
         let state = self.state.lock().unwrap();
         if !self.elevated && state.denied_read.contains(path) {
-            return Err(self.denied(FsAction::OpenRead, path, None));
+            return Err(Self::denied(&state, FsAction::OpenRead, path, None));
         }
         let data = state
             .files
@@ -503,7 +522,7 @@ impl FileSystem for MockFs {
             && (state.denied_write.contains(path)
                 || path.parent().is_some_and(|p| state.denied_write.contains(p)))
         {
-            return Err(self.denied(FsAction::CreateWrite, path, None));
+            return Err(Self::denied(&state, FsAction::CreateWrite, path, None));
         }
         if state.dirs.contains(path) || state.files.contains_key(path) {
             return Err(FsError::AlreadyExists {
@@ -530,7 +549,7 @@ impl FileSystem for MockFs {
             && (state.denied_delete.contains(path)
                 || path.parent().is_some_and(|p| state.denied_delete.contains(p)))
         {
-            return Err(self.denied(FsAction::RemoveFile, path, None));
+            return Err(Self::denied(&state, FsAction::RemoveFile, path, None));
         }
         state.meta.remove(path);
         let removed = state
@@ -556,7 +575,7 @@ impl FileSystem for MockFs {
             && (state.denied_delete.contains(path)
                 || path.parent().is_some_and(|p| state.denied_delete.contains(p)))
         {
-            return Err(self.denied(FsAction::RemoveDir, path, None));
+            return Err(Self::denied(&state, FsAction::RemoveDir, path, None));
         }
         if !state.dirs.contains(path) {
             return Err(FsError::NotFound {
@@ -577,7 +596,7 @@ impl FileSystem for MockFs {
     fn set_permissions(&self, path: &Path, mode: u32) -> Result<(), FsError> {
         let mut state = self.state.lock().unwrap();
         if !self.elevated && state.denied_chmod.contains(path) {
-            return Err(self.denied(FsAction::SetPermissions, path, None));
+            return Err(Self::denied(&state, FsAction::SetPermissions, path, None));
         }
         if !state.dirs.contains(path) && !state.files.contains_key(path) {
             return Err(FsError::NotFound {
@@ -593,7 +612,7 @@ impl FileSystem for MockFs {
     fn set_readonly(&self, path: &Path, readonly: bool) -> Result<(), FsError> {
         let mut state = self.state.lock().unwrap();
         if !self.elevated && state.denied_chmod.contains(path) {
-            return Err(self.denied(FsAction::SetPermissions, path, None));
+            return Err(Self::denied(&state, FsAction::SetPermissions, path, None));
         }
         if !state.dirs.contains(path) && !state.files.contains_key(path) {
             return Err(FsError::NotFound {
@@ -675,7 +694,7 @@ impl FileSystem for MockFs {
                 || state.denied_delete.contains(src)
                 || src.parent().is_some_and(|p| state.denied_delete.contains(p)))
         {
-            return Err(self.denied(FsAction::Rename, src, Some(dest)));
+            return Err(Self::denied(&state, FsAction::Rename, src, Some(dest)));
         }
         state.rename_calls += 1;
 
@@ -883,6 +902,35 @@ mod tests {
         assert_eq!(
             fs.stat_owner(Path::new("/secret/data.txt")),
             Some(("root".into(), "root".into()))
+        );
+    }
+
+    #[test]
+    fn mock_fs_denied_never_reads_host_metadata() {
+        let fs = MockFs::new(true);
+        // "/" exists on every Unix host with real mode/owner metadata; MockFs must NOT probe it.
+        fs.deny_read("/");
+        let err = fs.read_directory(Path::new("/")).unwrap_err();
+        let detail = match err {
+            FsError::PermissionDenied { detail, .. } => detail,
+            other => panic!("expected PermissionDenied, got {other:?}"),
+        };
+        assert!(
+            !detail.contains("owned by") && !detail.contains("mode "),
+            "MockFs::denied leaked host metadata: {detail}"
+        );
+
+        // When mock metadata is configured, MockFs::denied reports only the simulated values.
+        fs.set_mock_mode("/", 0o700);
+        fs.set_mock_owner("/", "mockuser", "mockgroup");
+        let err2 = fs.read_directory(Path::new("/")).unwrap_err();
+        let detail2 = match err2 {
+            FsError::PermissionDenied { detail, .. } => detail,
+            other => panic!("expected PermissionDenied, got {other:?}"),
+        };
+        assert!(
+            detail2.contains("mockuser:mockgroup"),
+            "expected simulated mock owner in detail, got: {detail2}"
         );
     }
 }

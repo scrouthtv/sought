@@ -610,4 +610,31 @@ mod tests {
         assert!(!mgr.status().active);
         assert!(mgr.session.lock().unwrap().client.is_none());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn elevated_session_expires_after_inactivity_without_new_requests() {
+        let mock = Arc::new(MockFs::new(true));
+        let (client_sock, server_sock) = socket_pair();
+
+        let start = std::time::Instant::now();
+        let server_thread = std::thread::spawn(move || {
+            server::serve_connection(server_sock, mock, Duration::from_millis(150));
+        });
+
+        let client = IpcClient::new(Box::new(client_sock), Duration::from_millis(150)).into_arc();
+        assert!(client.call(&protocol::Request::Ping).is_ok());
+
+        // Remain completely silent while keeping the socket open.
+        server_thread.join().expect("server thread exited cleanly");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(120) && elapsed < Duration::from_secs(3),
+            "expected idle expiry around 150ms, elapsed: {elapsed:?}"
+        );
+
+        // Client detects disconnection and subsequent RPC fails.
+        assert!(!client.is_alive());
+        assert!(client.call(&protocol::Request::Ping).is_err());
+    }
 }
