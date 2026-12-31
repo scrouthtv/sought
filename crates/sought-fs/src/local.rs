@@ -38,7 +38,7 @@ fn local_size_hint(stat_size: u64) -> crate::SizeHint {
 
 fn entry_flags(
     name: &str,
-    _node: Option<&fs::Metadata>,
+    node: Option<&fs::Metadata>,
     target: Option<&fs::Metadata>,
 ) -> crate::EntryFlags {
     let mut flags = crate::EntryFlags {
@@ -46,11 +46,14 @@ fn entry_flags(
         readonly: target.is_some_and(|meta| meta.permissions().readonly()),
         ..crate::EntryFlags::default()
     };
+    #[cfg(not(windows))]
+    let _ = node;
+
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-        flags.hidden |= _node.is_some_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0);
+        flags.hidden |= node.is_some_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0);
     }
     if let Some(meta) = target {
         #[cfg(unix)]
