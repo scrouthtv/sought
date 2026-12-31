@@ -345,3 +345,31 @@ fn a_small_viewport_change_reuses_icon_overscan() {
     h.update(measure(1400.0 + 9.0 * row_height));
     assert!(has_shell_mime(&h, "script_080"));
 }
+
+#[test]
+fn directory_worker_panic_reports_an_error_and_clears_loading() {
+    use sought_fs::MockFs;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let panic_next = Arc::new(AtomicBool::new(false));
+    let armed = Arc::clone(&panic_next);
+    let fs = Arc::new(MockFs::new(false).with_directory_read_hook(move |_| {
+        assert!(!armed.swap(false, Ordering::SeqCst), "fixture worker panic");
+    }));
+    fs.add_dir("/a/sub");
+    fs.add_dir("/b");
+    let mut h = TestHarness::with_fs_and_stores(
+        fs,
+        PathBuf::from("/a"),
+        PathBuf::from("/b"),
+        MemoryConfigStore::new(),
+        MemorySessionStore::new(),
+    );
+    panic_next.store(true, Ordering::SeqCst);
+    h.update(Message::BreadcrumbClicked(Side::Left, PathBuf::from("/a/sub")));
+    let active = h.app.active_panel();
+    assert_eq!(active.cwd, PathBuf::from("/a"));
+    assert!(!active.loading);
+    assert!(active.error.as_deref().is_some_and(|error| error.contains("failed unexpectedly")));
+}

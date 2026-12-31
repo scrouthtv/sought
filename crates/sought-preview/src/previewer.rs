@@ -284,11 +284,7 @@ impl Previewer {
         let path = self.ctx.path.clone();
         let generation = self.ctx.generation;
         let cancel = Arc::clone(&self.ctx.cancel);
-        crate::stream::run_on_worker_or(
-            PreviewMessage::SniffReady {
-                generation,
-                binary: false,
-            },
+        crate::stream::run_on_worker(
             move || {
                 if cancel.load(Ordering::Acquire) {
                     return PreviewMessage::SniffReady {
@@ -300,6 +296,10 @@ impl Previewer {
                     .map(|b| is_likely_binary(&b))
                     .unwrap_or(false);
                 PreviewMessage::SniffReady { generation, binary }
+            },
+            move |_| PreviewMessage::SniffReady {
+                generation,
+                binary: false,
             },
         )
     }
