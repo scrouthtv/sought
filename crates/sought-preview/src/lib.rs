@@ -1,3 +1,5 @@
+#[cfg(any(feature = "code", feature = "markdown", feature = "pdf"))]
+pub(crate) mod cursor;
 pub mod pan_zoom;
 pub mod previewer;
 pub mod registry;

@@ -371,3 +371,37 @@ fn text_and_hex_cursor_selection_escape_and_inspector_render() {
     h.press_named(Named::Escape);
     assert!(h.app.preview.windows.is_empty());
 }
+
+#[cfg(feature = "preview-markdown")]
+#[test]
+fn markdown_preview_cursor_selection_and_escape_render() {
+    use iced::keyboard::Modifiers;
+    use sought_preview::{PreviewEvent, PreviewMessage};
+
+    let mut h = TestHarness::new_with_fixture();
+    let md_bytes =
+        b"# Title\n\nParagraph with [link](https://example.com) and text.\n\n- One\n- Two\n";
+    h.fs.add_file("/home/alex/projects/sought/notes.md", md_bytes.to_vec());
+    h.press_char_with_mods("r", primary_mod());
+
+    let idx = h.cursor_index_of(Side::Left, "notes.md");
+    h.update(Message::RowClicked(Side::Left, idx));
+    h.press_named(Named::F3);
+    let win_id = *h.app.preview.windows.keys().next().expect("markdown preview open");
+    h.update(Message::PreviewWindow(
+        win_id,
+        PreviewMessage::Event(PreviewEvent::DocumentLoaded {
+            generation: 2,
+            bytes: md_bytes.to_vec(),
+        }),
+    ));
+    h.assert_window_renders(win_id, Size::new(720.0, 480.0));
+
+    // Select heading with Shift+End, then Escape clears selection before closing on second press.
+    h.press_named_with_mods(Named::End, Modifiers::SHIFT);
+    h.assert_window_renders(win_id, Size::new(720.0, 480.0));
+    h.press_named(Named::Escape);
+    assert_eq!(h.app.preview.windows.len(), 1);
+    h.press_named(Named::Escape);
+    assert!(h.app.preview.windows.is_empty());
+}

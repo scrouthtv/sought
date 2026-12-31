@@ -1,3 +1,6 @@
+use crate::cursor::{
+    is_word_char, primary_modifier, SelectableSpansWidget, StyledRun, TextCursorState, TextPos,
+};
 use crate::registry::{
     PreviewContext, PreviewEvent, PreviewInstance, PreviewModule, SearchOutcome, SearchQuery,
 };
@@ -11,8 +14,7 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::operation::{self, AbsoluteOffset};
-use iced::widget::text::Span;
-use iced::widget::{button, column, container, rich_text, row, scrollable, text, Id, Space};
+use iced::widget::{button, column, container, row, scrollable, text, Id, Space};
 use iced::{Element, Font, Length, Padding, Task};
 use sought_fs::{format_size, FileEntry};
 use sought_theme::{AppPalette, Rgb, SyntaxPalette};
@@ -24,9 +26,9 @@ use two_face::re_exports::syntect::parsing::{
 };
 
 const LINE_HEIGHT: f32 = 18.0;
-const H_SCROLL_STEP: f32 = 40.0;
 const OVERSCAN_LINES: usize = 20;
 const MAX_DISPLAY_LINE_CHARS: usize = 2048;
+const MONO_CHAR_WIDTH_RATIO: f32 = 0.6;
 const CONTENT_H_PADDING: f32 = 20.0;
 
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
@@ -502,6 +504,8 @@ struct CodeInstance {
     content_width: f32,
     word_wrap: bool,
     scroll_id: String,
+    plain_lines: Vec<String>,
+    cursor: TextCursorState,
 }
 
 impl CodeInstance {
@@ -521,23 +525,209 @@ impl CodeInstance {
         chars as f32 * 8.0 + 14.0
     }
 
-    fn scroll_horizontally(&mut self, delta_x: f32) -> Task<PreviewEvent> {
-        if self.word_wrap {
+    fn line_char_len(&self, idx: usize) -> usize {
+        self.plain_lines
+            .get(idx)
+            .map(|s| s.chars().count())
+            .unwrap_or(0)
+    }
+
+    fn push_highlighted_lines(&mut self, new_lines: Vec<Vec<HighlightedSpan>>) {
+        for spans in new_lines {
+            let plain: String = spans.iter().map(|s| s.text.as_str()).collect();
+            self.plain_lines.push(plain);
+            self.lines.push(spans);
+        }
+    }
+
+    fn ensure_cursor_visible(&mut self, ctx: &PreviewContext) -> Task<PreviewEvent> {
+        let count = self.lines.len();
+        if count == 0 {
             return Task::none();
         }
-        let max_scroll_x = (self.content_width - self.viewport_width).max(0.0);
-        let new_x = if max_scroll_x > 0.0 {
-            (self.scroll_x + delta_x).clamp(0.0, max_scroll_x)
+        let vp_h = if self.viewport_height > 0.0 {
+            self.viewport_height
         } else {
-            (self.scroll_x + delta_x).max(0.0)
+            600.0
         };
+        let vp_w = if self.viewport_width > 0.0 {
+            self.viewport_width
+        } else {
+            800.0
+        };
+        let top_pad = 6.0;
+        let line_top = if self.word_wrap {
+            let gutter_w = self.line_number_width();
+            let cpr = chars_per_row(vp_w - CONTENT_H_PADDING - gutter_w - 6.0, 13.0);
+            let mut y = top_pad;
+            for idx in 0..self.cursor.cursor.line {
+                let len = self.line_char_len(idx);
+                y += len.max(1).div_ceil(cpr.max(1)) as f32 * LINE_HEIGHT;
+            }
+            y + (self.cursor.cursor.col / cpr.max(1)) as f32 * LINE_HEIGHT
+        } else {
+            top_pad + self.cursor.cursor.line as f32 * LINE_HEIGHT
+        };
+        let line_bottom = line_top + LINE_HEIGHT;
+        let mut new_y = self.scroll_y;
+        if line_top < new_y {
+            new_y = (line_top - top_pad).max(0.0);
+        } else if line_bottom > new_y + vp_h {
+            new_y = (line_bottom - vp_h + top_pad).max(0.0);
+        }
+
+        let mut new_x = if self.word_wrap { 0.0 } else { self.scroll_x };
+        if !self.word_wrap {
+            let char_w = 13.0 * MONO_CHAR_WIDTH_RATIO;
+            let caret_x = 10.0 + self.line_number_width() + 6.0 + self.cursor.cursor.col as f32 * char_w;
+            if caret_x < new_x + 10.0 {
+                new_x = (caret_x - 20.0).max(0.0);
+            } else if caret_x > new_x + vp_w - 20.0 {
+                new_x = (caret_x - vp_w + 30.0).max(0.0);
+            }
+            let max_scroll_x = (self.content_width - vp_w).max(0.0);
+            if max_scroll_x > 0.0 {
+                new_x = new_x.min(max_scroll_x);
+            }
+        }
         self.scroll_x = new_x;
-        operation::scroll_to(
+        self.scroll_y = new_y;
+        let scroll_task = operation::scroll_to(
             Id::from(self.scroll_id.clone()),
-            AbsoluteOffset {
-                x: new_x,
-                y: self.scroll_y,
+            AbsoluteOffset { x: new_x, y: new_y },
+        );
+        if self.cursor.cursor.line + 40 >= count && !self.loading && !self.eof {
+            return Task::batch([scroll_task, self.start_chunk(ctx, self.bytes_loaded)]);
+        }
+        scroll_task
+    }
+
+    fn move_cursor(&mut self, ctx: &PreviewContext, target: TextPos, extend: bool) -> Task<PreviewEvent> {
+        let count = self.lines.len();
+        let lens: Vec<usize> = self.plain_lines.iter().map(|s| s.chars().count()).collect();
+        self.cursor.move_to(target, extend, count, |i| lens.get(i).copied().unwrap_or(0));
+        self.ensure_cursor_visible(ctx)
+    }
+
+    fn step_left(&mut self, ctx: &PreviewContext, extend: bool) -> Task<PreviewEvent> {
+        self.cursor.preferred_col = None;
+        if !extend && let Some((start, _)) = self.cursor.selection_range() {
+            self.cursor.clear_selection();
+            self.cursor.cursor = start;
+            return self.ensure_cursor_visible(ctx);
+        }
+        let next = if self.cursor.cursor.col > 0 {
+            TextPos {
+                line: self.cursor.cursor.line,
+                col: self.cursor.cursor.col - 1,
+            }
+        } else if self.cursor.cursor.line > 0 {
+            let prev = self.cursor.cursor.line - 1;
+            TextPos {
+                line: prev,
+                col: self.line_char_len(prev),
+            }
+        } else {
+            self.cursor.cursor
+        };
+        self.move_cursor(ctx, next, extend)
+    }
+
+    fn step_right(&mut self, ctx: &PreviewContext, extend: bool) -> Task<PreviewEvent> {
+        self.cursor.preferred_col = None;
+        if !extend && let Some((_, end)) = self.cursor.selection_range() {
+            self.cursor.clear_selection();
+            self.cursor.cursor = end;
+            return self.ensure_cursor_visible(ctx);
+        }
+        let count = self.lines.len();
+        if count == 0 {
+            return Task::none();
+        }
+        let line_len = self.line_char_len(self.cursor.cursor.line);
+        let next = if self.cursor.cursor.col < line_len {
+            TextPos {
+                line: self.cursor.cursor.line,
+                col: self.cursor.cursor.col + 1,
+            }
+        } else if self.cursor.cursor.line + 1 < count {
+            TextPos {
+                line: self.cursor.cursor.line + 1,
+                col: 0,
+            }
+        } else {
+            self.cursor.cursor
+        };
+        self.move_cursor(ctx, next, extend)
+    }
+
+    fn step_word_left(&mut self, ctx: &PreviewContext, extend: bool) -> Task<PreviewEvent> {
+        self.cursor.preferred_col = None;
+        if self.cursor.cursor.col == 0 {
+            return self.step_left(ctx, extend);
+        }
+        let chars: Vec<char> = self.plain_lines[self.cursor.cursor.line].chars().collect();
+        let mut col = self.cursor.cursor.col.min(chars.len());
+        while col > 0 && !is_word_char(chars[col - 1]) {
+            col -= 1;
+        }
+        while col > 0 && is_word_char(chars[col - 1]) {
+            col -= 1;
+        }
+        self.move_cursor(
+            ctx,
+            TextPos {
+                line: self.cursor.cursor.line,
+                col,
             },
+            extend,
+        )
+    }
+
+    fn step_word_right(&mut self, ctx: &PreviewContext, extend: bool) -> Task<PreviewEvent> {
+        self.cursor.preferred_col = None;
+        let line_len = self.line_char_len(self.cursor.cursor.line);
+        if self.cursor.cursor.col >= line_len {
+            return self.step_right(ctx, extend);
+        }
+        let chars: Vec<char> = self.plain_lines[self.cursor.cursor.line].chars().collect();
+        let mut col = self.cursor.cursor.col.min(chars.len());
+        while col < chars.len() && is_word_char(chars[col]) {
+            col += 1;
+        }
+        while col < chars.len() && !is_word_char(chars[col]) {
+            col += 1;
+        }
+        self.move_cursor(
+            ctx,
+            TextPos {
+                line: self.cursor.cursor.line,
+                col,
+            },
+            extend,
+        )
+    }
+
+    fn step_vertical(&mut self, ctx: &PreviewContext, delta: isize, extend: bool) -> Task<PreviewEvent> {
+        let count = self.lines.len();
+        if count == 0 {
+            return Task::none();
+        }
+        let desired_col = self.cursor.preferred_col.unwrap_or(self.cursor.cursor.col);
+        self.cursor.preferred_col = Some(desired_col);
+        let target_line = if delta < 0 {
+            self.cursor.cursor.line.saturating_sub(delta.unsigned_abs())
+        } else {
+            self.cursor.cursor.line.saturating_add(delta as usize).min(count - 1)
+        };
+        let target_col = desired_col.min(self.line_char_len(target_line));
+        self.move_cursor(
+            ctx,
+            TextPos {
+                line: target_line,
+                col: target_col,
+            },
+            extend,
         )
     }
 
@@ -561,9 +751,15 @@ impl PreviewInstance for CodeInstance {
         self.bytes_loaded = 0;
         self.eof = false;
         self.lines.clear();
+        self.plain_lines.clear();
+        self.cursor.reset();
         self.lexer = None;
         self.syntax_name.clear();
         self.start_chunk(ctx, 0)
+    }
+
+    fn set_modifiers(&mut self, modifiers: Modifiers) {
+        self.cursor.modifiers = modifiers;
     }
 
     fn update(&mut self, ctx: &PreviewContext, event: PreviewEvent) -> Task<PreviewEvent> {
@@ -579,15 +775,35 @@ impl PreviewInstance for CodeInstance {
                 if let Some(res) = maybe {
                     if res.offset == 0 {
                         self.lines.clear();
+                        self.plain_lines.clear();
+                        self.cursor.reset();
                         self.bytes_loaded = 0;
                     }
                     self.bytes_loaded = res.offset + res.bytes_len;
                     self.total_size = res.total_size;
                     self.eof = res.eof;
                     self.syntax_name = res.syntax_name;
-                    self.lines.extend(res.lines);
+                    self.push_highlighted_lines(res.lines);
                     self.lexer = res.lexer;
                 }
+                Task::none()
+            }
+            PreviewEvent::TextCursorPress { line, col, extend } => {
+                let count = self.lines.len();
+                let lens: Vec<usize> = self.plain_lines.iter().map(|s| s.chars().count()).collect();
+                self.cursor
+                    .press(line, col, extend, count, |i| lens.get(i).copied().unwrap_or(0));
+                Task::none()
+            }
+            PreviewEvent::TextCursorDrag { line, col } => {
+                let count = self.lines.len();
+                let lens: Vec<usize> = self.plain_lines.iter().map(|s| s.chars().count()).collect();
+                self.cursor
+                    .drag(line, col, count, |i| lens.get(i).copied().unwrap_or(0));
+                Task::none()
+            }
+            PreviewEvent::CursorDragEnd => {
+                self.cursor.drag_end();
                 Task::none()
             }
             PreviewEvent::LoadError {
@@ -653,44 +869,149 @@ impl PreviewInstance for CodeInstance {
         key: &Key,
         modifiers: Modifiers,
     ) -> (bool, Task<PreviewEvent>) {
-        if !modifiers.is_empty() {
-            return (false, Task::none());
-        }
+        let primary = primary_modifier();
         let vp_h = if self.viewport_height > 0.0 {
             self.viewport_height
         } else {
             600.0
         };
-        let page = (vp_h - LINE_HEIGHT * 2.0).max(LINE_HEIGHT * 4.0);
-        match key {
-            Key::Named(Named::ArrowUp) => (true, self.scroll_by(ctx, -LINE_HEIGHT * 3.0)),
-            Key::Named(Named::ArrowDown) => (true, self.scroll_by(ctx, LINE_HEIGHT * 3.0)),
-            Key::Named(Named::ArrowLeft) if !self.word_wrap => {
-                (true, self.scroll_horizontally(-H_SCROLL_STEP))
+        let page_lines = ((vp_h / LINE_HEIGHT).floor() as isize).saturating_sub(2).max(1);
+
+        if modifiers.is_empty() {
+            match key {
+                Key::Named(Named::Escape) => {
+                    if self.cursor.has_selection() {
+                        self.cursor.clear_selection();
+                        return (true, Task::none());
+                    }
+                    return (false, Task::none());
+                }
+                Key::Named(Named::ArrowLeft) => return (true, self.step_left(ctx, false)),
+                Key::Named(Named::ArrowRight) => return (true, self.step_right(ctx, false)),
+                Key::Named(Named::ArrowUp) => return (true, self.step_vertical(ctx, -1, false)),
+                Key::Named(Named::ArrowDown) => return (true, self.step_vertical(ctx, 1, false)),
+                Key::Named(Named::PageUp) => {
+                    return (true, self.step_vertical(ctx, -page_lines, false));
+                }
+                Key::Named(Named::PageDown) => {
+                    return (true, self.step_vertical(ctx, page_lines, false));
+                }
+                Key::Named(Named::Home) => {
+                    self.cursor.preferred_col = None;
+                    let target = TextPos {
+                        line: self.cursor.cursor.line,
+                        col: 0,
+                    };
+                    return (true, self.move_cursor(ctx, target, false));
+                }
+                Key::Named(Named::End) => {
+                    self.cursor.preferred_col = None;
+                    let target = TextPos {
+                        line: self.cursor.cursor.line,
+                        col: self.line_char_len(self.cursor.cursor.line),
+                    };
+                    return (true, self.move_cursor(ctx, target, false));
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("w") => {
+                    return (true, self.toggle_word_wrap());
+                }
+                _ => return (false, Task::none()),
             }
-            Key::Named(Named::ArrowRight) if !self.word_wrap => {
-                (true, self.scroll_horizontally(H_SCROLL_STEP))
-            }
-            Key::Named(Named::PageUp) => (true, self.scroll_by(ctx, -page)),
-            Key::Named(Named::PageDown) => (true, self.scroll_by(ctx, page)),
-            Key::Named(Named::Home) => {
-                self.scroll_x = 0.0;
-                self.scroll_y = 0.0;
-                (
-                    true,
-                    operation::scroll_to(
-                        Id::from(self.scroll_id.clone()),
-                        AbsoluteOffset { x: 0.0, y: 0.0 },
-                    ),
-                )
-            }
-            Key::Named(Named::End) => {
-                let max_scroll = (self.lines.len() as f32 * LINE_HEIGHT + 12.0 - vp_h).max(0.0);
-                (true, self.scroll_by(ctx, max_scroll - self.scroll_y))
-            }
-            Key::Character(c) if c.eq_ignore_ascii_case("w") => (true, self.toggle_word_wrap()),
-            _ => (false, Task::none()),
         }
+
+        if modifiers == Modifiers::SHIFT {
+            match key {
+                Key::Named(Named::ArrowLeft) => return (true, self.step_left(ctx, true)),
+                Key::Named(Named::ArrowRight) => return (true, self.step_right(ctx, true)),
+                Key::Named(Named::ArrowUp) => return (true, self.step_vertical(ctx, -1, true)),
+                Key::Named(Named::ArrowDown) => return (true, self.step_vertical(ctx, 1, true)),
+                Key::Named(Named::PageUp) => {
+                    return (true, self.step_vertical(ctx, -page_lines, true));
+                }
+                Key::Named(Named::PageDown) => {
+                    return (true, self.step_vertical(ctx, page_lines, true));
+                }
+                Key::Named(Named::Home) => {
+                    self.cursor.preferred_col = None;
+                    let target = TextPos {
+                        line: self.cursor.cursor.line,
+                        col: 0,
+                    };
+                    return (true, self.move_cursor(ctx, target, true));
+                }
+                Key::Named(Named::End) => {
+                    self.cursor.preferred_col = None;
+                    let target = TextPos {
+                        line: self.cursor.cursor.line,
+                        col: self.line_char_len(self.cursor.cursor.line),
+                    };
+                    return (true, self.move_cursor(ctx, target, true));
+                }
+                _ => return (false, Task::none()),
+            }
+        }
+
+        if modifiers == primary || modifiers == Modifiers::CTRL {
+            match key {
+                Key::Named(Named::Home) => {
+                    self.cursor.preferred_col = None;
+                    return (true, self.move_cursor(ctx, TextPos::default(), false));
+                }
+                Key::Named(Named::End) => {
+                    self.cursor.preferred_col = None;
+                    let last = self.lines.len().saturating_sub(1);
+                    let target = TextPos {
+                        line: last,
+                        col: self.line_char_len(last),
+                    };
+                    return (true, self.move_cursor(ctx, target, false));
+                }
+                Key::Named(Named::ArrowLeft) => return (true, self.step_word_left(ctx, false)),
+                Key::Named(Named::ArrowRight) => return (true, self.step_word_right(ctx, false)),
+                Key::Character(c) if c.eq_ignore_ascii_case("a") && modifiers == primary => {
+                    let count = self.lines.len();
+                    let lens: Vec<usize> = self.plain_lines.iter().map(|s| s.chars().count()).collect();
+                    self.cursor
+                        .select_all(count, |i| lens.get(i).copied().unwrap_or(0));
+                    return (true, Task::none());
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("c") && modifiers == primary => {
+                    if let Some(selected) = self
+                        .cursor
+                        .selected_text(self.plain_lines.len(), |i| self.plain_lines[i].as_str())
+                    {
+                        return (true, Task::done(PreviewEvent::CopyText(selected)));
+                    }
+                    return (true, Task::none());
+                }
+                _ => return (false, Task::none()),
+            }
+        }
+
+        if modifiers == (primary | Modifiers::SHIFT)
+            || modifiers == (Modifiers::CTRL | Modifiers::SHIFT)
+        {
+            match key {
+                Key::Named(Named::Home) => {
+                    self.cursor.preferred_col = None;
+                    return (true, self.move_cursor(ctx, TextPos::default(), true));
+                }
+                Key::Named(Named::End) => {
+                    self.cursor.preferred_col = None;
+                    let last = self.lines.len().saturating_sub(1);
+                    let target = TextPos {
+                        line: last,
+                        col: self.line_char_len(last),
+                    };
+                    return (true, self.move_cursor(ctx, target, true));
+                }
+                Key::Named(Named::ArrowLeft) => return (true, self.step_word_left(ctx, true)),
+                Key::Named(Named::ArrowRight) => return (true, self.step_word_right(ctx, true)),
+                _ => return (false, Task::none()),
+            }
+        }
+
+        (false, Task::none())
     }
 
     fn view(&self, palette: AppPalette, font_spec: &sought_config::FontSpec) -> Element<'_, PreviewEvent> {
@@ -768,15 +1089,9 @@ impl PreviewInstance for CodeInstance {
             .align_x(Horizontal::Right)
             .padding(Padding::from([0, 8]));
 
-            let code_el: Element<'_, PreviewEvent> = if line_spans.is_empty() {
-                text(" ")
-                    .font(base_font)
-                    .size(font_size)
-                    .wrapping(wrapping)
-                    .into()
-            } else {
-                let mut rich_spans: Vec<Span<'_, (), Font>> = Vec::with_capacity(line_spans.len());
-                for s in line_spans {
+            let runs: Vec<StyledRun> = line_spans
+                .iter()
+                .map(|s| {
                     let mut font = base_font;
                     if s.bold {
                         font.weight = iced::font::Weight::Bold;
@@ -784,20 +1099,34 @@ impl PreviewInstance for CodeInstance {
                     if s.italic {
                         font.style = iced::font::Style::Italic;
                     }
-                    rich_spans.push(
-                        Span::new(s.text.as_str())
-                            .font(font)
-                            .size(font_size)
-                            .color(to_color(s.role.color(syntax_palette))),
-                    );
-                }
-                let rt = rich_text(rich_spans).wrapping(wrapping);
-                if self.word_wrap {
-                    rt.width(Length::Fill).into()
-                } else {
-                    rt.into()
-                }
-            };
+                    StyledRun {
+                        text: s.text.clone(),
+                        font,
+                        size: font_size,
+                        color: to_color(s.role.color(syntax_palette)),
+                        link: None,
+                    }
+                })
+                .collect();
+            let line_len = self.line_char_len(idx);
+            let is_current = idx == self.cursor.cursor.line;
+            let cursor_col = is_current.then_some(self.cursor.cursor.col);
+            let sel_range = self.cursor.selection_char_range_for_line(idx, line_len);
+            let code_el: Element<'_, PreviewEvent> = SelectableSpansWidget::new(
+                idx,
+                runs,
+                base_font,
+                font_size,
+                line_h,
+                wrapping,
+                palette,
+                cursor_col,
+                sel_range,
+                is_current,
+                self.cursor.dragging,
+                self.cursor.modifiers,
+            )
+            .into();
 
             let row_align = if self.word_wrap {
                 Vertical::Top
@@ -874,10 +1203,21 @@ impl PreviewInstance for CodeInstance {
             Some(total) => format!("{} ({} lines)", format_size(total), self.lines.len()),
             None => format!("{loaded} ({} lines)", self.lines.len()),
         };
-        if self.syntax_name.is_empty() {
+        let base = if self.syntax_name.is_empty() {
             base
         } else {
             format!("{base} · {}", self.syntax_name)
+        };
+        let pos = format!(
+            "Ln {}, Col {}",
+            self.cursor.cursor.line + 1,
+            self.cursor.cursor.col + 1
+        );
+        if self.cursor.has_selection() {
+            let sel = self.cursor.selected_char_count(|i| self.line_char_len(i));
+            format!("{base}  |  {pos}  |  Sel {sel} chars")
+        } else {
+            format!("{base}  |  {pos}")
         }
     }
 }

@@ -69,7 +69,15 @@ pub enum PreviewEvent {
     HexCursorPress { byte_idx: usize, extend: bool },
     /// Pointer dragged in Hex viewer to `byte_idx`.
     HexCursorDrag { byte_idx: usize },
-    /// Pointer released after a cursor/selection drag in Text or Hex viewer.
+    /// Pointer pressed in PDF viewer on a glyph inside `page`.
+    PdfCursorPress {
+        page: usize,
+        glyph_idx: usize,
+        extend: bool,
+    },
+    /// Pointer dragged in PDF viewer to a glyph inside `page`.
+    PdfCursorDrag { page: usize, glyph_idx: usize },
+    /// Pointer released after a cursor/selection drag in Text, Hex, Code, Markdown, or PDF viewer.
     CursorDragEnd,
     /// Toggle signed vs. unsigned integer interpretation in the Hex Data Inspector.
     HexSetSigned(bool),

@@ -65,13 +65,14 @@ Both standalone `F3` windows and a focused inline Quick View share the same shor
 
 - **`1`–`9`**: switch among matching viewers for the current file.
 - **`W`**: toggle soft word wrap vs. horizontal scrolling (Text & Code).
-- **`ArrowLeft` / `ArrowRight` / `ArrowUp` / `ArrowDown`**: move the read-only cursor (Text: per char/line with sticky column; Hex: per byte/16-byte row); scroll horizontally when word wrap is off (Code); or previous/next PDF page.
-- **`Shift` + movement keys / `Shift` + click / left-click drag**: select text (Text) or bytes (Hex) of any length across virtualized lines/rows.
-- **`Ctrl+ArrowLeft` / `Ctrl+ArrowRight`**: jump by word (Text) or half-row `±8` bytes (Hex).
-- **`Ctrl+Home` / `Ctrl+End`**: jump to start/end of loaded file (Text & Hex).
-- **`Ctrl+A` / `Ctrl+C`**: select all loaded content / copy selection to clipboard (Hex copies uppercase space-separated hex bytes, or the byte at the cursor when nothing is selected).
-- **`Escape`**: clears the active selection first (Text & Hex), closing the previewer on the second `Escape`; when nothing is selected, closes immediately on the first `Escape`. **`Q`** also closes immediately.
-- **`PageUp` / `PageDown` / `Home` / `End`**: move by page / line or row bounds (Text & Hex), scroll by page / jump to start or end (Code), or previous/next/first/last PDF page.
+- **`ArrowLeft` / `ArrowRight` / `ArrowUp` / `ArrowDown`**: move the read-only cursor (Text & Code: per char/line with sticky column; Markdown: per char/block; Hex: per byte/16-byte row); or previous/next PDF page.
+- **`Shift` + movement keys / `Shift` + click / left-click drag**: select text (Text, Code, Markdown, PDF mouse-only) or bytes (Hex) of any length across virtualized lines/rows/blocks/pages.
+- **Markdown links**: a simple unmodified click on a link opens the URL; dragging across a link or `Shift+Click` selects text without opening it.
+- **`Ctrl+ArrowLeft` / `Ctrl+ArrowRight`**: jump by word (Text, Code, Markdown) or half-row `±8` bytes (Hex).
+- **`Ctrl+Home` / `Ctrl+End`**: jump to start/end of loaded file (Text, Code, Markdown, Hex).
+- **`Ctrl+A` / `Ctrl+C`**: select all loaded content (Text, Code, Markdown, Hex) / copy selection to clipboard (Text, Code, Markdown, Hex, PDF; Hex copies uppercase space-separated hex bytes, or the byte at the cursor when nothing is selected).
+- **`Escape`**: clears the active selection first (Text, Code, Markdown, Hex, PDF), closing the previewer on the second `Escape`; when nothing is selected, closes immediately on the first `Escape`. **`Q`** also closes immediately.
+- **`PageUp` / `PageDown` / `Home` / `End`**: move by page / line, block, or row bounds (Text, Code, Markdown, Hex), or previous/next/first/last PDF page (PDF keyboard shortcuts remain navigation-only; selection in PDF is mouse-driven).
 - **Hex Data Inspector**: bottom frame inside the Hex viewer displaying the bytes at the current cursor position interpreted as `int8`/`uint8`, `int16`/`uint16`, `int32`/`uint32`, `int64`/`uint64`, `int128`/`uint128`, `float32`, `float64`, and UTF-8 `char` (switching to a lossy UTF-8 `string` inspector when a selection is active), with **Signed / Unsigned** and **LE / BE** (endianness) toggles. Every populated value is clickable to copy to the clipboard; insufficient trailing bytes render as `—`.
 - **`+` / `-` / `0`**: zoom in, zoom out, reset to Fit (Image & PDF).
 - **Mouse / trackpad gestures (Image & PDF)**: two-finger scroll pans 2D, pinch-to-zoom works natively on all platforms via `GesturePlatform` (`crates/sought-ui/src/gestures/`), plus `Ctrl`/`Cmd` + wheel zoom and left-drag pan.
