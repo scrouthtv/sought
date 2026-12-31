@@ -58,9 +58,13 @@ impl PreviewState {
 impl Sought {
     /// Open a new standalone `F3` preview window for the highlighted entry in the active panel.
     pub(super) fn open_preview_selected(&mut self) -> Task<Message> {
-        let (entry, fs) = {
+        let (entry, fs, has_grant) = {
             let panel = self.active_panel();
-            (panel.cursor_entry().cloned(), Arc::clone(&panel.fs))
+            let entry = panel.cursor_entry().cloned();
+            let has_grant = entry
+                .as_ref()
+                .is_some_and(|e| panel.has_elevated_read_for(&e.path));
+            (entry, Arc::clone(&panel.fs), has_grant)
         };
         let Some(entry) = entry else {
             return Task::none();
@@ -68,22 +72,42 @@ impl Sought {
         if entry.kind.is_dir_like() {
             return Task::none();
         }
-        if !entry.accessible && fs.local_path(&entry.path).is_some() {
-            if self.active_panel().has_elevated_read_for(&entry.path)
-                && let Some(elev_fs) = self.elevation.manager.active_elevated_fs()
-            {
+        if fs.local_path(&entry.path).is_some() {
+            // Always honor an existing elevated read grant first, even when elevated
+            // listings report `entry.accessible == true`.
+            if has_grant && let Some(elev_fs) = self.elevation.manager.active_elevated_fs() {
                 return self.open_preview_entry(entry, elev_fs);
             }
-            // Compute permission diagnostics on a background worker to keep the UI thread free
-            // of host metadata / user-group lookups.
+            // Otherwise probe `open_read` off the UI thread so the actual read error
+            // decides whether to prompt for elevation.
+            let fs_ref = super::message::FsRef(Arc::clone(&fs));
             return spawn_blocking(move || {
-                let detail = sought_fs::diagnose_permission_denied(
-                    sought_fs::FsAction::OpenRead,
-                    &entry.path,
-                    None,
-                );
-                Message::PreviewElevationPromptReady { entry, detail }
+                let error = fs.open_read(&entry.path).err();
+                Message::PreviewPreflightFinished {
+                    fs: fs_ref,
+                    entry,
+                    error,
+                }
             });
+        }
+        self.open_preview_entry(entry, fs)
+    }
+
+    pub(super) fn handle_preview_preflight_finished(
+        &mut self,
+        fs: Arc<dyn sought_fs::FileSystem>,
+        entry: sought_fs::FileEntry,
+        error: Option<sought_fs::FsError>,
+    ) -> Task<Message> {
+        if let Some(err) = error
+            && err.is_permission_denied()
+        {
+            let summary = format!("Opening '{}' requires elevated privileges.", entry.path.display());
+            return self.prompt_elevation(
+                super::elevation::PendingElevation::PreviewFile { entry },
+                summary,
+                &err,
+            );
         }
         self.open_preview_entry(entry, fs)
     }

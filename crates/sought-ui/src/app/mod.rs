@@ -1465,6 +1465,9 @@ impl Sought {
             }
             Message::QuickView(msg) => self.handle_quick_view_message(msg),
             Message::PreviewWindow(id, msg) => self.handle_preview_window_message(id, msg),
+            Message::PreviewPreflightFinished { fs, entry, error } => {
+                self.handle_preview_preflight_finished(fs.0, entry, error)
+            }
             Message::PinchZoom { window_id, factor } => {
                 if let Some(previewer) = self.preview.windows.get_mut(&window_id) {
                     return previewer

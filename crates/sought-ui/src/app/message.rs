@@ -140,6 +140,11 @@ pub enum Message {
         entry: sought_fs::FileEntry,
         detail: String,
     },
+    PreviewPreflightFinished {
+        fs: FsRef,
+        entry: sought_fs::FileEntry,
+        error: Option<FsError>,
+    },
     DropElevatedPrivileges,
     ResolvePermissionSingle,
     ResolvePermissionAllForOp,

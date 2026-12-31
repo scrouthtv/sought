@@ -490,6 +490,91 @@ fn late_elevation_auth_does_not_hijack_newer_pending_dialog() {
     assert!(matches!(app.dialog(), Some((_, Dialog::ElevationConfirm { .. }))));
 }
 
+#[test]
+fn f3_preview_honors_existing_elevated_read_grant_when_entry_accessible() {
+    let fs = Arc::new(build_fixture_fs().with_local_paths(true));
+    fs.add_dir("/root");
+    fs.add_file("/root/secret.txt", b"secret-contents".as_slice());
+    fs.deny_read("/root");
+    fs.deny_read("/root/secret.txt");
+
+    let mut h = TestHarness::with_fs_and_stores(
+        Arc::clone(&fs),
+        PathBuf::from("/"),
+        PathBuf::from("/home/alex/Documents"),
+        MemoryConfigStore::default(),
+        MemorySessionStore::default(),
+    );
+
+    // Browse /root and confirm elevation so the tab holds an elevated read grant.
+    h.update(Message::BreadcrumbClicked(Side::Left, PathBuf::from("/root")));
+    assert!(matches!(
+        h.app.dialog(),
+        Some((_, Dialog::ElevationConfirm { title, .. })) if title.contains("open folder")
+    ));
+    h.update(Message::DialogConfirm);
+    assert!(h.app.elevation.is_active());
+    assert!(h.app.active_panel().has_elevated_read_for(Path::new("/root/secret.txt")));
+
+    // Move cursor to secret.txt (listed with accessible == true under the elevated listing)
+    // and press F3 -> must honor the existing grant without prompting again.
+    let idx = h.cursor_index_of(Side::Left, "secret.txt");
+    h.update(Message::RowClicked(Side::Left, idx));
+    assert!(h.app.active_panel().cursor_entry().unwrap().accessible);
+    h.update(Message::KeyPressed(
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::F3),
+        iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::F3),
+        iced::keyboard::Location::Standard,
+        iced::keyboard::Modifiers::empty(),
+    ));
+
+    assert!(h.app.dialog().is_none(), "should not re-prompt for F3 in authorized tab");
+    assert_eq!(h.app.preview.windows.len(), 1);
+}
+
+#[test]
+fn f3_preview_prompts_on_actual_read_denial_even_when_entry_accessible() {
+    let fs = Arc::new(build_fixture_fs().with_local_paths(true));
+    fs.add_dir("/dir");
+    fs.add_file("/dir/note.txt", b"hello".as_slice());
+
+    let mut h = TestHarness::with_fs_and_stores(
+        Arc::clone(&fs),
+        PathBuf::from("/dir"),
+        PathBuf::from("/home/alex/Documents"),
+        MemoryConfigStore::default(),
+        MemorySessionStore::default(),
+    );
+
+    let idx = h.cursor_index_of(Side::Left, "note.txt");
+    h.update(Message::RowClicked(Side::Left, idx));
+    assert!(h.app.active_panel().cursor_entry().unwrap().accessible);
+
+    // Deny read after listing so entry.accessible is stale (true).
+    fs.deny_read("/dir/note.txt");
+
+    h.update(Message::KeyPressed(
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::F3),
+        iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::F3),
+        iced::keyboard::Location::Standard,
+        iced::keyboard::Modifiers::empty(),
+    ));
+
+    assert!(
+        matches!(
+            h.app.dialog(),
+            Some((_, Dialog::ElevationConfirm { title, .. })) if title.contains("preview file")
+        ),
+        "expected ElevationConfirm for actual OpenRead denial, got {:?}",
+        h.app.dialog()
+    );
+    assert!(h.app.preview.windows.is_empty());
+
+    // Confirming elevation opens the preview window.
+    h.update(Message::DialogConfirm);
+    assert_eq!(h.app.preview.windows.len(), 1);
+}
+
 /// Counting `ElevationManager` to assert `status()` is not polled synchronously by ticks
 /// and `active_elevated_fs()` is looked up at most once per action.
 struct CountingElevationManager {
@@ -650,7 +735,13 @@ fn f3_inaccessible_file_diagnoses_off_thread_before_prompting() {
     assert!(app.dialog().is_none());
 
     let msg = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
-    assert!(matches!(msg, Message::PreviewElevationPromptReady { .. }));
+    assert!(matches!(
+        msg,
+        Message::PreviewPreflightFinished {
+            error: Some(ref err),
+            ..
+        } if err.is_permission_denied()
+    ));
     let _ = app.update(msg);
     assert!(matches!(
         app.dialog(),
