@@ -999,15 +999,18 @@ fn run_operation(
     }
 
     // Pre-scan streaming items to compute total files and bytes.
+    // Permission denials during enumeration are deferred to the permission-aware
+    // transfer phase so partial (or zero/unknown) totals never abort the operation.
     let mut files_total = ctx.progress.lock().unwrap().files_done;
     let mut bytes_total = 0u64;
     let cancelled = || ctx.cancelled.load(Ordering::SeqCst);
     for (src, _, _) in &streaming_sources {
-        let Some((files, bytes)) = src_fs.scan_totals_cancellable(src, &cancelled)? else {
+        let mut scan_totals = (0usize, 0u64);
+        if !scan_totals_best_effort(src_fs.as_ref(), src, &cancelled, &mut scan_totals)? {
             return Ok(());
-        };
-        files_total += files;
-        bytes_total += bytes;
+        }
+        files_total += scan_totals.0;
+        bytes_total += scan_totals.1;
     }
     if cancelled() {
         return Ok(());
@@ -1061,6 +1064,35 @@ fn run_operation(
     }
 
     Ok(())
+}
+
+fn scan_totals_best_effort(
+    fs: &dyn FileSystem,
+    path: &Path,
+    cancelled: &dyn Fn() -> bool,
+    totals: &mut (usize, u64),
+) -> Result<bool, FsError> {
+    if cancelled() {
+        return Ok(false);
+    }
+    if fs.is_dir(path) {
+        let entries = match fs.read_directory_unsorted(path) {
+            Ok(entries) => entries,
+            Err(err) if err.is_permission_denied() => return Ok(true),
+            Err(err) => return Err(err),
+        };
+        for entry in entries {
+            if entry.kind != EntryKind::Parent
+                && !scan_totals_best_effort(fs, &entry.path, cancelled, totals)?
+            {
+                return Ok(false);
+            }
+        }
+    } else {
+        totals.0 += 1;
+        totals.1 += fs.file_size(path).unwrap_or(0);
+    }
+    Ok(true)
 }
 
 fn same_path(fs: &dyn FileSystem, a: &Path, b: &Path) -> bool {

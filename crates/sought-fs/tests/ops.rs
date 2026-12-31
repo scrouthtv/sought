@@ -1245,3 +1245,70 @@ fn resolve_permission_for_rejects_stale_prompt_id() {
     assert!(fs.exists(Path::new("/protected/a.txt")));
     assert!(!fs.exists(Path::new("/protected/b.txt")));
 }
+
+#[test]
+fn copy_folder_with_unreadable_child_dir_prompts_and_elevates() {
+    let fs = Arc::new(MockFs::new(true));
+    fs.add_file("/src/readable.txt", b"hello".as_slice());
+    fs.add_file("/src/secret/hidden.txt", b"secret".as_slice());
+    fs.add_dir("/dst");
+    fs.deny_read("/src/secret");
+    let elevated = fs.bypass_permissions_clone();
+
+    let op = start_copy_interactive(
+        fs.clone(),
+        fs.clone(),
+        vec![PathBuf::from("/src")],
+        PathBuf::from("/dst"),
+    );
+
+    let prompt = wait_for_permission_prompt(&op);
+    assert_eq!(prompt.action, FsAction::ReadDir);
+    assert_eq!(prompt.path, PathBuf::from("/src/secret"));
+    op.resolve_permission(PermissionResolution::ElevateSingle(elevated));
+
+    let prog = op.wait();
+    assert_eq!(prog.state, FileOpState::Completed);
+    assert_eq!(prog.files_done, 2);
+    assert_eq!(
+        fs.read_file_bytes(Path::new("/dst/src/readable.txt"))
+            .as_deref(),
+        Some(b"hello".as_slice())
+    );
+    assert_eq!(
+        fs.read_file_bytes(Path::new("/dst/src/secret/hidden.txt"))
+            .as_deref(),
+        Some(b"secret".as_slice())
+    );
+}
+
+#[test]
+fn copy_folder_with_unreadable_child_dir_skip_copies_readable_files() {
+    let fs = Arc::new(MockFs::new(true));
+    fs.add_file("/src/readable.txt", b"hello".as_slice());
+    fs.add_file("/src/secret/hidden.txt", b"secret".as_slice());
+    fs.add_dir("/dst");
+    fs.deny_read("/src/secret");
+
+    let op = start_copy_interactive(
+        fs.clone(),
+        fs.clone(),
+        vec![PathBuf::from("/src")],
+        PathBuf::from("/dst"),
+    );
+
+    let prompt = wait_for_permission_prompt(&op);
+    assert_eq!(prompt.action, FsAction::ReadDir);
+    assert_eq!(prompt.path, PathBuf::from("/src/secret"));
+    op.resolve_permission(PermissionResolution::Skip);
+
+    let prog = op.wait();
+    assert_eq!(prog.state, FileOpState::Completed);
+    assert_eq!(prog.files_done, 1);
+    assert_eq!(
+        fs.read_file_bytes(Path::new("/dst/src/readable.txt"))
+            .as_deref(),
+        Some(b"hello".as_slice())
+    );
+    assert!(!fs.exists(Path::new("/dst/src/secret/hidden.txt")));
+}
