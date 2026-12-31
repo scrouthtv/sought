@@ -354,6 +354,14 @@ impl Sought {
             .and_then(|a| a.progress.permission_prompt.as_ref())
     }
 
+    pub fn listens_for_captured_escape(&self) -> bool {
+        self.dialog.is_some()
+            || self.windows.options.window.is_some()
+            || self.windows.properties.is_some()
+            || (self.active_panel().filter_active && self.filter_focused)
+            || self.console.focused
+    }
+
     pub fn has_active_conflict(&self) -> bool {
         self.active_op
             .as_ref()
@@ -486,11 +494,7 @@ impl Sought {
         });
 
         let mut subs = vec![keyboard, resizes, closes, global_events];
-        if self.dialog.is_some()
-            || self.windows.options.window.is_some()
-            || (self.active_panel().filter_active && self.filter_focused)
-            || self.console.focused
-        {
+        if self.listens_for_captured_escape() {
             subs.push(event::listen_with(|evt, status, _id| match evt {
                 Event::Keyboard(iced::keyboard::Event::KeyPressed {
                     key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),

@@ -748,3 +748,49 @@ fn f3_inaccessible_file_diagnoses_off_thread_before_prompting() {
         Some((_, Dialog::ElevationConfirm { title, .. })) if title.contains("preview")
     ));
 }
+
+#[test]
+fn properties_window_handles_captured_escape_while_octal_input_focused() {
+    let fs = Arc::new(build_fixture_fs());
+    fs.add_file("/etc/app.conf", b"key=val".as_slice());
+    fs.set_mock_mode("/etc/app.conf", 0o600);
+
+    let mut h = TestHarness::with_fs_and_stores(
+        Arc::clone(&fs),
+        PathBuf::from("/etc"),
+        PathBuf::from("/home/alex/Documents"),
+        MemoryConfigStore::default(),
+        MemorySessionStore::default(),
+    );
+
+    assert!(!h.app.listens_for_captured_escape());
+
+    // Open Properties on app.conf and simulate editing/focusing the octal text_input.
+    let idx = h.cursor_index_of(Side::Left, "app.conf");
+    h.open_context_menu_on(Side::Left, idx);
+    h.update(Message::ContextProperties);
+    assert!(h.app.windows.properties_window().is_some());
+    assert!(h.app.listens_for_captured_escape());
+
+    let prop_win = h.app.windows.properties_window().unwrap().0;
+    h.update(Message::PropertiesOctalChanged("0644".to_string()));
+    assert_eq!(h.app.elevation.properties_meta.octal_input, "0644");
+
+    // Verify a captured Escape event (as emitted when text_input consumes the first Escape)
+    // is routed to Close via Message::KeyPressed and dismisses Properties cleanly.
+    let mut sim = iced_test::Simulator::with_size(
+        iced::Settings::default(),
+        iced::Size::new(480.0, 390.0),
+        h.app.view(prop_win),
+    );
+    let _ = sim.click("0644");
+    drop(sim);
+    h.update(Message::KeyPressed(
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+        iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Escape),
+        iced::keyboard::Location::Standard,
+        iced::keyboard::Modifiers::empty(),
+    ));
+    assert!(h.app.windows.properties_window().is_none());
+    assert!(!h.app.listens_for_captured_escape());
+}
