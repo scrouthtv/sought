@@ -277,7 +277,6 @@ fn verify_external_authorization_form(
     let _guard = AuthRefGuard(auth_ref);
 
     let copy_status = copy_helper_rights(auth_ref, K_AUTHORIZATION_FLAG_EXTEND_RIGHTS);
-    };
     if copy_status != ERR_AUTHORIZATION_SUCCESS {
         return Err(format!(
             "AuthorizationCopyRights('{}') denied (OSStatus {copy_status})",
