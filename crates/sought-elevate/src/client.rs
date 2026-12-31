@@ -161,3 +161,16 @@ impl IpcClient {
         Arc::new(self)
     }
 }
+
+impl Drop for IpcClient {
+    fn drop(&mut self) {
+        if self.idle_timeout.is_zero()
+            && self.alive.lock().map(|g| *g).unwrap_or(false)
+        {
+            let _ = self.call(&Request::Shutdown);
+            if let Ok(mut a) = self.alive.lock() {
+                *a = false;
+            }
+        }
+    }
+}

@@ -63,8 +63,9 @@ pub struct HelperArgs {
     pub parent_pid: u32,
     pub parent_starttime: Option<u64>,
     /// Idle lifetime in seconds. When `0`, the helper operates in **one-shot mode**:
-    /// it executes only the single operation (including any streaming handles opened
-    /// for it), then immediately closes IPC and exits without accepting further requests.
+    /// it stays alive for the lifetime of a single user operation (which may issue multiple
+    /// RPCs and streaming handles), then exits immediately upon explicit `Shutdown`, peer
+    /// disconnect, or `ONE_SHOT_STALL_TIMEOUT` without being reused across operations.
     pub idle_timeout_secs: u64,
 }
 
@@ -216,9 +217,9 @@ pub fn run_helper_from_args(args: impl IntoIterator<Item = String>) -> ExitCode 
 
 /// Serve allowlisted `FileSystem` RPC requests on an already-authenticated byte stream.
 ///
-/// - When `idle_timeout` is `Duration::ZERO` (one-shot mode), exits immediately after the
-///   first completed operation (including any streaming handles opened as part of that
-///   operation) and never accepts further requests.
+/// - When `idle_timeout` is `Duration::ZERO` (one-shot mode), stays alive for the lifetime
+///   of a single user operation (including multiple metadata RPCs and streaming handles) and
+///   exits immediately on `Request::Shutdown`, peer disconnect, or `ONE_SHOT_STALL_TIMEOUT`.
 /// - When `idle_timeout` is non-zero, enforces real read timeouts on `stream` so inactive
 ///   sessions actively expire and close even when the peer sends nothing, and terminates
 ///   immediately upon peer disconnection (EOF / broken pipe / peer process exit).
@@ -280,19 +281,6 @@ pub fn serve_connection<S: ByteStream>(
         last_activity = Instant::now();
 
         let is_shutdown = matches!(req, Request::Shutdown);
-        let is_ping = matches!(req, Request::Ping);
-        let is_handle_op = matches!(
-            req,
-            Request::ReadChunk { .. }
-                | Request::SeekRead { .. }
-                | Request::WriteChunk { .. }
-                | Request::FlushHandle { .. }
-                | Request::CloseHandle { .. }
-        );
-        let opens_handle = matches!(
-            req,
-            Request::OpenRead { .. } | Request::OpenReadSeek { .. } | Request::CreateWrite { .. }
-        );
 
         let resp = dispatch_request(
             req,
@@ -309,17 +297,6 @@ pub fn serve_connection<S: ByteStream>(
 
         if is_shutdown {
             break;
-        }
-
-        if one_shot && !is_ping {
-            let opened = opens_handle
-                && matches!(resp, Response::Handle(_) | Response::OptHandle(Some(_)));
-            if !opened && handles.is_empty() && !is_handle_op {
-                break;
-            }
-            if is_handle_op && handles.is_empty() {
-                break;
-            }
         }
     }
 }

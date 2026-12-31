@@ -201,6 +201,15 @@ impl SystemElevationManager {
 
 impl ElevationManager for SystemElevationManager {
     fn ensure_elevated_fs(&self, idle_timeout: Duration) -> Result<Arc<dyn FileSystem>, ElevationError> {
+        if idle_timeout.is_zero() {
+            // One-shot mode is strictly scoped to a single user operation: never cache or
+            // share it across operations. Dropping the returned handle shuts down the helper.
+            let (helper_bin, extra_args) = resolve_helper_invocation()?;
+            let stream = transport::spawn_and_connect(&helper_bin, &extra_args, idle_timeout)?;
+            let client = IpcClient::new(stream, idle_timeout).into_arc();
+            return Ok(Arc::new(ElevatedFs::new(client)));
+        }
+
         let mut guard = self.session.lock().unwrap();
         if let Some(client) = guard.as_ref() {
             if client.is_alive() {
@@ -392,7 +401,36 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn one_shot_mode_exits_after_single_operation() {
+    fn one_shot_mode_serves_multi_request_preview_and_exits_on_drop() {
+        let mock = Arc::new(MockFs::new(true));
+        mock.add_file("/a.txt", b"preview-body".as_slice());
+
+        let (client_sock, server_sock) = socket_pair();
+        let server_thread = std::thread::spawn(move || {
+            server::serve_connection(server_sock, mock, Duration::ZERO);
+        });
+
+        let client = IpcClient::new(Box::new(client_sock), Duration::ZERO).into_arc();
+        let elev = ElevatedFs::new(Arc::clone(&client));
+
+        // Multi-request preview workflow: file_size -> open_read -> read -> close -> follow-up stat.
+        assert_eq!(elev.file_size(Path::new("/a.txt")).unwrap(), 12);
+        let mut reader = elev.open_read(Path::new("/a.txt")).unwrap();
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"preview-body");
+        drop(reader);
+        assert!(elev.exists(Path::new("/a.txt")));
+
+        // Dropping the last handle for this user operation automatically sends Shutdown.
+        drop(elev);
+        drop(client);
+        server_thread.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_shot_mode_exits_after_explicit_shutdown() {
         let mock = Arc::new(MockFs::new(true));
         mock.add_file("/a.txt", b"one".as_slice());
 
@@ -404,11 +442,13 @@ mod tests {
         let client = IpcClient::new(Box::new(client_sock), Duration::ZERO).into_arc();
         let elev = ElevatedFs::new(Arc::clone(&client));
 
-        // First operation succeeds.
+        // Multiple RPCs within the same user operation succeed.
         assert!(elev.exists(Path::new("/a.txt")));
+        elev.create_file(Path::new("/b.txt")).unwrap();
 
-        // Subsequent operation fails because the one-shot helper exited immediately.
-        assert!(elev.create_file(Path::new("/b.txt")).is_err());
+        // Explicit shutdown ends the one-shot session immediately.
+        client.shutdown();
+        assert!(elev.create_file(Path::new("/c.txt")).is_err());
 
         server_thread.join().unwrap();
     }

@@ -28,7 +28,7 @@ Background MIME magic sniffing (`LocalFs::detect_mime`) and directory watching (
 
 1. **Active Inactivity Expiration & Disconnect Termination**:
    - `server::serve_connection` enforces real read timeouts (`set_read_timeout` via `SO_RCVTIMEO` on Unix and overlapped `WaitForMultipleObjects([io_event, peer_process], timeout)` on Windows) so idle sessions actively expire and close even when the peer sends nothing.
-   - Server-side idle timeout is clamped to `MAX_IDLE_TIMEOUT_SECS = 3600`, and `--idle-timeout 0` runs in strict **one-shot mode** (executes a single operation, then exits immediately).
+   - Server-side idle timeout is clamped to `MAX_IDLE_TIMEOUT_SECS = 3600`, and `--idle-timeout 0` runs in strict **one-shot mode**: the helper stays alive for the lifetime of a single user operation (allowing multi-RPC workflows such as preview `file_size` + `open_read` + `ReadChunk` or staged copy/move), is never cached or shared across operations, and exits immediately when the operation drops its handle (sending `Request::Shutdown`), disconnects, or hits `ONE_SHOT_STALL_TIMEOUT`.
    - Sessions terminate immediately on peer EOF/disconnect and via OS parent-death watchdogs (`pidfd_open` + `/proc/<pid>/stat` starttime on Linux, `OpenProcess(SYNCHRONIZE)` on Windows, `kqueue(EVFILT_PROC, NOTE_EXIT)` on macOS).
 2. **No Downgrade Fallback on Authentication Failures**:
    - **Linux**: `org.sought.Helper` Polkit D-Bus errors only fall back to `pkexec` when the D-Bus service is genuinely uninstalled (`ServiceUnknown` / `NameHasNoOwner` / `Spawn.ServiceNotFound`) and (in release builds) no system service manifest exists on disk. `Cancelled`, `Denied`, `Failed`, `NoReply`, and `IpcError` never fall back.
