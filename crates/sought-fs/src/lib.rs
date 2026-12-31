@@ -1,3 +1,5 @@
+mod move_source;
+pub use move_source::MoveSourceStamp;
 pub mod filter;
 pub mod format;
 pub mod local;
@@ -193,6 +195,22 @@ pub trait FileSystem: Send + Sync {
     /// Optional canonicalization used for intra-FS self-descendant safety checks.
     fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
         Some(path.to_path_buf())
+    }
+
+    /// Enumerate a source for copy-then-delete. A successful result must be complete.
+    fn list_move_source(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
+        self.read_directory_unsorted(path)
+    }
+
+    /// Observe the identity and revision of a source. Unknown identities prevent cleanup.
+    fn move_source_stamp(&self, _path: &Path) -> Result<Option<MoveSourceStamp>, String> {
+        Ok(None)
+    }
+
+    /// Remove the same source if it still matches. Directories must be empty.
+    /// Providers without a safe implementation refuse cleanup.
+    fn remove_copied_source(&self, _path: &Path, _expected: &MoveSourceStamp) -> Result<(), String> {
+        Err("Checked move-source removal unsupported".into())
     }
 
     /// Returns the local OS filesystem path corresponding to `path`, if this backend is backed

@@ -22,6 +22,9 @@ pub struct MockMeta {
 
 #[derive(Default)]
 struct MockState {
+    revisions: HashMap<PathBuf, u64>,
+    next_revision: u64,
+    failed_move_listings: HashSet<PathBuf>,
     dirs: HashSet<PathBuf>,
     files: HashMap<PathBuf, Vec<u8>>,
     metadata_calls: usize,
@@ -29,6 +32,28 @@ struct MockState {
     metadata_size_hints: HashMap<PathBuf, crate::SizeHint>,
     meta: HashMap<PathBuf, MockMeta>,
     rename_calls: usize,
+}
+
+impl MockState {
+    fn touch(&mut self, path: &Path) {
+        self.next_revision += 1;
+        self.revisions.insert(path.to_path_buf(), self.next_revision);
+    }
+
+    fn stamp(&self, path: &Path) -> Option<crate::MoveSourceStamp> {
+        let directory = self.dirs.contains(path);
+        if (!directory && !self.files.contains_key(path))
+            || self.meta.get(path).is_some_and(|meta| meta.is_symlink)
+        {
+            return None;
+        }
+        let revision = self.revisions.get(path).copied().unwrap_or_default();
+        Some(crate::MoveSourceStamp {
+            identity: vec![revision],
+            revision: vec![revision],
+            directory,
+        })
+    }
 }
 
 type DirectoryReadHook = dyn Fn(&Path) + Send + Sync;
@@ -119,11 +144,11 @@ impl MockFs {
         let mut added_parents = Vec::new();
         let mut cur = path.as_path();
         loop {
-            if state.dirs.insert(cur.to_path_buf())
-                && let Some(parent) = cur.parent()
-                && parent != cur
-            {
-                added_parents.push(parent.to_path_buf());
+            if state.dirs.insert(cur.to_path_buf()) {
+                state.touch(cur);
+                if let Some(parent) = cur.parent().filter(|parent| *parent != cur) {
+                    added_parents.push(parent.to_path_buf());
+                }
             }
             match cur.parent() {
                 Some(p) if p != cur => cur = p,
@@ -150,11 +175,10 @@ impl MockFs {
         if let Some(parent) = path.parent() {
             self.add_dir(parent);
         }
-        self.state
-            .lock()
-            .unwrap()
-            .files
-            .insert(path.clone(), content.into());
+        let mut state = self.state.lock().unwrap();
+        state.files.insert(path.clone(), content.into());
+        state.touch(&path);
+        drop(state);
         if let Some(parent) = path.parent() {
             notify_watchers(&self.watchers, parent);
         }
@@ -176,6 +200,10 @@ impl MockFs {
 
     pub fn read_file_bytes(&self, path: &Path) -> Option<Vec<u8>> {
         self.state.lock().unwrap().files.get(path).cloned()
+    }
+
+    pub fn fail_move_listing(&self, path: impl Into<PathBuf>) {
+        self.state.lock().unwrap().failed_move_listings.insert(path.into());
     }
 
     pub fn rename_calls(&self) -> usize {
@@ -208,11 +236,10 @@ struct MockWriter {
 impl Write for MockWriter {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         self.buf.extend_from_slice(data);
-        self.state
-            .lock()
-            .unwrap()
-            .files
-            .insert(self.path.clone(), self.buf.clone());
+        let mut state = self.state.lock().unwrap();
+        state.files.insert(self.path.clone(), self.buf.clone());
+        state.touch(&self.path);
+        drop(state);
         if let Some(parent) = self.path.parent() {
             notify_watchers(&self.watchers, parent);
         }
@@ -397,6 +424,7 @@ impl FileSystem for MockFs {
             return Err(format!("already exists: {}", path.display()));
         }
         state.dirs.insert(path.to_path_buf());
+        state.touch(path);
         drop(state);
         if let Some(parent) = path.parent() {
             notify_watchers(&self.watchers, parent);
@@ -410,6 +438,7 @@ impl FileSystem for MockFs {
             return Err(format!("already exists: {}", path.display()));
         }
         state.files.insert(path.to_path_buf(), Vec::new());
+        state.touch(path);
         drop(state);
         if let Some(parent) = path.parent() {
             notify_watchers(&self.watchers, parent);
@@ -447,6 +476,7 @@ impl FileSystem for MockFs {
             return Err(format!("already exists: {}", path.display()));
         }
         state.files.insert(path.to_path_buf(), Vec::new());
+        state.touch(path);
         drop(state);
         if let Some(parent) = path.parent() {
             notify_watchers(&self.watchers, parent);
@@ -462,6 +492,7 @@ impl FileSystem for MockFs {
     fn remove_file(&self, path: &Path) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
         state.meta.remove(path);
+        state.revisions.remove(path);
         let removed = state
             .files
             .remove(path)
@@ -484,6 +515,42 @@ impl FileSystem for MockFs {
         state.dirs.retain(|d| !d.starts_with(path));
         state.files.retain(|f, _| !f.starts_with(path));
         state.meta.retain(|p, _| !p.starts_with(path));
+        state.revisions.retain(|p, _| !p.starts_with(path));
+        drop(state);
+        if let Some(parent) = path.parent() {
+            notify_watchers(&self.watchers, parent);
+        }
+        Ok(())
+    }
+
+    fn list_move_source(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
+        if self.state.lock().unwrap().failed_move_listings.contains(path) {
+            return Err("Mock move listing interrupted".into());
+        }
+        self.read_directory_unsorted(path)
+    }
+
+    fn move_source_stamp(&self, path: &Path) -> Result<Option<crate::MoveSourceStamp>, String> {
+        Ok(self.state.lock().unwrap().stamp(path))
+    }
+
+    fn remove_copied_source(&self, path: &Path, expected: &crate::MoveSourceStamp) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        if state.stamp(path).as_ref() != Some(expected) {
+            return Err(format!("Source changed: '{}'", path.display()));
+        }
+        if expected.directory {
+            if state.dirs.iter().chain(state.files.keys()).any(|child| {
+                child != path && child.starts_with(path)
+            }) {
+                return Err(format!("Source directory is no longer empty: '{}'", path.display()));
+            }
+            state.dirs.remove(path);
+        } else {
+            state.files.remove(path);
+        }
+        state.meta.remove(path);
+        state.revisions.remove(path);
         drop(state);
         if let Some(parent) = path.parent() {
             notify_watchers(&self.watchers, parent);
@@ -542,6 +609,8 @@ impl FileSystem for MockFs {
         state.rename_calls += 1;
 
         if let Some(bytes) = state.files.remove(src) {
+            state.revisions.remove(src);
+            state.touch(dest);
             state.files.insert(dest.to_path_buf(), bytes);
             if let Some(m) = state.meta.remove(src) {
                 state.meta.insert(dest.to_path_buf(), m);
@@ -567,7 +636,10 @@ impl FileSystem for MockFs {
             for d in moved_dirs {
                 state.dirs.remove(&d);
                 let rel = d.strip_prefix(src).unwrap();
-                state.dirs.insert(dest.join(rel));
+                let target = dest.join(rel);
+                state.dirs.insert(target.clone());
+                state.revisions.remove(&d);
+                state.touch(&target);
             }
             let moved_files: Vec<(PathBuf, Vec<u8>)> = state
                 .files
@@ -578,7 +650,10 @@ impl FileSystem for MockFs {
             for (f, b) in moved_files {
                 state.files.remove(&f);
                 let rel = f.strip_prefix(src).unwrap();
-                state.files.insert(dest.join(rel), b);
+                let target = dest.join(rel);
+                state.files.insert(target.clone(), b);
+                state.revisions.remove(&f);
+                state.touch(&target);
             }
             let moved_meta: Vec<(PathBuf, MockMeta)> = state
                 .meta

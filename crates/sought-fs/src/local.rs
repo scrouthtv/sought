@@ -379,6 +379,34 @@ impl FileSystem for LocalFs {
         fs::canonicalize(path).ok()
     }
 
+    fn list_move_source(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
+        let listing = fs::read_dir(path).map_err(|error| error.to_string())?;
+        listing
+            .map(|entry| {
+                let entry = entry.map_err(|error| error.to_string())?;
+                self.stat_entry(&entry.path())
+            })
+            .collect()
+    }
+
+    fn move_source_stamp(&self, path: &Path) -> Result<Option<crate::MoveSourceStamp>, String> {
+        local_move_stamp(path).map_err(|error| format!("Cannot verify '{}': {error}", path.display()))
+    }
+
+    fn remove_copied_source(&self, path: &Path, expected: &crate::MoveSourceStamp) -> Result<(), String> {
+        let current = self.move_source_stamp(path)?;
+        // Removing the copied children changes their parent directory's revision.
+        // Match its identity here and let the empty-only removal check its contents.
+        if !current.as_ref().is_some_and(|stamp| {
+            stamp.identity == expected.identity && stamp.directory == expected.directory
+                && (expected.directory || stamp.revision == expected.revision)
+        }) {
+            return Err(format!("Source changed: '{}'", path.display()));
+        }
+        let result = if expected.directory { fs::remove_dir(path) } else { fs::remove_file(path) };
+        result.map_err(|error| format!("Cannot remove '{}': {error}", path.display()))
+    }
+
     fn local_path(&self, path: &Path) -> Option<PathBuf> {
         Some(path.to_path_buf())
     }
@@ -482,6 +510,71 @@ impl FileSystem for LocalFs {
             mime_type: None,
         })
     }
+}
+
+#[cfg(unix)]
+fn local_move_stamp(path: &Path) -> std::io::Result<Option<crate::MoveSourceStamp>> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Ok(None);
+    }
+    Ok(Some(crate::MoveSourceStamp {
+        identity: vec![metadata.dev(), metadata.ino()],
+        revision: vec![
+            metadata.size(),
+            metadata.mtime() as u64,
+            metadata.mtime_nsec() as u64,
+            metadata.ctime() as u64,
+            metadata.ctime_nsec() as u64,
+        ],
+        directory: metadata.is_dir(),
+    }))
+}
+
+#[cfg(windows)]
+fn local_move_stamp(path: &Path) -> std::io::Result<Option<crate::MoveSourceStamp>> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, GetFileInformationByHandle,
+    };
+    let file = OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // The open file keeps the handle valid. The API initializes info on success.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let info = unsafe { info.assume_init() };
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || (info.nFileIndexHigh == 0 && info.nFileIndexLow == 0)
+    {
+        return Ok(None);
+    }
+    let combine = |high, low| (u64::from(high) << 32) | u64::from(low);
+    let time = |value: windows_sys::Win32::Foundation::FILETIME| {
+        combine(value.dwHighDateTime, value.dwLowDateTime)
+    };
+    Ok(Some(crate::MoveSourceStamp {
+        identity: vec![
+            u64::from(info.dwVolumeSerialNumber),
+            combine(info.nFileIndexHigh, info.nFileIndexLow),
+            time(info.ftCreationTime),
+        ],
+        revision: vec![
+            combine(info.nFileSizeHigh, info.nFileSizeLow),
+            time(info.ftLastWriteTime),
+        ],
+        directory: info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+    }))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn local_move_stamp(_path: &Path) -> std::io::Result<Option<crate::MoveSourceStamp>> {
+    Ok(None)
 }
 
 #[cfg(test)]
