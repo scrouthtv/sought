@@ -64,24 +64,28 @@ Implementation: [`crates/sought-apps/src/windows.rs`](../crates/sought-apps/src/
 
 ### Discovering Available Openers
 
-1. **Current default (`apps_for_file`)**:
-   - Queries `AssocQueryStringW` for the file's `.ext` with `ASSOCSTR_EXECUTABLE` and `ASSOCSTR_FRIENDLYAPPNAME`, marking the returned executable `is_default = true`.
-2. **Recently used / associated openers**:
-   - Reads `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.ext\OpenWithList` in `MRUList` order, resolving full executable paths through `SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\<exe>` (`HKCU` then `HKLM`).
-3. **All Applications (`all_apps`)**:
-   - Enumerates subkeys under `SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths` in both `HKCU` and `HKLM`, deduplicated case-insensitively and sorted by display name.
+1. **Current default & registered openers (`apps_for_file`)**:
+   - Initializes COM STA (`CoInitializeEx`) for Shell API calls on worker threads.
+   - Queries `AssocQueryStringW` for the file's `.ext` with `ASSOCSTR_EXECUTABLE`, `ASSOCSTR_APPID`, and `ASSOCSTR_FRIENDLYAPPNAME` to identify the default handler.
+   - Enumerates all registered Win32 and MSIX/UWP handlers via `SHAssocEnumHandlers(dot_ext, ASSOC_FILTER_NONE)` (`IEnumAssocHandlers` / `IAssocHandler`), reading `GetName()`, `GetUIName()`, `GetIconLocation()` (preserving negative resource IDs), and `IsRecommended()`.
+   - Orders the default handler first, followed by recommended handlers, then remaining registered handlers (alphabetically).
+   - Falls back to `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.ext\OpenWithList` (with `App Paths` + environment-variable expansion) only if `SHAssocEnumHandlers` fails or returns empty.
+2. **All Applications (`all_apps`)**:
+   - Enumerates installed desktop and MSIX/UWP applications via `SHGetKnownFolderItem(&FOLDERID_AppsFolder)` (`IEnumShellItems` / `IShellItem`), using `SIGDN_NORMALDISPLAY` for localized display names and `SIGDN_PARSING` for launch IDs.
+   - Merges `HKCU`/`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths` entries (expanding `%env%` variables and stripping quotes), deduplicated case-insensitively and sorted by display name.
 
 ### Launching & App Icons
 
-- **Launch (`launch_app`)**: Spawns the selected executable path with the target file path as an argument and null stdio.
-- **Icons**: Uses `icons_win::extract_shell_icon(path, 32)` (Win32 Shell `HICON` → 32-bit RGBA `IconHandle::Rgba`).
+- **Open default (`open_default`)**: Invokes Win32 `ShellExecuteExW` directly (`lpVerb = "open"`, `SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI`, parent directory as `lpDirectory`), avoiding intermediate shells and reporting real Win32 errors.
+- **Launch (`launch_app`)**: Matches `app_id` against `SHAssocEnumHandlers(dot_ext, ASSOC_FILTER_NONE)` and invokes `IAssocHandler::Invoke` with a `SHCreateDataObject` PIDL (supporting Win32, DDE, and MSIX/UWP handlers). Falls back to spawning the env-expanded executable with the file's parent directory as `current_dir`.
+- **Icons**: Uses `icons_win::extract_resource_icon(path, index, 32)` (`SHDefExtractIconW`, supporting both zero-based indices and negative resource IDs returned by `IAssocHandler::GetIconLocation`), falling back to `extract_shell_icon`.
 
 ### Persistently Setting the Default Opener
 
 - **`DefaultAppSupport::SystemChooser`**:
   - Windows 10 and Windows 11 protect `HKCU\...\FileExts\.ext\UserChoice` with a cryptographic hash (and the UserChoice Protection Driver on modern Windows 11). Programmatic default-app overrides (`OAIF_ALLOW_REGISTRATION`, direct registry edits) are ignored or blocked by the OS.
   - Because of this, `sought` does **not** attempt to write `UserChoice` or show the Shift-hold **"Always open with"** label on Windows.
-  - Instead, the `Open With` dialog displays a **"Change default in Windows..."** button that invokes `SHOpenWithDialog(NULL, &OPENASINFO { pcszFile, pcszClass: NULL, oaifInFlags: OAIF_EXEC })` so the user can choose the default app and click **Always** in Windows' trusted system UI.
+  - Instead, the `Open With` dialog displays a **"Change default in Windows..."** button that passes the main window's native `HWND` to `SHOpenWithDialog(hwnd, &OPENASINFO { pcszFile, pcszClass: NULL, oaifInFlags: OAIF_EXEC })` so the chooser stays modal above `sought` and lets the user click **Always** in Windows' trusted system UI.
 
 ---
 
@@ -117,5 +121,5 @@ Implementation: [`crates/sought-apps/src/macos.rs`](../crates/sought-apps/src/ma
 | Platform | Recommended Openers | All Applications | Set OS-Wide Default | `DefaultAppSupport` |
 | --- | --- | --- | --- | --- |
 | **Linux** | `xdg-mime` parent chain + `mimeapps.list` + `mimeinfo.cache` + targeted `.desktop` files | Recursive XDG `applications/` scan | Atomic write to `$XDG_CONFIG_HOME/mimeapps.list` (`[Default Applications]`) | `Direct` |
-| **Windows** | `AssocQueryStringW` + `FileExts\.ext\OpenWithList` + `App Paths` | `HKCU`/`HKLM` `App Paths` enumeration | `SHOpenWithDialog(OAIF_EXEC)` native chooser (due to `UserChoice` hash/UCPD) | `SystemChooser` |
+| **Windows** | `SHAssocEnumHandlers(ASSOC_FILTER_NONE)` + `AssocQueryStringW` (Win32 + MSIX/UWP, `OpenWithList` fallback) | `FOLDERID_AppsFolder` + `App Paths` (env-expanded) | `SHOpenWithDialog(hwnd, OAIF_EXEC)` native chooser (due to `UserChoice` hash/UCPD) | `SystemChooser` |
 | **macOS** | `NSWorkspace` `URLForApplicationToOpenURL` / `URLsForApplicationsToOpenURL` | `/Applications`, `/System/Applications`, `~/Applications` (depth 2) | `NSWorkspace` `setDefaultApplicationAtURL:toOpenContentType:completionHandler:` | `Direct` |

@@ -192,8 +192,9 @@ impl IconResolver {
         #[cfg(windows)]
         {
             for app in apps {
-                if let Some(sought_apps::AppIconSource::WindowsResource { path, .. }) = &app.icon
-                    && let Some(h) = crate::icons_win::extract_shell_icon(path, 32)
+                if let Some(sought_apps::AppIconSource::WindowsResource { path, index }) =
+                    &app.icon
+                    && let Some(h) = crate::icons_win::extract_resource_icon(path, *index, 32)
                 {
                     out.insert(app.id.clone(), IconHandle::Rgba(h));
                 }

@@ -273,13 +273,21 @@ impl Sought {
             crate::app_icon::apply_macos_app_icon();
 
             let Ok(display) = w.display_handle() else {
-                return (None, None);
+                return (None, None, None);
             };
             let Ok(handle) = w.window_handle() else {
-                return (None, None);
+                return (None, None, None);
             };
             #[cfg(windows)]
-            crate::app_icon::apply_windows_window_icon(handle.as_raw());
+            let owner_hwnd = match handle.as_raw() {
+                raw_window_handle::RawWindowHandle::Win32(win32) => {
+                    crate::app_icon::apply_windows_window_icon(handle.as_raw());
+                    Some(win32.hwnd.get())
+                }
+                _ => None,
+            };
+            #[cfg(not(windows))]
+            let owner_hwnd: Option<isize> = None;
             #[cfg(target_os = "linux")]
             if let raw_window_handle::RawDisplayHandle::Wayland(d) = display.as_raw() {
                 clipboard_attach.attach_wayland_display(d.display.as_ptr());
@@ -288,10 +296,13 @@ impl Sought {
             let dnd_rx = dnd_attach.attach_window(display.as_raw(), handle.as_raw());
             let gesture_rx =
                 gestures_attach.attach_window(main_window, display.as_raw(), handle.as_raw());
-            (dnd_rx, gesture_rx)
+            (owner_hwnd, dnd_rx, gesture_rx)
         })
-        .then(|(dnd_rx, gesture_rx)| {
+        .then(|(owner_hwnd, dnd_rx, gesture_rx)| {
             let mut tasks = Vec::new();
+            if owner_hwnd.is_some() {
+                tasks.push(Task::done(Message::MainWindowHandleAttached(owner_hwnd)));
+            }
             if let Some(rx) = dnd_rx {
                 tasks.push(Task::stream(rx).map(Message::ExternalInbound));
             }
@@ -1430,9 +1441,10 @@ impl Sought {
                     let close_task = window::close(win_id);
                     if let Some(local_path) = self.active_panel().fs.local_path(&state.path) {
                         let registry = Arc::clone(&self.app_registry);
+                        let owner_hwnd = self.windows.main_hwnd;
                         let task = tasks::spawn_blocking(move || {
                             Message::LaunchFinished(
-                                registry.open_system_default_chooser(&local_path),
+                                registry.open_system_default_chooser(&local_path, owner_hwnd),
                             )
                         });
                         return Task::batch([close_task, task]);
@@ -1592,6 +1604,10 @@ impl Sought {
                 if let Err(err) = result {
                     eprintln!("Warning: {err}");
                 }
+                Task::none()
+            }
+            Message::MainWindowHandleAttached(hwnd) => {
+                self.windows.main_hwnd = hwnd;
                 Task::none()
             }
             Message::LaunchFinished(result) => {

@@ -46,6 +46,7 @@ impl OptionsState {
 
 pub struct WindowState {
     pub(super) main: window::Id,
+    pub(super) main_hwnd: Option<isize>,
     pub(super) focused: Option<window::Id>,
     pub(super) about: Option<window::Id>,
     pub(super) command_help: Option<window::Id>,
@@ -59,6 +60,7 @@ impl WindowState {
     pub(super) fn new(main: window::Id, size: Size) -> Self {
         Self {
             main,
+            main_hwnd: None,
             focused: Some(main),
             about: None,
             command_help: None,

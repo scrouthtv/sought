@@ -345,6 +345,7 @@ pub enum Message {
         error: Option<String>,
     },
     SessionSaved(Result<(), String>),
+    MainWindowHandleAttached(Option<isize>),
     LaunchFinished(Result<(), String>),
     FsWatchTick,
     FsWatchStarted {

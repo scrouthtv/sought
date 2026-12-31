@@ -11,11 +11,11 @@ use windows_sys::Win32::System::Com::{
 };
 use windows_sys::Win32::UI::Controls::{ImageList_GetIcon, ILD_TRANSPARENT};
 use windows_sys::Win32::UI::Shell::{
-    SHGetFileInfoW, SHGetImageList, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SYSICONINDEX,
-    SHIL_EXTRALARGE, SHIL_JUMBO,
+    SHDefExtractIconW, SHGetFileInfoW, SHGetImageList, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+    SHGFI_SYSICONINDEX, SHIL_EXTRALARGE, SHIL_JUMBO,
 };
 use windows_sys::core::GUID;
-use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 
 struct ComGuard {
     should_uninit: bool,
@@ -57,64 +57,36 @@ impl Drop for GdiObjectGuard {
     }
 }
 
-/// Extract the native Windows Shell icon (including Windows 11 special folders like
-/// Documents, Downloads, OneDrive, and file associations) as a 32-bit RGBA `image::Handle`.
-///
-/// Requests `SHIL_JUMBO` (256×256) when `desired_px > 48`, `SHIL_EXTRALARGE` (48×48) when
-/// `desired_px > 32`, and `SHGFI_LARGEICON` (32×32) otherwise — falling back to
-/// `SHGFI_LARGEICON` if `SHGetImageList` fails.
-pub fn extract_shell_icon(path: &Path, desired_px: u16) -> Option<image::Handle> {
+/// Extract an icon by path and index (or negative resource ID) via `SHDefExtractIconW`,
+/// falling back to `extract_shell_icon` when extraction fails.
+pub fn extract_resource_icon(path: &Path, index: i32, desired_px: u16) -> Option<image::Handle> {
     let _com_guard = ComGuard::init();
-
     let wide: Vec<u16> = path
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
 
+    let mut h_icon: HICON = std::ptr::null_mut();
+    let size = u32::from(desired_px);
+    let hr = unsafe {
+        SHDefExtractIconW(
+            wide.as_ptr(),
+            index,
+            0,
+            &mut h_icon,
+            std::ptr::null_mut(),
+            size,
+        )
+    };
+    if hr == S_OK && !h_icon.is_null() {
+        return unsafe { hicon_to_rgba(h_icon) };
+    }
+    extract_shell_icon(path, desired_px)
+}
+
+unsafe fn hicon_to_rgba(h_icon: HICON) -> Option<image::Handle> {
     unsafe {
-        let mut h_icon = std::ptr::null_mut();
-
-        if desired_px > 32 {
-            let mut shfi: SHFILEINFOW = std::mem::zeroed();
-            let res = SHGetFileInfoW(
-                wide.as_ptr(),
-                0,
-                &mut shfi,
-                std::mem::size_of::<SHFILEINFOW>() as u32,
-                SHGFI_SYSICONINDEX,
-            );
-            if res != 0 {
-                // IID_IImageList: {46EB5926-582E-4017-9FDF-E8998DAA0950}
-                const IID_IIMAGELIST: GUID = GUID::from_u128(0x46eb5926_582e_4017_9fdf_e8998daa0950);
-                let shil = if desired_px > 48 {
-                    SHIL_JUMBO
-                } else {
-                    SHIL_EXTRALARGE
-                };
-                let mut himl = std::ptr::null_mut();
-                if SHGetImageList(shil as i32, &IID_IIMAGELIST, &mut himl) == S_OK
-                    && !himl.is_null()
-                {
-                    h_icon = ImageList_GetIcon(himl as _, shfi.iIcon, ILD_TRANSPARENT);
-                }
-            }
-        }
-
-        if h_icon.is_null() {
-            let mut shfi: SHFILEINFOW = std::mem::zeroed();
-            let res = SHGetFileInfoW(
-                wide.as_ptr(),
-                0,
-                &mut shfi,
-                std::mem::size_of::<SHFILEINFOW>() as u32,
-                SHGFI_ICON | SHGFI_LARGEICON,
-            );
-            if res == 0 || shfi.hIcon.is_null() {
-                return None;
-            }
-            h_icon = shfi.hIcon;
-        }
         let mut info: ICONINFO = std::mem::zeroed();
         if GetIconInfo(h_icon, &mut info) == 0 {
             DestroyIcon(h_icon);
@@ -198,5 +170,67 @@ pub fn extract_shell_icon(path: &Path, desired_px: u16) -> Option<image::Handle>
         }
 
         Some(image::Handle::from_rgba(width as u32, height as u32, bgra))
+    }
+}
+
+/// Extract the native Windows Shell icon (including Windows 11 special folders like
+/// Documents, Downloads, OneDrive, and file associations) as a 32-bit RGBA `image::Handle`.
+///
+/// Requests `SHIL_JUMBO` (256×256) when `desired_px > 48`, `SHIL_EXTRALARGE` (48×48) when
+/// `desired_px > 32`, and `SHGFI_LARGEICON` (32×32) otherwise — falling back to
+/// `SHGFI_LARGEICON` if `SHGetImageList` fails.
+pub fn extract_shell_icon(path: &Path, desired_px: u16) -> Option<image::Handle> {
+    let _com_guard = ComGuard::init();
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let mut h_icon = std::ptr::null_mut();
+
+        if desired_px > 32 {
+            let mut shfi: SHFILEINFOW = std::mem::zeroed();
+            let res = SHGetFileInfoW(
+                wide.as_ptr(),
+                0,
+                &mut shfi,
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_SYSICONINDEX,
+            );
+            if res != 0 {
+                // IID_IImageList: {46EB5926-582E-4017-9FDF-E8998DAA0950}
+                const IID_IIMAGELIST: GUID = GUID::from_u128(0x46eb5926_582e_4017_9fdf_e8998daa0950);
+                let shil = if desired_px > 48 {
+                    SHIL_JUMBO
+                } else {
+                    SHIL_EXTRALARGE
+                };
+                let mut himl = std::ptr::null_mut();
+                if SHGetImageList(shil as i32, &IID_IIMAGELIST, &mut himl) == S_OK
+                    && !himl.is_null()
+                {
+                    h_icon = ImageList_GetIcon(himl as _, shfi.iIcon, ILD_TRANSPARENT);
+                }
+            }
+        }
+
+        if h_icon.is_null() {
+            let mut shfi: SHFILEINFOW = std::mem::zeroed();
+            let res = SHGetFileInfoW(
+                wide.as_ptr(),
+                0,
+                &mut shfi,
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON,
+            );
+            if res == 0 || shfi.hIcon.is_null() {
+                return None;
+            }
+            h_icon = shfi.hIcon;
+        }
+        hicon_to_rgba(h_icon)
     }
 }

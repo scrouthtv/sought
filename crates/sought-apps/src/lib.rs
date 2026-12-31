@@ -76,7 +76,13 @@ pub trait AppRegistry: Send + Sync {
     ) -> Result<(), String>;
 
     /// Open the OS-native "Open with" / default-app chooser (used on Windows).
-    fn open_system_default_chooser(&self, path: &Path) -> Result<(), String>;
+    /// `owner_hwnd` is an optional native parent window handle (`HWND` on Windows)
+    /// so the chooser stays modal above the calling window.
+    fn open_system_default_chooser(
+        &self,
+        path: &Path,
+        owner_hwnd: Option<isize>,
+    ) -> Result<(), String>;
 }
 
 /// Production [`AppRegistry`] backed by the host operating system.
@@ -191,14 +197,18 @@ impl AppRegistry for SystemAppRegistry {
         }
     }
 
-    fn open_system_default_chooser(&self, path: &Path) -> Result<(), String> {
+    fn open_system_default_chooser(
+        &self,
+        path: &Path,
+        owner_hwnd: Option<isize>,
+    ) -> Result<(), String> {
         #[cfg(windows)]
         {
-            windows::open_system_default_chooser(path)
+            windows::open_system_default_chooser(path, owner_hwnd)
         }
         #[cfg(not(windows))]
         {
-            let _ = path;
+            let _ = (path, owner_hwnd);
             Err("System default chooser is only used on Windows".to_string())
         }
     }
@@ -333,7 +343,11 @@ impl AppRegistry for MockAppRegistry {
         Ok(())
     }
 
-    fn open_system_default_chooser(&self, path: &Path) -> Result<(), String> {
+    fn open_system_default_chooser(
+        &self,
+        path: &Path,
+        _owner_hwnd: Option<isize>,
+    ) -> Result<(), String> {
         self.inner
             .lock()
             .unwrap()
