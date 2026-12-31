@@ -171,7 +171,7 @@ fn safe_elevated_fs_handle_bound_operations_roundtrip() {
     let renamed_dir = root.join("sub2");
     fs.create_dir(&renamed_dir).expect("create_dir sub2");
     let renamed = renamed_dir.join("moved.txt");
-    assert_eq!(fs.try_rename(&data_file, &renamed).unwrap(), true);
+    assert!(fs.try_rename(&data_file, &renamed).unwrap());
     assert!(!fs.exists(&data_file));
     assert!(fs.exists(&renamed));
 
