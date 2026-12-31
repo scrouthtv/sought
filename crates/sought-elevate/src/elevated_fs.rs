@@ -20,10 +20,6 @@ impl ElevatedFs {
         Self { client }
     }
 
-    pub fn client(&self) -> &Arc<IpcClient> {
-        &self.client
-    }
-
     fn unexpected(resp: Response) -> FsError {
         match resp {
             Response::Err(err) => err,
@@ -237,16 +233,6 @@ impl FileSystem for ElevatedFs {
             dest: dest.to_path_buf(),
         })? {
             Response::Bool(ok) => Ok(ok),
-            other => Err(Self::unexpected(other)),
-        }
-    }
-
-    fn try_copy_file(&self, src: &Path, dest: &Path) -> Result<Option<u64>, FsError> {
-        match self.client.call(&Request::TryCopyFile {
-            src: src.to_path_buf(),
-            dest: dest.to_path_buf(),
-        })? {
-            Response::OptU64(n) => Ok(n),
             other => Err(Self::unexpected(other)),
         }
     }

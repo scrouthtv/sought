@@ -20,8 +20,8 @@ use windows_sys::Win32::Security::Cryptography::{
     BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
 };
 use windows_sys::Win32::Security::{
-    EqualSid, IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid,
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
@@ -45,11 +45,12 @@ const SDDL_REVISION_1: u32 = 1;
 const CONNECT_TIMEOUT_MS: u32 = 120_000;
 const INFINITE_MS: u32 = u32::MAX;
 
+pub(crate) fn to_wide_nul(s: &std::ffi::OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
 fn to_wide(s: &str) -> Vec<u16> {
-    std::ffi::OsStr::new(s)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
+    to_wide_nul(std::ffi::OsStr::new(s))
 }
 
 /// Harden DLL search order on helper startup so user-writable directories / CWD can never
@@ -103,7 +104,6 @@ pub(crate) fn verify_admin_protected_binary(path: &Path) -> Result<(), String> {
             unsafe {
                 IsWellKnownSid(owner_sid, WinBuiltinAdministratorsSid) != 0
                     || IsWellKnownSid(owner_sid, WinLocalSystemSid) != 0
-                    || EqualSid(owner_sid, owner_sid) == 0 // fallback never triggers
             }
         };
         unsafe {
@@ -160,14 +160,31 @@ fn generate_random_pipe_name() -> Result<String, ElevationError> {
     Ok(format!(r"\\.\pipe\sought-elev-{}-{hex}", std::process::id()))
 }
 
-struct OwnedHandle(HANDLE);
+pub(crate) struct OwnedHandle(pub(crate) HANDLE);
 
-// SAFETY: Win32 pipe, event, and process handles are safe to transfer across threads.
+// SAFETY: Win32 pipe, event, file, and process handles are safe to transfer across threads.
 unsafe impl Send for OwnedHandle {}
 
 impl OwnedHandle {
-    fn raw(&self) -> HANDLE {
+    pub(crate) fn raw(&self) -> HANDLE {
         self.0
+    }
+
+    pub(crate) fn into_file(self) -> std::fs::File {
+        use std::os::windows::io::FromRawHandle;
+        let raw = self.0;
+        std::mem::forget(self);
+        // SAFETY: `raw` is a valid, exclusively owned synchronous file handle.
+        unsafe { std::fs::File::from_raw_handle(raw) }
+    }
+}
+
+fn cancel_overlapped(handle: HANDLE, overlapped: &OVERLAPPED) {
+    let mut dummy: u32 = 0;
+    // SAFETY: waits for cancellation completion before `overlapped` leaves the stack.
+    unsafe {
+        CancelIoEx(handle, overlapped);
+        GetOverlappedResult(handle, overlapped, &mut dummy, 1);
     }
 }
 
@@ -274,11 +291,7 @@ impl Read for WindowsPipeStream {
 
         // Either the peer process exited or the read timeout elapsed: cancel overlapped I/O
         // and wait for cancellation completion before `overlapped` leaves the stack.
-        let mut dummy: u32 = 0;
-        unsafe {
-            CancelIoEx(self.pipe.raw(), &overlapped);
-            GetOverlappedResult(self.pipe.raw(), &overlapped, &mut dummy, 1);
-        }
+        cancel_overlapped(self.pipe.raw(), &overlapped);
         if wait == WAIT_OBJECT_0 + 1 {
             Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -545,20 +558,12 @@ pub fn spawn_and_connect(
                         )));
                     }
                 } else if wait == WAIT_OBJECT_0 + 1 {
-                    let mut dummy: u32 = 0;
-                    unsafe {
-                        CancelIoEx(pipe.raw(), &overlapped);
-                        GetOverlappedResult(pipe.raw(), &overlapped, &mut dummy, 1);
-                    }
+                    cancel_overlapped(pipe.raw(), &overlapped);
                     return Err(ElevationError::AuthFailed(
                         "Elevated helper exited before connecting to named pipe".into(),
                     ));
                 } else {
-                    let mut dummy: u32 = 0;
-                    unsafe {
-                        CancelIoEx(pipe.raw(), &overlapped);
-                        GetOverlappedResult(pipe.raw(), &overlapped, &mut dummy, 1);
-                    }
+                    cancel_overlapped(pipe.raw(), &overlapped);
                     return Err(ElevationError::AuthFailed(
                         "Timed out waiting for elevated helper to connect".into(),
                     ));

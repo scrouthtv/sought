@@ -8,10 +8,7 @@ pub mod ops;
 pub mod watch;
 pub mod worker;
 
-pub use error::{
-    diagnose_permission_denied, diagnose_permission_denied_with, is_io_permission_denied, FsAction,
-    FsError,
-};
+pub use error::{FsAction, FsError};
 pub use filter::{CompiledFilter, matches_filter, matches_filter_with_case};
 
 pub use format::{format_attr, format_relative_date, format_size, split_name_ext};
@@ -118,25 +115,6 @@ pub trait FileSystem: Send + Sync {
     /// Backends may override this to skip redundant sorting when the caller sorts immediately.
     fn read_directory_unsorted(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
         self.read_directory(path)
-    }
-    /// Recursively count files and bytes for transfer progress estimation.
-    fn scan_totals(&self, path: &Path) -> Result<(usize, u64), FsError> {
-        self.scan_totals_cancellable(path, &|| false)?
-            .ok_or_else(|| FsError::Other("Transfer scan cancelled".to_owned()))
-    }
-    /// Walk a source tree for transfer totals, returning `None` if cancelled.
-    ///
-    /// The default checks cancellation between entries read by
-    /// [`Self::read_directory_unsorted`]. Backends with streaming directory reads can
-    /// override it to check before reading each entry.
-    fn scan_totals_cancellable(
-        &self,
-        path: &Path,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Option<(usize, u64)>, FsError> {
-        let mut totals = (0, 0);
-        let completed = scan_totals_default(self, path, cancelled, &mut totals)?;
-        Ok((completed && !cancelled()).then_some(totals))
     }
     /// Returns `true` if `path` exists (including symlinks).
     fn exists(&self, path: &Path) -> bool;
@@ -375,30 +353,6 @@ fn entry_name_chars(
     name.chars()
         .chain((!entry.ext.is_empty()).then_some('.'))
         .chain(entry.ext.chars())
-}
-
-fn scan_totals_default<F: FileSystem + ?Sized>(
-    fs: &F,
-    path: &Path,
-    cancelled: &dyn Fn() -> bool,
-    totals: &mut (usize, u64),
-) -> Result<bool, FsError> {
-    if cancelled() {
-        return Ok(false);
-    }
-    if fs.is_dir(path) {
-        for entry in fs.read_directory_unsorted(path)? {
-            if entry.kind != EntryKind::Parent
-                && !scan_totals_default(fs, &entry.path, cancelled, totals)?
-            {
-                return Ok(false);
-            }
-        }
-    } else {
-        totals.0 += 1;
-        totals.1 += fs.file_size(path).unwrap_or(0);
-    }
-    Ok(true)
 }
 
 fn cmp_chars_ci(
@@ -733,16 +687,16 @@ mod tests {
         };
         let source = Path::new("/mock/tree");
 
-        assert_eq!(
-            fs.scan_totals_cancellable(source, &cancelled).unwrap(),
-            None
-        );
+        let mut totals = (0, 0);
+        assert!(!ops::scan_totals_best_effort(&fs, source, &cancelled, &mut totals).unwrap());
         assert_eq!(checks.get(), 5);
-        assert_eq!(fs.scan_totals(source).unwrap(), (32, 160));
-        assert_eq!(
-            LocalFs.scan_totals_cancellable(source, &|| true).unwrap(),
-            None
-        );
+
+        let mut full_totals = (0, 0);
+        assert!(ops::scan_totals_best_effort(&fs, source, &|| false, &mut full_totals).unwrap());
+        assert_eq!(full_totals, (32, 160));
+
+        let mut local_totals = (0, 0);
+        assert!(!ops::scan_totals_best_effort(&LocalFs, source, &|| true, &mut local_totals).unwrap());
     }
 
     #[test]
@@ -754,8 +708,14 @@ mod tests {
         fs.add_file("/mock/tree/a.txt", b"hello".as_slice());
         fs.add_file("/mock/tree/sub/b.bin", vec![0u8; 128]);
 
-        assert_eq!(fs.scan_totals(Path::new("/mock/tree")).unwrap(), (2, 133));
-        assert_eq!(fs.scan_totals(Path::new("/mock/tree/empty")).unwrap(), (0, 0));
-        assert_eq!(fs.scan_totals(Path::new("/mock/tree/a.txt")).unwrap(), (1, 5));
+        let scan = |p: &str| {
+            let mut totals = (0, 0);
+            assert!(ops::scan_totals_best_effort(&fs, Path::new(p), &|| false, &mut totals).unwrap());
+            totals
+        };
+
+        assert_eq!(scan("/mock/tree"), (2, 133));
+        assert_eq!(scan("/mock/tree/empty"), (0, 0));
+        assert_eq!(scan("/mock/tree/a.txt"), (1, 5));
     }
 }

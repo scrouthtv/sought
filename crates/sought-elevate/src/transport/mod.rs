@@ -78,3 +78,100 @@ pub fn spawn_and_connect(
         ))
     }
 }
+
+/// Ensure `FD_CLOEXEC` is set on `fd` so child processes cannot inherit the IPC channel.
+#[cfg(unix)]
+pub fn set_cloexec(fd: std::os::unix::io::RawFd) -> Result<(), String> {
+    // SAFETY: valid fcntl F_GETFD / F_SETFD calls on an open file descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(format!(
+            "fcntl(F_GETFD) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if (flags & libc::FD_CLOEXEC) == 0 {
+        let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+        if rc < 0 {
+            return Err(format!(
+                "fcntl(F_SETFD, FD_CLOEXEC) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", debug_assertions)))]
+pub(crate) struct SocketCleanup(pub(crate) std::path::PathBuf);
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", debug_assertions)))]
+impl Drop for SocketCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", debug_assertions)))]
+pub(crate) fn random_socket_path(base_dir: std::path::PathBuf) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NONCE: AtomicU64 = AtomicU64::new(1);
+    let n = NONCE.fetch_add(1, Ordering::Relaxed);
+    base_dir.join(format!("sought-elev-{}-{n}.sock", std::process::id()))
+}
+
+/// Bind a `0600` non-inheritable (`FD_CLOEXEC`) Unix listener at `sock_path`.
+#[cfg(any(target_os = "linux", all(target_os = "macos", debug_assertions)))]
+pub fn bind_private_listener(
+    sock_path: &std::path::Path,
+) -> Result<std::os::unix::net::UnixListener, ElevationError> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let _ = std::fs::remove_file(sock_path);
+    let listener = std::os::unix::net::UnixListener::bind(sock_path)
+        .map_err(|e| ElevationError::IpcError(format!("Failed to bind socket: {e}")))?;
+    set_cloexec(listener.as_raw_fd()).map_err(ElevationError::IpcError)?;
+    std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| ElevationError::IpcError(format!("Failed to chmod socket: {e}")))?;
+    Ok(listener)
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", debug_assertions)))]
+pub(crate) fn accept_with_child_wait(
+    listener: &std::os::unix::net::UnixListener,
+    child: &mut std::process::Child,
+    timeout: Duration,
+    on_child_exit: impl Fn(std::process::ExitStatus) -> Option<ElevationError>,
+) -> Result<std::os::unix::net::UnixStream, ElevationError> {
+    use std::os::unix::io::AsRawFd;
+    use std::time::Instant;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                set_cloexec(stream.as_raw_fd()).map_err(ElevationError::IpcError)?;
+                let _ = stream.set_nonblocking(false);
+                return Ok(stream);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if let Ok(Some(status)) = child.try_wait()
+                    && let Some(err) = on_child_exit(status)
+                {
+                    return Err(err);
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    return Err(ElevationError::AuthFailed(
+                        "Timed out waiting for elevated helper".into(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                return Err(ElevationError::IpcError(format!("Accept failed: {err}")));
+            }
+        }
+    }
+}

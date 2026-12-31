@@ -607,11 +607,11 @@ fn copy_permission_elevate_single_prompts_again_for_next_file() {
     let p1 = wait_for_permission_prompt(&op);
     assert_eq!(p1.action, FsAction::CreateWrite);
     assert_eq!(p1.path, PathBuf::from("/dst/a.txt"));
-    op.resolve_permission(PermissionResolution::ElevateSingle(elevated.clone()));
+    assert!(op.resolve_permission_for(p1.id, PermissionResolution::ElevateSingle(elevated.clone())));
 
     let p2 = wait_for_permission_prompt(&op);
     assert_eq!(p2.path, PathBuf::from("/dst/b.txt"));
-    op.resolve_permission(PermissionResolution::Skip);
+    assert!(op.resolve_permission_for(p2.id, PermissionResolution::Skip));
 
     assert_eq!(op.wait().state, FileOpState::Completed);
     assert_eq!(
@@ -637,8 +637,8 @@ fn copy_permission_elevate_all_for_op_completes_without_reprompt() {
         PathBuf::from("/dst"),
     );
 
-    let _p1 = wait_for_permission_prompt(&op);
-    op.resolve_permission(PermissionResolution::ElevateAllForOp(elevated));
+    let p1 = wait_for_permission_prompt(&op);
+    assert!(op.resolve_permission_for(p1.id, PermissionResolution::ElevateAllForOp(elevated)));
 
     assert_eq!(op.wait().state, FileOpState::Completed);
     assert_eq!(
@@ -665,8 +665,8 @@ fn move_permission_skip_preserves_source() {
         PathBuf::from("/dst"),
     );
 
-    let _p = wait_for_permission_prompt(&op);
-    op.resolve_permission(PermissionResolution::Skip);
+    let p = wait_for_permission_prompt(&op);
+    assert!(op.resolve_permission_for(p.id, PermissionResolution::Skip));
 
     assert_eq!(op.wait().state, FileOpState::Completed);
     assert!(fs.exists(Path::new("/src/keep.txt")));
@@ -692,7 +692,7 @@ fn delete_interactive_pauses_and_elevates() {
     let p = wait_for_permission_prompt(&op);
     assert_eq!(p.op_kind, FileOpKind::Delete);
     assert_eq!(p.path, PathBuf::from("/protected/a.txt"));
-    op.resolve_permission(PermissionResolution::ElevateSingle(elevated));
+    assert!(op.resolve_permission_for(p.id, PermissionResolution::ElevateSingle(elevated)));
 
     assert_eq!(op.wait().state, FileOpState::Completed);
     assert!(!fs.exists(Path::new("/protected/a.txt")));
@@ -831,7 +831,7 @@ fn overwrite_source_read_denied_skip_preserves_destination() {
     let prompt = wait_for_permission_prompt(&op);
     assert_eq!(prompt.action, FsAction::OpenRead);
     assert_eq!(prompt.path, PathBuf::from("/src/a.txt"));
-    op.resolve_permission(PermissionResolution::Skip);
+    assert!(op.resolve_permission_for(prompt.id, PermissionResolution::Skip));
 
     let prog = op.wait();
     assert_eq!(prog.state, FileOpState::Completed);
@@ -865,7 +865,7 @@ fn overwrite_source_read_denied_cancel_preserves_destination() {
     let prompt = wait_for_permission_prompt(&op);
     assert_eq!(prompt.action, FsAction::OpenRead);
     assert_eq!(prompt.path, PathBuf::from("/src/a.txt"));
-    op.resolve_permission(PermissionResolution::Cancel);
+    assert!(op.resolve_permission_for(prompt.id, PermissionResolution::Cancel));
 
     let prog = op.wait();
     assert_eq!(prog.state, FileOpState::Cancelled);
@@ -903,7 +903,7 @@ fn elevated_overwrite_write_failure_preserves_destination_and_cleans_stage() {
     let prompt = wait_for_permission_prompt(&op);
     assert_eq!(prompt.action, FsAction::Overwrite);
     assert_eq!(prompt.path, PathBuf::from("/dst/a.txt"));
-    op.resolve_permission(PermissionResolution::ElevateSingle(failing_elev));
+    assert!(op.resolve_permission_for(prompt.id, PermissionResolution::ElevateSingle(failing_elev)));
 
     let prog = op.wait();
     assert!(
@@ -950,7 +950,7 @@ fn elevated_overwrite_cancel_after_approval_preserves_destination_and_cleans_sta
     let prompt = wait_for_permission_prompt(&op);
     assert_eq!(prompt.action, FsAction::Overwrite);
     assert_eq!(prompt.path, PathBuf::from("/dst/a.txt"));
-    op.resolve_permission(PermissionResolution::ElevateSingle(cancelling_elev));
+    assert!(op.resolve_permission_for(prompt.id, PermissionResolution::ElevateSingle(cancelling_elev)));
 
     let prog = op.wait();
     assert_eq!(prog.state, FileOpState::Cancelled);
@@ -985,7 +985,7 @@ fn elevated_overwrite_single_commits_staged_replacement() {
     let prompt = wait_for_permission_prompt(&op);
     assert_eq!(prompt.action, FsAction::Overwrite);
     assert_eq!(prompt.path, PathBuf::from("/dst/a.txt"));
-    op.resolve_permission(PermissionResolution::ElevateSingle(elevated));
+    assert!(op.resolve_permission_for(prompt.id, PermissionResolution::ElevateSingle(elevated)));
 
     let prog = op.wait();
     assert_eq!(prog.state, FileOpState::Completed);
@@ -1017,7 +1017,7 @@ fn move_overwrite_rename_denied_skip_preserves_destination() {
 
     let prompt = wait_for_permission_prompt(&op);
     assert_eq!(prompt.action, FsAction::Rename);
-    op.resolve_permission(PermissionResolution::Skip);
+    assert!(op.resolve_permission_for(prompt.id, PermissionResolution::Skip));
 
     let prog = op.wait();
     assert_eq!(prog.state, FileOpState::Completed);
@@ -1265,7 +1265,7 @@ fn copy_folder_with_unreadable_child_dir_prompts_and_elevates() {
     let prompt = wait_for_permission_prompt(&op);
     assert_eq!(prompt.action, FsAction::ReadDir);
     assert_eq!(prompt.path, PathBuf::from("/src/secret"));
-    op.resolve_permission(PermissionResolution::ElevateSingle(elevated));
+    assert!(op.resolve_permission_for(prompt.id, PermissionResolution::ElevateSingle(elevated)));
 
     let prog = op.wait();
     assert_eq!(prog.state, FileOpState::Completed);
@@ -1300,7 +1300,7 @@ fn copy_folder_with_unreadable_child_dir_skip_copies_readable_files() {
     let prompt = wait_for_permission_prompt(&op);
     assert_eq!(prompt.action, FsAction::ReadDir);
     assert_eq!(prompt.path, PathBuf::from("/src/secret"));
-    op.resolve_permission(PermissionResolution::Skip);
+    assert!(op.resolve_permission_for(prompt.id, PermissionResolution::Skip));
 
     let prog = op.wait();
     assert_eq!(prog.state, FileOpState::Completed);

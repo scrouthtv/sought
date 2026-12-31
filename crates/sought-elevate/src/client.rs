@@ -26,8 +26,6 @@ impl ByteStream for Box<dyn ByteStream> {
     }
 }
 
-impl ByteStream for std::fs::File {}
-
 #[cfg(unix)]
 impl ByteStream for std::os::unix::net::UnixStream {
     fn is_peer_alive(&self) -> bool {

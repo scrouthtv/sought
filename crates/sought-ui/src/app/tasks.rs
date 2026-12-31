@@ -776,13 +776,4 @@ impl Sought {
             }
         }
     }
-
-    pub(super) fn handle_delete_finished(&mut self, error: Option<String>) -> Task<Message> {
-        self.active_panel_mut().select_none();
-        let has_err = error.is_some();
-        if let Some(err) = error {
-            self.active_panel_mut().error = Some(err);
-        }
-        self.reload_all_tabs(has_err, None)
-    }
 }

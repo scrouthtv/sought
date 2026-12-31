@@ -346,10 +346,6 @@ fn dispatch_request(
             Ok(b) => Response::Bool(b),
             Err(e) => Response::Err(e),
         },
-        Request::TryCopyFile { src, dest } => match fs.try_copy_file(&src, &dest) {
-            Ok(n) => Response::OptU64(n),
-            Err(e) => Response::Err(e),
-        },
         Request::SetPermissions { path, mode } => match fs.set_permissions(&path, mode) {
             Ok(()) => Response::Unit,
             Err(e) => Response::Err(e),

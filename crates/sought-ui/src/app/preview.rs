@@ -112,26 +112,6 @@ impl Sought {
         self.open_preview_entry(entry, fs)
     }
 
-    pub(super) fn handle_preview_elevation_prompt_ready(
-        &mut self,
-        entry: sought_fs::FileEntry,
-        detail: String,
-    ) -> Task<Message> {
-        let summary = format!("Opening '{}' requires elevated privileges.", entry.path.display());
-        let err = sought_fs::FsError::permission_denied(
-            sought_fs::FsAction::OpenRead,
-            entry.path.clone(),
-            None,
-            detail,
-            "Permission denied",
-        );
-        self.prompt_elevation(
-            super::elevation::PendingElevation::PreviewFile { entry },
-            summary,
-            &err,
-        )
-    }
-
     pub(super) fn open_preview_entry(
         &mut self,
         entry: sought_fs::FileEntry,

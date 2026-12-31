@@ -2,7 +2,6 @@ use super::message::{FsRef, LoadMode, Message, Side};
 use super::tasks::spawn_blocking;
 use super::Sought;
 use iced::Task;
-use sought_clipboard::ClipboardData;
 use sought_elevate::{ElevationError, ElevationManager, ElevationStatus};
 use sought_fs::{FileEntry, FileSystem, FsError, PermissionResolution};
 use std::collections::HashMap;
@@ -25,13 +24,6 @@ pub enum PendingElevation {
         target: PathBuf,
         name: String,
     },
-    CreateFromClipboard {
-        side: Side,
-        tab_id: u64,
-        target: PathBuf,
-        filename: String,
-        data: ClipboardData,
-    },
     BrowseDir {
         side: Side,
         tab_id: u64,
@@ -46,15 +38,11 @@ pub enum PendingElevation {
         mode: Option<u32>,
         readonly: bool,
     },
-    ActiveOpSingle {
+    ActiveOp {
         op_id: u64,
         prompt_id: u64,
         item_path: PathBuf,
-    },
-    ActiveOpAll {
-        op_id: u64,
-        prompt_id: u64,
-        item_path: PathBuf,
+        all_for_op: bool,
     },
 }
 
@@ -63,26 +51,25 @@ impl PendingElevation {
         match self {
             Self::CreateDir { .. } => "Elevate to create folder",
             Self::CreateFile { .. } => "Elevate to create file",
-            Self::CreateFromClipboard { .. } => "Elevate to save clipboard file",
             Self::BrowseDir { .. } => "Elevate to open folder",
             Self::PreviewFile { .. } => "Elevate to preview file",
             Self::SetPermissions { .. } => "Elevate to change permissions",
-            Self::ActiveOpSingle { .. } => "Elevate this item",
-            Self::ActiveOpAll { .. } => "Elevate entire operation",
+            Self::ActiveOp {
+                all_for_op: false, ..
+            } => "Elevate this item",
+            Self::ActiveOp {
+                all_for_op: true, ..
+            } => "Elevate entire operation",
         }
     }
 
     pub fn active_op_binding(&self) -> Option<(u64, u64, &Path)> {
         match self {
-            Self::ActiveOpSingle {
+            Self::ActiveOp {
                 op_id,
                 prompt_id,
                 item_path,
-            }
-            | Self::ActiveOpAll {
-                op_id,
-                prompt_id,
-                item_path,
+                ..
             } => Some((*op_id, *prompt_id, item_path.as_path())),
             _ => None,
         }
@@ -219,6 +206,30 @@ impl Sought {
         })
     }
 
+    pub(super) fn clear_all_elevated_read_roots(&mut self) {
+        for side in [Side::Left, Side::Right] {
+            self.panel_tabs_mut(side).clear_all_elevated_read_roots();
+        }
+    }
+
+    pub(super) fn start_active_op_elevation(&mut self, all_for_op: bool) -> Task<Message> {
+        let Some(active) = &self.active_op else {
+            return Task::none();
+        };
+        let Some(prompt) = &active.progress.permission_prompt else {
+            return Task::none();
+        };
+        let op_id = active.op.id();
+        let prompt_id = prompt.id;
+        let item_path = prompt.path.clone();
+        self.start_elevation_auth(PendingElevation::ActiveOp {
+            op_id,
+            prompt_id,
+            item_path,
+            all_for_op,
+        })
+    }
+
     pub(super) fn start_elevation_auth(&mut self, pending: PendingElevation) -> Task<Message> {
         let request_id = self.elevation.next_request_id;
         self.elevation.next_request_id += 1;
@@ -245,9 +256,7 @@ impl Sought {
         let was_active = self.elevation.status.active;
         self.elevation.apply_status(status);
         if was_active && !status.active {
-            for side in [Side::Left, Side::Right] {
-                self.panel_tabs_mut(side).clear_all_elevated_read_roots();
-            }
+            self.clear_all_elevated_read_roots();
         }
         let Some(pending) = self.elevation.in_flight.remove(&request_id) else {
             return Task::none();
@@ -279,42 +288,17 @@ impl Sought {
         };
 
         match pending {
-            PendingElevation::ActiveOpSingle {
+            PendingElevation::ActiveOp {
                 op_id,
                 prompt_id,
                 item_path,
+                all_for_op,
             } => {
-                let delivered = if let Some(active) = &mut self.active_op
-                    && active.op.id() == op_id
-                    && active
-                        .progress
-                        .permission_prompt
-                        .as_ref()
-                        .is_some_and(|p| p.id == prompt_id && p.path == item_path)
-                {
-                    if active.op.resolve_permission_for(
-                        prompt_id,
-                        PermissionResolution::ElevateSingle(elev_fs),
-                    ) {
-                        active.progress.permission_prompt = None;
-                        true
-                    } else {
-                        false
-                    }
+                let resolution = if all_for_op {
+                    PermissionResolution::ElevateAllForOp(elev_fs)
                 } else {
-                    false
+                    PermissionResolution::ElevateSingle(elev_fs)
                 };
-                if delivered {
-                    self.reopen_progress_window_after_prompt()
-                } else {
-                    Task::none()
-                }
-            }
-            PendingElevation::ActiveOpAll {
-                op_id,
-                prompt_id,
-                item_path,
-            } => {
                 let delivered = if let Some(active) = &mut self.active_op
                     && active.op.id() == op_id
                     && active
@@ -323,10 +307,7 @@ impl Sought {
                         .as_ref()
                         .is_some_and(|p| p.id == prompt_id && p.path == item_path)
                 {
-                    if active.op.resolve_permission_for(
-                        prompt_id,
-                        PermissionResolution::ElevateAllForOp(elev_fs),
-                    ) {
+                    if active.op.resolve_permission_for(prompt_id, resolution) {
                         active.progress.permission_prompt = None;
                         true
                     } else {
@@ -364,37 +345,13 @@ impl Sought {
                 name,
                 result: elev_fs.create_file(&target),
             }),
-            PendingElevation::CreateFromClipboard {
-                side,
-                tab_id,
-                target,
-                filename,
-                data,
-            } => {
-                let bytes = data.bytes;
-                spawn_blocking(move || {
-                    let res = elev_fs.create_write(&target).and_then(|mut w| {
-                        use std::io::Write;
-                        w.write_all(&bytes)
-                            .and_then(|()| w.flush())
-                            .map_err(|e| FsError::Other(e.to_string()))
-                    });
-                    Message::CreateFileFinished {
-                        side,
-                        tab_id,
-                        target,
-                        name: filename,
-                        result: res,
-                    }
-                })
-            }
             PendingElevation::BrowseDir {
                 side,
                 tab_id,
                 target,
                 mode,
             } => {
-                if let Some(tab) = self.panel_tabs_mut(side).tab_by_id_mut(tab_id) {
+                if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) {
                     tab.grant_elevated_read_root(target.clone());
                 }
                 self.start_load_tab_with_fs(side, tab_id, elev_fs, target, mode)
@@ -423,9 +380,7 @@ impl Sought {
     }
 
     pub(super) fn handle_drop_elevated_privileges(&mut self) -> Task<Message> {
-        for side in [Side::Left, Side::Right] {
-            self.panel_tabs_mut(side).clear_all_elevated_read_roots();
-        }
+        self.clear_all_elevated_read_roots();
         self.elevation.status = ElevationStatus::default();
         self.elevation.status_refresh_in_flight = false;
         self.elevation.invalidate_all();
@@ -454,9 +409,7 @@ impl Sought {
         self.elevation.apply_status(status);
         if was_active && !status.active {
             // Helper exited (idle timeout or external termination): revoke tab-scoped read grants.
-            for side in [Side::Left, Side::Right] {
-                self.panel_tabs_mut(side).clear_all_elevated_read_roots();
-            }
+            self.clear_all_elevated_read_roots();
         }
         Task::none()
     }

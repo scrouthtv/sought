@@ -77,35 +77,44 @@ fn is_accessible_meta(_metadata: &fs::Metadata, _is_dir: bool) -> bool {
 }
 
 #[cfg(unix)]
+fn cached_unix_id_name(
+    cache_cell: &'static std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<u32, String>>>,
+    id: u32,
+    resolve: impl FnOnce(u32, &mut [libc::c_char]) -> Option<String>,
+) -> String {
+    use std::collections::HashMap;
+    use std::sync::RwLock;
+
+    let cache = cache_cell.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read()
+        && let Some(name) = guard.get(&id)
+    {
+        return name.clone();
+    }
+
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let resolved = resolve(id, &mut buf).unwrap_or_else(|| id.to_string());
+
+    if let Ok(mut guard) = cache.write() {
+        guard.insert(id, resolved.clone());
+    }
+    resolved
+}
+
+#[cfg(unix)]
 fn lookup_unix_user_name(uid: u32) -> String {
     use std::collections::HashMap;
     use std::ffi::CStr;
     use std::sync::{OnceLock, RwLock};
 
     static CACHE: OnceLock<RwLock<HashMap<u32, String>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Ok(guard) = cache.read()
-        && let Some(name) = guard.get(&uid)
-    {
-        return name.clone();
-    }
-
-    let resolved = unsafe {
+    cached_unix_id_name(&CACHE, uid, |id, buf| unsafe {
         let mut pwd = std::mem::zeroed::<libc::passwd>();
-        let mut buf = vec![0 as libc::c_char; 16 * 1024];
         let mut result: *mut libc::passwd = std::ptr::null_mut();
-        let rc = libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result);
-        if rc == 0 && !result.is_null() && !pwd.pw_name.is_null() {
-            CStr::from_ptr(pwd.pw_name).to_string_lossy().into_owned()
-        } else {
-            uid.to_string()
-        }
-    };
-
-    if let Ok(mut guard) = cache.write() {
-        guard.insert(uid, resolved.clone());
-    }
-    resolved
+        let rc = libc::getpwuid_r(id, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result);
+        (rc == 0 && !result.is_null() && !pwd.pw_name.is_null())
+            .then(|| CStr::from_ptr(pwd.pw_name).to_string_lossy().into_owned())
+    })
 }
 
 #[cfg(unix)]
@@ -115,29 +124,13 @@ fn lookup_unix_group_name(gid: u32) -> String {
     use std::sync::{OnceLock, RwLock};
 
     static CACHE: OnceLock<RwLock<HashMap<u32, String>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Ok(guard) = cache.read()
-        && let Some(name) = guard.get(&gid)
-    {
-        return name.clone();
-    }
-
-    let resolved = unsafe {
+    cached_unix_id_name(&CACHE, gid, |id, buf| unsafe {
         let mut grp = std::mem::zeroed::<libc::group>();
-        let mut buf = vec![0 as libc::c_char; 16 * 1024];
         let mut result: *mut libc::group = std::ptr::null_mut();
-        let rc = libc::getgrgid_r(gid, &mut grp, buf.as_mut_ptr(), buf.len(), &mut result);
-        if rc == 0 && !result.is_null() && !grp.gr_name.is_null() {
-            CStr::from_ptr(grp.gr_name).to_string_lossy().into_owned()
-        } else {
-            gid.to_string()
-        }
-    };
-
-    if let Ok(mut guard) = cache.write() {
-        guard.insert(gid, resolved.clone());
-    }
-    resolved
+        let rc = libc::getgrgid_r(id, &mut grp, buf.as_mut_ptr(), buf.len(), &mut result);
+        (rc == 0 && !result.is_null() && !grp.gr_name.is_null())
+            .then(|| CStr::from_ptr(grp.gr_name).to_string_lossy().into_owned())
+    })
 }
 
 #[cfg(unix)]

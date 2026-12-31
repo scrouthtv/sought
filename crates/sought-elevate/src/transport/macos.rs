@@ -27,32 +27,12 @@ use crate::macos_policy::{
 use crate::safe_fs::SafeElevatedFs;
 use crate::ElevationError;
 use std::ffi::{c_char, c_int, c_void, CString};
+use super::set_cloexec;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-
-/// Ensure `FD_CLOEXEC` is set on `fd` so child processes cannot inherit the IPC channel.
-fn set_cloexec(fd: RawFd) -> Result<(), String> {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags < 0 {
-        return Err(format!(
-            "fcntl(F_GETFD) failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    if (flags & libc::FD_CLOEXEC) == 0 {
-        let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
-        if rc < 0 {
-            return Err(format!(
-                "fcntl(F_SETFD, FD_CLOEXEC) failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-    }
-    Ok(())
-}
 
 // --- Security.framework & XPC FFI bindings ---
 
@@ -201,6 +181,29 @@ impl Drop for XpcGuard {
     }
 }
 
+fn copy_helper_rights(auth_ref: AuthorizationRef, flags: AuthorizationFlags) -> OSStatus {
+    let right_c = CString::new(AUTH_RIGHT_NAME).unwrap();
+    let mut item = AuthorizationItem {
+        name: right_c.as_ptr(),
+        value_length: 0,
+        value: std::ptr::null_mut(),
+        flags: 0,
+    };
+    let rights = AuthorizationItemSet {
+        count: 1,
+        items: &mut item,
+    };
+    unsafe {
+        AuthorizationCopyRights(
+            auth_ref,
+            &rights,
+            std::ptr::null(),
+            flags,
+            std::ptr::null_mut(),
+        )
+    }
+}
+
 /// Client-side: interactively authorize `org.sought.helper.fs` and serialize into a 32-byte
 /// `AuthorizationExternalForm` via `AuthorizationMakeExternalForm`.
 fn create_external_authorization_form() -> Result<[u8; AUTHORIZATION_EXTERNAL_FORM_LEN], ElevationError> {
@@ -220,30 +223,10 @@ fn create_external_authorization_form() -> Result<[u8; AUTHORIZATION_EXTERNAL_FO
     }
     let _guard = AuthRefGuard(auth_ref);
 
-    let right_c = CString::new(AUTH_RIGHT_NAME).unwrap();
-    let mut item = AuthorizationItem {
-        name: right_c.as_ptr(),
-        value_length: 0,
-        value: std::ptr::null_mut(),
-        flags: 0,
-    };
-    let rights = AuthorizationItemSet {
-        count: 1,
-        items: &mut item,
-    };
-
     let flags = K_AUTHORIZATION_FLAG_INTERACTION_ALLOWED
         | K_AUTHORIZATION_FLAG_EXTEND_RIGHTS
         | K_AUTHORIZATION_FLAG_PRE_AUTHORIZE;
-    let copy_status = unsafe {
-        AuthorizationCopyRights(
-            auth_ref,
-            &rights,
-            std::ptr::null(),
-            flags,
-            std::ptr::null_mut(),
-        )
-    };
+    let copy_status = copy_helper_rights(auth_ref, flags);
     if copy_status == ERR_AUTHORIZATION_CANCELED {
         return Err(ElevationError::Cancelled);
     }
@@ -293,26 +276,7 @@ fn verify_external_authorization_form(
     }
     let _guard = AuthRefGuard(auth_ref);
 
-    let right_c = CString::new(AUTH_RIGHT_NAME).unwrap();
-    let mut item = AuthorizationItem {
-        name: right_c.as_ptr(),
-        value_length: 0,
-        value: std::ptr::null_mut(),
-        flags: 0,
-    };
-    let rights = AuthorizationItemSet {
-        count: 1,
-        items: &mut item,
-    };
-
-    let copy_status = unsafe {
-        AuthorizationCopyRights(
-            auth_ref,
-            &rights,
-            std::ptr::null(),
-            K_AUTHORIZATION_FLAG_EXTEND_RIGHTS,
-            std::ptr::null_mut(),
-        )
+    let copy_status = copy_helper_rights(auth_ref, K_AUTHORIZATION_FLAG_EXTEND_RIGHTS);
     };
     if copy_status != ERR_AUTHORIZATION_SUCCESS {
         return Err(format!(
@@ -634,12 +598,7 @@ pub fn run_xpc_service() -> Result<(), String> {
 #[cfg(debug_assertions)]
 mod dev_osascript {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::UnixListener;
-    use std::path::PathBuf;
     use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Instant;
 
     const LOCAL_PEERPID: libc::c_int = 0x002;
 
@@ -675,19 +634,6 @@ mod dev_osascript {
             ));
         }
         Ok(uid)
-    }
-
-    fn socket_path() -> PathBuf {
-        static NONCE: AtomicU64 = AtomicU64::new(1);
-        let n = NONCE.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("sought-elev-{}-{n}.sock", std::process::id()))
-    }
-
-    struct SocketCleanup(PathBuf);
-    impl Drop for SocketCleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
     }
 
     fn attach_parent_exit_watchdog(parent_pid: u32) -> Result<(), String> {
@@ -750,15 +696,10 @@ mod dev_osascript {
         extra_args: &[&str],
         idle_timeout: Duration,
     ) -> Result<Box<dyn ByteStream>, ElevationError> {
-        let sock_path = socket_path();
-        let _cleanup = SocketCleanup(sock_path.clone());
-        let _ = std::fs::remove_file(&sock_path);
+        let sock_path = crate::transport::random_socket_path(std::env::temp_dir());
+        let _cleanup = crate::transport::SocketCleanup(sock_path.clone());
 
-        let listener = UnixListener::bind(&sock_path)
-            .map_err(|e| ElevationError::IpcError(format!("Failed to bind socket: {e}")))?;
-        set_cloexec(listener.as_raw_fd()).map_err(ElevationError::IpcError)?;
-        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| ElevationError::IpcError(format!("Failed to chmod socket: {e}")))?;
+        let listener = crate::transport::bind_private_listener(&sock_path)?;
         listener.set_nonblocking(true).map_err(|e| {
             ElevationError::IpcError(format!("Failed to set nonblocking socket: {e}"))
         })?;
@@ -796,39 +737,19 @@ mod dev_osascript {
             .spawn()
             .map_err(|e| ElevationError::Unavailable(format!("Could not invoke osascript: {e}")))?;
 
-        let deadline = Instant::now() + Duration::from_secs(120);
-        loop {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    set_cloexec(stream.as_raw_fd()).map_err(ElevationError::IpcError)?;
-                    let _ = stream.set_nonblocking(false);
-                    let uid = peer_uid(&stream).map_err(ElevationError::IpcError)?;
-                    if uid != 0 {
-                        return Err(ElevationError::AuthFailed(format!(
-                            "Elevated helper connected with non-root UID {uid}"
-                        )));
-                    }
-                    return Ok(Box::new(stream));
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    if let Ok(Some(status)) = child.try_wait()
-                        && !status.success()
-                    {
-                        return Err(ElevationError::Cancelled);
-                    }
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        return Err(ElevationError::AuthFailed(
-                            "Timed out waiting for elevated helper".into(),
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                Err(err) => {
-                    return Err(ElevationError::IpcError(format!("Accept failed: {err}")));
-                }
-            }
+        let stream = crate::transport::accept_with_child_wait(
+            &listener,
+            &mut child,
+            Duration::from_secs(120),
+            |status| (!status.success()).then_some(ElevationError::Cancelled),
+        )?;
+        let uid = peer_uid(&stream).map_err(ElevationError::IpcError)?;
+        if uid != 0 {
+            return Err(ElevationError::AuthFailed(format!(
+                "Elevated helper connected with non-root UID {uid}"
+            )));
         }
+        Ok(Box::new(stream))
     }
 }
 

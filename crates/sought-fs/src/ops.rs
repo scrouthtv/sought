@@ -200,21 +200,6 @@ impl FileOperation {
         cvar.notify_all();
     }
 
-    /// Resolve a pending permission failure reported in [`FileOpProgress::permission_prompt`].
-    pub fn resolve_permission(&self, resolution: PermissionResolution) {
-        if matches!(resolution, PermissionResolution::Cancel) {
-            self.cancelled.store(true, Ordering::SeqCst);
-        }
-        let (lock, cvar) = &*self.permission_sync;
-        let mut slot = lock.lock().unwrap();
-        slot.resolution = Some(resolution);
-        {
-            let mut guard = self.progress.lock().unwrap();
-            guard.permission_prompt = None;
-        }
-        cvar.notify_all();
-    }
-
     /// Resolve the currently pending permission prompt only if its [`PermissionPrompt::id`] matches.
     ///
     /// Returns `true` if the prompt matched and the resolution was delivered.
@@ -439,63 +424,15 @@ pub fn start_delete_interactive(
     fs: Arc<dyn FileSystem>,
     targets: Vec<PathBuf>,
 ) -> FileOperation {
-    let progress = Arc::new(Mutex::new(FileOpProgress {
-        kind: FileOpKind::Delete,
-        current_item: String::new(),
-        files_done: 0,
-        files_total: targets.len(),
-        bytes_done: 0,
-        bytes_total: 0,
-        state: FileOpState::Running,
-        conflict: None,
-        permission_prompt: None,
-    }));
-    let bytes_done = Arc::new(AtomicU64::new(0));
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let conflict_sync = Arc::new((Mutex::new(ConflictSlot::default()), Condvar::new()));
-    let permission_sync = Arc::new((Mutex::new(PermissionSlot::default()), Condvar::new()));
-
-    let p = Arc::clone(&progress);
-    let bd = Arc::clone(&bytes_done);
-    let c = Arc::clone(&cancelled);
-    let cs = Arc::clone(&conflict_sync);
-    let ps = Arc::clone(&permission_sync);
-    let handle = thread::spawn(move || {
-        let mut ctx = OpContext {
-            kind: FileOpKind::Delete,
-            interactive: true,
-            auto_rename_same_dir: false,
-            intra_fs: true,
-            policy: None,
-            elevated_for_op: None,
-            progress: &p,
-            bytes_done: &bd,
-            cancelled: &c,
-            conflict_sync: &cs,
-            permission_sync: &ps,
-        };
-        let result = run_delete_operation(fs, targets, &mut ctx);
-        let mut guard = p.lock().unwrap();
-        guard.bytes_done = bd.load(Ordering::Relaxed);
-        guard.conflict = None;
-        guard.permission_prompt = None;
-        guard.state = match result {
-            Ok(()) if c.load(Ordering::SeqCst) => FileOpState::Cancelled,
-            Ok(()) => FileOpState::Completed,
-            Err(_) if c.load(Ordering::SeqCst) => FileOpState::Cancelled,
-            Err(err) => FileOpState::Failed(err),
-        };
-    });
-
-    FileOperation {
-        id: NEXT_OP_ID.fetch_add(1, Ordering::Relaxed),
-        progress,
-        bytes_done,
-        cancelled,
-        conflict_sync,
-        permission_sync,
-        handle: Arc::new(Mutex::new(Some(handle))),
-    }
+    let files_total = targets.len();
+    spawn_op_with_runner(
+        FileOpKind::Delete,
+        files_total,
+        true,
+        false,
+        true,
+        move |ctx| run_delete_operation(fs, targets, ctx),
+    )
 }
 
 enum OpTarget {
@@ -512,11 +449,34 @@ fn spawn_op(
     interactive: bool,
     auto_rename_same_dir: bool,
 ) -> FileOperation {
+    let files_total = sources.len();
+    let intra_fs = Arc::ptr_eq(&src_fs, &dst_fs);
+    spawn_op_with_runner(
+        kind,
+        files_total,
+        interactive,
+        auto_rename_same_dir,
+        intra_fs,
+        move |ctx| run_operation(src_fs, dst_fs, sources, target, ctx),
+    )
+}
+
+fn spawn_op_with_runner<F>(
+    kind: FileOpKind,
+    files_total: usize,
+    interactive: bool,
+    auto_rename_same_dir: bool,
+    intra_fs: bool,
+    runner: F,
+) -> FileOperation
+where
+    F: FnOnce(&mut OpContext<'_>) -> Result<(), String> + Send + 'static,
+{
     let progress = Arc::new(Mutex::new(FileOpProgress {
         kind,
         current_item: String::new(),
         files_done: 0,
-        files_total: sources.len(),
+        files_total,
         bytes_done: 0,
         bytes_total: 0,
         state: FileOpState::Running,
@@ -533,7 +493,6 @@ fn spawn_op(
     let c = Arc::clone(&cancelled);
     let cs = Arc::clone(&conflict_sync);
     let ps = Arc::clone(&permission_sync);
-    let intra_fs = Arc::ptr_eq(&src_fs, &dst_fs);
     let handle = thread::spawn(move || {
         let mut ctx = OpContext {
             kind,
@@ -548,7 +507,7 @@ fn spawn_op(
             conflict_sync: &cs,
             permission_sync: &ps,
         };
-        let result = run_operation(src_fs, dst_fs, sources, target, &mut ctx);
+        let result = runner(&mut ctx);
         let mut guard = p.lock().unwrap();
         guard.bytes_done = bd.load(Ordering::Relaxed);
         guard.conflict = None;
@@ -604,10 +563,6 @@ impl OpContext<'_> {
 
         if !self.interactive {
             return Err(detail);
-        }
-
-        if let Some(elev) = &self.elevated_for_op {
-            return Ok(PermissionResolution::ElevateSingle(Arc::clone(elev)));
         }
 
         let prompt = PermissionPrompt {
@@ -782,7 +737,7 @@ fn map_overwrite_perm_err(err: FsError, target: &Path) -> FsError {
         ..
     } = err
     {
-        let detail = crate::diagnose_permission_denied(
+        let detail = crate::error::diagnose_permission_denied(
             FsAction::Overwrite,
             target,
             secondary_path.as_deref(),
@@ -1066,7 +1021,7 @@ fn run_operation(
     Ok(())
 }
 
-fn scan_totals_best_effort(
+pub(crate) fn scan_totals_best_effort(
     fs: &dyn FileSystem,
     path: &Path,
     cancelled: &dyn Fn() -> bool,
@@ -1463,6 +1418,13 @@ fn copy_single_file(
             }
         }
 
+        let rollback_staged = |backup: Option<&Path>| {
+            if let Some(backup_path) = backup {
+                let _ = active_dst.try_rename(backup_path, &target);
+            }
+            let _ = active_dst.remove_file(&write_path);
+        };
+
         let commit_res = run_with_perm(ctx, active_dst, |f| {
             f.try_rename(&write_path, &target)
                 .map_err(|e| map_overwrite_perm_err(e, &target))
@@ -1477,35 +1439,29 @@ fn copy_single_file(
                 // Backend does not support atomic rename: verify the staged file is readable
                 // before removing the existing destination, then copy staged -> target and clean up.
                 if let Err(err) = active_dst.open_read(&write_path) {
-                    if let Some(backup_path) = dir_backup_path {
-                        let _ = active_dst.try_rename(&backup_path, &target);
-                    }
-                    let _ = active_dst.remove_file(&write_path);
+                    rollback_staged(dir_backup_path.as_deref());
                     return Err(err.to_string());
                 }
                 if !existing_is_dir {
                     match run_with_perm(ctx, active_dst, |f| remove_existing_err(f, &target, true)) {
                         Ok(PermOutcome::Done(())) => {}
                         Ok(PermOutcome::Skipped) => {
-                            let _ = active_dst.remove_file(&write_path);
+                            rollback_staged(None);
                             *skipped = true;
                             return Ok(());
                         }
                         Ok(PermOutcome::Cancelled) => {
-                            let _ = active_dst.remove_file(&write_path);
+                            rollback_staged(None);
                             return Ok(());
                         }
                         Err(err) => {
-                            let _ = active_dst.remove_file(&write_path);
+                            rollback_staged(None);
                             return Err(err);
                         }
                     }
                 }
                 if let Err(err) = copy_staged_to_target(active_dst, &write_path, &target) {
-                    if let Some(backup_path) = dir_backup_path {
-                        let _ = active_dst.try_rename(&backup_path, &target);
-                    }
-                    let _ = active_dst.remove_file(&write_path);
+                    rollback_staged(dir_backup_path.as_deref());
                     return Err(err);
                 }
                 if let Some(mode) = src_fs.get_mode(src) {
@@ -1517,25 +1473,16 @@ fn copy_single_file(
                 }
             }
             Ok(PermOutcome::Skipped) => {
-                if let Some(backup_path) = dir_backup_path {
-                    let _ = active_dst.try_rename(&backup_path, &target);
-                }
-                let _ = active_dst.remove_file(&write_path);
+                rollback_staged(dir_backup_path.as_deref());
                 *skipped = true;
                 return Ok(());
             }
             Ok(PermOutcome::Cancelled) => {
-                if let Some(backup_path) = dir_backup_path {
-                    let _ = active_dst.try_rename(&backup_path, &target);
-                }
-                let _ = active_dst.remove_file(&write_path);
+                rollback_staged(dir_backup_path.as_deref());
                 return Ok(());
             }
             Err(err) => {
-                if let Some(backup_path) = dir_backup_path {
-                    let _ = active_dst.try_rename(&backup_path, &target);
-                }
-                let _ = active_dst.remove_file(&write_path);
+                rollback_staged(dir_backup_path.as_deref());
                 return Err(err);
             }
         }

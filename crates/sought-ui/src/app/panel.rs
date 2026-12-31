@@ -1088,10 +1088,6 @@ impl TabGroup {
         }
     }
 
-    pub(super) fn tab_by_id_mut(&mut self, tab_id: u64) -> Option<&mut PanelState> {
-        self.tabs.iter_mut().find(|t| t.id == tab_id)
-    }
-
     pub(super) fn clear_all_elevated_read_roots(&mut self) {
         for tab in &mut self.tabs {
             tab.clear_elevated_read_roots();

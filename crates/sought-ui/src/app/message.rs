@@ -136,10 +136,6 @@ pub enum Message {
     },
     ElevationStatusTick,
     ElevationStatusRefreshed(sought_elevate::ElevationStatus),
-    PreviewElevationPromptReady {
-        entry: sought_fs::FileEntry,
-        detail: String,
-    },
     PreviewPreflightFinished {
         fs: FsRef,
         entry: sought_fs::FileEntry,
@@ -356,9 +352,6 @@ pub enum Message {
         target: PathBuf,
         name: String,
         result: Result<(), FsError>,
-    },
-    DeleteFinished {
-        error: Option<String>,
     },
     ConfigSaved(Result<(), String>),
     ConfigWarningsRefreshed {

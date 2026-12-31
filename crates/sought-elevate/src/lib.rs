@@ -11,7 +11,6 @@ pub use elevated_fs::ElevatedFs;
 
 use sought_fs::FileSystem;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -155,7 +154,7 @@ pub fn verify_admin_protected_binary(path: &std::path::Path) -> Result<(), Strin
 ///   user-writable sibling binaries or directories).
 /// - **Development (`debug_assertions`)**: allows local `cargo run` sibling or self-re-exec
 ///   (`current_exe() --elevated-helper`) binaries.
-pub fn resolve_helper_invocation() -> Result<(PathBuf, Vec<&'static str>), ElevationError> {
+pub(crate) fn resolve_helper_invocation() -> Result<(PathBuf, Vec<&'static str>), ElevationError> {
     let exe = std::env::current_exe()
         .map_err(|e| ElevationError::Unavailable(format!("Cannot locate current executable: {e}")))?;
     let bin_name = if cfg!(windows) {
@@ -346,49 +345,23 @@ impl ElevationManager for SystemElevationManager {
 /// Deterministic in-memory [`ElevationManager`] for hermetic unit and E2E tests.
 pub struct MockElevationManager {
     elevated_fs: Arc<dyn FileSystem>,
-    next_error: Mutex<Option<ElevationError>>,
     active: Mutex<bool>,
     idle_remaining: Mutex<Option<Duration>>,
-    spawn_count: AtomicUsize,
-    drop_count: AtomicUsize,
 }
 
 impl MockElevationManager {
     pub fn new(elevated_fs: Arc<dyn FileSystem>) -> Self {
         Self {
             elevated_fs,
-            next_error: Mutex::new(None),
             active: Mutex::new(false),
             idle_remaining: Mutex::new(None),
-            spawn_count: AtomicUsize::new(0),
-            drop_count: AtomicUsize::new(0),
         }
-    }
-
-    /// Force the next call to `ensure_elevated_fs` to fail with `err`.
-    pub fn fail_next_with(&self, err: ElevationError) {
-        *self.next_error.lock().unwrap() = Some(err);
-    }
-
-    pub fn spawn_count(&self) -> usize {
-        self.spawn_count.load(Ordering::SeqCst)
-    }
-
-    pub fn drop_count(&self) -> usize {
-        self.drop_count.load(Ordering::SeqCst)
     }
 }
 
 impl ElevationManager for MockElevationManager {
     fn ensure_elevated_fs(&self, idle_timeout: Duration) -> Result<Arc<dyn FileSystem>, ElevationError> {
-        if let Some(err) = self.next_error.lock().unwrap().take() {
-            return Err(err);
-        }
-        let mut active = self.active.lock().unwrap();
-        if !*active {
-            self.spawn_count.fetch_add(1, Ordering::SeqCst);
-            *active = true;
-        }
+        *self.active.lock().unwrap() = true;
         *self.idle_remaining.lock().unwrap() = Some(idle_timeout);
         Ok(Arc::clone(&self.elevated_fs))
     }
@@ -417,7 +390,6 @@ impl ElevationManager for MockElevationManager {
         if *active {
             *active = false;
             *self.idle_remaining.lock().unwrap() = None;
-            self.drop_count.fetch_add(1, Ordering::SeqCst);
         }
     }
 }

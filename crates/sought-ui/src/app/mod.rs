@@ -892,42 +892,9 @@ impl Sought {
             Message::ElevationStatusRefreshed(status) => {
                 self.handle_elevation_status_refreshed(status)
             }
-            Message::PreviewElevationPromptReady { entry, detail } => {
-                self.handle_preview_elevation_prompt_ready(entry, detail)
-            }
             Message::DropElevatedPrivileges => self.handle_drop_elevated_privileges(),
-            Message::ResolvePermissionSingle => {
-                let Some(active) = &self.active_op else {
-                    return Task::none();
-                };
-                let Some(prompt) = &active.progress.permission_prompt else {
-                    return Task::none();
-                };
-                let op_id = active.op.id();
-                let prompt_id = prompt.id;
-                let item_path = prompt.path.clone();
-                self.start_elevation_auth(PendingElevation::ActiveOpSingle {
-                    op_id,
-                    prompt_id,
-                    item_path,
-                })
-            }
-            Message::ResolvePermissionAllForOp => {
-                let Some(active) = &self.active_op else {
-                    return Task::none();
-                };
-                let Some(prompt) = &active.progress.permission_prompt else {
-                    return Task::none();
-                };
-                let op_id = active.op.id();
-                let prompt_id = prompt.id;
-                let item_path = prompt.path.clone();
-                self.start_elevation_auth(PendingElevation::ActiveOpAll {
-                    op_id,
-                    prompt_id,
-                    item_path,
-                })
-            }
+            Message::ResolvePermissionSingle => self.start_active_op_elevation(false),
+            Message::ResolvePermissionAllForOp => self.start_active_op_elevation(true),
             Message::ResolvePermissionSkip => self.handle_resolve_permission_skip(),
             Message::ResolvePermissionCancel => self.handle_resolve_permission_cancel(),
             Message::SetElevationIdleTimeout(secs) => {
@@ -1636,7 +1603,6 @@ impl Sought {
                 name,
                 result,
             } => self.handle_create_file_finished(side, tab_id, target, name, result),
-            Message::DeleteFinished { error } => self.handle_delete_finished(error),
             Message::ConfigSaved(result) => {
                 if result.is_ok() {
                     self.config_warnings.clear();

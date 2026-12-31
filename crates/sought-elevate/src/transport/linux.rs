@@ -1,16 +1,16 @@
+pub use super::{bind_private_listener, set_cloexec};
+use super::{accept_with_child_wait, random_socket_path, SocketCleanup};
 use crate::client::ByteStream;
 use crate::safe_fs::SafeElevatedFs;
 use crate::server;
 use crate::ElevationError;
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const HELPER_BUS_NAME: &str = "org.sought.Helper";
 const HELPER_OBJECT_PATH: &str = "/org/sought/Helper";
@@ -51,28 +51,6 @@ pub fn peer_cred(stream: &UnixStream) -> Result<PeerCred, String> {
         pid: cred.pid,
         uid: cred.uid,
     })
-}
-
-/// Ensure `FD_CLOEXEC` is set on `fd` so child processes cannot inherit the IPC channel.
-pub fn set_cloexec(fd: RawFd) -> Result<(), String> {
-    // SAFETY: valid fcntl F_GETFD / F_SETFD calls on an open file descriptor.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags < 0 {
-        return Err(format!(
-            "fcntl(F_GETFD) failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    if (flags & libc::FD_CLOEXEC) == 0 {
-        let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
-        if rc < 0 {
-            return Err(format!(
-                "fcntl(F_SETFD, FD_CLOEXEC) failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Create an anonymous `AF_UNIX` `SOCK_STREAM | SOCK_CLOEXEC` socketpair.
@@ -384,20 +362,10 @@ fn classify_dbus_error(err: &zbus::Error) -> PolkitAttemptError {
 // --- Fallback path (portable / cargo run): `pkexec` + `SO_PEERCRED` + `pidfd_open` ---
 
 fn socket_path() -> PathBuf {
-    static NONCE: AtomicU64 = AtomicU64::new(1);
-    let n = NONCE.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    dir.join(format!("sought-elev-{pid}-{n}.sock"))
-}
-
-struct SocketCleanup(PathBuf);
-impl Drop for SocketCleanup {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
+    random_socket_path(dir)
 }
 
 pub fn connect_as_helper(
@@ -474,17 +442,6 @@ pub fn verify_accepted_helper_peer(
     Ok(cred)
 }
 
-/// Bind a `0600` non-inheritable (`FD_CLOEXEC`) Unix listener at `sock_path`.
-pub fn bind_private_listener(sock_path: &Path) -> Result<UnixListener, ElevationError> {
-    let _ = std::fs::remove_file(sock_path);
-    let listener = UnixListener::bind(sock_path)
-        .map_err(|e| ElevationError::IpcError(format!("Failed to bind socket: {e}")))?;
-    set_cloexec(listener.as_raw_fd()).map_err(ElevationError::IpcError)?;
-    std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| ElevationError::IpcError(format!("Failed to chmod socket: {e}")))?;
-    Ok(listener)
-}
-
 fn spawn_via_pkexec(
     helper_bin: &Path,
     extra_args: &[&str],
@@ -539,40 +496,24 @@ fn spawn_via_pkexec(
         ElevationError::Unavailable(format!("Could not invoke pkexec (Polkit): {e}"))
     })?;
 
-    let deadline = Instant::now() + Duration::from_secs(120);
-    loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                set_cloexec(stream.as_raw_fd()).map_err(ElevationError::IpcError)?;
-                let _ = stream.set_nonblocking(false);
-                verify_accepted_helper_peer(&stream, 0)?;
-                return Ok(Box::new(stream));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                if let Ok(Some(status)) = child.try_wait() {
-                    return match status.code() {
-                        Some(126) => Err(ElevationError::Cancelled),
-                        Some(127) => Err(ElevationError::AuthFailed(
-                            "Polkit authentication failed or helper was rejected".into(),
-                        )),
-                        other => Err(ElevationError::AuthFailed(format!(
-                            "Elevated helper exited before connecting (code: {other:?})"
-                        ))),
-                    };
-                }
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    return Err(ElevationError::AuthFailed(
-                        "Timed out waiting for elevated helper".into(),
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(err) => {
-                return Err(ElevationError::IpcError(format!("Accept failed: {err}")));
-            }
-        }
-    }
+    let stream = accept_with_child_wait(
+        &listener,
+        &mut child,
+        Duration::from_secs(120),
+        |status| {
+            Some(match status.code() {
+                Some(126) => ElevationError::Cancelled,
+                Some(127) => ElevationError::AuthFailed(
+                    "Polkit authentication failed or helper was rejected".into(),
+                ),
+                other => ElevationError::AuthFailed(format!(
+                    "Elevated helper exited before connecting (code: {other:?})"
+                )),
+            })
+        },
+    )?;
+    verify_accepted_helper_peer(&stream, 0)?;
+    Ok(Box::new(stream))
 }
 
 #[cfg(test)]

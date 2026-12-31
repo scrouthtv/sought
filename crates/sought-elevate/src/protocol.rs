@@ -23,7 +23,6 @@ pub enum Request {
     RemoveFile { path: PathBuf },
     RemoveDirAll { path: PathBuf },
     TryRename { src: PathBuf, dest: PathBuf },
-    TryCopyFile { src: PathBuf, dest: PathBuf },
     SetPermissions { path: PathBuf, mode: u32 },
     SetReadonly { path: PathBuf, readonly: bool },
     OpenRead { path: PathBuf },
@@ -44,7 +43,6 @@ pub enum Response {
     Unit,
     Bool(bool),
     U64(u64),
-    OptU64(Option<u64>),
     OptU32(Option<u32>),
     OptOwner(Option<(String, String)>),
     Entries(Vec<FileEntry>),
@@ -406,7 +404,6 @@ pub fn encode_request(req: &Request) -> Vec<u8> {
         Request::RemoveFile { path } => { e.u8(10); e.path(path); }
         Request::RemoveDirAll { path } => { e.u8(11); e.path(path); }
         Request::TryRename { src, dest } => { e.u8(12); e.path(src); e.path(dest); }
-        Request::TryCopyFile { src, dest } => { e.u8(13); e.path(src); e.path(dest); }
         Request::SetPermissions { path, mode } => { e.u8(14); e.path(path); e.u32(*mode); }
         Request::SetReadonly { path, readonly } => { e.u8(15); e.path(path); e.bool(*readonly); }
         Request::OpenRead { path } => { e.u8(16); e.path(path); }
@@ -438,7 +435,6 @@ pub fn decode_request(data: &[u8]) -> io::Result<Request> {
         10 => Request::RemoveFile { path: d.path()? },
         11 => Request::RemoveDirAll { path: d.path()? },
         12 => Request::TryRename { src: d.path()?, dest: d.path()? },
-        13 => Request::TryCopyFile { src: d.path()?, dest: d.path()? },
         14 => Request::SetPermissions { path: d.path()?, mode: d.u32()? },
         15 => Request::SetReadonly { path: d.path()?, readonly: d.bool()? },
         16 => Request::OpenRead { path: d.path()? },
@@ -466,7 +462,6 @@ pub fn encode_response(resp: &Response) -> Vec<u8> {
         Response::Unit => { e.u8(1); }
         Response::Bool(b) => { e.u8(2); e.bool(*b); }
         Response::U64(v) => { e.u8(3); e.u64(*v); }
-        Response::OptU64(v) => { e.u8(4); e.opt_u64(*v); }
         Response::OptU32(v) => { e.u8(5); e.opt_u32(*v); }
         Response::OptOwner(o) => {
             e.u8(6);
@@ -499,7 +494,6 @@ pub fn decode_response(data: &[u8]) -> io::Result<Response> {
         1 => Response::Unit,
         2 => Response::Bool(d.bool()?),
         3 => Response::U64(d.u64()?),
-        4 => Response::OptU64(d.opt_u64()?),
         5 => Response::OptU32(d.opt_u32()?),
         6 => {
             if d.u8()? == 0 {
@@ -540,9 +534,7 @@ pub fn write_frame<W: Write>(w: &mut W, payload: &[u8]) -> io::Result<()> {
     w.flush()
 }
 
-pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
-    let mut len_buf = [0u8; 4];
-    r.read_exact(&mut len_buf)?;
+fn read_frame_payload<R: Read>(r: &mut R, len_buf: [u8; 4]) -> io::Result<Vec<u8>> {
     let len = u32::from_le_bytes(len_buf) as usize;
     if len > MAX_FRAME_LEN {
         return Err(io::Error::new(
@@ -553,6 +545,12 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
     Ok(buf)
+}
+
+pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    r.read_exact(&mut len_buf)?;
+    read_frame_payload(r, len_buf)
 }
 
 /// Read the next length-prefixed frame, returning `Ok(None)` if the read timed out
@@ -581,14 +579,5 @@ pub fn read_frame_idle_aware<R: Read>(r: &mut R) -> io::Result<Option<Vec<u8>>> 
     }
 
     r.read_exact(&mut len_buf[1..])?;
-    let len = u32::from_le_bytes(len_buf) as usize;
-    if len > MAX_FRAME_LEN {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("IPC frame exceeds max size ({len} bytes)"),
-        ));
-    }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)?;
-    Ok(Some(buf))
+    read_frame_payload(r, len_buf).map(Some)
 }

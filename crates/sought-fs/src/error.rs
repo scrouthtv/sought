@@ -143,14 +143,8 @@ impl From<FsError> for String {
     }
 }
 
-impl From<String> for FsError {
-    fn from(msg: String) -> Self {
-        Self::Other(msg)
-    }
-}
-
 /// Returns `true` for OS errors that represent insufficient permissions.
-pub fn is_io_permission_denied(err: &io::Error) -> bool {
+pub(crate) fn is_io_permission_denied(err: &io::Error) -> bool {
     if err.kind() == ErrorKind::PermissionDenied {
         return true;
     }
@@ -170,7 +164,7 @@ pub fn is_io_permission_denied(err: &io::Error) -> bool {
 ///
 /// Metadata probing here is strictly best-effort and non-fatal so it can never block
 /// or fail error reporting.
-pub fn diagnose_permission_denied(
+pub(crate) fn diagnose_permission_denied(
     action: FsAction,
     path: &Path,
     secondary_path: Option<&Path>,
@@ -197,7 +191,7 @@ pub fn diagnose_permission_denied(
 ///
 /// Callers supply `meta_note` to attach backend-appropriate metadata (e.g. `MockFs` reads only
 /// in-memory `MockMeta`, while `LocalFs` probes the host OS via `diagnose_permission_denied`).
-pub fn diagnose_permission_denied_with(
+pub(crate) fn diagnose_permission_denied_with(
     action: FsAction,
     path: &Path,
     secondary_path: Option<&Path>,

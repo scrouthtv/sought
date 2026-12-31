@@ -1,7 +1,7 @@
+use crate::error::diagnose_permission_denied_with;
 use crate::{
-    diagnose_permission_denied_with, detect_mime_from_bytes, format_size, sort_entries,
-    split_name_ext, DirWatchEvent, DirWatcher, EntryKind, FileEntry, FileSystem, FsAction, FsError,
-    ReadSeek, WatchCallback,
+    detect_mime_from_bytes, format_size, sort_entries, split_name_ext, DirWatchEvent, DirWatcher,
+    EntryKind, FileEntry, FileSystem, FsAction, FsError, ReadSeek, WatchCallback,
 };
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
