@@ -1,6 +1,7 @@
 mod clipboard;
 mod command;
 mod dialogs;
+mod directory;
 mod dnd;
 mod drives;
 mod keyboard;
@@ -15,6 +16,7 @@ mod watch;
 
 pub use clipboard::ClipboardState;
 pub use dialogs::{ActiveOp, Dialog};
+pub use directory::{DirectorySort, DirectoryUpdate, ListingStatus};
 pub use dnd::{ActiveDrag, DndState, DragCandidate, DropTarget, DropZones, ExternalHoverState};
 pub use drives::{DriveContextMenuState, DriveState};
 pub use message::{
@@ -784,11 +786,7 @@ impl Sought {
             Message::SortColumnClicked(side, key) => {
                 self.active = side;
                 self.dismiss_transient_ui();
-                let fallback_h = self.fallback_viewport_height();
-                let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
-                let panel = self.active_panel_mut();
-                panel.set_sort(key, case_mode);
-                let scroll_task = panel.scroll_cursor_into_view(fallback_h);
+                let scroll_task = self.sort_directory(side, key);
                 let save_task = self.persist_session();
                 Task::batch([scroll_task, save_task])
             }
@@ -1400,31 +1398,10 @@ impl Sought {
                 self.suppress_hover_cursor();
                 self.handle_key(key, physical_key, location, modifiers)
             }
-            Message::DirectoryLoaded {
-                side,
-                tab_id,
-                generation,
-                target,
-                mode,
-                result,
-            } => {
-                let is_local = result.is_ok()
-                    && self
-                        .panel_tabs(side)
-                        .find_tab(tab_id)
-                        .is_some_and(|t| t.fs.local_path(&target).is_some());
-                let target_for_drive = target.clone();
-                let load_task = self.handle_directory_loaded(side, tab_id, generation, target, mode, result);
-                if is_local {
-                    self.drives.record_visited(side, &target_for_drive, true);
-                }
-                if side == self.active && self.preview.is_quick_view_active() {
-                    let qv_task = self.sync_quick_view();
-                    Task::batch([load_task, qv_task])
-                } else {
-                    load_task
-                }
+            Message::DirectoryPage { side, tab_id, generation, update } => {
+                self.handle_directory_page(side, tab_id, generation, update)
             }
+            Message::DirectorySorted(request, result) => self.apply_directory_sort(request, result),
             Message::MimeAndIconsReady {
                 side,
                 tab_id,

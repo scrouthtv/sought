@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 #[test]
 fn stale_directory_load_and_mime_updates_are_ignored() {
-    use sought_ui::app::LoadMode;
+    use sought_ui::app::DirectoryUpdate;
     use sought_ui::icons::ResolvedIcons;
 
     let mut h = TestHarness::new_with_fixture();
@@ -17,14 +17,17 @@ fn stale_directory_load_and_mime_updates_are_ignored() {
     let initial_count = h.app.active_panel().entry_count();
     let tab_id = h.app.active_panel().id;
 
-    // A stale DirectoryLoaded message with generation 0 must be ignored.
-    h.update(Message::DirectoryLoaded {
+    // A stale directory page with generation 0 must be ignored.
+    h.update(Message::DirectoryPage {
         side: Side::Left,
         tab_id,
         generation: 0,
-        target: PathBuf::from("/stale/path"),
-        mode: LoadMode::Navigate,
-        result: Ok(Vec::new().into()),
+        update: DirectoryUpdate {
+            sequence: 1,
+            sort: sought_fs::SortSpec::default(),
+            listing: Some(Vec::new().into()),
+            end: Some(Ok(())),
+        },
     });
     assert_eq!(h.app.active_panel().cwd, initial_cwd);
     assert_eq!(h.app.active_panel().entry_count(), initial_count);
@@ -372,4 +375,343 @@ fn directory_worker_panic_reports_an_error_and_clears_loading() {
     assert_eq!(active.cwd, PathBuf::from("/a"));
     assert!(!active.loading);
     assert!(active.error.as_deref().is_some_and(|error| error.contains("failed unexpectedly")));
+}
+
+fn directory_page_message(task: iced::Task<Message>) -> Message {
+    use iced::futures::{StreamExt, executor::block_on};
+    let mut stream = iced_runtime::task::into_stream(task).unwrap();
+    block_on(async {
+        while let Some(action) = stream.next().await {
+            if let iced_runtime::Action::Output(message @ Message::DirectoryPage { .. }) = action {
+                return message;
+            }
+        }
+        panic!("directory task ended without a page");
+    })
+}
+
+fn listed_file(name: &str) -> sought_fs::FileEntry {
+    let (name, ext) = sought_fs::split_name_ext(name, false);
+    sought_fs::FileEntry {
+        path: PathBuf::from("/paged").join(format!("{name}.{ext}")),
+        name,
+        ext,
+        kind: sought_fs::EntryKind::File,
+        flags: sought_fs::EntryFlags::default(),
+        size_bytes: Some(5),
+        size_text: "5 B".into(),
+        date_text: String::new(),
+        attr_text: String::new(),
+        modified: None,
+        mime_type: None,
+    }
+}
+
+struct ScriptedDirectory {
+    pages: std::collections::VecDeque<sought_fs::DirectoryBatch>,
+    gate: Option<DirectoryGate>,
+}
+
+struct DirectoryGate {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+    cancelled: std::sync::mpsc::Sender<bool>,
+}
+
+impl sought_fs::DirectoryCursor for ScriptedDirectory {
+    fn next_batch(
+        &mut self,
+        limit: std::num::NonZeroUsize,
+        context: &sought_fs::RequestContext,
+    ) -> sought_fs::DirectoryBatch {
+        if self.pages.len() == 1
+            && let Some(gate) = self.gate.take()
+        {
+            gate.entered.send(()).unwrap();
+            gate.release
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            gate.cancelled
+                .send(context.check_cancelled().is_err())
+                .unwrap();
+        }
+        let mut page = self.pages.pop_front().unwrap();
+        assert!(page.entries.len() <= limit.get());
+        if let Err(error) = context.charge(0, page.entries.len() as u64) {
+            page.entries.clear();
+            page.end = Some(Err(error));
+        }
+        page
+    }
+}
+
+fn directory_fixture(fs: sought_fs::MockFs) -> TestHarness {
+    let fs = std::sync::Arc::new(fs);
+    fs.add_dir("/start");
+    fs.add_dir("/other");
+    fs.add_dir("/paged");
+    TestHarness::with_fs_and_stores(
+        fs,
+        PathBuf::from("/start"),
+        PathBuf::from("/other"),
+        MemoryConfigStore::new(),
+        MemorySessionStore::new(),
+    )
+}
+
+#[test]
+fn first_directory_page_is_usable_while_a_later_page_is_blocked_then_invalidated() {
+    use iced::futures::{StreamExt, executor::block_on};
+    use sought_fs::{DirWatchEvent, MockFs, RequestIntent};
+    use sought_ui::app::{ListingStatus, WATCH_CREATE_DEBOUNCE, WATCH_EVENT_DEBOUNCE};
+    use std::path::Path;
+    use std::sync::{Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    let (entered, waiting) = mpsc::channel();
+    let (unblock, release) = mpsc::channel();
+    let (cancelled, observed_cancel) = mpsc::channel();
+    let gate = Mutex::new(Some(DirectoryGate {
+        entered,
+        release,
+        cancelled,
+    }));
+    let fs = MockFs::new(false).with_directory_cursor(move |path, context| {
+        if path != Path::new("/paged") {
+            return None;
+        }
+        let gate = gate.lock().unwrap().take()?;
+        assert_eq!(context.intent(), RequestIntent::Interactive);
+        Some(Ok(Box::new(ScriptedDirectory {
+            pages: [
+                sought_fs::DirectoryBatch {
+                    entries: vec![listed_file("first.txt")],
+                    end: None,
+                },
+                sought_fs::DirectoryBatch {
+                    entries: vec![listed_file("deleted.txt")],
+                    end: Some(Ok(())),
+                },
+            ]
+            .into(),
+            gate: Some(gate),
+        })))
+    });
+    let mut h = directory_fixture(fs);
+    h.fs.add_file("/paged/first.txt", b"first");
+    let start = h
+        .app
+        .update(Message::BreadcrumbClicked(Side::Left, "/paged".into()));
+    let first = directory_page_message(start);
+    let continuation = h.app.update(first.clone());
+    assert_eq!(h.active_entry_names(), ["first.txt"]);
+    assert_eq!(h.app.active_panel().listing_status, ListingStatus::Partial);
+    assert!(h.app.active_panel().loading);
+
+    let pending = std::thread::spawn(move || {
+        let mut stream = iced_runtime::task::into_stream(continuation).unwrap();
+        block_on(async { while stream.next().await.is_some() {} });
+    });
+    let timeout = Duration::from_secs(5);
+    waiting.recv_timeout(timeout).unwrap();
+
+    let watch_time = Instant::now() + WATCH_CREATE_DEBOUNCE;
+    let start_watch = h.app.flush_watches_at(watch_time);
+    h.run_task(start_watch);
+    h.fs.emit_directory_watch_event(Path::new("/paged"), DirWatchEvent::Rescan);
+    h.app.drain_watch_notifications_for_test(watch_time);
+    assert_eq!(h.app.active_panel().listing_status, ListingStatus::Stale);
+    assert!(!h.app.active_panel().loading);
+    unblock.send(()).unwrap();
+    assert!(observed_cancel.recv_timeout(timeout).unwrap());
+    pending.join().unwrap();
+
+    // A buffered delivery from the invalidated generation cannot overwrite the stale state.
+    h.update(first);
+    assert_eq!(h.app.active_panel().listing_status, ListingStatus::Stale);
+    let refresh = h.app.flush_watches_at(watch_time + WATCH_EVENT_DEBOUNCE);
+    h.run_task(refresh);
+    assert_eq!(h.active_entry_names(), ["..", "first.txt"]);
+    assert_eq!(h.app.active_panel().listing_status, ListingStatus::Complete);
+    assert!(!h.app.active_panel().loading);
+}
+
+#[test]
+fn a_new_sort_and_mark_survive_a_page_prepared_under_the_previous_sort() {
+    use sought_fs::{DirectoryBatch, MockFs, SortKey};
+    use sought_ui::app::ListingStatus;
+    use std::path::Path;
+
+    let fs = MockFs::new(false).with_directory_cursor(|path, _| {
+        (path == Path::new("/paged")).then(|| {
+            let cursor: Box<dyn sought_fs::DirectoryCursor> = Box::new(ScriptedDirectory {
+                pages: [
+                    DirectoryBatch {
+                        entries: vec![listed_file("a.txt"), listed_file("z.rs")],
+                        end: None,
+                    },
+                    DirectoryBatch {
+                        entries: vec![listed_file("b.md"), listed_file("a.txt")],
+                        end: Some(Ok(())),
+                    },
+                ]
+                .into(),
+                gate: None,
+            });
+            Ok(cursor)
+        })
+    });
+    let mut h = directory_fixture(fs);
+    let start = h
+        .app
+        .update(Message::BreadcrumbClicked(Side::Left, "/paged".into()));
+    let first = directory_page_message(start);
+    let remaining = h.app.update(first);
+    let previous_order = directory_page_message(remaining);
+    h.update(Message::RowClicked(Side::Left, 0));
+    h.press_named(iced::keyboard::key::Named::Space);
+    h.update(Message::SortColumnClicked(Side::Left, SortKey::Ext));
+    h.update(Message::FilterChanged("a".into()));
+    h.update(previous_order);
+    assert_eq!(h.active_entry_names(), ["b.md", "z.rs", "a.txt"]);
+    assert_eq!(
+        h.app
+            .active_panel()
+            .cursor_entry()
+            .unwrap()
+            .display_file_name(),
+        "a.txt"
+    );
+    assert!(
+        h.app
+            .active_panel()
+            .marked
+            .contains(&PathBuf::from("/paged/a.txt"))
+    );
+    assert_eq!(h.app.active_panel().filter, "a");
+    assert_eq!(h.app.active_panel().listing_status, ListingStatus::Complete);
+    assert_eq!(h.fs.metadata_lookup_count(), 0);
+}
+
+#[test]
+fn terminal_errors_preserve_partial_rows_and_expired_access_clears_them() {
+    use sought_fs::{DirectoryBatch, LookupError, LookupErrorKind, MockFs};
+    use sought_ui::app::ListingStatus;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let attempts = AtomicUsize::new(0);
+    let fs = MockFs::new(false).with_directory_cursor(move |path, _| {
+        if path != Path::new("/paged") {
+            return None;
+        }
+        if attempts.fetch_add(1, Ordering::SeqCst) != 0 {
+            return Some(Err(LookupError::new(
+                LookupErrorKind::PermissionDenied,
+                "access expired",
+            )));
+        }
+        Some(Ok(Box::new(ScriptedDirectory {
+            pages: [
+                DirectoryBatch {
+                    entries: vec![listed_file("partial.txt")],
+                    end: None,
+                },
+                DirectoryBatch {
+                    entries: vec![listed_file("extra.txt")],
+                    end: Some(Err(LookupError::new(
+                        LookupErrorKind::Other,
+                        "second page failed",
+                    ))),
+                },
+            ]
+            .into(),
+            gate: None,
+        })))
+    });
+    let mut h = directory_fixture(fs);
+    h.update(Message::BreadcrumbClicked(Side::Left, "/paged".into()));
+    assert_eq!(h.active_entry_names(), ["extra.txt", "partial.txt"]);
+    assert_eq!(
+        h.app.active_panel().error.as_deref(),
+        Some("second page failed")
+    );
+    assert_eq!(
+        h.app.active_panel().listing_status,
+        ListingStatus::Incomplete
+    );
+    assert!(!h.app.active_panel().loading);
+    h.update(Message::ReloadActive);
+    assert_eq!(
+        h.app.active_panel().error.as_deref(),
+        Some("access expired")
+    );
+    assert_eq!(
+        h.app.active_panel().listing_status,
+        ListingStatus::Unavailable
+    );
+    assert!(h.active_entry_names().is_empty());
+    assert!(!h.app.active_panel().loading);
+}
+
+#[test]
+fn large_directory_uses_listing_metadata_without_per_entry_lookups() {
+    let mut h = directory_fixture(sought_fs::MockFs::new(false));
+    for n in 0..10_000 {
+        h.fs.add_file(format!("/paged/{n:05}.txt"), b"file");
+    }
+    h.update(Message::BreadcrumbClicked(Side::Left, "/paged".into()));
+    assert_eq!(h.app.active_panel().entry_count(), 10_001);
+    h.update(Message::SortColumnClicked(
+        Side::Left,
+        sought_fs::SortKey::Name,
+    ));
+    assert_eq!(
+        h.app.active_panel().entry(1).unwrap().display_file_name(),
+        "09999.txt"
+    );
+    assert_eq!(h.fs.metadata_lookup_count(), 0);
+}
+
+#[test]
+fn escape_keeps_the_first_page_and_discards_a_buffered_completion() {
+    use sought_fs::{DirectoryBatch, MockFs};
+    use sought_ui::app::ListingStatus;
+    use std::path::Path;
+
+    let fs = MockFs::new(false).with_directory_cursor(|path, _| {
+        (path == Path::new("/paged")).then(|| {
+            let cursor: Box<dyn sought_fs::DirectoryCursor> = Box::new(ScriptedDirectory {
+                pages: [
+                    DirectoryBatch {
+                        entries: vec![listed_file("first.txt")],
+                        end: None,
+                    },
+                    DirectoryBatch {
+                        entries: vec![listed_file("second.txt")],
+                        end: Some(Ok(())),
+                    },
+                ]
+                .into(),
+                gate: None,
+            });
+            Ok(cursor)
+        })
+    });
+    let mut h = directory_fixture(fs);
+    let load = h
+        .app
+        .update(Message::BreadcrumbClicked(Side::Left, "/paged".into()));
+    let first = directory_page_message(load);
+    let next = h.app.update(first);
+    let buffered_completion = directory_page_message(next);
+
+    h.press_named(iced::keyboard::key::Named::Escape);
+    h.update(buffered_completion);
+    assert_eq!(h.active_entry_names(), ["first.txt"]);
+    assert_eq!(
+        h.app.active_panel().listing_status,
+        ListingStatus::Incomplete
+    );
+    assert!(!h.app.active_panel().loading);
 }

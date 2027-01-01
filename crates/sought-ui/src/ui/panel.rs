@@ -786,7 +786,18 @@ pub fn view_panel<'a>(
     };
 
     let status_text = if panel.loading {
-        "Loading...".to_string()
+        if panel.listing_status == crate::app::ListingStatus::Partial {
+            format!("Loading… {} items so far", panel.entry_count())
+        } else {
+            "Loading...".to_string()
+        }
+    } else if panel.listing_status != crate::app::ListingStatus::Complete {
+        let status = match panel.listing_status {
+            crate::app::ListingStatus::Unavailable => "Unavailable",
+            crate::app::ListingStatus::Stale => "Stale",
+            _ => "Incomplete",
+        };
+        format!("{status} · {} items", panel.entry_count())
     } else if panel.marked.is_empty() {
         format!("{} items", panel.entry_count())
     } else {

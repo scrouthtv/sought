@@ -56,6 +56,8 @@ impl MockState {
     }
 }
 
+type DirectoryOpen = Result<Box<dyn crate::DirectoryCursor>, crate::LookupError>;
+type DirectoryCursorHook = dyn Fn(&Path, &crate::RequestContext) -> Option<DirectoryOpen> + Send + Sync;
 type DirectoryReadHook = dyn Fn(&Path) + Send + Sync;
 
 type WatcherList = Arc<Mutex<Vec<(u64, PathBuf, Arc<WatchCallback>)>>>;
@@ -81,17 +83,21 @@ fn next_mock_watch_id() -> u64 {
 }
 
 fn notify_watchers(watchers: &WatcherList, changed_dir: &Path) {
+    emit_watch_event(watchers, changed_dir, DirWatchEvent::Changed(changed_dir.to_path_buf()));
+}
+
+fn emit_watch_event(watchers: &WatcherList, path: &Path, event: DirWatchEvent) {
     let callbacks: Vec<Arc<WatchCallback>> = watchers
         .lock()
         .map(|list| {
             list.iter()
-                .filter(|(_, dir, _)| dir == changed_dir)
+                .filter(|(_, dir, _)| dir == path)
                 .map(|(_, _, cb)| Arc::clone(cb))
                 .collect()
         })
         .unwrap_or_default();
     for cb in callbacks {
-        cb(DirWatchEvent::Changed(changed_dir.to_path_buf()));
+        cb(event.clone());
     }
 }
 
@@ -106,6 +112,7 @@ pub struct MockFs {
     allow_rename: bool,
     expose_local_paths: bool,
     directory_read_hook: Option<Arc<DirectoryReadHook>>,
+    directory_cursor_hook: Option<Arc<DirectoryCursorHook>>,
 }
 
 impl MockFs {
@@ -118,6 +125,7 @@ impl MockFs {
             allow_rename,
             expose_local_paths: false,
             directory_read_hook: None,
+            directory_cursor_hook: None,
         }
     }
 
@@ -136,6 +144,20 @@ impl MockFs {
     ) -> Self {
         self.directory_read_hook = Some(Arc::new(hook));
         self
+    }
+
+    /// Script a native cursor for selected paths, falling back to the normal mock for others.
+    pub fn with_directory_cursor(
+        mut self,
+        open: impl Fn(&Path, &crate::RequestContext) -> Option<DirectoryOpen> + Send + Sync + 'static,
+    ) -> Self {
+        self.directory_cursor_hook = Some(Arc::new(open));
+        self
+    }
+
+    /// Simulate a watch gap or failure without a host watcher.
+    pub fn emit_directory_watch_event(&self, path: &Path, event: DirWatchEvent) {
+        emit_watch_event(&self.watchers, path, event);
     }
 
     pub fn add_dir(&self, path: impl Into<PathBuf>) {
@@ -311,6 +333,19 @@ impl FileSystem for MockFs {
 
     fn path_separator(&self) -> &'static str {
         "/"
+    }
+
+    fn open_directory(
+        &self,
+        path: &Path,
+        _fields: crate::ListingFields,
+        context: &crate::RequestContext,
+    ) -> DirectoryOpen {
+        context.check_cancelled()?;
+        if let Some(result) = self.directory_cursor_hook.as_ref().and_then(|open| open(path, context)) {
+            return result;
+        }
+        crate::listing::vector_cursor(|| self.read_directory_unsorted(path), context)
     }
 
     fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, String> {

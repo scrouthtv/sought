@@ -1,3 +1,4 @@
+use super::directory::{DirectoryLoad, ListingStatus};
 use super::message::{LoadMode, Message};
 use crate::ui::panel::ROW_HEIGHT;
 use iced::widget::operation::{self, AbsoluteOffset};
@@ -5,7 +6,7 @@ use iced::widget::Id;
 use iced::Task;
 use sought_config::{PanelSession, QuickFilterCase, SavedLocation, TabHistorySession, TabSortSession};
 use sought_fs::{
-    sort_entries_by, CompiledFilter, EntryKind, FileEntry, FileSystem, SortKey, SortOrder,
+    compare_entries, CompiledFilter, EntryKind, FileEntry, FileSystem, SortKey, SortOrder,
     SortSpec,
 };
 use std::collections::{HashMap, HashSet};
@@ -186,12 +187,18 @@ struct LastPageMove {
 /// A sorted directory listing and its lookup table, prepared together on the load worker.
 #[derive(Debug, Clone)]
 pub struct LoadedDirectory {
-    entries: Vec<FileEntry>,
+    entries: Vec<Arc<FileEntry>>,
     indices_by_path: HashMap<PathBuf, usize>,
 }
 
 impl From<Vec<FileEntry>> for LoadedDirectory {
     fn from(entries: Vec<FileEntry>) -> Self {
+        Self::new(entries.into_iter().map(Arc::new).collect())
+    }
+}
+
+impl LoadedDirectory {
+    pub(super) fn new(entries: Vec<Arc<FileEntry>>) -> Self {
         let indices_by_path = entries
             .iter()
             .enumerate()
@@ -250,7 +257,7 @@ pub struct PanelState {
     pub prev_cwd: Option<PathBuf>,
     unavailable_location: Option<SavedLocation>,
     pub history: DirHistory,
-    all_entries: Vec<FileEntry>,
+    all_entries: Vec<Arc<FileEntry>>,
     indices_by_path: HashMap<PathBuf, usize>,
     visible_indices: Vec<usize>,
     pub filter: String,
@@ -269,8 +276,9 @@ pub struct PanelState {
     pub(crate) generation: u64,
     pub(super) icon_work: PanelIconWork,
     pub(super) stale: bool,
-    pub(super) reload_pending: bool,
-    pub(super) load_task: Option<iced::task::Handle>,
+    pub listing_status: ListingStatus,
+    pub(super) listing_revision: u64,
+    pub(super) directory_load: Option<DirectoryLoad>,
     pub(crate) cached_breadcrumbs: Vec<(String, PathBuf)>,
     pub(super) cached_filtered_count: usize,
     pub(super) cached_total_count: usize,
@@ -315,8 +323,9 @@ impl PanelState {
             generation: 0,
             icon_work: PanelIconWork::default(),
             stale: false,
-            reload_pending: false,
-            load_task: None,
+            listing_status: ListingStatus::Incomplete,
+            listing_revision: 0,
+            directory_load: None,
             cached_breadcrumbs,
             cached_filtered_count: 0,
             cached_total_count: 0,
@@ -358,8 +367,13 @@ impl PanelState {
                 ..PanelIconWork::default()
             },
             stale: false,
-            reload_pending: false,
-            load_task: None,
+            listing_status: if other.listing_status == ListingStatus::Partial {
+                ListingStatus::Incomplete
+            } else {
+                other.listing_status
+            },
+            listing_revision: 0,
+            directory_load: None,
             cached_breadcrumbs: other.cached_breadcrumbs.clone(),
             cached_filtered_count: other.cached_total_count,
             cached_total_count: other.cached_total_count,
@@ -386,6 +400,7 @@ impl PanelState {
         self.visible_indices
             .get(idx)
             .and_then(|&all_idx| self.all_entries.get(all_idx))
+            .map(Arc::as_ref)
     }
 
     /// Returns the entry currently under the cursor, if any.
@@ -399,7 +414,7 @@ impl PanelState {
     ) -> impl ExactSizeIterator<Item = &FileEntry> + DoubleEndedIterator + '_ {
         self.visible_indices
             .iter()
-            .map(|&all_idx| &self.all_entries[all_idx])
+            .map(|&all_idx| self.all_entries[all_idx].as_ref())
     }
 
     pub(crate) fn viewport_rows(&self, fallback_height: f32) -> Range<usize> {
@@ -457,6 +472,7 @@ impl PanelState {
     }
 
     pub(super) fn begin_load(&mut self) -> u64 {
+        self.directory_load = None;
         self.cancel_background_mime();
         self.icon_work = PanelIconWork {
             sniffed_paths: std::mem::take(&mut self.icon_work.sniffed_paths),
@@ -467,15 +483,74 @@ impl PanelState {
         self.generation
     }
 
+    pub(super) fn clear_protected_listing(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.listing_revision = self.listing_revision.wrapping_add(1);
+        self.cancel_background_mime();
+        self.icon_work = PanelIconWork::default();
+        self.all_entries.clear();
+        self.indices_by_path.clear();
+        self.visible_indices.clear();
+        self.search_matches.clear();
+        self.marked.clear();
+        self.cursor = 0;
+        self.refresh_counts();
+    }
+
+    pub(super) fn cancel_directory_load(&mut self) {
+        if self.directory_load.take().is_some() {
+            self.generation = self.generation.wrapping_add(1);
+            self.cancel_background_mime();
+            self.icon_work.in_flight = false;
+            self.icon_work.checked_viewport = None;
+            self.loading = false;
+        }
+    }
+
+    pub(super) fn has_listed_rows(&self) -> bool {
+        !self.all_entries.is_empty()
+    }
+
+    /// The top visible row and sub-row offset survive insertions above the viewport.
+    pub(super) fn scroll_anchor(&self) -> Option<(PathBuf, f32)> {
+        let height = self.row_height.max(1.0);
+        let row = (self.scroll_y / height) as usize;
+        self.entry(row).map(|entry| (entry.path.clone(), self.scroll_y % height))
+    }
+
+    pub(super) fn restore_scroll_anchor(
+        &mut self,
+        anchor: Option<(PathBuf, f32)>,
+        fallback_height: f32,
+    ) -> Task<Message> {
+        let height = self.row_height.max(1.0);
+        let viewport = if self.viewport_height > 0.0 { self.viewport_height } else { fallback_height };
+        let maximum = (self.visible_indices.len() as f32 * height - viewport).max(0.0);
+        let y = anchor
+            .and_then(|(path, offset)| {
+                let index = self.indices_by_path.get(&path)?;
+                let row = self.visible_indices.binary_search(index).ok()?;
+                Some(row as f32 * height + offset)
+            })
+            .unwrap_or(self.scroll_y)
+            .clamp(0.0, maximum);
+        if (self.scroll_y - y).abs() < 0.5 {
+            return Task::none();
+        }
+        self.scroll_y = y;
+        operation::scroll_to(self.scroll_id.clone(), AbsoluteOffset { x: 0.0, y })
+    }
+
     pub(super) fn apply_loaded(
         &mut self,
         target: PathBuf,
         listing: LoadedDirectory,
         mode: LoadMode,
         case_mode: QuickFilterCase,
+        complete: bool,
     ) {
         let leaving_unavailable = self.unavailable_location.take().is_some();
-        self.loading = false;
+        self.listing_revision = self.listing_revision.wrapping_add(1);
         self.stale = false;
         self.last_page_move = None;
         self.icon_work.checked_viewport = None;
@@ -552,12 +627,14 @@ impl PanelState {
                 let mut unchanged_sniffed = HashSet::new();
                 for entry in &mut entries {
                     if let Some(&index) = self.indices_by_path.get(&entry.path) {
-                        let previous = &mut self.all_entries[index];
+                        let previous = &self.all_entries[index];
                         if previous.size_bytes == entry.size_bytes
                             && previous.modified == entry.modified
                         {
-                            if entry.mime_type.is_none() {
-                                entry.mime_type = previous.mime_type.take();
+                            if entry.mime_type.is_none()
+                                && let Some(mime) = &previous.mime_type
+                            {
+                                Arc::make_mut(entry).mime_type = Some(mime.clone());
                             }
                             if let Some(path) = self.icon_work.sniffed_paths.take(&entry.path) {
                                 unchanged_sniffed.insert(path);
@@ -565,12 +642,23 @@ impl PanelState {
                         }
                     }
                 }
-                self.marked
-                    .retain(|path| indices_by_path.contains_key(path));
+                if complete {
+                    self.marked.retain(|path| indices_by_path.contains_key(path));
+                }
                 self.icon_work.sniffed_paths = unchanged_sniffed;
                 self.all_entries = entries;
                 self.indices_by_path = indices_by_path;
+                self.visible_indices = (0..self.all_entries.len()).collect();
+                self.search_matches.clear();
+                self.cursor = previous_path
+                    .as_ref()
+                    .and_then(|path| self.indices_by_path.get(path))
+                    .copied()
+                    .unwrap_or(0);
                 self.rebuild_filter(case_mode, previous_path.as_deref());
+                if self.filter_regex_error.is_some() {
+                    self.refresh_counts();
+                }
                 if let Some(name) = select_name {
                     self.select_by_name(&name);
                 }
@@ -586,14 +674,14 @@ impl PanelState {
     pub(super) fn apply_mime_updates(&mut self, updates: Vec<(PathBuf, String)>) {
         for (path, mime) in updates {
             if let Some(&index) = self.indices_by_path.get(&path) {
-                self.all_entries[index].mime_type = Some(mime);
+                Arc::make_mut(&mut self.all_entries[index]).mime_type = Some(mime);
             }
         }
     }
 
-    fn resort_entries(&mut self, case_mode: QuickFilterCase) {
+    pub(super) fn resort_entries(&mut self, case_mode: QuickFilterCase) {
         let previous_path = self.cursor_entry().map(|entry| entry.path.clone());
-        sort_entries_by(&mut self.all_entries, self.sort);
+        self.all_entries.sort_by(|a, b| compare_entries(a, b, self.sort));
         for (index, entry) in self.all_entries.iter().enumerate() {
             *self
                 .indices_by_path
@@ -603,13 +691,22 @@ impl PanelState {
         self.rebuild_filter(case_mode, previous_path.as_deref());
     }
 
-    pub(super) fn set_sort(&mut self, key: SortKey, case_mode: QuickFilterCase) {
+    pub(super) fn change_sort(&mut self, key: SortKey) {
         if self.sort.key == key {
             self.sort.order = self.sort.order.toggle();
         } else {
             self.sort.key = key;
             self.sort.order = SortOrder::Asc;
         }
+    }
+
+    pub(super) fn entries_for_sort(&self, threshold: usize) -> Option<Vec<Arc<FileEntry>>> {
+        (self.all_entries.len() > threshold).then(|| self.all_entries.clone())
+    }
+
+    #[cfg(test)]
+    fn set_sort(&mut self, key: SortKey, case_mode: QuickFilterCase) {
+        self.change_sort(key);
         self.resort_entries(case_mode);
     }
 
@@ -949,13 +1046,14 @@ impl PanelState {
         self.cached_total_count
     }
 
-    fn select_by_name(&mut self, name: &str) {
+    pub(super) fn select_by_name(&mut self, name: &str) -> bool {
         let found = self
             .visible_entries()
             .position(|e| e.display_file_name() == name);
         if let Some(idx) = found {
             self.cursor = idx;
         }
+        found.is_some()
     }
 
     pub fn toggle_mark(&mut self, idx: usize) -> Option<bool> {
@@ -1489,7 +1587,7 @@ mod tests {
     }
 
     fn index_test_entries(panel: &mut PanelState) {
-        let listing = LoadedDirectory::from(std::mem::take(&mut panel.all_entries));
+        let listing = LoadedDirectory::new(std::mem::take(&mut panel.all_entries));
         panel.all_entries = listing.entries;
         panel.indices_by_path = listing.indices_by_path;
         panel.visible_indices = (0..panel.all_entries.len()).collect();
@@ -1505,7 +1603,7 @@ mod tests {
             make_entry("b.RS", EntryKind::File),
             make_entry("README", EntryKind::File),
             make_entry("c.txt", EntryKind::File),
-        ];
+        ].into_iter().map(Arc::new).collect();
         index_test_entries(&mut p);
         p
     }
@@ -1541,9 +1639,9 @@ mod tests {
     #[test]
     fn quick_filter_keeps_parent_and_restores_all_entries() {
         let mut p = test_panel();
-        p.all_entries.push(make_entry("Downloads", EntryKind::Dir));
-        p.all_entries.push(make_entry("Documents", EntryKind::Dir));
-        p.all_entries.push(make_entry("Desktop", EntryKind::Dir));
+        p.all_entries.push(make_entry("Downloads", EntryKind::Dir).into());
+        p.all_entries.push(make_entry("Documents", EntryKind::Dir).into());
+        p.all_entries.push(make_entry("Desktop", EntryKind::Dir).into());
         index_test_entries(&mut p);
 
         p.filter_active = true;
@@ -1752,6 +1850,7 @@ mod tests {
             PanelState::new_empty(Arc::new(DummyFs), PathBuf::from("/test"), "test-scroll");
         p.all_entries = (0..30)
             .map(|i| make_entry(&format!("file_{i:02}.txt"), EntryKind::File))
+            .map(Arc::new)
             .collect();
         index_test_entries(&mut p);
         p.viewport_height = ROW_HEIGHT * 10.0; // step = 9
@@ -1784,6 +1883,7 @@ mod tests {
             PanelState::new_empty(Arc::new(DummyFs), PathBuf::from("/test"), "test-scroll");
         p.all_entries = (0..60)
             .map(|i| make_entry(&format!("file_{i:02}.txt"), EntryKind::File))
+            .map(Arc::new)
             .collect();
         index_test_entries(&mut p);
         // Before the first scroll event, viewport_height is 0.0 so PageDown uses fallback_view_h.
@@ -1817,8 +1917,8 @@ mod tests {
             make_entry("banana.md", EntryKind::File),
             make_entry("berry.RS", EntryKind::File),
             make_entry("cherry.txt", EntryKind::File),
-        ];
-        sort_entries_by(&mut p.all_entries, p.sort);
+        ].into_iter().map(Arc::new).collect();
+        p.all_entries.sort_by(|a, b| compare_entries(a, b, p.sort));
         index_test_entries(&mut p);
 
         // Sorted by Name Asc: .. | alpha_dir | beta_dir | apple.rs, Apricot.txt | banana.md, berry.RS | cherry.txt
@@ -1878,7 +1978,7 @@ mod tests {
             make_rich("b.bin", 512, "1m ago", "-rw-r--r--"),
             make_rich("c.bin", 4096, "2d ago", "-rwxr-xr-x"),
             make_rich("d.bin", 2 * 1024 * 1024, "1y ago", "-rwxr-xr-x"),
-        ];
+        ].into_iter().map(Arc::new).collect();
         index_test_entries(&mut p);
 
         // Size categories: 0B -> Bytes -> KiB -> MiB
@@ -1926,7 +2026,7 @@ mod tests {
 
         p.icon_work.sniffed_paths.insert(a.path.clone());
         p.icon_work.sniffed_paths.insert(b.path.clone());
-        p.all_entries = vec![a.clone(), b.clone()];
+        p.all_entries = vec![a.clone(), b.clone()].into_iter().map(Arc::new).collect();
         index_test_entries(&mut p);
 
         // Reload returns fresh entries with mime_type: None; b.bin changed size.
@@ -1946,6 +2046,7 @@ mod tests {
                 preserve_error: false,
             },
             QuickFilterCase::Smart,
+            true,
         );
 
         assert_eq!(p.entry(0).unwrap().mime_type.as_deref(), Some("text/plain"));

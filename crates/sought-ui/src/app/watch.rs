@@ -1,5 +1,5 @@
 use super::message::{LoadMode, Message, Side};
-use super::Sought;
+use super::{ListingStatus, Sought};
 use iced::futures::channel::mpsc;
 use iced::futures::StreamExt;
 use iced::{Subscription, Task};
@@ -52,6 +52,10 @@ impl WatchKey {
             fs_addr: Arc::as_ptr(fs) as *const () as usize,
             path,
         }
+    }
+
+    fn matches(&self, fs: &Arc<dyn FileSystem>, path: &std::path::Path) -> bool {
+        self.fs_addr == Arc::as_ptr(fs) as *const () as usize && self.path == path
     }
 }
 
@@ -424,6 +428,23 @@ impl Sought {
         };
         let key = key.clone();
 
+        // Watch events have no listing revision to order against. Invalidate the
+        // matching generation immediately, then wait for the usual debounce
+        // before starting a replacement. A request to another directory can continue.
+        for side in [Side::Left, Side::Right] {
+            for tab in &mut self.panel_tabs_mut(side).tabs {
+                if key.matches(&tab.fs, &tab.cwd) {
+                    tab.listing_status = ListingStatus::Stale;
+                    tab.stale = true;
+                }
+                if tab.directory_load.as_ref().is_some_and(|load| {
+                    key.matches(load.fs(), load.path())
+                }) {
+                    tab.cancel_directory_load();
+                }
+            }
+        }
+
         match event {
             DirWatchEvent::Changed(_) | DirWatchEvent::Rescan => {
                 self.watch
@@ -485,16 +506,15 @@ impl Sought {
                     let tab_matches = if let Some(ref fs) = fs_opt {
                         Arc::ptr_eq(&tab.fs, fs) && tab.cwd == key.path
                     } else {
-                        WatchKey::new(&tab.fs, tab.cwd.clone()) == key
+                        key.matches(&tab.fs, &tab.cwd)
                     };
                     if !tab_matches {
                         continue;
                     }
                     if idx == active_idx {
-                        if tab.loading {
-                            // Coalesce into one follow-up reload once the in-flight load finishes.
-                            tab.reload_pending = true;
-                        } else {
+                        if tab.directory_load.as_ref().is_none_or(|load| {
+                            key.matches(load.fs(), load.path())
+                        }) {
                             active_reload = Some((tab.id, tab.cwd.clone()));
                         }
                     } else {
