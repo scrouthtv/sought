@@ -1,24 +1,38 @@
+use crate::cursor::primary_modifier;
 use crate::pan_zoom::{PanZoomState, ZoomMode};
-use crate::registry::{PreviewContext, PreviewEvent, PreviewInstance, PreviewModule};
-use crate::stream::load_document_task;
-use crate::styles::{control_button_style, divider_style, to_color};
+use crate::registry::{
+    PreviewContext, PreviewEvent, PreviewInstance, PreviewModule, SearchOutcome, SearchQuery,
+};
+use crate::stream::{load_document_task, search_in_str};
+use crate::styles::{centered_message, control_button_style, divider_style, to_color};
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::renderer::{self, Quad};
+use iced::advanced::widget::{self, Widget};
+use iced::advanced::{Clipboard, Shell};
 use iced::alignment::Vertical;
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
+use iced::mouse;
 use iced::widget::operation::{self, AbsoluteOffset};
-use iced::widget::{button, column, container, image as iced_image, mouse_area, row, scrollable, text, Id, Space};
-use iced::{Alignment, Background, Border, ContentFit, Element, Length, Padding, Task};
+use iced::widget::{button, column, container, image as iced_image, row, scrollable, text, Id, Space};
+use iced::{
+    Alignment, Background, Border, ContentFit, Element, Event, Length, Padding, Point, Rectangle,
+    Shadow, Size, Task,
+};
 use sought_fs::format_size;
 use sought_theme::AppPalette;
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 
 const LOW_RES_SCALE: f32 = 0.5;
 const MAX_FULL_RES_PAGES: usize = 10;
 const LOW_RES_PREFETCH_CAP: usize = 64;
 const PAGE_GAP: f32 = 12.0;
 const PAGE_PADDING: f32 = 16.0;
+const DEFAULT_PDF_SEARCH_MAX_BYTES: u64 = 50 * 1024 * 1024;
 
 /// Built-in pure-Rust PDF viewer powered by `hayro 0.10` with a persistent `RenderCache`.
 ///
@@ -44,6 +58,175 @@ impl PreviewModule for PdfModule {
     fn create(&self) -> Box<dyn PreviewInstance> {
         Box::new(PdfInstance::default())
     }
+
+    fn supports_search(&self, _mime: Option<&str>, _entry: &sought_fs::FileEntry) -> bool {
+        true
+    }
+
+    fn search_text(
+        &self,
+        fs: &dyn sought_fs::FileSystem,
+        entry: &sought_fs::FileEntry,
+        query: &SearchQuery,
+        cancel: &AtomicBool,
+    ) -> Result<SearchOutcome, String> {
+        if query.text.is_empty() || query.max_matches == 0 {
+            return Ok(SearchOutcome::Matches {
+                matches: Vec::new(),
+                truncated: false,
+            });
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("Cancelled".to_string());
+        }
+
+        let max_bytes = query.max_bytes.unwrap_or(DEFAULT_PDF_SEARCH_MAX_BYTES);
+        if let Ok(size) = fs.file_size(&entry.path)
+            && size > max_bytes
+        {
+            return Ok(SearchOutcome::Matches {
+                matches: Vec::new(),
+                truncated: true,
+            });
+        }
+
+        let mut reader = fs.open_read(&entry.path)?;
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err("Cancelled".to_string());
+            }
+            let n = std::io::Read::read(&mut reader, &mut buf)
+                .map_err(|err| format!("Read error: {err}"))?;
+            if n == 0 {
+                break;
+            }
+            if bytes.len() as u64 + n as u64 > max_bytes {
+                return Ok(SearchOutcome::Matches {
+                    matches: Vec::new(),
+                    truncated: true,
+                });
+            }
+            bytes.extend_from_slice(&buf[..n]);
+        }
+
+        search_pdf_bytes(&bytes, query, cancel)
+    }
+}
+
+struct TextExtractDevice {
+    text: String,
+}
+
+impl TextExtractDevice {
+    fn new() -> Self {
+        Self {
+            text: String::new(),
+        }
+    }
+}
+
+impl<'a> hayro::hayro_interpret::Device<'a> for TextExtractDevice {
+    fn draw_path(
+        &mut self,
+        _: &hayro::vello_cpu::kurbo::BezPath,
+        _: hayro::hayro_interpret::DrawProps<'a>,
+        _: &hayro::hayro_interpret::DrawMode,
+    ) {
+    }
+
+    fn push_clip_path(&mut self, _: &hayro::hayro_interpret::ClipPath) {}
+
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<hayro::hayro_interpret::SoftMask<'a>>,
+        _: hayro::hayro_interpret::BlendMode,
+        _: bool,
+        _: bool,
+    ) {
+    }
+
+    fn draw_glyph_run(
+        &mut self,
+        glyph_run: &hayro::hayro_interpret::font::GlyphRun<'_, 'a>,
+        _: hayro::hayro_interpret::DrawProps<'a>,
+        _: &hayro::hayro_interpret::DrawMode,
+    ) {
+        let mut last_y: Option<f64> = None;
+        for glyph in glyph_run.glyphs() {
+            let y = glyph.transform().as_coeffs()[5];
+            if let Some(ly) = last_y
+                && (y - ly).abs() > 2.0
+                && !self.text.ends_with('\n')
+            {
+                self.text.push('\n');
+            }
+            last_y = Some(y);
+
+            if let Some(unicode) = glyph.as_unicode() {
+                match unicode {
+                    hayro::hayro_interpret::hayro_cmap::BfString::Char(c) => self.text.push(c),
+                    hayro::hayro_interpret::hayro_cmap::BfString::String(s) => {
+                        self.text.push_str(&s);
+                    }
+                }
+            }
+        }
+        if !self.text.ends_with('\n') {
+            self.text.push('\n');
+        }
+    }
+
+    fn draw_image(
+        &mut self,
+        _: hayro::hayro_interpret::Image<'a, '_>,
+        _: hayro::hayro_interpret::ImageDrawProps<'a>,
+    ) {
+    }
+
+    fn pop_clip(&mut self) {}
+    fn pop_transparency_group(&mut self) {}
+}
+
+fn search_pdf_bytes(
+    bytes: &[u8],
+    query: &SearchQuery,
+    cancel: &AtomicBool,
+) -> Result<SearchOutcome, String> {
+    let pdf = hayro::hayro_syntax::Pdf::new(Arc::new(bytes.to_vec()))
+        .map_err(|_| "Cannot parse PDF document.".to_string())?;
+    let pages = pdf.pages();
+    let cache = hayro::hayro_interpret::InterpreterCache::new();
+    let settings = hayro::hayro_interpret::InterpreterSettings::default();
+    let xref = pdf.xref();
+
+    let mut matches = Vec::new();
+    let mut truncated = false;
+
+    for (idx, page) in pages.iter().enumerate() {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Cancelled".to_string());
+        }
+        let bbox = page.render_dimensions();
+        let rect = hayro::vello_cpu::kurbo::Rect::new(0.0, 0.0, bbox.0 as f64, bbox.1 as f64);
+        let mut ctx = hayro::hayro_interpret::Context::new(
+            hayro::vello_cpu::kurbo::Affine::IDENTITY,
+            rect,
+            &cache,
+            xref,
+            settings.clone(),
+        );
+        let mut device = TextExtractDevice::new();
+        hayro::hayro_interpret::interpret_page(page, &mut ctx, &mut device);
+        if search_in_str(&device.text, query, Some(idx + 1), &mut matches) {
+            truncated = true;
+            break;
+        }
+    }
+
+    Ok(SearchOutcome::Matches { matches, truncated })
 }
 
 /// Raw unpremultiplied RGBA bitmap returned by a [`PdfBackend`].
@@ -171,6 +354,575 @@ impl PdfRenderSession {
     }
 }
 
+/// Normalized `[0.0..1.0]` glyph bounding box in top-left Y-down screen coordinates.
+#[derive(Debug, Clone)]
+struct PdfGlyphBox {
+    text: String,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    space_before: bool,
+    line_break_before: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PageTextLayout {
+    glyphs: Vec<PdfGlyphBox>,
+}
+
+impl PageTextLayout {
+    /// Return the glyph index closest to normalized point `(nx, ny)` within `[0..1]`.
+    fn hit_test(&self, nx: f32, ny: f32) -> Option<usize> {
+        if self.glyphs.is_empty() {
+            return None;
+        }
+        // Prefer direct containment first.
+        for (idx, g) in self.glyphs.iter().enumerate() {
+            if nx >= g.x0 && nx <= g.x1 && ny >= g.y0 && ny <= g.y1 {
+                return Some(idx);
+            }
+        }
+        // Otherwise pick the nearest glyph within a reasonable distance.
+        let mut best: Option<(usize, f32)> = None;
+        for (idx, g) in self.glyphs.iter().enumerate() {
+            let cx = (g.x0 + g.x1) * 0.5;
+            let cy = (g.y0 + g.y1) * 0.5;
+            let dx = nx - cx;
+            let dy = (ny - cy) * 1.6;
+            let d2 = dx * dx + dy * dy;
+            if best.is_none_or(|(_, bd2)| d2 < bd2) {
+                best = Some((idx, d2));
+            }
+        }
+        best.filter(|(_, d2)| *d2 < 0.08 * 0.08).map(|(i, _)| i)
+    }
+
+    fn is_over_text(&self, nx: f32, ny: f32) -> bool {
+        self.glyphs
+            .iter()
+            .any(|g| nx >= g.x0 && nx <= g.x1 && ny >= g.y0 && ny <= g.y1)
+    }
+}
+
+struct TextLayoutDevice {
+    page_w: f64,
+    page_h: f64,
+    glyphs: Vec<PdfGlyphBox>,
+    last_y: Option<f64>,
+    last_x1: Option<f64>,
+}
+
+impl TextLayoutDevice {
+    fn new(page_w: f64, page_h: f64) -> Self {
+        Self {
+            page_w: page_w.max(1.0),
+            page_h: page_h.max(1.0),
+            glyphs: Vec::new(),
+            last_y: None,
+            last_x1: None,
+        }
+    }
+}
+
+impl<'a> hayro::hayro_interpret::Device<'a> for TextLayoutDevice {
+    fn draw_path(
+        &mut self,
+        _: &hayro::vello_cpu::kurbo::BezPath,
+        _: hayro::hayro_interpret::DrawProps<'a>,
+        _: &hayro::hayro_interpret::DrawMode,
+    ) {
+    }
+
+    fn push_clip_path(&mut self, _: &hayro::hayro_interpret::ClipPath) {}
+
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<hayro::hayro_interpret::SoftMask<'a>>,
+        _: hayro::hayro_interpret::BlendMode,
+        _: bool,
+        _: bool,
+    ) {
+    }
+
+    fn draw_glyph_run(
+        &mut self,
+        glyph_run: &hayro::hayro_interpret::font::GlyphRun<'_, 'a>,
+        props: hayro::hayro_interpret::DrawProps<'a>,
+        _: &hayro::hayro_interpret::DrawMode,
+    ) {
+        for glyph in glyph_run.glyphs() {
+            let Some(unicode) = glyph.as_unicode() else {
+                continue;
+            };
+            let text = match unicode {
+                hayro::hayro_interpret::hayro_cmap::BfString::Char(c) => c.to_string(),
+                hayro::hayro_interpret::hayro_cmap::BfString::String(s) => s,
+            };
+            if text.is_empty() {
+                continue;
+            }
+            // `glyph.transform()` already includes `1.0 / UNITS_PER_EM` (1/1000) and places the
+            // glyph in text space; `props.transform` carries the CTM + `page.initial_transform(true)`
+            // (Y-inversion, crop-box, and page rotation). Composing both maps font-em units
+            // directly to top-left Y-down page coordinates.
+            let m = props.transform * glyph.transform();
+            let advance_units = match &**glyph {
+                hayro::hayro_interpret::font::Glyph::Outline(g) => {
+                    g.advance_width().unwrap_or(500.0) as f64
+                }
+                hayro::hayro_interpret::font::Glyph::Type3(g) => {
+                    g.advance_width().unwrap_or(500.0) as f64
+                }
+            }
+            .max(250.0);
+
+            use hayro::vello_cpu::kurbo::Point as KPoint;
+            let origin = m * KPoint::new(0.0, 0.0);
+            let corners = [
+                m * KPoint::new(0.0, -200.0),
+                m * KPoint::new(advance_units, -200.0),
+                m * KPoint::new(0.0, 850.0),
+                m * KPoint::new(advance_units, 850.0),
+            ];
+            let gx0 = corners.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+            let gx1 = corners.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+            let gy0 = corners.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+            let gy1 = corners.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+            let gh = (gy1 - gy0).max(2.0);
+            let baseline_y = origin.y;
+
+            let line_break_before = self
+                .last_y
+                .is_some_and(|ly| (baseline_y - ly).abs() > gh * 0.5);
+            let space_before = !line_break_before
+                && self
+                    .last_x1
+                    .is_some_and(|lx1| gx0 - lx1 > gh * 0.18);
+
+            self.last_y = Some(baseline_y);
+            self.last_x1 = Some(gx1);
+
+            self.glyphs.push(PdfGlyphBox {
+                text,
+                x0: (gx0 / self.page_w).clamp(0.0, 1.0) as f32,
+                y0: (gy0 / self.page_h).clamp(0.0, 1.0) as f32,
+                x1: (gx1 / self.page_w).clamp(0.0, 1.0) as f32,
+                y1: (gy1 / self.page_h).clamp(0.0, 1.0) as f32,
+                space_before,
+                line_break_before,
+            });
+        }
+    }
+
+    fn draw_image(
+        &mut self,
+        _: hayro::hayro_interpret::Image<'a, '_>,
+        _: hayro::hayro_interpret::ImageDrawProps<'a>,
+    ) {
+    }
+
+    fn pop_clip(&mut self) {}
+    fn pop_transparency_group(&mut self) {}
+}
+
+fn extract_page_text_layout<'a>(
+    page: &'a hayro::hayro_syntax::page::Page<'a>,
+    cache: &hayro::hayro_interpret::InterpreterCache<'a>,
+    settings: &hayro::hayro_interpret::InterpreterSettings,
+) -> PageTextLayout {
+    let bbox = page.render_dimensions();
+    let w = bbox.0 as f64;
+    let h = bbox.1 as f64;
+    let target = hayro::vello_cpu::kurbo::Rect::new(0.0, 0.0, w, h);
+    let transform = {
+        let t = page.initial_transform(true);
+        hayro::vello_cpu::kurbo::Affine::new(t.as_coeffs())
+    };
+    let mut ctx = hayro::hayro_interpret::Context::new(
+        transform,
+        target,
+        cache,
+        page.xref(),
+        settings.clone(),
+    );
+    let mut device = TextLayoutDevice::new(w, h);
+    hayro::hayro_interpret::interpret_page(page, &mut ctx, &mut device);
+    PageTextLayout {
+        glyphs: device.glyphs,
+    }
+}
+
+fn extract_selected_pdf_text(
+    cache: &HashMap<usize, Arc<PageTextLayout>>,
+    start: (usize, usize),
+    end: (usize, usize),
+) -> Option<String> {
+    let mut out = String::new();
+    for page_idx in start.0..=end.0 {
+        let Some(layout) = cache.get(&page_idx) else {
+            continue;
+        };
+        if layout.glyphs.is_empty() {
+            continue;
+        }
+        if page_idx > start.0 && !out.is_empty() {
+            out.push('\n');
+        }
+        let g_start = if page_idx == start.0 {
+            start.1.min(layout.glyphs.len().saturating_sub(1))
+        } else {
+            0
+        };
+        let g_end = if page_idx == end.0 {
+            end.1.min(layout.glyphs.len().saturating_sub(1))
+        } else {
+            layout.glyphs.len() - 1
+        };
+        if g_start > g_end {
+            continue;
+        }
+        for (i, g) in layout.glyphs[g_start..=g_end].iter().enumerate() {
+            if i > 0 {
+                if g.line_break_before {
+                    out.push('\n');
+                } else if g.space_before && !out.ends_with(' ') && !out.ends_with('\n') {
+                    out.push(' ');
+                }
+            }
+            out.push_str(&g.text);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+struct PdfPageOverlay<'a> {
+    content: Element<'a, PreviewEvent>,
+    page_idx: usize,
+    width: f32,
+    height: f32,
+    text_layout: Option<Arc<PageTextLayout>>,
+    sel_range: Option<(usize, usize)>,
+    caret_glyph: Option<usize>,
+    dragging: bool,
+    modifiers: Modifiers,
+    palette: AppPalette,
+}
+
+impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for PdfPageOverlay<'_> {
+    fn children(&self) -> Vec<widget::Tree> {
+        vec![widget::Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut widget::Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(self.width), Length::Fixed(self.height))
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut widget::Tree,
+        renderer: &iced::Renderer,
+        _limits: &layout::Limits,
+    ) -> layout::Node {
+        let fixed = Size::new(self.width, self.height);
+        let child_limits = layout::Limits::new(fixed, fixed);
+        let child = self
+            .content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, &child_limits);
+        layout::Node::with_children(fixed, vec![child])
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut widget::Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, PreviewEvent>,
+        viewport: &Rectangle,
+    ) {
+        if let Some(child_layout) = layout.children().next() {
+            self.content.as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                child_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+
+        let bounds = layout.bounds();
+        let hit_glyph = |pos: Point| -> Option<usize> {
+            let tl = self.text_layout.as_ref()?;
+            let nx = ((pos.x - bounds.x) / bounds.width.max(1.0)).clamp(0.0, 1.0);
+            let ny = ((pos.y - bounds.y) / bounds.height.max(1.0)).clamp(0.0, 1.0);
+            tl.hit_test(nx, ny)
+        };
+
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(pos) = cursor.position_over(bounds)
+                    && let Some(glyph_idx) = hit_glyph(pos)
+                {
+                    shell.publish(PreviewEvent::PdfCursorPress {
+                        page: self.page_idx,
+                        glyph_idx,
+                        extend: self.modifiers.shift(),
+                    });
+                    shell.capture_event();
+                }
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                if self.dragging
+                    && bounds.contains(*position)
+                    && let Some(glyph_idx) = hit_glyph(*position)
+                {
+                    shell.publish(PreviewEvent::PdfCursorDrag {
+                        page: self.page_idx,
+                        glyph_idx,
+                    });
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if self.dragging => {
+                shell.publish(PreviewEvent::CursorDragEnd);
+            }
+            _ => {}
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        _tree: &widget::Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+        _renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        let bounds = layout.bounds();
+        if let Some(pos) = cursor.position_over(bounds)
+            && let Some(tl) = &self.text_layout
+        {
+            let nx = ((pos.x - bounds.x) / bounds.width.max(1.0)).clamp(0.0, 1.0);
+            let ny = ((pos.y - bounds.y) / bounds.height.max(1.0)).clamp(0.0, 1.0);
+            if tl.is_over_text(nx, ny) {
+                return mouse::Interaction::Text;
+            }
+        }
+        mouse::Interaction::default()
+    }
+
+    fn draw(
+        &self,
+        tree: &widget::Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        if let Some(child_layout) = layout.children().next() {
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                child_layout,
+                cursor,
+                viewport,
+            );
+        }
+        let bounds = layout.bounds();
+        if !bounds.intersects(viewport) {
+            return;
+        }
+        let Some(tl) = &self.text_layout else {
+            return;
+        };
+        use iced::advanced::Renderer as _;
+
+        // Draw selection/caret in a higher layer so `iced_wgpu` composites them ON TOP OF
+        // the PDF page raster image (within a single layer, quads render underneath images).
+        renderer.with_layer(bounds, |renderer| {
+            if let Some((start, end)) = self.sel_range {
+                let sel_bg =
+                    Background::Color(to_color(self.palette.selection_bg).scale_alpha(0.38));
+                let s = start.min(tl.glyphs.len());
+                let e = end.min(tl.glyphs.len().saturating_sub(1));
+                if s <= e && !tl.glyphs.is_empty() {
+                    for g in &tl.glyphs[s..=e] {
+                        let gx = bounds.x + g.x0 * bounds.width;
+                        let gy = bounds.y + g.y0 * bounds.height;
+                        let gw = ((g.x1 - g.x0) * bounds.width).max(1.0);
+                        let gh = ((g.y1 - g.y0) * bounds.height).max(2.0);
+                        renderer.fill_quad(
+                            Quad {
+                                bounds: Rectangle::new(Point::new(gx, gy), Size::new(gw, gh)),
+                                border: Border::default(),
+                                shadow: Shadow::default(),
+                                snap: true,
+                            },
+                            sel_bg,
+                        );
+                    }
+                }
+            } else if let Some(idx) = self.caret_glyph
+                && let Some(g) = tl.glyphs.get(idx)
+            {
+                let gx = bounds.x + g.x0 * bounds.width;
+                let gy = bounds.y + g.y0 * bounds.height;
+                let gh = ((g.y1 - g.y0) * bounds.height).max(6.0);
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(Point::new(gx, gy), Size::new(2.0, gh)),
+                        border: Border::default(),
+                        shadow: Shadow::default(),
+                        snap: true,
+                    },
+                    Background::Color(to_color(self.palette.accent)),
+                );
+            }
+        });
+    }
+}
+
+impl<'a> From<PdfPageOverlay<'a>> for Element<'a, PreviewEvent> {
+    fn from(widget: PdfPageOverlay<'a>) -> Self {
+        Element::new(widget)
+    }
+}
+
+/// Lightweight passive wrapper that records viewport-local pointer coordinates into a shared
+/// `Cell` without emitting Iced messages on every hover pixel.
+struct PassiveCursorTracker<'a> {
+    content: Element<'a, PreviewEvent>,
+    last_cursor: Rc<Cell<Option<(f32, f32)>>>,
+}
+
+impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for PassiveCursorTracker<'_> {
+    fn children(&self) -> Vec<widget::Tree> {
+        vec![widget::Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut widget::Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut widget::Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut widget::Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, PreviewEvent>,
+        viewport: &Rectangle,
+    ) {
+        if let Event::Mouse(mouse::Event::CursorMoved { position }) = event {
+            let bounds = layout.bounds();
+            if bounds.contains(*position) {
+                self.last_cursor.set(Some((
+                    (position.x - bounds.x).clamp(0.0, bounds.width),
+                    (position.y - bounds.y).clamp(0.0, bounds.height),
+                )));
+            }
+        }
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &widget::Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &widget::Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut widget::Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn widget::Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+}
+
+impl<'a> From<PassiveCursorTracker<'a>> for Element<'a, PreviewEvent> {
+    fn from(widget: PassiveCursorTracker<'a>) -> Self {
+        Element::new(widget)
+    }
+}
+
 enum PdfPayload {
     SessionStarted {
         page_count: usize,
@@ -178,7 +930,11 @@ enum PdfPayload {
         tx: mpsc::Sender<RenderCommand>,
         active_seq: Arc<AtomicU64>,
     },
-    PageRendered(RenderedPage),
+    PageRendered(Mutex<Option<RenderedPage>>),
+    PageTextExtracted {
+        page_index: usize,
+        layout: Arc<PageTextLayout>,
+    },
 }
 
 struct CachedFullPage {
@@ -188,6 +944,7 @@ struct CachedFullPage {
 }
 
 #[derive(Default)]
+#[allow(clippy::large_enum_variant)]
 enum PdfState {
     #[default]
     Loading,
@@ -208,12 +965,16 @@ enum PdfState {
         scroll_y: f32,
         viewport_width: f32,
         viewport_height: f32,
-        last_cursor: Option<(f32, f32)>,
+        last_cursor: Rc<Cell<Option<(f32, f32)>>>,
         upgrading_full: bool,
         target_scale_key: u32,
         lru_clock: u64,
         full_res_cache: HashMap<usize, CachedFullPage>,
         low_res_cache: HashMap<usize, iced_image::Handle>,
+        page_text_cache: HashMap<usize, Arc<PageTextLayout>>,
+        selection_anchor: Option<(usize, usize)>,
+        selection_cursor: Option<(usize, usize)>,
+        dragging_selection: bool,
     },
     Error(String),
 }
@@ -441,6 +1202,9 @@ fn start_pdf_render_stream(
             let page_sizes: Vec<(f32, f32)> =
                 pages.iter().map(|p| p.render_dimensions()).collect();
             let cache = hayro::RenderCache::new();
+            let text_cache = hayro::hayro_interpret::InterpreterCache::new();
+            let text_settings = hayro::hayro_interpret::InterpreterSettings::default();
+            let mut text_extracted = vec![false; page_count];
             let _ = out_tx.unbounded_send(PreviewEvent::Opaque {
                 generation,
                 payload: Arc::new(PdfPayload::SessionStarted {
@@ -450,6 +1214,26 @@ fn start_pdf_render_stream(
                     active_seq: active_seq_worker,
                 }),
             });
+
+            // Extract text layout for the initial pages right away so mouse selection works immediately.
+            for (idx, page) in pages.iter().enumerate().take(4) {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let layout = Arc::new(extract_page_text_layout(
+                    page,
+                    &text_cache,
+                    &text_settings,
+                ));
+                text_extracted[idx] = true;
+                let _ = out_tx.unbounded_send(PreviewEvent::Opaque {
+                    generation,
+                    payload: Arc::new(PdfPayload::PageTextExtracted {
+                        page_index: idx,
+                        layout,
+                    }),
+                });
+            }
 
             let mut full_pending: Option<(usize, f32, u64)> = Some((0, initial_scale, 0));
             let mut prefetch_queue: VecDeque<(usize, f32)> = VecDeque::new();
@@ -545,23 +1329,47 @@ fn start_pdf_render_stream(
                     break;
                 }
 
-                // Priority 1: Active page full-res render.
+                // Priority 1: Active page full-res render (and immediate text extraction for selection).
                 if let Some((page_index, scale, seq)) = full_pending.take() {
                     if seq != 0 && seq < active_seq.load(Ordering::Acquire) {
                         continue;
+                    }
+                    if !text_extracted[page_index]
+                        && let Some(page) = pages.get(page_index)
+                    {
+                        let layout = Arc::new(extract_page_text_layout(
+                            page,
+                            &text_cache,
+                            &text_settings,
+                        ));
+                        text_extracted[page_index] = true;
+                        if out_tx
+                            .unbounded_send(PreviewEvent::Opaque {
+                                generation,
+                                payload: Arc::new(PdfPayload::PageTextExtracted {
+                                    page_index,
+                                    layout,
+                                }),
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                     if let Ok(bitmap) = render_hayro_page(pages, &cache, page_index, scale)
                         && out_tx
                             .unbounded_send(PreviewEvent::Opaque {
                                 generation,
-                                payload: Arc::new(PdfPayload::PageRendered(RenderedPage {
-                                    page_index,
-                                    scale_key: scale_key(scale),
-                                    is_low_res: false,
-                                    width: bitmap.width,
-                                    height: bitmap.height,
-                                    rgba: bitmap.rgba,
-                                })),
+                                payload: Arc::new(PdfPayload::PageRendered(Mutex::new(Some(
+                                    RenderedPage {
+                                        page_index,
+                                        scale_key: scale_key(scale),
+                                        is_low_res: false,
+                                        width: bitmap.width,
+                                        height: bitmap.height,
+                                        rgba: bitmap.rgba,
+                                    },
+                                )))),
                             })
                             .is_err()
                     {
@@ -576,14 +1384,16 @@ fn start_pdf_render_stream(
                         && out_tx
                             .unbounded_send(PreviewEvent::Opaque {
                                 generation,
-                                payload: Arc::new(PdfPayload::PageRendered(RenderedPage {
-                                    page_index,
-                                    scale_key: scale_key(scale),
-                                    is_low_res: false,
-                                    width: bitmap.width,
-                                    height: bitmap.height,
-                                    rgba: bitmap.rgba,
-                                })),
+                                payload: Arc::new(PdfPayload::PageRendered(Mutex::new(Some(
+                                    RenderedPage {
+                                        page_index,
+                                        scale_key: scale_key(scale),
+                                        is_low_res: false,
+                                        width: bitmap.width,
+                                        height: bitmap.height,
+                                        rgba: bitmap.rgba,
+                                    },
+                                )))),
                             })
                             .is_err()
                     {
@@ -593,24 +1403,49 @@ fn start_pdf_render_stream(
                 }
 
                 // Priority 3: Low-res background thumbnail pre-render.
-                if let Some(page_index) = low_res_queue.pop_front()
-                    && let Ok(bitmap) =
+                if let Some(page_index) = low_res_queue.pop_front() {
+                    if !text_extracted[page_index]
+                        && let Some(page) = pages.get(page_index)
+                    {
+                        let layout = Arc::new(extract_page_text_layout(
+                            page,
+                            &text_cache,
+                            &text_settings,
+                        ));
+                        text_extracted[page_index] = true;
+                        if out_tx
+                            .unbounded_send(PreviewEvent::Opaque {
+                                generation,
+                                payload: Arc::new(PdfPayload::PageTextExtracted {
+                                    page_index,
+                                    layout,
+                                }),
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    if let Ok(bitmap) =
                         render_hayro_page(pages, &cache, page_index, LOW_RES_SCALE)
-                    && out_tx
-                        .unbounded_send(PreviewEvent::Opaque {
-                            generation,
-                            payload: Arc::new(PdfPayload::PageRendered(RenderedPage {
-                                page_index,
-                                scale_key: scale_key(LOW_RES_SCALE),
-                                is_low_res: true,
-                                width: bitmap.width,
-                                height: bitmap.height,
-                                rgba: bitmap.rgba,
-                            })),
-                        })
-                        .is_err()
-                {
-                    break;
+                        && out_tx
+                            .unbounded_send(PreviewEvent::Opaque {
+                                generation,
+                                payload: Arc::new(PdfPayload::PageRendered(Mutex::new(Some(
+                                    RenderedPage {
+                                        page_index,
+                                        scale_key: scale_key(LOW_RES_SCALE),
+                                        is_low_res: true,
+                                        width: bitmap.width,
+                                        height: bitmap.height,
+                                        rgba: bitmap.rgba,
+                                    },
+                                )))),
+                            })
+                            .is_err()
+                    {
+                        break;
+                    }
                 }
             }
         })
@@ -771,16 +1606,36 @@ impl PreviewInstance for PdfInstance {
                             scroll_y: 0.0,
                             viewport_width: 800.0,
                             viewport_height: 600.0,
-                            last_cursor: None,
+                            last_cursor: Rc::new(Cell::new(None)),
                             upgrading_full: true,
                             target_scale_key: initial_key,
                             lru_clock: 0,
                             full_res_cache: HashMap::new(),
                             low_res_cache: HashMap::new(),
+                            page_text_cache: HashMap::new(),
+                            selection_anchor: None,
+                            selection_cursor: None,
+                            dragging_selection: false,
                         };
                         Task::none()
                     }
-                    PdfPayload::PageRendered(rendered) => {
+                    PdfPayload::PageTextExtracted { page_index, layout } => {
+                        if let PdfState::Ready {
+                            page_text_cache, ..
+                        } = &mut self.state
+                        {
+                            page_text_cache.insert(*page_index, Arc::clone(layout));
+                        }
+                        Task::none()
+                    }
+                    PdfPayload::PageRendered(rendered_cell) => {
+                        let Some(rendered) = rendered_cell
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.take())
+                        else {
+                            return Task::none();
+                        };
                         let initial_scale = self.current_render_scale();
                         if let PdfState::Ready {
                             session,
@@ -796,7 +1651,7 @@ impl PreviewInstance for PdfInstance {
                             let handle = iced_image::Handle::from_rgba(
                                 rendered.width,
                                 rendered.height,
-                                rendered.rgba.clone(),
+                                rendered.rgba,
                             );
                             if rendered.is_low_res {
                                 low_res_cache.entry(rendered.page_index).or_insert(handle);
@@ -849,6 +1704,61 @@ impl PreviewInstance for PdfInstance {
                     }
                 }
             }
+            PreviewEvent::PdfCursorPress {
+                page,
+                glyph_idx,
+                extend,
+            } => {
+                if let PdfState::Ready {
+                    selection_anchor,
+                    selection_cursor,
+                    dragging_selection,
+                    ..
+                } = &mut self.state
+                {
+                    *dragging_selection = true;
+                    if extend {
+                        if selection_anchor.is_none() {
+                            *selection_anchor = *selection_cursor;
+                        }
+                    } else {
+                        *selection_anchor = Some((page, glyph_idx));
+                    }
+                    *selection_cursor = Some((page, glyph_idx));
+                }
+                Task::none()
+            }
+            PreviewEvent::PdfCursorDrag { page, glyph_idx } => {
+                if let PdfState::Ready {
+                    selection_anchor,
+                    selection_cursor,
+                    dragging_selection,
+                    ..
+                } = &mut self.state
+                    && *dragging_selection
+                {
+                    if selection_anchor.is_none() {
+                        *selection_anchor = *selection_cursor;
+                    }
+                    *selection_cursor = Some((page, glyph_idx));
+                }
+                Task::none()
+            }
+            PreviewEvent::CursorDragEnd => {
+                if let PdfState::Ready {
+                    selection_anchor,
+                    selection_cursor,
+                    dragging_selection,
+                    ..
+                } = &mut self.state
+                {
+                    *dragging_selection = false;
+                    if *selection_anchor == *selection_cursor {
+                        *selection_anchor = None;
+                    }
+                }
+                Task::none()
+            }
             PreviewEvent::LoadError {
                 generation,
                 message,
@@ -890,11 +1800,11 @@ impl PreviewInstance for PdfInstance {
                     viewport_width,
                     viewport_height,
                     ..
-                } = &mut self.state
+                } = &self.state
                 {
                     let x = point.x.clamp(0.0, *viewport_width);
                     let y = point.y.clamp(0.0, *viewport_height);
-                    *last_cursor = Some((x, y));
+                    last_cursor.set(Some((x, y)));
                 }
                 Task::none()
             }
@@ -958,6 +1868,7 @@ impl PreviewInstance for PdfInstance {
                 {
                     if new_zoom != old_zoom {
                         let anchor = last_cursor
+                            .get()
                             .unwrap_or((*viewport_width * 0.5, *viewport_height * 0.5));
                         let (nx, ny) = compute_zoom_scroll(
                             &session.page_sizes,
@@ -1048,12 +1959,110 @@ impl PreviewInstance for PdfInstance {
         self.pan_zoom.modifiers = modifiers;
     }
 
+    fn has_selection(&self) -> bool {
+        matches!(
+            &self.state,
+            PdfState::Ready {
+                selection_anchor: Some(a),
+                selection_cursor: Some(c),
+                ..
+            } if a != c
+        )
+    }
+
+    fn clear_selection(&mut self) {
+        if let PdfState::Ready {
+            selection_anchor,
+            selection_cursor,
+            dragging_selection,
+            ..
+        } = &mut self.state
+        {
+            *selection_anchor = None;
+            *selection_cursor = None;
+            *dragging_selection = false;
+        }
+    }
+
+    fn scroll_by(&mut self, _ctx: &PreviewContext, delta_y: f32) -> Task<PreviewEvent> {
+        let zoom_mode = self.pan_zoom.zoom_mode;
+        let (scroll_task, next_active) = if let PdfState::Ready {
+            session,
+            page_index,
+            scroll_id,
+            scroll_x,
+            scroll_y,
+            viewport_width,
+            viewport_height,
+            ..
+        } = &mut self.state
+        {
+            let (layout, total_height) =
+                compute_page_layout(&session.page_sizes, *viewport_width, zoom_mode);
+            let max_scroll = (total_height - *viewport_height).max(0.0);
+            let new_y = (*scroll_y + delta_y).clamp(0.0, max_scroll);
+            *scroll_y = new_y;
+            let center = active_page_at(&layout, new_y, *viewport_height);
+            let task = operation::scroll_to(
+                Id::from(scroll_id.clone()),
+                AbsoluteOffset {
+                    x: *scroll_x,
+                    y: new_y,
+                },
+            );
+            (task, (center != *page_index).then_some(center))
+        } else {
+            return Task::none();
+        };
+        if let Some(center) = next_active {
+            self.request_active_and_prefetch(center);
+        }
+        scroll_task
+    }
+
     fn handle_key(
         &mut self,
         ctx: &PreviewContext,
         key: &Key,
         modifiers: Modifiers,
     ) -> (bool, Task<PreviewEvent>) {
+        let primary = primary_modifier();
+        if modifiers == primary && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("c")) {
+            if let PdfState::Ready {
+                page_text_cache,
+                selection_anchor: Some(anchor),
+                selection_cursor: Some(cursor),
+                ..
+            } = &self.state
+                && anchor != cursor
+            {
+                let (start, end) = if anchor < cursor {
+                    (*anchor, *cursor)
+                } else {
+                    (*cursor, *anchor)
+                };
+                if let Some(selected) = extract_selected_pdf_text(page_text_cache, start, end) {
+                    return (true, Task::done(PreviewEvent::CopyText(selected)));
+                }
+            }
+            return (false, Task::none());
+        }
+        if modifiers.is_empty() && matches!(key, Key::Named(Named::Escape)) {
+            if let PdfState::Ready {
+                selection_anchor,
+                selection_cursor,
+                dragging_selection,
+                ..
+            } = &mut self.state
+                && (selection_anchor.is_some() || selection_cursor.is_some())
+            {
+                *selection_anchor = None;
+                *selection_cursor = None;
+                *dragging_selection = false;
+                return (true, Task::none());
+            }
+            return (false, Task::none());
+        }
         if modifiers.is_empty() {
             match key {
                 Key::Named(Named::ArrowUp) => {
@@ -1128,8 +2137,8 @@ impl PreviewInstance for PdfInstance {
 
     fn view(&self, palette: AppPalette, _font: &sought_config::FontSpec) -> Element<'_, PreviewEvent> {
         match &self.state {
-            PdfState::Loading => centered("Loading PDF...", palette),
-            PdfState::Parsing => centered("Parsing PDF...", palette),
+            PdfState::Loading => centered_message("Loading PDF...", palette),
+            PdfState::Parsing => centered_message("Parsing PDF...", palette),
             PdfState::Progress { loaded, total } => {
                 let msg = match total {
                     Some(t) => format!(
@@ -1139,7 +2148,7 @@ impl PreviewInstance for PdfInstance {
                     ),
                     None => format!("Loading PDF... {}", format_size(*loaded)),
                 };
-                centered(msg, palette)
+                centered_message(msg, palette)
             }
             PdfState::TooLarge {
                 file_size,
@@ -1183,10 +2192,15 @@ impl PreviewInstance for PdfInstance {
                 scroll_y,
                 viewport_width,
                 viewport_height,
+                last_cursor,
                 upgrading_full,
                 target_scale_key,
                 full_res_cache,
                 low_res_cache,
+                page_text_cache,
+                selection_anchor,
+                selection_cursor,
+                dragging_selection,
                 ..
             } => {
                 let prev_btn = button(text("Prev").size(12))
@@ -1295,7 +2309,45 @@ impl PreviewInstance for PdfInstance {
                         })
                         .into()
                     };
-                    pages_col = pages_col.push(page_card);
+                    let page_sel: Option<(usize, usize)> =
+                        if let (Some(a), Some(c)) = (*selection_anchor, *selection_cursor)
+                            && a != c
+                        {
+                            let (start, end) = if a < c { (a, c) } else { (c, a) };
+                            if idx < start.0 || idx > end.0 {
+                                None
+                            } else {
+                                let g_start = if idx == start.0 { start.1 } else { 0 };
+                                let g_end = if idx == end.0 {
+                                    end.1
+                                } else {
+                                    usize::MAX
+                                };
+                                Some((g_start, g_end))
+                            }
+                        } else {
+                            None
+                        };
+                    let caret_glyph = if page_sel.is_none() {
+                        selection_cursor
+                            .filter(|(p, _)| *p == idx)
+                            .map(|(_, g)| g)
+                    } else {
+                        None
+                    };
+                    let wrapped_page = PdfPageOverlay {
+                        content: page_card,
+                        page_idx: idx,
+                        width: w,
+                        height: h,
+                        text_layout: page_text_cache.get(&idx).cloned(),
+                        sel_range: page_sel,
+                        caret_glyph,
+                        dragging: *dragging_selection,
+                        modifiers: self.pan_zoom.modifiers,
+                        palette,
+                    };
+                    pages_col = pages_col.push(wrapped_page);
                     if idx + 1 < last {
                         pages_col = pages_col.push(Space::new().height(PAGE_GAP));
                     }
@@ -1305,8 +2357,8 @@ impl PreviewInstance for PdfInstance {
                     pages_col = pages_col.push(Space::new().height(bottom_space));
                 }
 
-                let content = mouse_area(
-                    scrollable(pages_col)
+                let content = PassiveCursorTracker {
+                    content: scrollable(pages_col)
                         .id(Id::from(scroll_id.clone()))
                         .direction(scrollable::Direction::Both {
                             vertical: scrollable::Scrollbar::default(),
@@ -1314,9 +2366,10 @@ impl PreviewInstance for PdfInstance {
                         })
                         .on_scroll(PreviewEvent::Scrolled)
                         .width(Length::Fill)
-                        .height(Length::Fill),
-                )
-                .on_move(PreviewEvent::CursorMoved);
+                        .height(Length::Fill)
+                        .into(),
+                    last_cursor: Rc::clone(last_cursor),
+                };
 
                 column![
                     toolbar,
@@ -1347,13 +2400,6 @@ impl PreviewInstance for PdfInstance {
             _ => String::new(),
         }
     }
-}
-
-fn centered<'a>(msg: impl Into<String>, palette: AppPalette) -> Element<'a, PreviewEvent> {
-    container(text(msg.into()).size(13).color(to_color(palette.muted_fg)))
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .into()
 }
 
 #[cfg(test)]
@@ -1474,5 +2520,96 @@ mod tests {
         // instead of pinning at top-left (0, 0).
         assert!(ny > 300.0);
         assert!((nx - 16.0).abs() < 20.0);
+    }
+
+    fn minimal_text_pdf(text: &str) -> Vec<u8> {
+        let stream = format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET");
+        let objs = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n".to_string(),
+            "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+            format!(
+                "5 0 obj\n<< /Length {} >>\nstream\n{stream}\nendstream\nendobj\n",
+                stream.len()
+            ),
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = vec![0usize];
+        for obj in &objs {
+            offsets.push(out.len());
+            out.extend_from_slice(obj.as_bytes());
+        }
+        let xref_pos = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for off in &offsets[1..] {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                objs.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn pdf_search_finds_text_on_page_and_respects_cancellation() {
+        let bytes = minimal_text_pdf("Hello Sought PDF Search");
+        let cancel = AtomicBool::new(false);
+        let q = SearchQuery::new("sought pdf");
+
+        match search_pdf_bytes(&bytes, &q, &cancel).unwrap() {
+            SearchOutcome::Matches { matches, truncated } => {
+                assert!(!truncated);
+                assert_eq!(matches.len(), 1);
+                assert_eq!(matches[0].location, Some(1));
+                assert!(matches[0].snippet.contains("Sought PDF"));
+            }
+            SearchOutcome::Unsupported => panic!("expected matches"),
+        }
+
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(search_pdf_bytes(&bytes, &q, &cancelled).unwrap_err(), "Cancelled");
+    }
+
+    #[test]
+    fn pdf_text_layout_maps_top_of_page_coordinates_and_extracts_selection() {
+        // Text placed at PDF (72, 720) in a 612x792 page should appear near the TOP of the
+        // screen (ny ~ 0.09), NOT upside-down near the bottom (ny ~ 0.91).
+        let bytes = minimal_text_pdf("Hello PDF");
+        let pdf = hayro::hayro_syntax::Pdf::new(Arc::new(bytes)).expect("parse pdf");
+        let cache = hayro::hayro_interpret::InterpreterCache::new();
+        let settings = hayro::hayro_interpret::InterpreterSettings::default();
+        let layout = extract_page_text_layout(&pdf.pages()[0], &cache, &settings);
+
+        assert!(layout.glyphs.len() >= 9);
+        let first = &layout.glyphs[0];
+        let last = layout.glyphs.last().unwrap();
+        // Top of page in normalized Y-down screen coordinates.
+        assert!(
+            first.y0 < 0.15 && first.y1 < 0.15,
+            "expected top-of-page glyph y in [0..0.15], got y0={} y1={}",
+            first.y0,
+            first.y1
+        );
+        // Non-degenerate width across the word (no double 1/1000 scaling).
+        assert!(
+            last.x1 - first.x0 > 0.05,
+            "expected realistic word width, got {}..{}",
+            first.x0,
+            last.x1
+        );
+
+        // Hit-testing directly over the first glyph succeeds.
+        let hit = layout.hit_test((first.x0 + first.x1) * 0.5, (first.y0 + first.y1) * 0.5);
+        assert_eq!(hit, Some(0));
+
+        let mut cache_map = HashMap::new();
+        cache_map.insert(0usize, Arc::new(layout));
+        let extracted = extract_selected_pdf_text(&cache_map, (0, 0), (0, 8)).unwrap();
+        assert!(extracted.contains("Hello") && extracted.contains("PDF"));
     }
 }

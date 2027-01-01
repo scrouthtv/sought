@@ -236,3 +236,433 @@ fn native_pinch_zoom_routes_to_standalone_window_and_quick_view() {
     });
     h.assert_window_renders(h.main_window(), TEST_WINDOW_SIZE);
 }
+
+#[test]
+fn text_and_code_preview_horizontal_scroll_and_word_wrap_toggle_render() {
+    let mut h = TestHarness::new_with_fixture();
+    let long_line = format!("pub fn very_long_function_name() -> &'static str {{ \"{}\" }}\n", "x".repeat(260));
+    h.fs.add_file("/home/alex/projects/sought/long.txt", long_line.as_bytes().to_vec());
+    h.fs.add_file("/home/alex/projects/sought/long.rs", long_line.as_bytes().to_vec());
+    h.press_char_with_mods("r", primary_mod());
+
+    // Open long.txt in standalone preview: default horizontal scroll mode, ArrowRight scrolls, `w` wraps.
+    let txt_idx = h.cursor_index_of(Side::Left, "long.txt");
+    h.update(Message::RowClicked(Side::Left, txt_idx));
+    h.press_named(Named::F3);
+    let win_id = *h.app.preview.windows.keys().next().expect("preview window open");
+    h.assert_window_renders(win_id, Size::new(640.0, 480.0));
+    h.press_named(Named::ArrowRight);
+    h.press_char("w");
+    h.assert_window_renders(win_id, Size::new(640.0, 480.0));
+    h.press_char("q");
+
+    // Open long.rs in Code viewer (when enabled) and verify both modes render cleanly.
+    #[cfg(feature = "preview-code")]
+    {
+        let rs_idx = h.cursor_index_of(Side::Left, "long.rs");
+        h.update(Message::RowClicked(Side::Left, rs_idx));
+        h.press_named(Named::F3);
+        let win_id = *h.app.preview.windows.keys().next().expect("preview window open");
+        assert_eq!(
+            h.app.preview.windows.get(&win_id).unwrap().active_module_label(),
+            Some("Code")
+        );
+        h.assert_window_renders(win_id, Size::new(640.0, 480.0));
+        h.press_named(Named::ArrowRight);
+        h.press_char("w");
+        h.assert_window_renders(win_id, Size::new(640.0, 480.0));
+        h.press_char("q");
+    }
+}
+
+#[test]
+fn text_and_hex_cursor_selection_escape_and_inspector_render() {
+    use iced::keyboard::Modifiers;
+    use sought_preview::{PreviewEvent, PreviewMessage};
+
+    let mut h = TestHarness::new_with_fixture();
+    h.fs.add_file(
+        "/home/alex/projects/sought/cursor.txt",
+        b"alpha beta\ngamma delta\n".to_vec(),
+    );
+    h.fs.add_file(
+        "/home/alex/projects/sought/inspector.bin",
+        b"\x00\x01\x02\x03\x41\x42\x43\x44\x00\x00\x00\x00\xFF\xFE\xFD\xFC\x10\x20".to_vec(),
+    );
+    h.press_char_with_mods("r", primary_mod());
+
+    // Text preview: load chunk, select with Shift+End, Escape clears selection then closes.
+    let txt_idx = h.cursor_index_of(Side::Left, "cursor.txt");
+    h.update(Message::RowClicked(Side::Left, txt_idx));
+    h.press_named(Named::F3);
+    let win_id = *h.app.preview.windows.keys().next().expect("text preview open");
+    h.update(Message::PreviewWindow(
+        win_id,
+        PreviewMessage::SniffReady {
+            generation: 1,
+            binary: false,
+        },
+    ));
+    h.update(Message::PreviewWindow(
+        win_id,
+        PreviewMessage::Event(PreviewEvent::ChunkLoaded {
+            generation: 2,
+            offset: 0,
+            bytes: b"alpha beta\ngamma delta\n".to_vec(),
+            total_size: Some(23),
+            eof: true,
+            seekable: true,
+        }),
+    ));
+    h.assert_window_renders(win_id, Size::new(720.0, 480.0));
+
+    h.press_named_with_mods(Named::End, Modifiers::SHIFT);
+    h.assert_window_renders(win_id, Size::new(720.0, 480.0));
+
+    // First Escape clears selection and keeps preview window open.
+    h.press_named(Named::Escape);
+    assert_eq!(h.app.preview.windows.len(), 1);
+    // Second Escape closes the preview window.
+    h.press_named(Named::Escape);
+    assert!(h.app.preview.windows.is_empty());
+
+    // Hex preview: load bytes, render Data Inspector, toggle Signed/Unsigned & LE/BE, test Escape.
+    let bin_idx = h.cursor_index_of(Side::Left, "inspector.bin");
+    h.update(Message::RowClicked(Side::Left, bin_idx));
+    h.press_named(Named::F3);
+    let hex_id = *h.app.preview.windows.keys().next().expect("hex preview open");
+    h.update(Message::PreviewWindow(
+        hex_id,
+        PreviewMessage::SniffReady {
+            generation: 1,
+            binary: true,
+        },
+    ));
+    h.update(Message::PreviewWindow(
+        hex_id,
+        PreviewMessage::Event(PreviewEvent::ChunkLoaded {
+            generation: 2,
+            offset: 0,
+            bytes: b"\x00\x01\x02\x03\x41\x42\x43\x44\x00\x00\x00\x00\xFF\xFE\xFD\xFC\x10\x20"
+                .to_vec(),
+            total_size: Some(18),
+            eof: true,
+            seekable: true,
+        }),
+    ));
+    h.assert_window_renders(hex_id, Size::new(760.0, 520.0));
+
+    // Toggle Unsigned + BE and re-render.
+    h.update(Message::PreviewWindow(
+        hex_id,
+        PreviewMessage::Event(PreviewEvent::HexSetSigned(false)),
+    ));
+    h.update(Message::PreviewWindow(
+        hex_id,
+        PreviewMessage::Event(PreviewEvent::HexSetBigEndian(true)),
+    ));
+    h.press_named_with_mods(Named::ArrowRight, Modifiers::SHIFT);
+    h.press_named_with_mods(Named::ArrowRight, Modifiers::SHIFT);
+    h.assert_window_renders(hex_id, Size::new(760.0, 520.0));
+
+    // First Escape clears byte selection; second Escape closes.
+    h.press_named(Named::Escape);
+    assert_eq!(h.app.preview.windows.len(), 1);
+    h.press_named(Named::Escape);
+    assert!(h.app.preview.windows.is_empty());
+}
+
+#[cfg(feature = "preview-markdown")]
+#[test]
+fn markdown_preview_cursor_selection_and_escape_render() {
+    use iced::keyboard::Modifiers;
+    use sought_preview::{PreviewEvent, PreviewMessage};
+
+    let mut h = TestHarness::new_with_fixture();
+    let md_bytes =
+        b"# Title\n\nParagraph with [link](https://example.com) and text.\n\n- One\n- Two\n";
+    h.fs.add_file("/home/alex/projects/sought/notes.md", md_bytes.to_vec());
+    h.press_char_with_mods("r", primary_mod());
+
+    let idx = h.cursor_index_of(Side::Left, "notes.md");
+    h.update(Message::RowClicked(Side::Left, idx));
+    h.press_named(Named::F3);
+    let win_id = *h.app.preview.windows.keys().next().expect("markdown preview open");
+    h.update(Message::PreviewWindow(
+        win_id,
+        PreviewMessage::Event(PreviewEvent::DocumentLoaded {
+            generation: 2,
+            bytes: md_bytes.to_vec(),
+        }),
+    ));
+    h.assert_window_renders(win_id, Size::new(720.0, 480.0));
+
+    // Select heading with Shift+End, then Escape clears selection before closing on second press.
+    h.press_named_with_mods(Named::End, Modifiers::SHIFT);
+    h.assert_window_renders(win_id, Size::new(720.0, 480.0));
+    h.press_named(Named::Escape);
+    assert_eq!(h.app.preview.windows.len(), 1);
+    h.press_named(Named::Escape);
+    assert!(h.app.preview.windows.is_empty());
+}
+
+#[cfg(feature = "preview-html")]
+#[test]
+fn html_preview_defaults_renders_and_switches_to_code() {
+    let mut h = TestHarness::new_with_fixture();
+    let html_bytes = b"<html><head><title>Page</title></head><body><h1>Hello HTML</h1><script>alert(1)</script><p>Safe text.</p></body></html>";
+    h.fs.add_file("/home/alex/projects/sought/index.html", html_bytes.to_vec());
+    h.press_char_with_mods("r", primary_mod());
+
+    let idx = h.cursor_index_of(Side::Left, "index.html");
+    h.update(Message::RowClicked(Side::Left, idx));
+    h.press_named(Named::F3);
+    let win_id = *h.app.preview.windows.keys().next().expect("html preview open");
+    assert_eq!(
+        h.app.preview.windows.get(&win_id).unwrap().active_module_label(),
+        Some("HTML")
+    );
+    h.assert_window_renders(win_id, Size::new(720.0, 480.0));
+    h.press_char("q");
+    assert!(h.app.preview.windows.is_empty());
+}
+
+#[test]
+fn hex_ascii_selection_copy_inspector_toast_and_jump_input_escape() {
+    use sought_clipboard::{ClipboardContent, ClipboardData, ClipboardDataKind};
+    use sought_preview::{HexColumn, PreviewEvent, PreviewMessage};
+    use std::time::{Duration, Instant};
+
+    let mut h = TestHarness::new_with_fixture();
+    h.fs.add_file(
+        "/home/alex/projects/sought/sample.bin",
+        b"Hello\x00World!1234".to_vec(),
+    );
+    h.press_char_with_mods("r", primary_mod());
+
+    let bin_idx = h.cursor_index_of(Side::Left, "sample.bin");
+    h.update(Message::RowClicked(Side::Left, bin_idx));
+    h.press_named(Named::F3);
+    let hex_id = *h.app.preview.windows.keys().next().expect("hex window open");
+    assert_eq!(
+        h.app.preview.windows.get(&hex_id).unwrap().active_module_label(),
+        Some("Hex")
+    );
+
+    // Select "Hello" in the ASCII column and press Ctrl+C -> copies ASCII text.
+    h.update(Message::PreviewWindow(
+        hex_id,
+        PreviewMessage::Event(PreviewEvent::HexCursorPress {
+            byte_idx: 0,
+            column: HexColumn::Ascii,
+            extend: false,
+        }),
+    ));
+    h.update(Message::PreviewWindow(
+        hex_id,
+        PreviewMessage::Event(PreviewEvent::HexCursorDrag { byte_idx: 4 }),
+    ));
+    h.update(Message::PreviewWindow(
+        hex_id,
+        PreviewMessage::Event(PreviewEvent::CursorDragEnd),
+    ));
+    h.press_char_with_mods("c", primary_mod());
+    assert_eq!(
+        h.clipboard.snapshot(),
+        ClipboardContent::Data(ClipboardData::new(
+            ClipboardDataKind::Text,
+            b"Hello".to_vec()
+        ))
+    );
+
+    // Tab switches active column to Hex, so Ctrl+C copies uppercase hex bytes instead.
+    h.press_named(Named::Tab);
+    h.press_char_with_mods("c", primary_mod());
+    assert_eq!(
+        h.clipboard.snapshot(),
+        ClipboardContent::Data(ClipboardData::new(
+            ClipboardDataKind::Text,
+            b"48 65 6C 6C 6F".to_vec()
+        ))
+    );
+
+    // Clicking a Data Inspector value copies it, activates the "Copied" toast, and renders cleanly.
+    h.update(Message::PreviewWindow(
+        hex_id,
+        PreviewMessage::Event(PreviewEvent::HexCopyInspectorValue {
+            label: "int8",
+            value: "72".to_string(),
+        }),
+    ));
+    assert_eq!(
+        h.clipboard.snapshot(),
+        ClipboardContent::Data(ClipboardData::new(
+            ClipboardDataKind::Text,
+            b"72".to_vec()
+        ))
+    );
+    assert!(h.app.preview.any_transient_feedback());
+    h.assert_window_renders(hex_id, Size::new(760.0, 520.0));
+    h.app
+        .preview
+        .tick_transient_feedback(Instant::now() + Duration::from_secs(2));
+    assert!(!h.app.preview.any_transient_feedback());
+
+    // Focusing jump_input isolates 'q' and lets a single Escape unfocus without closing.
+    h.update(Message::PreviewWindow(
+        hex_id,
+        PreviewMessage::Event(PreviewEvent::JumpInputFocused(true)),
+    ));
+    assert!(h.app.preview.any_input_focused());
+    h.press_char("q");
+    assert_eq!(h.app.preview.windows.len(), 1);
+    h.press_named(Named::Escape);
+    assert!(!h.app.preview.any_input_focused());
+    assert_eq!(h.app.preview.windows.len(), 1);
+
+    h.press_char("q");
+    assert!(h.app.preview.windows.is_empty());
+}
+
+#[test]
+fn quick_view_rapid_sweep_debounces_background_load() {
+    use std::time::{Duration, Instant};
+
+    let mut h = TestHarness::new_with_fixture();
+    h.fs.add_file("/home/alex/projects/sought/one.txt", b"first file\n".to_vec());
+    h.fs.add_file("/home/alex/projects/sought/two.txt", b"second file\n".to_vec());
+    h.press_char_with_mods("r", primary_mod());
+
+    h.update(Message::ToggleQuickView);
+    assert!(h.app.preview.is_quick_view_active());
+
+    let one_idx = h.cursor_index_of(Side::Left, "one.txt");
+    let two_idx = h.cursor_index_of(Side::Left, "two.txt");
+
+    // First selection after toggle starts immediately (no pending debounce).
+    h.update(Message::RowClicked(Side::Left, one_idx));
+    assert!(!h.app.preview.has_pending_quick_view());
+
+    // Rapid second move (<120ms later) updates header immediately and defers heavy loading.
+    h.update(Message::RowClicked(Side::Left, two_idx));
+    assert!(h.app.preview.has_pending_quick_view());
+    assert_eq!(
+        h.app
+            .preview
+            .quick_view
+            .as_ref()
+            .unwrap()
+            .previewer
+            .entry()
+            .display_file_name(),
+        "two.txt"
+    );
+
+    // Flushing once the debounce interval elapses starts the deferred load.
+    let flush = h
+        .app
+        .flush_quick_view_debounce_at(Instant::now() + Duration::from_millis(200));
+    h.run_task(flush);
+    assert!(!h.app.preview.has_pending_quick_view());
+    h.assert_window_renders(h.main_window(), TEST_WINDOW_SIZE);
+}
+
+#[test]
+fn preview_open_url_enforces_scheme_allowlist() {
+    use sought_preview::{PreviewEvent, PreviewMessage};
+
+    let mut h = TestHarness::new_with_local_mock_fixture();
+    let idx = h.cursor_index_of(Side::Left, "README.md");
+    h.update(Message::RowClicked(Side::Left, idx));
+    h.press_named(Named::F3);
+    let win_id = *h.app.preview.windows.keys().next().expect("preview open");
+
+    for blocked in [
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "/bin/sh",
+    ] {
+        h.update(Message::PreviewWindow(
+            win_id,
+            PreviewMessage::Event(PreviewEvent::OpenUrl(blocked.to_string())),
+        ));
+    }
+    assert!(
+        h.launch_events().is_empty(),
+        "unsafe URL schemes must never reach OS launcher"
+    );
+
+    h.update(Message::PreviewWindow(
+        win_id,
+        PreviewMessage::Event(PreviewEvent::OpenUrl("https://example.com".to_string())),
+    ));
+    assert_eq!(h.launch_events().len(), 1);
+}
+
+#[test]
+fn quick_view_smart_copy_keeps_panel_focus_and_copies_preview_selection() {
+    use sought_clipboard::{ClipboardContent, ClipboardData, ClipboardDataKind, ClipboardFiles, FileTransferKind};
+    use sought_preview::{PreviewEvent, PreviewMessage};
+    use std::path::PathBuf;
+
+    let mut h = TestHarness::new_with_local_mock_fixture();
+    h.fs.add_file(
+        "/home/alex/projects/sought/snippet.txt",
+        b"hello quick view\nsecond line\n".to_vec(),
+    );
+    h.press_char_with_mods("r", primary_mod());
+
+    let idx = h.cursor_index_of(Side::Left, "snippet.txt");
+    h.update(Message::RowClicked(Side::Left, idx));
+    h.update(Message::ToggleQuickView);
+    assert!(h.app.preview.is_quick_view_active());
+    assert!(!h.app.preview.is_quick_view_focused());
+
+    // Drag-select "hello" inside the unfocused Quick View pane.
+    h.update(Message::QuickView(PreviewMessage::Event(
+        PreviewEvent::TextCursorPress {
+            line: 0,
+            col: 0,
+            extend: false,
+        },
+    )));
+    h.update(Message::QuickView(PreviewMessage::Event(
+        PreviewEvent::TextCursorDrag { line: 0, col: 5 },
+    )));
+    h.update(Message::QuickView(PreviewMessage::Event(
+        PreviewEvent::CursorDragEnd,
+    )));
+    assert!(!h.app.preview.is_quick_view_focused());
+    assert!(h.app.preview.quick_view.as_ref().unwrap().previewer.has_selection());
+
+    // Ctrl+C copies the Quick View text selection (not the file) and shows the "Copied" toast.
+    h.press_char_with_mods("c", primary_mod());
+    assert_eq!(
+        h.clipboard.snapshot(),
+        ClipboardContent::Data(ClipboardData::new(
+            ClipboardDataKind::Text,
+            b"hello".to_vec()
+        ))
+    );
+    assert!(h.app.preview.any_transient_feedback());
+    h.assert_window_renders(h.main_window(), TEST_WINDOW_SIZE);
+
+    // Escape clears the Quick View selection while keeping Quick View open; next Ctrl+C copies the file.
+    h.press_named(Named::Escape);
+    assert!(h.app.preview.is_quick_view_active());
+    assert!(!h.app.preview.quick_view.as_ref().unwrap().previewer.has_selection());
+    h.press_char_with_mods("c", primary_mod());
+    assert_eq!(
+        h.clipboard.snapshot(),
+        ClipboardContent::Files(ClipboardFiles {
+            kind: FileTransferKind::Copy,
+            paths: vec![PathBuf::from("/home/alex/projects/sought/snippet.txt")],
+        })
+    );
+
+    // ArrowUp still navigates the file list immediately because panel focus never left.
+    let before = h.app.active_panel().cursor;
+    h.press_named(Named::ArrowUp);
+    assert_ne!(h.app.active_panel().cursor, before);
+}

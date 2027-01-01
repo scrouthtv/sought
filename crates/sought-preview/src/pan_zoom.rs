@@ -143,6 +143,7 @@ pub struct PanZoomArea<'a, Message, Theme, Renderer> {
     zoom_mode: ZoomMode,
     offset: Vector<f32>,
     host_modifiers: Modifiers,
+    pan_drag_enabled: bool,
     on_event: Box<dyn Fn(PanZoomEvent) -> Message + 'a>,
 }
 
@@ -160,8 +161,14 @@ where
             zoom_mode: state.zoom_mode,
             offset: state.offset,
             host_modifiers: state.modifiers,
+            pan_drag_enabled: true,
             on_event: Box::new(on_event),
         }
+    }
+
+    pub fn pan_drag_enabled(mut self, enabled: bool) -> Self {
+        self.pan_drag_enabled = enabled;
+        self
     }
 }
 
@@ -248,7 +255,7 @@ where
                 state.modifiers = *mods;
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                if cursor.is_over(bounds) {
+                if self.pan_drag_enabled && cursor.is_over(bounds) {
                     state.dragging = true;
                     state.last_pos = cursor.position();
                     shell.capture_event();
@@ -377,9 +384,21 @@ where
         tree: &widget::Tree,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
-        _viewport: &Rectangle,
-        _renderer: &Renderer,
+        viewport: &Rectangle,
+        renderer: &Renderer,
     ) -> mouse::Interaction {
+        if !self.pan_drag_enabled {
+            if let Some(child_layout) = layout.children().next() {
+                return self.content.as_widget().mouse_interaction(
+                    &tree.children[0],
+                    child_layout,
+                    cursor,
+                    viewport,
+                    renderer,
+                );
+            }
+            return mouse::Interaction::default();
+        }
         let state = tree.state.downcast_ref::<DragState>();
         if state.dragging {
             mouse::Interaction::Grabbing

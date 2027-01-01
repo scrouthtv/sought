@@ -41,12 +41,9 @@ impl Sought {
                 PreviewAction::None => Task::none(),
                 PreviewAction::Task(t) => t.map(move |m| Message::PreviewWindow(focused_id, m)),
                 PreviewAction::Close => self.close_preview_window(focused_id),
-                PreviewAction::OpenUrl(url) => {
-                    let launcher = Arc::clone(&self.launcher);
-                    spawn_blocking(move || {
-                        Message::LaunchFinished(launcher.view_file(std::path::Path::new(&url)))
-                    })
-                }
+                PreviewAction::OpenUrl(url) => self.open_preview_url(url),
+                PreviewAction::CopyText(text) => self.copy_preview_text(text),
+                PreviewAction::CopyImagePng(png) => self.copy_preview_image_png(png),
             };
         }
 
@@ -74,22 +71,8 @@ impl Sought {
                 return self.toggle_quick_view();
             }
             if let Some(qv) = &mut self.preview.quick_view {
-                return match qv.previewer.handle_key(key, modifiers) {
-                    PreviewAction::None => Task::none(),
-                    PreviewAction::Task(t) => t.map(Message::QuickView),
-                    PreviewAction::Close => {
-                        if let Some(qv) = self.preview.quick_view.take() {
-                            qv.previewer.cancel();
-                        }
-                        Task::none()
-                    }
-                    PreviewAction::OpenUrl(url) => {
-                        let launcher = Arc::clone(&self.launcher);
-                        spawn_blocking(move || {
-                            Message::LaunchFinished(launcher.view_file(std::path::Path::new(&url)))
-                        })
-                    }
-                };
+                let action = qv.previewer.handle_key(key, modifiers);
+                return self.handle_quick_view_action(action);
             }
         }
 
@@ -146,6 +129,12 @@ impl Sought {
             if self.console.focused {
                 self.console.focused = false;
                 return super::command::unfocus_all();
+            }
+            if let Some(qv) = &mut self.preview.quick_view
+                && qv.previewer.has_selection()
+            {
+                qv.previewer.clear_selection();
+                return Task::none();
             }
             return Task::none();
         }
@@ -576,9 +565,16 @@ impl Sought {
             }
         }
 
-        // Primary+Shift+C: Copy path(s); Primary+C: Copy files; Primary+X: Cut files; Primary+V: Paste.
+        // Primary+Shift+C: Copy path(s); Primary+C: Copy Quick View selection (when active)
+        // or copy files; Primary+X: Cut files; Primary+V: Paste.
         if matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("c")) {
             if modifiers == primary {
+                if let Some(qv) = &mut self.preview.quick_view
+                    && qv.previewer.has_selection()
+                {
+                    let action = qv.previewer.copy_selection();
+                    return self.handle_quick_view_action(action);
+                }
                 return self.handle_clipboard_copy();
             }
             if modifiers == (primary | Modifiers::SHIFT) {

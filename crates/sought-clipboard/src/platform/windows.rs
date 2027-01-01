@@ -7,12 +7,14 @@ use std::path::PathBuf;
 use std::ptr;
 use std::thread;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{HANDLE, HGLOBAL};
+use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows_sys::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
 
@@ -143,7 +145,47 @@ pub fn set_text(text: &str) -> Result<(), String> {
     let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
     let h = alloc_hglobal(bytes)?;
     if unsafe { SetClipboardData(CF_UNICODETEXT as u32, h as HANDLE) }.is_null() {
+        unsafe {
+            GlobalFree(h);
+        }
         return Err("SetClipboardData(CF_UNICODETEXT) failed".to_string());
+    }
+    Ok(())
+}
+
+pub fn set_image_png(png_bytes: &[u8]) -> Result<(), String> {
+    let dib_bytes = image_conv::png_to_dib(png_bytes).ok();
+    let _guard = ClipboardGuard::open()?;
+    unsafe {
+        EmptyClipboard();
+    }
+
+    let mut wrote_any = false;
+    let png_fmt = register_format("PNG");
+    if png_fmt != 0 {
+        let h_png = alloc_hglobal(png_bytes)?;
+        if !unsafe { SetClipboardData(png_fmt, h_png as HANDLE) }.is_null() {
+            wrote_any = true;
+        } else {
+            unsafe {
+                GlobalFree(h_png);
+            }
+        }
+    }
+
+    if let Some(dib) = dib_bytes {
+        let h_dib = alloc_hglobal(&dib)?;
+        if !unsafe { SetClipboardData(CF_DIB as u32, h_dib as HANDLE) }.is_null() {
+            wrote_any = true;
+        } else {
+            unsafe {
+                GlobalFree(h_dib);
+            }
+        }
+    }
+
+    if !wrote_any {
+        return Err("SetClipboardData(PNG/CF_DIB) failed".to_string());
     }
     Ok(())
 }

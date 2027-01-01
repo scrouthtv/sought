@@ -9,6 +9,14 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+/// Which column is active for cursor/selection/copy inside the Hex viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HexColumn {
+    #[default]
+    Hex,
+    Ascii,
+}
+
 /// Message emitted by a [`PreviewInstance`] and routed back to it by [`crate::Previewer`].
 #[derive(Debug, Clone)]
 pub enum PreviewEvent {
@@ -45,16 +53,70 @@ pub enum PreviewEvent {
     },
     /// Request loading more data (e.g. scrolled near bottom of Text/Hex).
     LoadMore,
+    /// Toggle soft word wrapping in Text/Code viewers.
+    ToggleWordWrap,
     /// User clicked "Load anyway" on an oversized document prompt.
     ForceLoad,
     /// Viewer scrolled (for virtualized Text/Hex rendering).
     Scrolled(scrollable::Viewport),
+    /// User clicked or dragged the byte-mapped virtual scrollbar to normalized position `0.0..=1.0`.
+    VirtualScrollTo(f32),
     /// Pointer moved within the preview viewport (used for cursor-anchored zooming).
     CursorMoved(iced::Point),
     /// Hex viewer offset jump input text changed.
     JumpInputChanged(String),
+    /// Hex viewer offset jump input focus changed.
+    JumpInputFocused(bool),
     /// Hex viewer offset jump submitted.
     JumpSubmit,
+    /// Pointer pressed in Text/Code/Markdown/HTML viewer at `(line, col)`.
+    TextCursorPress {
+        line: usize,
+        col: usize,
+        extend: bool,
+    },
+    /// Multi-click (double-click word / triple-click line) in Text/Code/Markdown/HTML viewer.
+    TextCursorMultiClick {
+        line: usize,
+        col: usize,
+        clicks: u8,
+    },
+    /// Pointer dragged in Text viewer to `(line, col)`.
+    TextCursorDrag { line: usize, col: usize },
+    /// Pointer pressed in Hex viewer at `byte_idx` inside `column`.
+    HexCursorPress {
+        byte_idx: usize,
+        column: HexColumn,
+        extend: bool,
+    },
+    /// Pointer dragged in Hex viewer to `byte_idx`.
+    HexCursorDrag { byte_idx: usize },
+    /// Hex Data Inspector value clicked: copy to clipboard and show transient feedback.
+    HexCopyInspectorValue { label: &'static str, value: String },
+    /// Pointer pressed in PDF viewer on a glyph inside `page`.
+    PdfCursorPress {
+        page: usize,
+        glyph_idx: usize,
+        extend: bool,
+    },
+    /// Pointer dragged in PDF viewer to a glyph inside `page`.
+    PdfCursorDrag { page: usize, glyph_idx: usize },
+    /// Pointer released after a cursor/selection drag in Text, Hex, Code, Markdown, or PDF viewer.
+    CursorDragEnd,
+    /// Rectangular selection drag started in raster Image viewer at pixel `(x, y)`.
+    ImageSelectionStart { x: u32, y: u32 },
+    /// Rectangular selection drag updated in raster Image viewer to pixel `(x, y)`.
+    ImageSelectionUpdate { x: u32, y: u32 },
+    /// Rectangular selection drag ended in raster Image viewer.
+    ImageSelectionEnd,
+    /// Request copying cropped PNG image bytes to the host clipboard.
+    CopyImagePng(Vec<u8>),
+    /// Toggle signed vs. unsigned integer interpretation in the Hex Data Inspector.
+    HexSetSigned(bool),
+    /// Toggle big-endian vs. little-endian interpretation in the Hex Data Inspector.
+    HexSetBigEndian(bool),
+    /// Request copying plain text to the host clipboard (e.g. from `Ctrl+C` in Text/Hex).
+    CopyText(String),
     /// Pan/zoom control event shared by Image and PDF viewers.
     PanZoom(crate::pan_zoom::PanZoomEvent),
     /// PDF page navigation event.
@@ -124,6 +186,66 @@ pub trait PreviewInstance {
     fn input_focused(&self) -> bool {
         false
     }
+    /// Returns `true` when the viewer currently has an active text, byte, or image selection.
+    fn has_selection(&self) -> bool {
+        false
+    }
+    /// Clear any active selection inside this viewer.
+    fn clear_selection(&mut self) {}
+    /// Returns `true` while a transient notification (such as a "Copied" toast) is active
+    /// and needs periodic timer ticks to expire.
+    fn has_transient_feedback(&self) -> bool {
+        false
+    }
+    /// Advance transient notification timers to `now`.
+    fn tick_transient_feedback(&mut self, _now: std::time::Instant) {}
+}
+
+/// Options controlling a headless [`PreviewModule::search_text`] call.
+#[derive(Debug, Clone)]
+pub struct SearchQuery {
+    /// Needle text to search for (empty queries return `Matches { matches: [], truncated: false }`).
+    pub text: String,
+    /// When `false`, performs case-insensitive matching.
+    pub case_sensitive: bool,
+    /// Stop searching once this many matches have been collected.
+    pub max_matches: usize,
+    /// Maximum bytes read from the file (safety cap for large files).
+    pub max_bytes: Option<u64>,
+}
+
+impl SearchQuery {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            case_sensitive: false,
+            max_matches: 64,
+            max_bytes: None,
+        }
+    }
+}
+
+/// A single match returned by [`PreviewModule::search_text`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchMatch {
+    /// Byte offset within the source file (when known, e.g. text/code/markdown/SVG).
+    pub byte_offset: Option<u64>,
+    /// 1-based line number (text/code/markdown/SVG) or 1-based page number (PDF).
+    pub location: Option<usize>,
+    /// Short human-readable excerpt around the match (control chars sanitized).
+    pub snippet: String,
+}
+
+/// Result of calling [`PreviewModule::search_text`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchOutcome {
+    /// Module does not implement text search for this file type.
+    Unsupported,
+    /// Search completed (or stopped early at `max_matches` / `max_bytes`).
+    Matches {
+        matches: Vec<SearchMatch>,
+        truncated: bool,
+    },
 }
 
 /// Extensible factory trait for a file preview module.
@@ -152,6 +274,23 @@ pub trait PreviewModule: Send + Sync {
     }
     /// Instantiate a fresh stateful viewer instance.
     fn create(&self) -> Box<dyn PreviewInstance>;
+    /// Returns `true` if this module can perform headless text search on `entry`.
+    fn supports_search(&self, mime: Option<&str>, entry: &FileEntry) -> bool {
+        let _ = (mime, entry);
+        false
+    }
+    /// Search `entry` on `fs` for `query`, checking `cancel` periodically.
+    /// Modules that do not override this return `Ok(SearchOutcome::Unsupported)`.
+    fn search_text(
+        &self,
+        fs: &dyn FileSystem,
+        entry: &FileEntry,
+        query: &SearchQuery,
+        cancel: &AtomicBool,
+    ) -> Result<SearchOutcome, String> {
+        let _ = (fs, entry, query, cancel);
+        Ok(SearchOutcome::Unsupported)
+    }
 }
 
 /// Match a single MIME pattern (`*/*`, `type/*`, or exact `type/subtype`) against `mime`.
@@ -244,6 +383,23 @@ impl PreviewRegistry {
         }
         0
     }
+
+    /// Search `entry` using the highest-priority matching module that supports search.
+    pub fn search_file(
+        &self,
+        fs: &dyn FileSystem,
+        entry: &FileEntry,
+        query: &SearchQuery,
+        cancel: &AtomicBool,
+    ) -> Result<SearchOutcome, String> {
+        let matched = self.matching_for(entry.mime_type.as_deref(), entry);
+        for module in matched {
+            if module.supports_search(entry.mime_type.as_deref(), entry) {
+                return module.search_text(fs, entry, query, cancel);
+            }
+        }
+        Ok(SearchOutcome::Unsupported)
+    }
 }
 
 /// Build the default registry containing all preview modules enabled by Cargo features.
@@ -251,6 +407,8 @@ pub fn default_registry() -> PreviewRegistry {
     let mut reg = PreviewRegistry::new();
     #[cfg(feature = "pdf")]
     reg.register(Arc::new(crate::viewers::pdf::PdfModule));
+    #[cfg(feature = "html")]
+    reg.register(Arc::new(crate::viewers::html::HtmlModule));
     #[cfg(feature = "image")]
     reg.register(Arc::new(crate::viewers::image::ImageModule));
     #[cfg(feature = "markdown")]
@@ -343,5 +501,35 @@ mod tests {
             let pdf_matches = reg.matching_for(pdf.mime_type.as_deref(), &pdf);
             assert_eq!(pdf_matches[0].label(), "PDF");
         }
+    }
+
+    #[test]
+    fn registry_search_respects_priority_binary_guard_and_hex_unsupported() {
+        let fs = sought_fs::MockFs::new(true);
+        fs.add_file("/notes.txt", b"hello searchable world\n".to_vec());
+        fs.add_file("/bin.dat", vec![0u8, 1, 2, b'h', b'e', b'l', b'l', b'o', 0, 255]);
+        let reg = default_registry();
+        let cancel = AtomicBool::new(false);
+        let query = SearchQuery::new("hello");
+
+        let txt = make_entry("notes", "txt", Some("text/plain"));
+        match reg.search_file(&fs, &txt, &query, &cancel).unwrap() {
+            SearchOutcome::Matches { matches, truncated } => {
+                assert!(!truncated);
+                assert_eq!(matches.len(), 1);
+                assert_eq!(matches[0].location, Some(1));
+            }
+            SearchOutcome::Unsupported => panic!("expected text file to be searchable"),
+        }
+
+        // Binary files must never be searched by TextModule or HexModule.
+        let bin = make_entry("bin", "dat", Some("application/octet-stream"));
+        assert_eq!(
+            reg.search_file(&fs, &bin, &query, &cancel).unwrap(),
+            SearchOutcome::Unsupported
+        );
+
+        let hex_mod = reg.modules().iter().find(|m| m.label() == "Hex").unwrap();
+        assert!(!hex_mod.supports_search(Some("application/octet-stream"), &bin));
     }
 }

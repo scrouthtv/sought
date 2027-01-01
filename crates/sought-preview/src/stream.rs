@@ -1,4 +1,4 @@
-use crate::registry::{PreviewContext, PreviewEvent};
+use crate::registry::{PreviewContext, PreviewEvent, SearchMatch, SearchOutcome, SearchQuery};
 use iced::Task;
 use sought_fs::{spawn_worker, FileSystem, WorkerError, WorkerLane};
 use std::io::{Read, Seek, SeekFrom};
@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const DOCUMENT_READ_STEP: usize = 64 * 1024;
+const DOCUMENT_READ_STEP: usize = 512 * 1024;
+const DOCUMENT_PROGRESS_STEP: u64 = 1024 * 1024;
 
 /// Run a one-shot preview job on the bounded slow I/O lane.
 pub(crate) fn run_on_worker<T: Send + 'static>(
@@ -184,8 +185,11 @@ pub fn load_document_task(ctx: &PreviewContext, force_override: bool) -> Task<Pr
             }
         };
 
-        let mut bytes = Vec::new();
-        let mut chunk = [0u8; DOCUMENT_READ_STEP];
+        let initial_cap = total_size
+            .map(|s| (s.min(max_bytes) as usize).min(64 * 1024 * 1024))
+            .unwrap_or(0);
+        let mut bytes = Vec::with_capacity(initial_cap);
+        let mut chunk = vec![0u8; DOCUMENT_READ_STEP];
         let mut last_report = 0u64;
 
         loop {
@@ -215,16 +219,13 @@ pub fn load_document_task(ctx: &PreviewContext, force_override: bool) -> Task<Pr
                 return;
             }
             bytes.extend_from_slice(&chunk[..n]);
-            if next_len - last_report >= 256 * 1024 {
+            if next_len - last_report >= DOCUMENT_PROGRESS_STEP {
                 last_report = next_len;
-                if block_on(tx.send(PreviewEvent::DocumentProgress {
+                let _ = tx.try_send(PreviewEvent::DocumentProgress {
                     generation,
                     bytes_loaded: next_len,
                     total_size,
-                })).is_err()
-                {
-                    return;
-                }
+                });
             }
         }
 
@@ -260,11 +261,248 @@ pub fn sniff_binary_sample(
     path: &std::path::Path,
     sample_len: usize,
 ) -> Option<Vec<u8>> {
+    sniff_binary_sample_ref(fs.as_ref(), path, sample_len)
+}
+
+pub(crate) fn sniff_binary_sample_ref(
+    fs: &dyn FileSystem,
+    path: &std::path::Path,
+    sample_len: usize,
+) -> Option<Vec<u8>> {
     let mut reader = fs.open_read(path).ok()?;
     let mut buf = vec![0u8; sample_len];
     let n = reader.read(&mut buf).ok()?;
     buf.truncate(n);
     Some(buf)
+}
+
+const SEARCH_SNIPPET_MAX_CHARS: usize = 160;
+const SEARCH_SNIPPET_CONTEXT_CHARS: usize = 40;
+
+fn sanitize_snippet(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(SEARCH_SNIPPET_MAX_CHARS));
+    for ch in raw.chars().take(SEARCH_SNIPPET_MAX_CHARS) {
+        match ch {
+            '\n' | '\r' | '\t' => out.push(' '),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.trim().to_string()
+}
+
+#[cfg(any(feature = "pdf", feature = "html", test))]
+fn excerpt_around(haystack: &str, match_start: usize, match_len: usize) -> String {
+    let before = &haystack[..match_start];
+    let start = before
+        .char_indices()
+        .rev()
+        .nth(SEARCH_SNIPPET_CONTEXT_CHARS)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let after_start = (match_start + match_len).min(haystack.len());
+    let after = &haystack[after_start..];
+    let end_rel = after
+        .char_indices()
+        .nth(SEARCH_SNIPPET_CONTEXT_CHARS + 20)
+        .map(|(i, _)| i)
+        .unwrap_or(after.len());
+    let end = after_start + end_rel;
+    // Clamp excerpt to the enclosing line if newlines are nearby.
+    let line_start = haystack[start..match_start]
+        .rfind('\n')
+        .map(|i| start + i + 1)
+        .unwrap_or(start);
+    let line_end = haystack[after_start..end]
+        .find('\n')
+        .map(|i| after_start + i)
+        .unwrap_or(end);
+    sanitize_snippet(&haystack[line_start..line_end])
+}
+
+/// Find occurrences of `query` inside an in-memory UTF-8 string (used by PDF/HTML search).
+#[cfg(any(feature = "pdf", feature = "html", test))]
+pub(crate) fn search_in_str(
+    text: &str,
+    query: &SearchQuery,
+    location: Option<usize>,
+    matches: &mut Vec<SearchMatch>,
+) -> bool {
+    if query.text.is_empty() || query.max_matches == 0 || matches.len() >= query.max_matches {
+        return matches.len() >= query.max_matches && query.max_matches > 0;
+    }
+
+    if query.case_sensitive {
+        let needle = query.text.as_str();
+        let mut start = 0usize;
+        while let Some(rel) = text[start..].find(needle) {
+            let pos = start + rel;
+            matches.push(SearchMatch {
+                byte_offset: None,
+                location,
+                snippet: excerpt_around(text, pos, needle.len()),
+            });
+            if matches.len() >= query.max_matches {
+                return true;
+            }
+            start = pos + needle.len().max(1);
+        }
+    } else {
+        let needle_lower = query.text.to_ascii_lowercase();
+        let text_lower = text.to_ascii_lowercase();
+        let mut start = 0usize;
+        while let Some(rel) = text_lower[start..].find(&needle_lower) {
+            let pos = start + rel;
+            matches.push(SearchMatch {
+                byte_offset: None,
+                location,
+                snippet: excerpt_around(text, pos, needle_lower.len().min(text.len() - pos)),
+            });
+            if matches.len() >= query.max_matches {
+                return true;
+            }
+            start = pos + needle_lower.len().max(1);
+        }
+    }
+    false
+}
+
+/// Stream-search a UTF-8 file in chunks through `fs`, handling matches that span chunk boundaries.
+pub fn search_utf8_stream(
+    fs: &dyn FileSystem,
+    path: &std::path::Path,
+    query: &SearchQuery,
+    cancel: &AtomicBool,
+) -> Result<SearchOutcome, String> {
+    if query.text.is_empty() || query.max_matches == 0 {
+        return Ok(SearchOutcome::Matches {
+            matches: Vec::new(),
+            truncated: false,
+        });
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err("Cancelled".to_string());
+    }
+
+    let mut reader = fs.open_read(path)?;
+    let needle = if query.case_sensitive {
+        query.text.as_bytes().to_vec()
+    } else {
+        query.text.to_ascii_lowercase().into_bytes()
+    };
+    let overlap = needle.len().saturating_sub(1);
+
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    let mut chunk = vec![0u8; DOCUMENT_READ_STEP];
+    let mut window = Vec::with_capacity(DOCUMENT_READ_STEP + overlap);
+    let mut total_read: u64 = 0;
+    let mut line_at_window_start: usize = 1;
+    let mut window_file_offset: u64 = 0;
+    let mut last_match_end_global: u64 = 0;
+
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Cancelled".to_string());
+        }
+        let max_to_read = match query.max_bytes {
+            Some(cap) => {
+                if total_read >= cap {
+                    // Only mark truncated if unread bytes remain past `cap`.
+                    let mut probe = [0u8; 1];
+                    match reader.read(&mut probe) {
+                        Ok(0) => {}
+                        Ok(_) => truncated = true,
+                        Err(err) => return Err(format!("Read error: {err}")),
+                    }
+                    break;
+                }
+                (cap - total_read).min(chunk.len() as u64) as usize
+            }
+            None => chunk.len(),
+        };
+        let n = reader
+            .read(&mut chunk[..max_to_read])
+            .map_err(|err| format!("Read error: {err}"))?;
+        if n == 0 {
+            break;
+        }
+        total_read += n as u64;
+        window.extend_from_slice(&chunk[..n]);
+
+        let search_buf: std::borrow::Cow<'_, [u8]> = if query.case_sensitive {
+            std::borrow::Cow::Borrowed(&window)
+        } else {
+            std::borrow::Cow::Owned(window.iter().map(|b| b.to_ascii_lowercase()).collect())
+        };
+
+        let mut pos = 0usize;
+        let mut nl_scanned_to = 0usize;
+        let mut nl_count_in_window = 0usize;
+        while pos + needle.len() <= search_buf.len() {
+            if let Some(rel) = find_bytes(&search_buf[pos..], &needle) {
+                let idx = pos + rel;
+                let global_offset = window_file_offset + idx as u64;
+                if global_offset >= last_match_end_global {
+                    nl_count_in_window += window[nl_scanned_to..idx]
+                        .iter()
+                        .filter(|&&b| b == b'\n')
+                        .count();
+                    nl_scanned_to = idx;
+                    let line_num = line_at_window_start + nl_count_in_window;
+                    let snippet = snippet_from_bytes(&window, idx, needle.len());
+                    matches.push(SearchMatch {
+                        byte_offset: Some(global_offset),
+                        location: Some(line_num),
+                        snippet,
+                    });
+                    last_match_end_global = global_offset + needle.len() as u64;
+                    if matches.len() >= query.max_matches {
+                        truncated = true;
+                        break;
+                    }
+                }
+                pos = idx + needle.len().max(1);
+            } else {
+                break;
+            }
+        }
+
+        if truncated {
+            break;
+        }
+
+        if window.len() > overlap {
+            let keep_from = window.len() - overlap;
+            let dropped = &window[..keep_from];
+            line_at_window_start += dropped.iter().filter(|&&b| b == b'\n').count();
+            window_file_offset += keep_from as u64;
+            window.drain(..keep_from);
+        }
+    }
+
+    Ok(SearchOutcome::Matches { matches, truncated })
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn snippet_from_bytes(buf: &[u8], match_idx: usize, match_len: usize) -> String {
+    let start = match_idx.saturating_sub(SEARCH_SNIPPET_CONTEXT_CHARS);
+    let end = (match_idx + match_len + SEARCH_SNIPPET_CONTEXT_CHARS).min(buf.len());
+    let line_start = buf[start..match_idx]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map(|i| start + i + 1)
+        .unwrap_or(start);
+    let line_end = buf[match_idx + match_len..end]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map(|i| match_idx + match_len + i)
+        .unwrap_or(end);
+    let raw = String::from_utf8_lossy(&buf[line_start..line_end]);
+    sanitize_snippet(&raw)
 }
 
 #[cfg(test)]
@@ -316,5 +554,82 @@ mod tests {
         let res = read_chunk_sync(&fs, std::path::Path::new("/file.txt"), 0, 512, &cancel);
         assert_eq!(res.unwrap_err(), "Cancelled");
         assert_eq!(fs.metadata_lookup_count(), 0);
+    }
+
+    #[test]
+    fn search_utf8_stream_handles_case_chunk_boundaries_and_limits() {
+        let fs = MockFs::new(true);
+        let mut content = vec![b'a'; DOCUMENT_READ_STEP - 3];
+        content.extend_from_slice(b"needle\nSecond line Needle here\n");
+        fs.add_file("/big.txt", content);
+        let cancel = AtomicBool::new(false);
+
+        // Case-insensitive search catches both chunk-spanning match and second line.
+        let q = SearchQuery::new("NEEDLE");
+        let outcome = search_utf8_stream(&fs, std::path::Path::new("/big.txt"), &q, &cancel).unwrap();
+        match outcome {
+            SearchOutcome::Matches { matches, truncated } => {
+                assert!(!truncated);
+                assert_eq!(matches.len(), 2);
+                assert_eq!(matches[0].location, Some(1));
+                assert_eq!(matches[1].location, Some(2));
+                assert!(matches[1].snippet.contains("Needle"));
+            }
+            SearchOutcome::Unsupported => panic!("expected matches"),
+        }
+
+        // Case-sensitive search finds only exact match.
+        let mut q_cs = SearchQuery::new("Needle");
+        q_cs.case_sensitive = true;
+        let outcome = search_utf8_stream(&fs, std::path::Path::new("/big.txt"), &q_cs, &cancel).unwrap();
+        match outcome {
+            SearchOutcome::Matches { matches, truncated } => {
+                assert!(!truncated);
+                assert_eq!(matches.len(), 1);
+                assert_eq!(matches[0].location, Some(2));
+            }
+            SearchOutcome::Unsupported => panic!("expected matches"),
+        }
+
+        // max_matches truncation.
+        let mut q_lim = SearchQuery::new("needle");
+        q_lim.max_matches = 1;
+        let outcome = search_utf8_stream(&fs, std::path::Path::new("/big.txt"), &q_lim, &cancel).unwrap();
+        match outcome {
+            SearchOutcome::Matches { matches, truncated } => {
+                assert!(truncated);
+                assert_eq!(matches.len(), 1);
+            }
+            SearchOutcome::Unsupported => panic!("expected matches"),
+        }
+
+        // max_bytes truncation.
+        let mut q_bytes = SearchQuery::new("needle");
+        q_bytes.max_bytes = Some(1024);
+        let outcome = search_utf8_stream(&fs, std::path::Path::new("/big.txt"), &q_bytes, &cancel).unwrap();
+        match outcome {
+            SearchOutcome::Matches { matches, truncated } => {
+                assert!(truncated);
+                assert!(matches.is_empty());
+            }
+            SearchOutcome::Unsupported => panic!("expected matches"),
+        }
+
+        // max_bytes equal to exact file length must NOT report truncated.
+        let mut q_exact = SearchQuery::new("needle");
+        q_exact.max_bytes = Some((DOCUMENT_READ_STEP - 3 + b"needle\nSecond line Needle here\n".len()) as u64);
+        let outcome = search_utf8_stream(&fs, std::path::Path::new("/big.txt"), &q_exact, &cancel).unwrap();
+        match outcome {
+            SearchOutcome::Matches { matches, truncated } => {
+                assert!(!truncated);
+                assert_eq!(matches.len(), 2);
+            }
+            SearchOutcome::Unsupported => panic!("expected matches"),
+        }
+
+        // Cancellation.
+        let cancelled = AtomicBool::new(true);
+        let err = search_utf8_stream(&fs, std::path::Path::new("/big.txt"), &q, &cancelled).unwrap_err();
+        assert_eq!(err, "Cancelled");
     }
 }

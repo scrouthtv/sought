@@ -7,7 +7,7 @@ use objc2_app_kit::{
     NSPasteboard, NSPasteboardItem, NSPasteboardTypeHTML, NSPasteboardTypePNG,
     NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardWriting,
 };
-use objc2_foundation::{NSArray, NSString, NSURL};
+use objc2_foundation::{NSArray, NSData, NSString, NSURL};
 use std::path::PathBuf;
 
 const CUT_MARKER_TYPE: &str = "dev.sought.cut-files";
@@ -44,6 +44,18 @@ pub fn set_text(text: &str) -> Result<(), String> {
     unsafe {
         if !pb.setString_forType(&ns_text, NSPasteboardTypeString) {
             return Err("Failed to write text to NSPasteboard".to_string());
+        }
+    }
+    Ok(())
+}
+
+pub fn set_image_png(png_bytes: &[u8]) -> Result<(), String> {
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    let data = NSData::with_bytes(png_bytes);
+    unsafe {
+        if !pb.setData_forType(Some(&data), NSPasteboardTypePNG) {
+            return Err("Failed to write PNG image to NSPasteboard".to_string());
         }
     }
     Ok(())

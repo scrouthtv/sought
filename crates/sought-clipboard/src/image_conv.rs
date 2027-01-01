@@ -2,6 +2,21 @@ use crate::ClipboardDataKind;
 use image::ImageFormat;
 use std::io::Cursor;
 
+/// Convert PNG image bytes into a Windows `CF_DIB` buffer (BMP with the 14-byte
+/// `BITMAPFILEHEADER` stripped) so legacy Win32 applications can paste copied images.
+pub fn png_to_dib(png_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)
+        .map_err(|err| format!("Failed to decode clipboard PNG: {err}"))?;
+    let mut bmp_buf = Cursor::new(Vec::new());
+    img.write_to(&mut bmp_buf, ImageFormat::Bmp)
+        .map_err(|err| format!("Failed to encode clipboard DIB: {err}"))?;
+    let bmp = bmp_buf.into_inner();
+    if bmp.len() <= 14 {
+        return Err("Encoded BMP buffer too short for CF_DIB".to_string());
+    }
+    Ok(bmp[14..].to_vec())
+}
+
 /// Convert a Windows `CF_DIB` or `CF_DIBV5` buffer (missing the 14-byte `BITMAPFILEHEADER`) to PNG.
 pub fn dib_to_png(dib_bytes: &[u8]) -> Result<(Vec<u8>, (u32, u32)), String> {
     if dib_bytes.len() < 40 {
@@ -151,6 +166,12 @@ mod tests {
         let (png_from_dib, dib_dims) = dib_to_png(&bmp_bytes[14..]).unwrap();
         assert_eq!(dib_dims, (4, 3));
         assert_eq!(inspect_image_dimensions(ClipboardDataKind::Png, &png_from_dib), Some((4, 3)));
+
+        // Round-trip PNG -> CF_DIB -> PNG.
+        let dib_bytes = png_to_dib(&png_bytes).unwrap();
+        let (png_rt, rt_dims) = dib_to_png(&dib_bytes).unwrap();
+        assert_eq!(rt_dims, (4, 3));
+        assert_eq!(inspect_image_dimensions(ClipboardDataKind::Png, &png_rt), Some((4, 3)));
     }
 
     #[test]

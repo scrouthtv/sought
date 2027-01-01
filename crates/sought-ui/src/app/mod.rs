@@ -474,6 +474,7 @@ impl Sought {
             || self.windows.options.window.is_some()
             || (self.active_panel().filter_active && self.filter_focused)
             || self.console.focused
+            || self.preview.any_input_focused()
         {
             subs.push(event::listen_with(|evt, status, _id| match evt {
                 Event::Keyboard(iced::keyboard::Event::KeyPressed {
@@ -511,6 +512,18 @@ impl Sought {
                 Event::Mouse(mouse::Event::CursorLeft) => Some(Message::DragCursorLeftWindow),
                 _ => None,
             }));
+        }
+        if self.preview.has_pending_quick_view() {
+            subs.push(
+                time::every(preview::QUICK_VIEW_DEBOUNCE_TICK)
+                    .map(|_| Message::QuickViewDebounceTick),
+            );
+        }
+        if self.preview.any_transient_feedback() {
+            subs.push(
+                time::every(preview::PREVIEW_FEEDBACK_TICK)
+                    .map(|_| Message::PreviewFeedbackTick),
+            );
         }
         if self.dnd.has_hovered_tab() {
             subs.push(time::every(TAB_HOVER_TICK).map(|_| Message::DragTabHoverTick));
@@ -1348,6 +1361,14 @@ impl Sought {
                 Task::none()
             }
             Message::QuickView(msg) => self.handle_quick_view_message(msg),
+            Message::QuickViewDebounceTick => {
+                self.flush_quick_view_debounce_at(std::time::Instant::now())
+            }
+            Message::PreviewFeedbackTick => {
+                self.preview
+                    .tick_transient_feedback(std::time::Instant::now());
+                Task::none()
+            }
             Message::PreviewWindow(id, msg) => self.handle_preview_window_message(id, msg),
             Message::PinchZoom { window_id, factor } => {
                 if let Some(previewer) = self.preview.windows.get_mut(&window_id) {

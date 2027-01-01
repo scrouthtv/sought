@@ -7,14 +7,16 @@ use iced::alignment::Vertical;
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::{button, column, container, row, text, Space};
-use iced::{Element, Length, Padding, Task};
+use iced::{Background, Border, Element, Length, Padding, Task};
 use sought_config::{FontSpec, PreviewConfig};
 use sought_fs::{format_size, FileEntry, FileSystem};
 use sought_theme::AppPalette;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 static NEXT_SCROLL_ID: AtomicU64 = AtomicU64::new(1);
+const COPIED_TOAST_DURATION: Duration = Duration::from_millis(1500);
 
 /// Presentation mode of a [`Previewer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +49,8 @@ pub enum PreviewAction {
     Task(Task<PreviewMessage>),
     Close,
     OpenUrl(String),
+    CopyText(String),
+    CopyImagePng(Vec<u8>),
 }
 
 /// Self-contained, modular file previewer suitable for both standalone `F3` windows and
@@ -59,6 +63,8 @@ pub struct Previewer {
     active_idx: usize,
     instance: Option<Box<dyn PreviewInstance>>,
     generation_counter: u64,
+    pending_load: bool,
+    copied_feedback: Option<(String, Instant)>,
 }
 
 impl Previewer {
@@ -95,35 +101,69 @@ impl Previewer {
             active_idx: 0,
             instance: None,
             generation_counter: 1,
+            pending_load: false,
+            copied_feedback: None,
         };
         let task = previewer.start_initial_load();
         (previewer, task)
     }
 
-    /// Replace the previewed entry (used by inline Quick View when the active panel cursor moves).
-    /// Returns immediately with `Task::none()` if the entry path and filesystem are unchanged.
+    /// Replace the previewed entry immediately and start background loading.
+    /// Returns `Task::none()` if the entry path, filesystem, and matched viewer modules are unchanged.
     pub fn set_entry(
         &mut self,
         fs: Arc<dyn FileSystem>,
         entry: FileEntry,
         config: PreviewConfig,
     ) -> Task<PreviewMessage> {
-        let same_target = Arc::ptr_eq(&self.ctx.fs, &fs)
-            && self.entry.path == entry.path
-            && self.entry.mime_type == entry.mime_type;
-        if same_target {
-            self.ctx.config = config;
+        if !self.set_entry_deferred(fs, entry, config) {
             return Task::none();
         }
-        self.cancel();
-        self.generation_counter += 1;
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.matching_modules = if entry.kind.is_dir_like() {
+        self.start_pending_load()
+    }
+
+    /// Replace the previewed entry and cancel any in-flight load, deferring the new
+    /// background load until [`Self::start_pending_load`] is called (used to debounce
+    /// rapid cursor movement in inline Quick View).
+    ///
+    /// Returns `true` if a new background load is now pending, or `false` if the target
+    /// and its matched viewer module list did not change.
+    pub fn set_entry_deferred(
+        &mut self,
+        fs: Arc<dyn FileSystem>,
+        entry: FileEntry,
+        config: PreviewConfig,
+    ) -> bool {
+        let same_path = Arc::ptr_eq(&self.ctx.fs, &fs) && self.entry.path == entry.path;
+        if same_path && self.entry.mime_type == entry.mime_type {
+            self.ctx.config = config;
+            return false;
+        }
+        let new_matching = if entry.kind.is_dir_like() {
             Vec::new()
         } else {
             self.registry
                 .matching_for(entry.mime_type.as_deref(), &entry)
         };
+        if same_path
+            && new_matching.len() == self.matching_modules.len()
+            && new_matching
+                .iter()
+                .zip(self.matching_modules.iter())
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            // Background MIME sniffing completed without changing the set of matching viewers;
+            // update metadata in place without cancelling or restarting the active viewer.
+            self.entry = entry;
+            self.ctx.mime = self.entry.mime_type.clone();
+            self.ctx.size_bytes = self.entry.size_bytes;
+            self.ctx.config = config;
+            return false;
+        }
+        self.cancel();
+        self.generation_counter += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.matching_modules = new_matching;
         self.ctx = PreviewContext {
             fs,
             path: entry.path.clone(),
@@ -137,6 +177,22 @@ impl Previewer {
         self.entry = entry;
         self.active_idx = 0;
         self.instance = None;
+        self.copied_feedback = None;
+        self.pending_load = !self.entry.kind.is_dir_like() && !self.matching_modules.is_empty();
+        self.pending_load
+    }
+
+    /// Returns `true` if a deferred background load is waiting for [`Self::start_pending_load`].
+    pub fn has_pending_load(&self) -> bool {
+        self.pending_load
+    }
+
+    /// Start the background load deferred by [`Self::set_entry_deferred`], if any.
+    pub fn start_pending_load(&mut self) -> Task<PreviewMessage> {
+        if !self.pending_load {
+            return Task::none();
+        }
+        self.pending_load = false;
         self.start_initial_load()
     }
 
@@ -158,6 +214,53 @@ impl Previewer {
     /// Returns `true` if a text input inside the active viewer currently has focus.
     pub fn input_focused(&self) -> bool {
         self.instance.as_ref().is_some_and(|i| i.input_focused())
+    }
+
+    /// Returns `true` if the active viewer currently has a text, byte, or image selection.
+    pub fn has_selection(&self) -> bool {
+        self.instance.as_ref().is_some_and(|i| i.has_selection())
+    }
+
+    /// Clear any active selection inside the active viewer.
+    pub fn clear_selection(&mut self) {
+        if let Some(instance) = &mut self.instance {
+            instance.clear_selection();
+        }
+    }
+
+    /// Trigger a copy of the active viewer's current selection (used for Smart `Ctrl+C` in Quick View).
+    pub fn copy_selection(&mut self) -> PreviewAction {
+        if !self.has_selection() {
+            return PreviewAction::None;
+        }
+        let primary = if cfg!(target_os = "macos") {
+            Modifiers::COMMAND
+        } else {
+            Modifiers::CTRL
+        };
+        self.handle_key(Key::Character("c".into()), primary)
+    }
+
+    /// Returns `true` while the previewer or active viewer has a transient feedback toast
+    /// that needs periodic timer ticks to expire.
+    pub fn has_transient_feedback(&self) -> bool {
+        self.copied_feedback.is_some()
+            || self
+                .instance
+                .as_ref()
+                .is_some_and(|i| i.has_transient_feedback())
+    }
+
+    /// Advance transient feedback timers in the previewer and active viewer.
+    pub fn tick_transient_feedback(&mut self, now: std::time::Instant) {
+        if let Some((_, expires_at)) = &self.copied_feedback
+            && now >= *expires_at
+        {
+            self.copied_feedback = None;
+        }
+        if let Some(instance) = &mut self.instance {
+            instance.tick_transient_feedback(now);
+        }
     }
 
     /// Keep active viewer modifiers synced with the host window.
@@ -218,24 +321,31 @@ impl Previewer {
         let path = self.ctx.path.clone();
         let generation = self.ctx.generation;
         let cancel = Arc::clone(&self.ctx.cancel);
-        crate::stream::run_on_worker(move || {
-            if cancel.load(Ordering::Acquire) {
-                return PreviewMessage::SniffReady {
-                    generation,
-                    binary: false,
-                };
-            }
-            let binary = sniff_binary_sample(&fs, &path, 4096)
-                .map(|b| is_likely_binary(&b))
-                .unwrap_or(false);
-            PreviewMessage::SniffReady { generation, binary }
-        }, move |_| PreviewMessage::SniffReady { generation, binary: false })
+        crate::stream::run_on_worker(
+            move || {
+                if cancel.load(Ordering::Acquire) {
+                    return PreviewMessage::SniffReady {
+                        generation,
+                        binary: false,
+                    };
+                }
+                let binary = sniff_binary_sample(&fs, &path, 4096)
+                    .map(|b| is_likely_binary(&b))
+                    .unwrap_or(false);
+                PreviewMessage::SniffReady { generation, binary }
+            },
+            move |_| PreviewMessage::SniffReady {
+                generation,
+                binary: false,
+            },
+        )
     }
 
     fn activate_module(&mut self, idx: usize) -> Task<PreviewMessage> {
         let Some(module) = self.matching_modules.get(idx).cloned() else {
             return Task::none();
         };
+        self.pending_load = false;
         self.ctx.cancel.store(true, Ordering::Release);
         self.generation_counter += 1;
         self.ctx.generation = self.generation_counter;
@@ -270,6 +380,18 @@ impl Previewer {
                 PreviewAction::Task(self.activate_module(idx))
             }
             PreviewMessage::Event(PreviewEvent::OpenUrl(url)) => PreviewAction::OpenUrl(url),
+            PreviewMessage::Event(PreviewEvent::CopyText(text)) => {
+                self.copied_feedback =
+                    Some(("Copied".to_string(), Instant::now() + COPIED_TOAST_DURATION));
+                PreviewAction::CopyText(text)
+            }
+            PreviewMessage::Event(PreviewEvent::CopyImagePng(png)) => {
+                self.copied_feedback = Some((
+                    "Copied image".to_string(),
+                    Instant::now() + COPIED_TOAST_DURATION,
+                ));
+                PreviewAction::CopyImagePng(png)
+            }
             PreviewMessage::Event(PreviewEvent::SwitchToText) => {
                 if let Some(idx) = self
                     .matching_modules
@@ -378,6 +500,27 @@ impl Previewer {
                 mime_text = mime_text.font(f);
             }
             header_row = header_row.push(mime_text);
+        }
+
+        if let Some((feedback, _)) = &self.copied_feedback {
+            let toast = container(
+                text(feedback.as_str())
+                    .size((font_size - 2.0).max(10.0))
+                    .color(to_color(palette.accent)),
+            )
+            .padding(Padding::from([1, 7]))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(
+                    to_color(palette.accent).scale_alpha(0.16),
+                )),
+                border: Border {
+                    color: to_color(palette.accent).scale_alpha(0.55),
+                    width: 1.0,
+                    radius: 10.0.into(),
+                },
+                ..Default::default()
+            });
+            header_row = header_row.push(toast);
         }
 
         header_row = header_row.push(Space::new().width(Length::Fill));

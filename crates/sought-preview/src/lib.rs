@@ -1,14 +1,17 @@
+pub(crate) mod block_cache;
+pub(crate) mod cursor;
 pub mod pan_zoom;
 pub mod previewer;
 pub mod registry;
 pub mod stream;
 mod styles;
 pub mod viewers;
+pub(crate) mod virtual_scrollbar;
 
 pub use previewer::{PreviewAction, PreviewHostMode, PreviewMessage, Previewer};
 pub use registry::{
-    default_registry, is_likely_binary, PreviewContext, PreviewEvent, PreviewInstance,
-    PreviewModule, PreviewRegistry,
+    default_registry, is_likely_binary, HexColumn, PreviewContext, PreviewEvent, PreviewInstance,
+    PreviewModule, PreviewRegistry, SearchMatch, SearchOutcome, SearchQuery,
 };
 
 use iced::Font;

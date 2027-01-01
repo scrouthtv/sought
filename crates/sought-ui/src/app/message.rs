@@ -260,6 +260,8 @@ pub enum Message {
     ToggleQuickView,
     QuickViewFocused,
     QuickView(PreviewMessage),
+    QuickViewDebounceTick,
+    PreviewFeedbackTick,
     PreviewWindow(window::Id, PreviewMessage),
     PinchZoom {
         window_id: window::Id,

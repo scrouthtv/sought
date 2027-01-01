@@ -1,6 +1,64 @@
-use iced::widget::{button, container, text_input};
-use iced::{Background, Border, Color};
+use crate::registry::PreviewEvent;
+use iced::widget::{button, column, container, row, text, text_input};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
+use sought_fs::format_size;
 use sought_theme::AppPalette;
+
+#[allow(dead_code)]
+pub(crate) fn centered_message<'a>(
+    msg: impl Into<String>,
+    palette: AppPalette,
+) -> Element<'a, PreviewEvent> {
+    container(
+        text(msg.into())
+            .size(13)
+            .color(to_color(palette.muted_fg)),
+    )
+    .center_x(Length::Fill)
+    .center_y(Length::Fill)
+    .into()
+}
+
+#[allow(dead_code)]
+pub(crate) fn too_large_view<'a>(
+    file_size: u64,
+    limit_bytes: u64,
+    kind: &str,
+    palette: AppPalette,
+) -> Element<'a, PreviewEvent> {
+    let load_btn = button(text("Load anyway").size(13))
+        .padding(Padding::from([4, 12]))
+        .style(control_button_style(palette))
+        .on_press(PreviewEvent::ForceLoad);
+
+    let text_btn = button(text("View as Text").size(13))
+        .padding(Padding::from([4, 12]))
+        .style(control_button_style(palette))
+        .on_press(PreviewEvent::SwitchToText);
+
+    let hex_btn = button(text("View as Hex").size(13))
+        .padding(Padding::from([4, 12]))
+        .style(control_button_style(palette))
+        .on_press(PreviewEvent::SwitchToHex);
+
+    container(
+        column![
+            text(format!(
+                "This {kind} is {} (auto-load limit is {}).",
+                format_size(file_size),
+                format_size(limit_bytes)
+            ))
+            .size(13)
+            .color(to_color(palette.view_fg)),
+            row![load_btn, text_btn, hex_btn].spacing(8),
+        ]
+        .spacing(12)
+        .align_x(Alignment::Center),
+    )
+    .center_x(Length::Fill)
+    .center_y(Length::Fill)
+    .into()
+}
 
 pub(crate) fn to_color(c: sought_theme::Rgb) -> Color {
     Color::from_rgb8(c.r, c.g, c.b)
