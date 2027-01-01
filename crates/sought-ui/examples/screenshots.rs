@@ -9,12 +9,15 @@ use iced::{
 };
 use iced_test::simulator::Simulator;
 use sought_clipboard::MockClipboard;
-use sought_config::{MemoryConfigStore, MemorySessionStore, PanelSession, SessionState};
+use sought_config::{
+    FrecencyRecord, MemoryConfigStore, MemorySessionStore, PanelSession, SessionState,
+};
 use sought_console::{CommandOutput, ConsoleOutput};
 use sought_drives::{
     DriveId, DriveInfo, DriveKind, DriveManager, DriveState, DriveTarget, MockDriveManager,
 };
 use sought_fs::{FileSystem, MockFs, MockMeta};
+use sought_palette::{NoopPathIndexer, PaletteCategory};
 use sought_theme::{AppPalette, Rgb};
 use sought_ui::app::{AppDeps, Message, Side, Sought};
 use sought_ui::dnd::NoopDndPlatform;
@@ -89,6 +92,14 @@ fn main() {
     capture_options_color_window(
         AppPalette::default_light(),
         &out_dir.join("color-options-light.png"),
+    );
+    capture_command_palette(
+        AppPalette::default_dark(),
+        &out_dir.join("command-palette-dark.png"),
+    );
+    capture_command_palette(
+        AppPalette::default_light(),
+        &out_dir.join("command-palette-light.png"),
     );
 
     let sample_image_path = out_dir.join("assets/beach-fishing.jpg");
@@ -242,6 +253,7 @@ fn capture_main_screen(palette: AppPalette, output_path: &Path) {
             sort: Vec::new(),
         },
         command_history: Vec::new(),
+        ..Default::default()
     };
 
     let (mut app, init_task) = Sought::with_deps(AppDeps {
@@ -256,6 +268,7 @@ fn capture_main_screen(palette: AppPalette, output_path: &Path) {
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
+        path_indexer: Arc::new(NoopPathIndexer),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,
@@ -300,6 +313,126 @@ fn capture_main_screen(palette: AppPalette, output_path: &Path) {
     save_snapshot(snapshot, output_path);
 }
 
+fn capture_command_palette(palette: AppPalette, output_path: &Path) {
+    let fs = Arc::new(build_showcase_fs().with_local_paths(true));
+    let fs_dyn: Arc<dyn FileSystem> = fs as Arc<dyn FileSystem>;
+    let now = sought_palette::now_epoch_secs();
+
+    let session = SessionState {
+        left: PanelSession {
+            active: 0,
+            tabs: vec![
+                PathBuf::from("/home/alex/projects/sought").into(),
+                PathBuf::from("/home/alex/projects/sought/crates").into(),
+            ],
+            locked: Vec::new(),
+            history: Vec::new(),
+            sort: Vec::new(),
+        },
+        right: PanelSession {
+            active: 0,
+            tabs: vec![
+                PathBuf::from("/home/alex/Documents").into(),
+                PathBuf::from("/home/alex/Downloads").into(),
+            ],
+            locked: Vec::new(),
+            history: Vec::new(),
+            sort: Vec::new(),
+        },
+        command_history: Vec::new(),
+        folder_frecency: vec![
+            FrecencyRecord {
+                key: "/home/alex/projects/sought".into(),
+                rank: 12.0,
+                last_accessed: now,
+            },
+            FrecencyRecord {
+                key: "/home/alex/Documents".into(),
+                rank: 8.0,
+                last_accessed: now.saturating_sub(300),
+            },
+            FrecencyRecord {
+                key: "/home/alex/projects/sought/crates".into(),
+                rank: 6.0,
+                last_accessed: now.saturating_sub(600),
+            },
+            FrecencyRecord {
+                key: "/home/alex/Downloads".into(),
+                rank: 4.0,
+                last_accessed: now.saturating_sub(1800),
+            },
+        ],
+        file_frecency: Vec::new(),
+        action_frecency: vec![
+            FrecencyRecord {
+                key: "view.toggle_quick_view".into(),
+                rank: 10.0,
+                last_accessed: now,
+            },
+            FrecencyRecord {
+                key: "tab.new".into(),
+                rank: 7.0,
+                last_accessed: now.saturating_sub(300),
+            },
+            FrecencyRecord {
+                key: "file.open_terminal".into(),
+                rank: 5.0,
+                last_accessed: now.saturating_sub(900),
+            },
+            FrecencyRecord {
+                key: "edit.copy_paths".into(),
+                rank: 3.0,
+                last_accessed: now.saturating_sub(1200),
+            },
+        ],
+    };
+
+    let (mut app, init_task) = Sought::with_deps(AppDeps {
+        left_fs: Arc::clone(&fs_dyn),
+        right_fs: fs_dyn,
+        left_start: PathBuf::from("/home/alex/projects/sought"),
+        right_start: PathBuf::from("/home/alex/Documents"),
+        config_store: Arc::new(MemoryConfigStore::new()),
+        session_store: Arc::new(MemorySessionStore::with_session(session)),
+        launcher: Arc::new(MockLauncher::new()),
+        dnd: Arc::new(NoopDndPlatform),
+        gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
+        clipboard: Arc::new(MockClipboard::new()),
+        drive_manager: showcase_drive_manager(),
+        path_indexer: Arc::new(NoopPathIndexer),
+        palette,
+        icons: IconSet::embedded(palette.is_dark),
+        window_size: SCREENSHOT_SIZE,
+    });
+    drain_task(&mut app, init_task);
+
+    // Select a file row so contextual actions are active, then open the Command Palette on All.
+    let left_entries: Vec<_> = app
+        .left_tabs()
+        .active_tab()
+        .visible_entries()
+        .cloned()
+        .collect();
+    if let Some(idx) = left_entries
+        .iter()
+        .position(|e| e.display_file_name() == "README.md")
+    {
+        let _ = app.update(Message::RowClicked(Side::Left, idx));
+    }
+    let open_task = app.update(Message::PaletteOpen(PaletteCategory::All));
+    drain_task(&mut app, open_task);
+    let query_task = app.update(Message::PaletteQueryChanged("p".into()));
+    drain_task(&mut app, query_task);
+
+    let win = app.windows.main_window_id();
+    let theme = app.theme(win);
+    let mut ui = Simulator::with_size(Settings::default(), SCREENSHOT_SIZE, app.view(win));
+    let snapshot = ui
+        .snapshot(&theme)
+        .expect("render command palette snapshot");
+    save_snapshot(snapshot, output_path);
+}
+
 fn capture_console_screenshot(
     palette: AppPalette,
     console_output: ConsoleOutput,
@@ -320,6 +453,7 @@ fn capture_console_screenshot(
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
+        path_indexer: Arc::new(NoopPathIndexer),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,
@@ -370,6 +504,7 @@ fn capture_quick_view_code(palette: AppPalette, output_path: &Path) {
             sort: Vec::new(),
         },
         command_history: Vec::new(),
+        ..Default::default()
     };
 
     let (mut app, init_task) = Sought::with_deps(AppDeps {
@@ -384,6 +519,7 @@ fn capture_quick_view_code(palette: AppPalette, output_path: &Path) {
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
+        path_indexer: Arc::new(NoopPathIndexer),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,
@@ -448,6 +584,7 @@ fn capture_preview_image_window(palette: AppPalette, image_bytes: Vec<u8>, outpu
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
+        path_indexer: Arc::new(NoopPathIndexer),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,
@@ -527,6 +664,7 @@ fn capture_conflict_dialog(palette: AppPalette, output_path: &Path) {
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
+        path_indexer: Arc::new(NoopPathIndexer),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,
@@ -597,6 +735,7 @@ fn capture_options_color_window(palette: AppPalette, output_path: &Path) {
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
+        path_indexer: Arc::new(NoopPathIndexer),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,

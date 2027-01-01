@@ -96,12 +96,16 @@ fn extra_modifiers_do_not_trigger_shortcuts() {
     h.press_named_with_mods(Named::F4, Modifiers::ALT);
     assert!(h.launch_events().is_empty());
 
-    // Shift+ArrowDown and Ctrl+Space must not move cursor or mark.
+    // Shift+ArrowDown and Alt+Space must not move cursor or mark (Ctrl+Space opens Command Palette).
     let before_cursor = h.app.active_panel().cursor;
     h.press_named_with_mods(Named::ArrowDown, Modifiers::SHIFT);
     assert_eq!(h.app.active_panel().cursor, before_cursor);
-    h.press_named_with_mods(Named::Space, Modifiers::CTRL);
+    h.press_named_with_mods(Named::Space, Modifiers::ALT);
     assert!(h.app.active_panel().marked.is_empty());
+    assert!(!h.app.palette.is_open());
+    h.press_named_with_mods(Named::Space, Modifiers::CTRL | Modifiers::ALT);
+    assert!(h.app.active_panel().marked.is_empty());
+    assert!(!h.app.palette.is_open());
 
     // Ctrl+Alt+A (with quick filter set to None) must not select all.
     h.update(Message::SetQuickFilterShortcut(QuickFilterShortcut::None));

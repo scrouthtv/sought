@@ -15,6 +15,7 @@ use sought_console::{Console, ConsoleOutput, BUILTIN_HELP};
 use sought_fs::{
     format_size, ConflictResolution, FileConflict, FileEntry, FileOpKind, FileOpProgress,
 };
+use sought_palette::PaletteCategory;
 use sought_theme::AppPalette;
 
 #[cfg(target_os = "macos")]
@@ -185,10 +186,39 @@ pub fn view_icon_bar<'a>(
         tooltip::Position::Bottom,
     );
 
+    let palette_btn = button(apply_font(
+        text("Command Palette")
+            .size(item_size)
+            .color(to_color(palette.window_fg)),
+    ))
+    .padding(Padding::from([5, 8]))
+    .style(flat_button_style(palette))
+    .on_press(Message::PaletteOpen(PaletteCategory::All));
+
+    let palette_with_tip = tooltip(
+        palette_btn,
+        container(apply_font(
+            text(if cfg!(target_os = "macos") {
+                "Command Palette (⌘P Files • ⌘⇧P Actions • Ctrl+Space Folders)"
+            } else {
+                "Command Palette (Ctrl+P Files • Ctrl+Shift+P Actions • Ctrl+Space Folders)"
+            })
+            .size(item_size),
+        ))
+        .padding(Padding::from([4, 8]))
+        .style(menu_dropdown_style(palette)),
+        tooltip::Position::Bottom,
+    );
+
     let bar = container(
-        row![reload_with_tip, qv_with_tip, Space::new().width(Length::Fill)]
-            .spacing(4)
-            .align_y(Vertical::Center),
+        row![
+            reload_with_tip,
+            qv_with_tip,
+            palette_with_tip,
+            Space::new().width(Length::Fill)
+        ]
+        .spacing(4)
+        .align_y(Vertical::Center),
     )
     .width(Length::Fill)
     .padding(Padding::from([3, 6]))

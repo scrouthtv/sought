@@ -5,6 +5,7 @@ mod dnd;
 mod drives;
 mod keyboard;
 mod message;
+mod palette;
 mod panel;
 mod pointer;
 mod preview;
@@ -18,7 +19,11 @@ pub use dialogs::{ActiveOp, Dialog};
 pub use dnd::{ActiveDrag, DndState, DragCandidate, DropTarget, DropZones, ExternalHoverState};
 pub use drives::{DriveContextMenuState, DriveState};
 pub use message::{
-    CONSOLE_INPUT_ID, DIALOG_INPUT_ID, FILTER_INPUT_ID, LoadMode, Message, Side, TopMenu,
+    CONSOLE_INPUT_ID, DIALOG_INPUT_ID, FILTER_INPUT_ID, LoadMode, Message, PALETTE_INPUT_ID,
+    PALETTE_SCROLL_ID, Side, TopMenu,
+};
+pub use palette::{
+    PaletteAction, PaletteEntry, PaletteState, PALETTE_LIST_HEIGHT, PALETTE_ROW_HEIGHT,
 };
 pub use panel::{
     DirHistory, LoadedDirectory, MAX_TAB_HISTORY, PanelState, QuickFilterMode, TabGroup,
@@ -49,6 +54,7 @@ use sought_config::{
 use sought_console::Console;
 use sought_drives::{DriveManager, SystemDriveManager};
 use sought_fs::{FileOpKind, FileSystem, LocalFs};
+use sought_palette::{PathIndexer, SystemPathIndexer};
 use sought_theme::{detect_theme, AppPalette, Rgb};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -86,6 +92,7 @@ pub struct Sought {
     pub drives: DriveState,
     pub menus: MenuState,
     pub watch: WatchState,
+    pub palette: PaletteState,
     pointer: PointerState,
     appearance: Appearance,
     config_writer: CoalescedWriter<dyn ConfigStore>,
@@ -119,6 +126,7 @@ pub struct AppDeps {
     pub gestures: Arc<dyn GesturePlatform>,
     pub clipboard: Arc<dyn Clipboard>,
     pub drive_manager: Arc<dyn DriveManager>,
+    pub path_indexer: Arc<dyn PathIndexer>,
     pub palette: AppPalette,
     pub icons: IconSet,
     pub window_size: Size,
@@ -164,6 +172,21 @@ impl Sought {
             .as_ref()
             .map(|s| s.command_history.clone())
             .unwrap_or_default();
+        let palette_state = PaletteState::new(
+            deps.path_indexer,
+            saved_session
+                .as_ref()
+                .map(|s| s.folder_frecency.as_slice())
+                .unwrap_or(&[]),
+            saved_session
+                .as_ref()
+                .map(|s| s.file_frecency.as_slice())
+                .unwrap_or(&[]),
+            saved_session
+                .as_ref()
+                .map(|s| s.action_frecency.as_slice())
+                .unwrap_or(&[]),
+        );
 
         let mut appearance = Appearance::new(deps.palette, deps.icons);
         appearance.apply_color_config(&config.color);
@@ -176,6 +199,7 @@ impl Sought {
             drives: DriveState::new(deps.drive_manager),
             menus: MenuState::new(),
             watch: WatchState::new(),
+            palette: palette_state,
             pointer: PointerState::new(),
             appearance,
             config_writer: CoalescedWriter::new(deps.config_store),
@@ -258,6 +282,7 @@ impl Sought {
                 gestures,
                 clipboard,
                 drive_manager: Arc::new(SystemDriveManager::new()),
+                path_indexer: Arc::new(SystemPathIndexer::new()),
                 palette,
                 icons,
                 window_size: Size::new(1280.0, 768.0),
@@ -474,6 +499,7 @@ impl Sought {
             || self.windows.options.window.is_some()
             || (self.active_panel().filter_active && self.filter_focused)
             || self.console.focused
+            || self.palette.is_open()
         {
             subs.push(event::listen_with(|evt, status, _id| match evt {
                 Event::Keyboard(iced::keyboard::Event::KeyPressed {
@@ -492,6 +518,46 @@ impl Sought {
                 }
                 _ => None,
             }));
+        }
+        if self.palette.is_open() {
+            subs.push(event::listen_with(|evt, status, _id| match evt {
+                Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab),
+                    physical_key,
+                    location,
+                    modifiers,
+                    ..
+                }) if (modifiers.is_empty() || modifiers == Modifiers::SHIFT)
+                    && matches!(status, event::Status::Captured) =>
+                {
+                    Some(Message::KeyPressed(
+                        iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab),
+                        physical_key,
+                        location,
+                        modifiers,
+                    ))
+                }
+                Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter),
+                    physical_key,
+                    location,
+                    modifiers,
+                    ..
+                }) if modifiers == keyboard::primary_modifier()
+                    && matches!(status, event::Status::Captured) =>
+                {
+                    Some(Message::KeyPressed(
+                        iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter),
+                        physical_key,
+                        location,
+                        modifiers,
+                    ))
+                }
+                _ => None,
+            }));
+        }
+        if self.palette.has_pending_indexer_query() {
+            subs.push(time::every(Duration::from_millis(50)).map(|_| Message::PaletteIndexerTick));
         }
         if self
             .active_op
@@ -1413,17 +1479,37 @@ impl Sought {
                         .panel_tabs(side)
                         .find_tab(tab_id)
                         .is_some_and(|t| t.fs.local_path(&target).is_some());
-                let target_for_drive = target.clone();
-                let load_task = self.handle_directory_loaded(side, tab_id, generation, target, mode, result);
+                let should_record_visit =
+                    result.is_ok() && !matches!(mode, LoadMode::Reload { .. });
+                let seen_files: Vec<PathBuf> = result
+                    .as_ref()
+                    .ok()
+                    .map(|dir| {
+                        dir.entries
+                            .iter()
+                            .filter(|e| !e.kind.is_dir_like())
+                            .map(|e| e.path.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let target_for_visit = target.clone();
+                let load_task =
+                    self.handle_directory_loaded(side, tab_id, generation, target, mode, result);
                 if is_local {
-                    self.drives.record_visited(side, &target_for_drive, true);
+                    self.drives.record_visited(side, &target_for_visit, true);
+                }
+                if !seen_files.is_empty() {
+                    self.palette.record_seen_files(seen_files);
+                }
+                let mut tasks = vec![load_task];
+                if should_record_visit {
+                    self.palette.record_folder_visit(&target_for_visit);
+                    tasks.push(self.persist_session());
                 }
                 if side == self.active && self.preview.is_quick_view_active() {
-                    let qv_task = self.sync_quick_view();
-                    Task::batch([load_task, qv_task])
-                } else {
-                    load_task
+                    tasks.push(self.sync_quick_view());
                 }
+                Task::batch(tasks)
             }
             Message::MimeAndIconsReady {
                 side,
@@ -1559,6 +1645,22 @@ impl Sought {
                 result,
             } => self.handle_fs_watch_started(watch_id, key, result),
             Message::FsWatchEvent { watch_id, event } => self.handle_fs_watch_event(watch_id, event),
+            Message::PaletteOpen(category) => self.open_palette(category),
+            Message::PaletteClose => self.close_palette(),
+            Message::PaletteNoop => Task::none(),
+            Message::PaletteQueryChanged(value) => self.handle_palette_query_changed(value),
+            Message::PaletteSelectCategory(category) => {
+                self.handle_palette_select_category(category)
+            }
+            Message::PaletteSubmit { new_tab } => self.handle_palette_submit(new_tab),
+            Message::PaletteActivate { index, new_tab } => {
+                self.handle_palette_activate(index, new_tab)
+            }
+            Message::PalettePreviewSelected => self.handle_palette_preview_selected(),
+            Message::PaletteIndexerTick => self.handle_palette_indexer_tick(),
+            Message::PaletteIndexerResults { generation, paths } => {
+                self.handle_palette_indexer_results(generation, paths)
+            }
         }
     }
 

@@ -107,14 +107,39 @@ pub struct PanelSession {
     pub sort: Vec<TabSortSession>,
 }
 
+/// Persisted fasd-style frecency record for a folder path or palette action ID.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FrecencyRecord {
+    pub key: String,
+    pub rank: f64,
+    pub last_accessed: u64,
+}
+
+impl Default for FrecencyRecord {
+    fn default() -> Self {
+        Self {
+            key: String::new(),
+            rank: 0.0,
+            last_accessed: 0,
+        }
+    }
+}
+
 /// Persisted session state across both browsing panels.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionState {
     pub left: PanelSession,
     pub right: PanelSession,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command_history: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folder_frecency: Vec<FrecencyRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_frecency: Vec<FrecencyRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_frecency: Vec<FrecencyRecord>,
 }
 
 /// Abstract session persistence backend (allows mock stores in unit tests).
@@ -281,6 +306,21 @@ mod tests {
                 sort: Vec::new(),
             },
             command_history: vec!["cd ..".into(), "touch test.txt".into()],
+            folder_frecency: vec![FrecencyRecord {
+                key: "/home/user/work".into(),
+                rank: 4.5,
+                last_accessed: 1_700_000_000,
+            }],
+            file_frecency: vec![FrecencyRecord {
+                key: "/home/user/work/README.md".into(),
+                rank: 3.0,
+                last_accessed: 1_700_000_050,
+            }],
+            action_frecency: vec![FrecencyRecord {
+                key: "view.toggle_quick_view".into(),
+                rank: 2.0,
+                last_accessed: 1_700_000_123,
+            }],
         };
 
         let raw = toml::to_string_pretty(&session).expect("serialize session");
@@ -290,6 +330,9 @@ mod tests {
         assert!(raw.contains("[[left.history]]"));
         assert!(raw.contains("[[left.sort]]"));
         assert!(raw.contains("command_history = ["));
+        assert!(raw.contains("[[folder_frecency]]"));
+        assert!(raw.contains("[[file_frecency]]"));
+        assert!(raw.contains("[[action_frecency]]"));
         let parsed: SessionState = toml::from_str(&raw).expect("parse session");
         assert_eq!(parsed, session);
     }
@@ -349,6 +392,7 @@ mod tests {
                 sort: Vec::new(),
             },
             command_history: vec!["pwd".into(), "wc -l budget-2026.csv".into()],
+            ..Default::default()
         };
         store.save(&session).expect("save session");
 
@@ -387,6 +431,7 @@ mod tests {
                 sort: Vec::new(),
             },
             command_history: Vec::new(),
+            ..Default::default()
         };
         store.save(&first).expect("save first session");
 
@@ -424,6 +469,7 @@ mod tests {
                 sort: Vec::new(),
             },
             command_history: vec!["wget example.com".into()],
+            ..Default::default()
         };
         store.save(&second).expect("overwrite session");
 

@@ -11,6 +11,7 @@ use sought_config::{
     DirectTypingAction, QuickFilterCase, QuickFilterShortcut, QuickViewTabBehavior,
 };
 use sought_fs::EntryKind;
+use sought_palette::PaletteCategory;
 use sought_preview::PreviewAction;
 use std::sync::Arc;
 
@@ -128,6 +129,9 @@ impl Sought {
                 }
                 return self.close_options();
             }
+            if self.palette.is_open() {
+                return self.close_palette();
+            }
             if self.menus.context.take().is_some()
                 || self.menus.tab_context.take().is_some()
                 || self.menus.drive_context.take().is_some()
@@ -232,6 +236,46 @@ impl Sought {
             return Task::none();
         }
 
+        // Route all keyboard input to the Command Palette while it is open.
+        if self.palette.is_open() {
+            let primary = primary_modifier();
+            if matches!(key, Key::Named(Named::Tab))
+                && (modifiers.is_empty() || modifiers == Modifiers::SHIFT)
+            {
+                return self.handle_palette_cycle_category(modifiers.is_empty());
+            }
+            if modifiers == primary && matches!(key, Key::Named(Named::Enter)) {
+                return self.handle_palette_submit(true);
+            }
+            if modifiers == (primary | Modifiers::SHIFT)
+                && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("p"))
+            {
+                return self.handle_palette_select_category(PaletteCategory::Actions);
+            }
+            if modifiers == primary
+                && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("p"))
+            {
+                return self.handle_palette_select_category(PaletteCategory::Files);
+            }
+            if modifiers == Modifiers::CTRL && matches!(key, Key::Named(Named::Space)) {
+                return self.handle_palette_select_category(PaletteCategory::Folders);
+            }
+            if modifiers.is_empty() {
+                match key {
+                    Key::Named(Named::ArrowUp) => return self.handle_palette_move_cursor(-1),
+                    Key::Named(Named::ArrowDown) => return self.handle_palette_move_cursor(1),
+                    Key::Named(Named::PageUp) => return self.handle_palette_move_cursor(-8),
+                    Key::Named(Named::PageDown) => return self.handle_palette_move_cursor(8),
+                    Key::Named(Named::Home) => return self.handle_palette_move_home(),
+                    Key::Named(Named::End) => return self.handle_palette_move_end(),
+                    Key::Named(Named::Enter) => return self.handle_palette_submit(false),
+                    Key::Named(Named::F3) => return self.handle_palette_preview_selected(),
+                    _ => {}
+                }
+            }
+            return Task::none();
+        }
+
         if self.console.focused {
             if modifiers.is_empty() {
                 match key {
@@ -248,6 +292,19 @@ impl Sought {
         }
 
         let primary = primary_modifier();
+        if modifiers == (primary | Modifiers::SHIFT)
+            && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("p"))
+        {
+            return self.open_palette(PaletteCategory::Actions);
+        }
+        if modifiers == primary
+            && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("p"))
+        {
+            return self.open_palette(PaletteCategory::Files);
+        }
+        if modifiers == Modifiers::CTRL && matches!(key, Key::Named(Named::Space)) {
+            return self.open_palette(PaletteCategory::Folders);
+        }
         if modifiers == primary
             && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("q"))
         {
@@ -758,10 +815,13 @@ impl Sought {
                     && !entry.kind.is_dir_like()
                 {
                     if let Some(local_path) = fs.local_path(&entry.path) {
+                        self.palette.record_file_open(&entry.path);
+                        let save_task = self.persist_session();
                         let launcher = Arc::clone(&self.launcher);
-                        return spawn_blocking(move || {
+                        let launch_task = spawn_blocking(move || {
                             Message::LaunchFinished(launcher.edit_file(&local_path))
                         });
+                        return Task::batch([save_task, launch_task]);
                     }
                     self.active_panel_mut().error =
                         Some("Editing files on a non-local filesystem is not supported yet".into());

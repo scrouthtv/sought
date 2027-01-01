@@ -3,6 +3,7 @@ mod common;
 
 mod async_fs;
 mod clipboard;
+mod command_palette;
 mod console;
 mod dnd;
 mod file_ops;

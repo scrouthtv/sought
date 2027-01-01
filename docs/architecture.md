@@ -5,6 +5,7 @@ This document describes `sought`'s workspace architecture, filesystem abstractio
 See also:
 - [Async Operations & UI Threading](async-operations.md) — background `Task` helpers, two-phase MIME/icon resolution, cancellation, and serialized persistence
 - [Command Line](command-line.md) — `sought-console`, built-ins, shortcuts, inline vs external execution, and history persistence
+- [Command Palette](command-palette.md) — `sought-palette`, fasd frecency, fuzzy matching, OS folder indexers, and floating overlay UX
 - [Configuration](configuration.md) — `config.toml` schema, persistence, and adding new options
 - [Conflict Resolution](conflict-resolution.md) — interactive copy/move conflict protocol, auto-rename rules, and dialog UI
 - [Context Menu](context-menu.md) — right-click hold trigger, overlay rendering, and adding menu options
@@ -26,6 +27,7 @@ See also:
 | --- | --- | --- |
 | `sought-clipboard` | `crates/sought-clipboard` | Toolkit-agnostic `Clipboard` trait, `MockClipboard`, `SystemClipboard` (Linux Wayland `wl_data_device` + `ext-data-control-v1`/`zwlr-data-control-v1`, X11 `x11rb`, macOS `NSPasteboard`, Windows Win32), URI list & GNOME/KDE cut codecs, DIB/BMP/TIFF → PNG conversion. Zero GUI dependencies. |
 | `sought-fs` | `crates/sought-fs` | `FileSystem` trait, `LocalFs`, `FileEntry`, sorting, wildcard (`*`, `?`) & regex filtering, MIME sniffing, formatting (`humansize`, `timeago`, `unix_mode`), shared `sought-worker-*` pool (`worker.rs`), and background copy/move (`ops`). Zero GUI dependencies. |
+| `sought-palette` | `crates/sought-palette` | GUI-free Command Palette domain crate: fasd-style `FrecencyTable`, multi-token/subsequence `fuzzy_match`, `PaletteCategory`, and cross-platform `FolderIndexer` (`plocate`/`mlocate`, `mdfind`, `es.exe`, `NoopFolderIndexer`, `MockFolderIndexer`). |
 | `sought-preview` | `crates/sought-preview` | Modular, streaming file previewer (`struct Previewer`, `PreviewRegistry`, Text, Hex, feature-gated Image/SVG, Markdown, and pure-Rust `hayro` PDF viewers). |
 | `sought-config` | `crates/sought-config` | TOML configuration schema, `ConfigStore` & `SessionStore` persistence traits (`config.toml` and `session.toml`), unknown-key validation. |
 | `sought-console` | `crates/sought-console` | GUI-free command line state (`Console`), quote-aware tokenizer, built-in parser & help metadata, `cd` path resolution, and shell/terminal invocation builders. |

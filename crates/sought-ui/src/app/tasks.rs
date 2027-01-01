@@ -559,6 +559,9 @@ impl Sought {
             left: self.left.to_session(),
             right: self.right.to_session(),
             command_history: self.console.history.clone(),
+            folder_frecency: self.palette.folder_frecency_records(),
+            file_frecency: self.palette.file_frecency_records(),
+            action_frecency: self.palette.action_frecency_records(),
         };
         self.session_writer.enqueue(
             move |store| Message::SessionSaved(store.save(&session)),
@@ -672,8 +675,12 @@ impl Sought {
         }
 
         if let Some(local_path) = fs.local_path(&entry.path) {
+            self.palette.record_file_open(&entry.path);
+            let save_task = self.persist_session();
             let launcher = Arc::clone(&self.launcher);
-            return spawn_blocking(move || Message::LaunchFinished(launcher.view_file(&local_path)));
+            let launch_task =
+                spawn_blocking(move || Message::LaunchFinished(launcher.view_file(&local_path)));
+            return Task::batch([save_task, launch_task]);
         }
 
         self.active_panel_mut().error =

@@ -109,6 +109,7 @@ cargo run -r -p sought-ui --quiet
 | Workspace, `FileSystem`, `ops`, launcher, multi-window daemon, keybindings | [`docs/architecture.md`](docs/architecture.md) |
 | Background `Task`s, async MIME/icons, cancellation, coalesced saves | [`docs/async-operations.md`](docs/async-operations.md) |
 | Command line, `sought-console`, built-ins, shortcuts, history | [`docs/command-line.md`](docs/command-line.md) |
+| Command Palette, `sought-palette`, fasd frecency, OS folder indexers | [`docs/command-palette.md`](docs/command-palette.md) |
 | `config.toml` schema, persistence, adding options/categories | [`docs/configuration.md`](docs/configuration.md) |
 | Right-click hold trigger, floating overlay, adding context menu items | [`docs/context-menu.md`](docs/context-menu.md) |
 | In-app & cross-app DnD (Wayland, X11, Windows, macOS) | [`docs/drag-and-drop.md`](docs/drag-and-drop.md) |

@@ -7,6 +7,7 @@ use sought_clipboard::MockClipboard;
 use sought_config::{Config, MemoryConfigStore, MemorySessionStore};
 use sought_drives::{DriveId, DriveInfo, DriveKind, DriveState, DriveTarget, MockDriveManager};
 use sought_fs::{FileSystem, MockFs, MockMeta};
+use sought_palette::{NoopPathIndexer, PathIndexer};
 use sought_theme::AppPalette;
 use sought_ui::app::{AppDeps, Message, Side, Sought};
 use sought_ui::dnd::{DndPlatform, NoopDndPlatform};
@@ -104,6 +105,26 @@ impl TestHarness {
         session_store: MemorySessionStore,
         dnd: Arc<dyn DndPlatform>,
     ) -> Self {
+        Self::with_fs_stores_dnd_and_indexer(
+            fs,
+            left_start,
+            right_start,
+            config_store,
+            session_store,
+            dnd,
+            Arc::new(NoopPathIndexer),
+        )
+    }
+
+    pub fn with_fs_stores_dnd_and_indexer(
+        fs: Arc<MockFs>,
+        left_start: PathBuf,
+        right_start: PathBuf,
+        config_store: MemoryConfigStore,
+        session_store: MemorySessionStore,
+        dnd: Arc<dyn DndPlatform>,
+        path_indexer: Arc<dyn PathIndexer>,
+    ) -> Self {
         let launcher = MockLauncher::new();
         let clipboard = MockClipboard::new();
         let drives = Arc::new(MockDriveManager::new(build_fixture_drives()));
@@ -120,6 +141,7 @@ impl TestHarness {
             gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
             clipboard: Arc::new(clipboard.clone()),
             drive_manager: Arc::clone(&drives) as Arc<dyn sought_drives::DriveManager>,
+            path_indexer,
             palette: AppPalette::default_dark(),
             icons: IconSet::embedded(true),
             window_size: TEST_WINDOW_SIZE,

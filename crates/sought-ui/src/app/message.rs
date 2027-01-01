@@ -18,6 +18,7 @@ use sought_config::{
 use sought_console::CommandOutput;
 use sought_drives::{DriveId, DriveInfo};
 use sought_fs::{ConflictResolution, DirWatchEvent, SortKey};
+use sought_palette::{IndexedPath, PaletteCategory};
 use sought_preview::PreviewMessage;
 use std::fmt;
 use std::path::PathBuf;
@@ -36,6 +37,8 @@ impl fmt::Debug for FsRef {
 pub const CONSOLE_INPUT_ID: &str = "sought-console-input";
 pub const DIALOG_INPUT_ID: &str = "sought-dialog-input";
 pub const FILTER_INPUT_ID: &str = "sought-filter-input";
+pub const PALETTE_INPUT_ID: &str = "sought-palette-input";
+pub const PALETTE_SCROLL_ID: &str = "sought-palette-scroll";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -351,5 +354,23 @@ pub enum Message {
     FsWatchEvent {
         watch_id: u64,
         event: DirWatchEvent,
+    },
+    PaletteOpen(PaletteCategory),
+    PaletteClose,
+    PaletteNoop,
+    PaletteQueryChanged(String),
+    PaletteSelectCategory(PaletteCategory),
+    PaletteSubmit {
+        new_tab: bool,
+    },
+    PaletteActivate {
+        index: usize,
+        new_tab: bool,
+    },
+    PalettePreviewSelected,
+    PaletteIndexerTick,
+    PaletteIndexerResults {
+        generation: u64,
+        paths: Vec<IndexedPath>,
     },
 }
