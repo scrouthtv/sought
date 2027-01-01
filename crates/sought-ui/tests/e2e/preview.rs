@@ -288,6 +288,11 @@ fn automatic_quick_view_leaves_expensive_and_special_entries_unopened() {
     );
     h.press_char_with_mods("r", primary_mod());
     h.update(Message::SetOpenFolderOnSingleClick(true));
+    let index = h.cursor_index_of(Side::Left, "cold-placeholder");
+    h.update(Message::RowClicked(Side::Left, index));
+    h.update(Message::ToggleQuickView);
+    assert_eq!(expensive.open_count(), 0);
+    h.update(Message::ToggleQuickView);
     let readme = h.cursor_index_of(Side::Left, "README.md");
     h.update(Message::RowClicked(Side::Left, readme));
     h.update(Message::ToggleQuickView);
@@ -315,4 +320,33 @@ fn automatic_quick_view_leaves_expensive_and_special_entries_unopened() {
     h.press_named(Named::F3);
     assert_eq!(expensive.open_count(), 1);
     assert_eq!(special.open_count(), 0);
+}
+
+
+#[test]
+fn unknown_length_document_pauses_and_resumes_its_one_shot_reader() {
+    use sought_fs::{MockSequentialFile, SizeHint};
+    use sought_preview::{PreviewEvent, PreviewMessage};
+    use std::path::Path;
+
+    let mut h = TestHarness::new_with_fixture();
+    h.update(Message::SetPreviewMaxAutoLoadMb(1));
+    let path = "/home/alex/projects/sought/stream.md";
+    let data = b"short paragraph
+
+".repeat(65_536);
+    let stream = MockSequentialFile::default();
+    h.fs.add_sequential_file(path, data.clone(), stream.clone());
+    h.fs.set_metadata_size_hint(Path::new(path), SizeHint::Unknown);
+    h.press_char_with_mods("r", primary_mod());
+    let index = h.cursor_index_of(Side::Left, "stream.md");
+    h.update(Message::RowClicked(Side::Left, index));
+    h.press_named(Named::F3);
+    let window = *h.app.preview.windows.keys().next().unwrap();
+    assert_eq!(h.app.preview.windows[&window].active_module_label(), Some("Markdown"));
+    assert_eq!(stream.open_count(), 1);
+    assert_eq!(stream.bytes_read(), 1024 * 1024 + 1);
+    h.update(Message::PreviewWindow(window, PreviewMessage::Event(PreviewEvent::ForceLoad)));
+    assert_eq!(stream.open_count(), 1);
+    assert_eq!(stream.bytes_read(), data.len() as u64);
 }

@@ -100,11 +100,13 @@ impl ReadSession {
     }
 
     fn forward(&mut self, buf: &mut [u8], request: &RequestContext) -> Result<usize, LookupError> {
-        let position = self.position.take().ok_or_else(restart_unavailable)?;
+        let position = self.position.ok_or_else(restart_unavailable)?;
         let source = self
             .source
             .as_mut()
             .expect("session must be opened before reading");
+        source.check_access(request)?;
+        self.position = None;
         let count = source.read(buf, request)?;
         self.position = Some(position + count as u64);
         self.eof = count == 0;
@@ -151,10 +153,15 @@ impl ReadSession {
         let seekable = source.can_seek() || positional.is_some();
 
         let mut bytes = Vec::with_capacity(chunk_bytes.min(512 * 1024));
-        if offset < self.prefix.len() as u64 {
+        let replay = if self.document_prefix.is_empty() {
+            &self.prefix
+        } else {
+            &self.document_prefix
+        };
+        if offset < replay.len() as u64 {
             let start = offset as usize;
-            let end = start.saturating_add(chunk_bytes).min(self.prefix.len());
-            bytes.extend_from_slice(&self.prefix[start..end]);
+            let end = start.saturating_add(chunk_bytes).min(replay.len());
+            bytes.extend_from_slice(&replay[start..end]);
         }
 
         let mut position = offset.saturating_add(bytes.len() as u64);
@@ -206,9 +213,17 @@ impl ReadSession {
             source.check_access(request)?;
             return Ok(source.hints().length.exact());
         }
-        Ok(self
+        if let Some(size) = self
             .metadata(ctx, request)?
-            .and_then(|entry| entry.size.exact()))
+            .and_then(|entry| entry.size.exact())
+        {
+            return Ok(Some(size));
+        }
+        self.open(ctx, request)?;
+        Ok(self
+            .source
+            .as_ref()
+            .and_then(|source| source.hints().length.exact()))
     }
 }
 
@@ -302,7 +317,7 @@ pub fn load_document_task(ctx: &PreviewContext, force_override: bool) -> Task<Pr
         if ctx.cancel.load(Ordering::Acquire) || tx.is_closed() {
             return;
         }
-        let total_size =
+        let mut total_size =
             match with_session(&ctx, |session, request| session.total_size(&ctx, request)) {
                 Ok(size) => size,
                 Err(error) => {
@@ -356,6 +371,7 @@ pub fn load_document_task(ctx: &PreviewContext, force_override: bool) -> Task<Pr
                     return;
                 }
             };
+            total_size = chunk.total_size.or(total_size);
             let next_len = offset + chunk.bytes.len() as u64;
             bytes.extend_from_slice(&chunk.bytes);
             if !force_override && next_len > max_bytes {
@@ -441,6 +457,36 @@ mod tests {
             scroll_id: "test".into(),
             intent: RequestIntent::Interactive,
             session: new_session(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn background_mime_sniffs_only_cheap_regular_entries() {
+        use sought_fs::{AccessCost, Residency, SpecialKind};
+
+        let fs = MockFs::new(true);
+        let request = RequestContext::new(RequestIntent::Background, Default::default());
+        let path = "/unnamed-sample";
+        fs.add_file(path, b"#!/bin/sh\necho sample\n");
+        assert!(
+            fs.detect_mime_background(Path::new(path), "unnamed-sample", false, &request)
+                .is_some()
+        );
+        for (cost, residency, special) in [
+            (AccessCost::Expensive, Residency::Resident, None),
+            (AccessCost::Cheap, Residency::Partial, None),
+            (
+                AccessCost::Cheap,
+                Residency::Resident,
+                Some(SpecialKind::Fifo),
+            ),
+        ] {
+            fs.set_preview_access(path, cost, residency, special);
+            assert_eq!(
+                fs.detect_mime_background(Path::new(path), "unnamed-sample", false, &request),
+                None
+            );
         }
     }
 

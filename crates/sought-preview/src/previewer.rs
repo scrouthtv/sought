@@ -71,6 +71,31 @@ impl Previewer {
         entry: FileEntry,
         config: PreviewConfig,
     ) -> (Self, Task<PreviewMessage>) {
+        Self::open_with_intent(
+            registry,
+            fs,
+            entry,
+            config,
+            sought_fs::RequestIntent::Interactive,
+        )
+    }
+
+    pub fn open_quick_view(
+        registry: Arc<PreviewRegistry>,
+        fs: Arc<dyn FileSystem>,
+        entry: FileEntry,
+        config: PreviewConfig,
+    ) -> (Self, Task<PreviewMessage>) {
+        Self::open_with_intent(registry, fs, entry, config, sought_fs::RequestIntent::Hover)
+    }
+
+    fn open_with_intent(
+        registry: Arc<PreviewRegistry>,
+        fs: Arc<dyn FileSystem>,
+        entry: FileEntry,
+        config: PreviewConfig,
+        intent: sought_fs::RequestIntent,
+    ) -> (Self, Task<PreviewMessage>) {
         let scroll_num = NEXT_SCROLL_ID.fetch_add(1, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         let matching_modules = if entry.kind.is_dir_like() {
@@ -86,7 +111,7 @@ impl Previewer {
             config,
             generation: 1,
             cancel,
-            intent: sought_fs::RequestIntent::Interactive,
+            intent,
             session: new_session(),
             scroll_id: format!("sought-preview-scroll-{scroll_num}"),
         };
@@ -136,7 +161,6 @@ impl Previewer {
                     .as_ref()
                     .is_some_and(|current| Arc::ptr_eq(current, module))
             }) && self.instance.is_some()
-                && self.matching_modules[idx].priority() >= self.matching_modules[0].priority()
             {
                 self.active_idx = idx;
                 return Task::none();
@@ -208,7 +232,9 @@ impl Previewer {
     /// Apply extra vertical scroll delta (for touchpad scroll acceleration).
     pub fn scroll_by(&mut self, delta_y: f32) -> Task<PreviewMessage> {
         if let Some(instance) = &mut self.instance {
-            instance.scroll_by(&self.ctx, delta_y).map(PreviewMessage::Event)
+            instance
+                .scroll_by(&self.ctx, delta_y)
+                .map(PreviewMessage::Event)
         } else {
             Task::none()
         }
@@ -240,7 +266,9 @@ impl Previewer {
 
     /// Label of the currently active viewer module, if any.
     pub fn active_module_label(&self) -> Option<&'static str> {
-        self.matching_modules.get(self.active_idx).map(|m| m.label())
+        self.matching_modules
+            .get(self.active_idx)
+            .map(|m| m.label())
     }
 
     fn start_initial_load(&mut self) -> Task<PreviewMessage> {
@@ -298,6 +326,9 @@ impl Previewer {
                 }
                 let binary = match result {
                     Ok(binary) => binary,
+                    Err(error) if error.kind == sought_fs::LookupErrorKind::Cancelled => {
+                        return PreviewAction::None;
+                    }
                     Err(error) => {
                         self.initial_error = Some(error);
                         return PreviewAction::None;
@@ -334,7 +365,9 @@ impl Previewer {
                 PreviewAction::None
             }
             PreviewMessage::Event(PreviewEvent::SourceError { generation, error }) => {
-                if generation != self.ctx.generation {
+                if generation != self.ctx.generation
+                    || error.kind == sought_fs::LookupErrorKind::Cancelled
+                {
                     return PreviewAction::None;
                 }
                 self.update(PreviewMessage::Event(PreviewEvent::LoadError {
@@ -408,9 +441,7 @@ impl Previewer {
         if let Some(f) = ui_font {
             header_name = header_name.font(f);
         }
-        let mut header_row = row![header_name]
-            .spacing(8)
-            .align_y(Vertical::Center);
+        let mut header_row = row![header_name].spacing(8).align_y(Vertical::Center);
 
         if let Some(size) = self.entry.size_bytes {
             let mut size_text = text(format_size(size))

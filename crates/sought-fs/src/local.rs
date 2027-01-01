@@ -419,6 +419,11 @@ impl FileSystem for LocalFs {
                     "Source is not a regular file",
                 ));
             }
+            if matches!(context.intent(), crate::RequestIntent::Hover | crate::RequestIntent::Background)
+                && is_local_placeholder(&node)
+            {
+                return Err(crate::LookupError::new(crate::LookupErrorKind::Unsupported, "Source requires an explicit open"));
+            }
         } else if metadata.is_some_and(|entry| !entry.allows_preview_content(context.intent())) {
             return Err(crate::LookupError::new(
                 crate::LookupErrorKind::Unsupported,
@@ -509,7 +514,7 @@ impl FileSystem for LocalFs {
             // Only sniff regular files; opening a FIFO (named pipe) blocks indefinitely
             // and opening device nodes can hang or trigger side effects.
             let is_regular_file =
-                fs::metadata(path).is_ok_and(|m| m.is_file() && !is_local_placeholder(&m));
+                fs::metadata(path).is_ok_and(|m| m.is_file());
             if is_regular_file {
                 let mut buf = [0u8; 512];
                 if let Some(sample) = File::open(path)
