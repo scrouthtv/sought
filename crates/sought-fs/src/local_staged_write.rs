@@ -92,6 +92,13 @@ struct Stage {
 }
 
 impl Stage {
+    #[cfg_attr(
+        windows,
+        allow(
+            clippy::permissions_set_readonly_false,
+            reason = "The Windows-only cleanup clears the read-only attribute on the staged file"
+        )
+    )]
     fn cleanup(&mut self) -> io::Result<()> {
         if self.cleaned {
             return Ok(());
@@ -146,12 +153,14 @@ pub(crate) fn begin(
         .ok_or_else(|| LookupError::new(LookupErrorKind::Other, "Invalid destination name"))?;
     let parent = fs::canonicalize(parent).map_err(LookupError::from_io)?;
     let destination = parent.join(name);
-    let mut builder = DirBuilder::new();
+    let builder = DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = builder;
         builder.mode(0o700);
-    }
+        builder
+    };
     for _ in 0..64 {
         context.check_cancelled()?;
         let id = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
