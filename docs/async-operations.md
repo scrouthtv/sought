@@ -40,7 +40,7 @@ Recursive copies and moves (`start_copy_interactive`, `start_move_interactive`) 
 
 ### Worker admission and task failure
 
-The shared worker service has separate bounded FIFO queues for interactive work, provider I/O, persistence, and stream producers. Admission returns a busy error when a queue is full. A dropped task removes its queued job. Once a provider call is running, cancellation relies on the provider or on checks between calls. Directory loads abort superseded tasks and check the tab generation on delivery.
+The shared worker service has separate bounded FIFO queues for interactive work, provider I/O, persistence, and stream producers. Admission returns a busy error when a queue is full. A dropped task removes its queued job. Once a provider call is running, cancellation relies on the provider or on checks between calls. Directory loads abort superseded tasks and check the tab generation and page sequence on delivery.
 
 Stream messages use bounded channels. Producers can apply backpressure without taking a worker from the interactive queue. Producer I/O must make progress without waiting for work queued on its own lane. Failure or panic becomes a typed task error. Directory loads clear the loading state and document preview reports a load error instead of retrying automatically.
 
@@ -50,7 +50,7 @@ Config and session writers each keep a single pending snapshot. While a save is 
 
 | Operation | Trigger | Helper / Mechanism | Completion `Message` | Guard / Ordering |
 | --- | --- | --- | --- | --- |
-| Directory load & reload | Startup, `Enter`, `Backspace`, breadcrumbs, `Ctrl+R`, new tab, post-op reload | `start_load_tab` (interactive or slow I/O lane) | `DirectoryLoaded` | `(side, tab_id, generation)` discards stale loads; `LoadMode::Reload { preserve_error }` keeps op errors visible |
+| Directory load & reload | Startup, `Enter`, `Backspace`, breadcrumbs, `Ctrl+R`, new tab, post-op reload | `start_load_tab` (interactive or slow I/O lane) | `DirectoryPage` | Tab, provider, generation, page sequence, and sort guard deliveries; `LoadMode::Reload { preserve_error }` keeps op errors visible |
 | Two-phase MIME & OS icons | Directory load, tab activation, viewport or filter changes | `update_viewport_icons` (`spawn_blocking_stream` + `IconResolver`) | `MimeAndIconsReady`, `ViewportIconsFinished` | At most one viewport job per tab generation. Visible rows take priority over overscan. |
 | Properties MIME sniff | Context menu → `Properties` on unsniffed file | `spawn_blocking` calling `fs.detect_mime` | `PropertiesMimeReady` | Path check against currently open `properties_window` |
 | Conflict dialog icons | File conflict prompt in `app/dialogs.rs` | `spawn_blocking` + `IconResolver` | `ConflictIconsReady` | Merged into `IconSet` via `apply_resolved` |
@@ -66,16 +66,20 @@ Config and session writers each keep a single pending snapshot. While a save is 
 
 ## 4. Staleness, Cancellation & Ordering Guarantees
 
-### Directory Loads & Lazy Inactive-Tab Reloads
-- Every `PanelState` owns a stable `id: u64` and a monotonic `generation: u64` incremented by `begin_load()`.
-- If the user navigates again (or closes a tab) before a `DirectoryLoaded` message returns, `handle_directory_loaded` compares `tab.generation != generation` and drops the stale result.
-- While `tab.loading` is `true`, the panel footer displays `"Loading..."`.
-- After file mutations (`Delete`, `Copy`, `Move`), `reload_all_tabs` reloads only the **active** tab of each panel immediately and marks hidden tabs `tab.stale = true`. Hidden tabs reload lazily when activated via `on_tab_activated`.
+### Directory Pages and Refresh
+
+Each tab stores the active request's provider, target, request context, and abort handle. The UI requests one page at a time, up to 512 rows. The worker opens a cursor on the interactive or slow I/O lane and reads the next page. A vector-only provider gets the same bounded delivery through an adapter after its initial read returns. Navigating away, closing the tab, or pressing Escape when the panel has focus cancels the shared context and drops queued work. Providers should cooperate within blocking operations where their transport allows it.
+
+Requests identify the tab, generation, and page sequence. The worker deduplicates entries by provider path and sorts rows when building a snapshot. Progressive loads publish their first usable page, intermediate snapshots as the row count doubles, and the terminal result. Snapshots share row metadata. Refreshes with a previous snapshot build its replacement only after successful completion. After a sort change, the worker can reorder the already-read rows and publish them under the current sort without fetching the page again. Large manual reorders also run on the worker. The panel updates its visible order, keeps marks by path, restores the cursor and top visible row when present, and reapplies the current filter or search. MIME and native icon work remain viewport-driven. The UI consumes the metadata supplied by the listing in place of separate per-entry lookups.
+
+An unversioned watch notification invalidates a matching in-flight generation immediately. Changed, gap and failure notifications then share the debounced refresh path. The debounced restart retains the interrupted target, navigation mode, and any pending selection after a create or rename. A watch for the old directory leaves navigation to another directory alone. An existing view is explicitly stale while waiting for that refresh. After mutations, hidden tabs remain lazily refreshed on activation.
+
+A successful terminal page establishes completion. A failed page during navigation keeps observed rows with an incomplete status. A failed refresh keeps the previous snapshot and marks it stale. Both display the provider error. Permission-denied and authentication-required outcomes discard protected rows and the tab's read-derived state. Reload requests use a background request context and invoke only provider listing. A provider with temporary access grants can cancel that same context and report denial through the typed outcome. Transfer enumeration, conflict checks, and checked source cleanup have their own provider calls and never infer absence from a panel snapshot.
 
 ### Event-Based Filesystem Watching (`crates/sought-ui/src/app/watch.rs`)
 - When `file_browsing.auto_refresh` is enabled, `WatchState` watches only the **active** tab of each panel (at most 2 unique `(Arc::ptr_eq, cwd)` pairs — left and right panels showing the same directory share one watch).
 - **Listener-creation debounce (`1 s`)**: navigating away drops the previous watch handle immediately (freeing OS handles/Windows locks), while new watches are only created after remaining in a directory for `WATCH_CREATE_DEBOUNCE` (`1 s`) via `spawn_blocking`. Rapid browsing creates zero OS watches.
-- **Event coalescing (`150 ms` quiet window / `500 ms` max-wait)**: raw events arriving over `Subscription::run_with` mark the watched directory dirty and trigger a single `LoadMode::Reload` preserving cursor, selection, filter, and unchanged MIME/icon caches. If a reload is already in flight (`tab.loading == true`), `tab.reload_pending = true` coalesces one follow-up reload upon completion.
+- **Event coalescing (`150 ms` quiet window / `500 ms` max-wait)**: raw events arriving over `Subscription::run_with` mark the watched directory dirty and trigger a single `LoadMode::Reload` preserving cursor, selection, filter, and unchanged MIME/icon caches. If a listing for that directory is already in flight, it is cancelled when the event is observed.
 - **Idle-free timers**: the debounce timer (`50 ms` for pending events, `250 ms` for pending listener creations) runs **only** while work is queued; otherwise `Sought::subscription()` parks on the async watch channel with zero polling.
 - Inactive tabs matching a changed watched directory are marked `tab.stale = true` and reload lazily when activated.
 - Refreshes continue while the window is unfocused. `Access` events are filtered out in `sought-fs::watch` so MIME content sniffing and preview reads never trigger reload loops.
@@ -96,13 +100,15 @@ Small scrolls reuse the previous icon job while its coverage still extends eight
 Each writer serializes its own writes on the persistence lane. New requests update the pending snapshot before submission, so rapid changes reuse a single queued or running job. The drain takes snapshots out of the mutex before calling the store. A request that arrives during a write is collected on the next pass.
 
 ### Virtualized Rendering & Index-Based `PanelState`
-`PanelState` stores full `FileEntry` records once in `all_entries: Vec<FileEntry>` and maintains `visible_indices: Vec<usize>` for the active quick filter, so filtering, clearing filters, reloading, and applying async MIME updates avoid deep-cloning `FileEntry` strings and paths. `view_panel` (`crates/sought-ui/src/ui/panel.rs`) uses the fixed `ROW_HEIGHT` together with `panel.scroll_y` and `panel.viewport_height` to build only the visible slice of rows plus a 12-row overscan buffer, padded by top and bottom `Space` widgets. Frame build time stays proportional to viewport height even in directories with thousands of entries. The load worker builds a path-to-entry index alongside the sorted entries. Each MIME batch uses that index to update just its own paths, even if the user sorted or filtered while the worker was running. Reloads capture the cursor path before installing a new listing and reuse the index to restore the cursor and surviving marks.
+`PanelState` shares `FileEntry` records with listing snapshots through `all_entries: Vec<Arc<FileEntry>>` and maintains `visible_indices: Vec<usize>` for the active quick filter. Filtering, clearing filters and reloading avoid deep-cloning entry strings and paths. `view_panel` (`crates/sought-ui/src/ui/panel.rs`) uses the fixed `ROW_HEIGHT` together with `panel.scroll_y` and `panel.viewport_height` to build only the visible slice of rows plus a 12-row overscan buffer, padded by top and bottom `Space` widgets. Frame build time stays proportional to viewport height even in directories with thousands of entries. The load worker builds a path-to-entry index alongside the sorted entries. Each MIME batch uses that index to update just its own paths, even if the user sorted or filtered while the worker was running. Reloads capture the cursor path before installing a new listing and reuse the index to restore the cursor and surviving marks.
 
 ---
 
 ## 5. Testing Async Code
 
 In hermetic E2E tests (`crates/sought-ui/tests/common/mod.rs`), `TestHarness::run_task` converts each returned `Task<Message>` into a stream via `iced_runtime::task::into_stream`, drains every `iced_runtime::Action::Output(msg)` synchronously on `iced::futures::executor::block_on`, and feeds resulting messages back into `Sought::update`. This exercises the real async message paths deterministically without sleeps or flaky timing assumptions.
+
+The directory E2E fixture holds a second page at a barrier after the first page appears, then injects a watch gap and checks provider cancellation and stale delivery. Additional fixtures cover failed pages, permission expiry, sort changes and a 10,000-entry listing without per-row lookups.
 
 The viewport tests hold messages from one job while changing the filter to check that the latest viewport gets serviced after completion. For transfer cancellation, the mock filesystem pauses a directory listing during the pre-scan so the test can cancel before allowing the worker to proceed. The test verifies that the worker never reads the nested directory or creates the destination.
 

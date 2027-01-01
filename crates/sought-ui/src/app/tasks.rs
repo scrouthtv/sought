@@ -1,11 +1,11 @@
 use super::dialogs::Dialog;
 use super::message::{LoadMode, Message, Side};
-use super::{LoadedDirectory, Sought};
+use super::Sought;
 use crate::icons::ResolvedIcons;
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::Task;
 use sought_config::SessionState;
-use sought_fs::{EntryKind, detect_mime_from_bytes, sort_entries_by};
+use sought_fs::{EntryKind, detect_mime_from_bytes};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -98,7 +98,7 @@ async fn await_worker_response<T>(
     rx.await.unwrap_or_else(|_| on_error(sought_fs::WorkerError::NoResponse))
 }
 
-fn worker_task<T: Send + 'static>(
+pub(super) fn worker_task<T: Send + 'static>(
     lane: sought_fs::WorkerLane,
     work: impl FnOnce() -> T + Send + 'static,
     on_error: impl FnOnce(sought_fs::WorkerError) -> T + Send + 'static,
@@ -232,67 +232,6 @@ impl Sought {
         task
     }
 
-    pub(super) fn start_load_tab(
-        &mut self,
-        side: Side,
-        tab_id: u64,
-        target: PathBuf,
-        mode: LoadMode,
-    ) -> Task<Message> {
-        self.start_load_tab_on(side, tab_id, target, mode, None)
-    }
-
-    fn start_load_tab_on(
-        &mut self,
-        side: Side,
-        tab_id: u64,
-        target: PathBuf,
-        mode: LoadMode,
-        provider: Option<Arc<dyn sought_fs::FileSystem>>,
-    ) -> Task<Message> {
-        let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) else {
-            return Task::none();
-        };
-        let generation = tab.begin_load();
-        let fs = provider.unwrap_or_else(|| Arc::clone(&tab.fs));
-        let sort = tab.sort;
-
-        let lane = if fs.local_path(&target).is_some() {
-            sought_fs::WorkerLane::Interactive
-        } else {
-            sought_fs::WorkerLane::SlowIo
-        };
-        let request_target = target.clone();
-        let request_mode = mode.clone();
-        let (task, handle) = worker_task(
-            lane,
-            move || {
-                let result = fs.read_directory_unsorted(&request_target).map(|mut entries| {
-                    sort_entries_by(&mut entries, sort);
-                    LoadedDirectory::from(entries)
-                });
-                Message::DirectoryLoaded {
-                    side,
-                    tab_id,
-                    generation,
-                    target: request_target,
-                    mode: request_mode,
-                    result,
-                }
-            },
-            move |error| Message::DirectoryLoaded {
-                side,
-                tab_id,
-                generation,
-                target,
-                mode,
-                result: Err(error.to_string()),
-            },
-        ).abortable();
-        tab.load_task = Some(handle.abort_on_drop());
-        task
-    }
-
     pub(super) fn start_load_active(
         &mut self,
         side: Side,
@@ -342,7 +281,11 @@ impl Sought {
     /// Schedule one viewport at a time. When it finishes, update checks the latest viewport again.
     pub(super) fn update_viewport_icons(&mut self, side: Side) -> Task<Message> {
         let tab = self.panel_tabs(side).active_tab();
-        if tab.loading || tab.is_empty() {
+        use super::ListingStatus;
+        if tab.is_empty()
+            || matches!(tab.listing_status, ListingStatus::Stale | ListingStatus::Unavailable)
+            || (tab.loading && tab.listing_status != ListingStatus::Partial)
+        {
             return Task::none();
         }
 
@@ -679,100 +622,6 @@ impl Sought {
         self.active_panel_mut().error =
             Some("Opening files on a non-local filesystem is not supported yet".into());
         Task::none()
-    }
-
-    pub(super) fn handle_directory_loaded(
-        &mut self,
-        side: Side,
-        tab_id: u64,
-        generation: u64,
-        target: PathBuf,
-        mode: LoadMode,
-        result: Result<LoadedDirectory, String>,
-    ) -> Task<Message> {
-        let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
-        let fallback_h = self.fallback_viewport_height();
-        let is_active_tab = self.panel_tabs(side).active_tab().id == tab_id;
-        let local_fs = self.panel_tabs(side).local_fs();
-
-        let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) else {
-            return Task::none();
-        };
-        if tab.generation != generation {
-            return Task::none();
-        }
-        tab.load_task = None;
-
-        match result {
-            Ok(entries) => {
-                let leaving_unavailable = tab.has_unavailable_location();
-                if leaving_unavailable {
-                    // A placeholder never produces a listing. Only a successful explicit
-                    // local navigation reaches this branch while the tab is unavailable.
-                    tab.fs = local_fs;
-                }
-                let session_dirty = leaving_unavailable || match &mode {
-                    LoadMode::Navigate | LoadMode::GoUp { .. } => tab.cwd != target,
-                    LoadMode::History { index } => tab.cwd != target || tab.history.index != *index,
-                    LoadMode::Reload { .. } => false,
-                };
-                let scroll_kind = match &mode {
-                    LoadMode::Navigate | LoadMode::History { .. } => 1u8,
-                    LoadMode::GoUp { .. } => 2u8,
-                    LoadMode::Reload {
-                        scroll_into_view: true,
-                        ..
-                    } => 2u8,
-                    LoadMode::Reload {
-                        scroll_into_view: false,
-                        ..
-                    } => 0u8,
-                };
-                tab.apply_loaded(target, entries, mode, case_mode);
-                let needs_follow_up_reload = tab.reload_pending;
-                tab.reload_pending = false;
-                let follow_up_target = needs_follow_up_reload.then(|| tab.cwd.clone());
-                let scroll_task = if is_active_tab {
-                    if scroll_kind != 0 {
-                        self.suppress_hover_cursor();
-                    }
-                    let tab = self.panel_tabs_mut(side).find_tab_mut(tab_id).unwrap();
-                    match scroll_kind {
-                        1 => tab.scroll_to_top(),
-                        2 => tab.scroll_cursor_into_view(fallback_h),
-                        _ => Task::none(),
-                    }
-                } else {
-                    Task::none()
-                };
-
-                let mut tasks = vec![scroll_task];
-                if session_dirty {
-                    tasks.push(self.persist_session());
-                }
-                if is_active_tab {
-                    self.sync_watches();
-                }
-                if let Some(reload_target) = follow_up_target {
-                    tasks.push(self.start_load_tab(
-                        side,
-                        tab_id,
-                        reload_target,
-                        LoadMode::Reload {
-                            select_name: None,
-                            scroll_into_view: false,
-                            preserve_error: true,
-                        },
-                    ));
-                }
-                Task::batch(tasks)
-            }
-            Err(err) => {
-                tab.loading = false;
-                tab.error = Some(err);
-                Task::none()
-            }
-        }
     }
 
     pub(super) fn handle_create_dir_finished(
