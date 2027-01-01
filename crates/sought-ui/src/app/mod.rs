@@ -695,6 +695,11 @@ impl Sought {
 
     fn update_message(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::BackgroundTaskFailed(error) => {
+                self.active_panel_mut().error = Some(error.to_string());
+                Task::none()
+            }
+
             Message::PanelFocused(side) => {
                 self.set_active_side(side);
                 self.dismiss_transient_ui();
@@ -1542,15 +1547,29 @@ impl Sought {
                     Task::none()
                 }
             }
+            Message::ViewportIconsFailed { side, tab_id, generation, error } => {
+                if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id)
+                    && tab.generation == generation
+                {
+                    tab.icon_work.in_flight = false;
+                    tab.icon_work.checked_viewport = None;
+                    eprintln!("Viewport icon work failed: {error}");
+                }
+                Task::none()
+            }
             Message::ViewportIconsFinished {
                 side,
                 tab_id,
                 generation,
             } => {
+                let active = self.panel_tabs(side).active_tab().id == tab_id;
                 if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id)
                     && tab.generation == generation
                 {
                     tab.icon_work.in_flight = false;
+                    if active && tab.icon_work.checked_viewport.is_none() {
+                        return self.update_viewport_icons(side);
+                    }
                 }
                 Task::none()
             }

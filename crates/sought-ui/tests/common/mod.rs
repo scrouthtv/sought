@@ -387,6 +387,7 @@ pub fn build_fixture_fs() -> MockFs {
         modified: Some(base + Duration::from_secs(offset_secs)),
         is_symlink: false,
         is_executable: attr.contains('x'),
+        ..MockMeta::default()
     };
 
     // Left workspace: /home/alex/projects/sought

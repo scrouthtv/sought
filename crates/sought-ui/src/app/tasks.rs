@@ -8,7 +8,7 @@ use sought_config::SessionState;
 use sought_fs::{EntryKind, detect_mime_from_bytes, sort_entries_by};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,18 +17,26 @@ const PHASE2_SNIFF_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 const ICON_OVERSCAN_ROWS: usize = 16;
 const NATIVE_ICON_BATCH_SIZE: usize = 16;
 
+type SaveRequest<S> = Box<dyn FnOnce(&S) -> Message + Send>;
+
+struct SaveQueue<S: ?Sized> {
+    pending: Option<SaveRequest<S>>,
+    scheduled: bool,
+}
+
 pub(super) struct CoalescedWriter<S: ?Sized> {
     store: Arc<S>,
-    lock: Arc<Mutex<()>>,
-    seq: Arc<AtomicU64>,
+    queue: Arc<Mutex<SaveQueue<S>>>,
 }
 
 impl<S: ?Sized + Send + Sync + 'static> CoalescedWriter<S> {
     pub(super) fn new(store: Arc<S>) -> Self {
         Self {
             store,
-            lock: Arc::new(Mutex::new(())),
-            seq: Arc::new(AtomicU64::new(0)),
+            queue: Arc::new(Mutex::new(SaveQueue {
+                pending: None,
+                scheduled: false,
+            })),
         }
     }
 
@@ -36,43 +44,112 @@ impl<S: ?Sized + Send + Sync + 'static> CoalescedWriter<S> {
         Arc::clone(&self.store)
     }
 
-    pub(super) fn enqueue<M, F>(&self, superseded: M, save: F) -> Task<M>
-    where
-        M: Send + 'static,
-        F: FnOnce(&S) -> M + Send + 'static,
-    {
+    pub(super) fn enqueue(
+        &self,
+        save: impl FnOnce(&S) -> Message + Send + 'static,
+        on_error: impl Fn(sought_fs::WorkerError) -> Message + Copy + Send + 'static,
+    ) -> Task<Message> {
+        let mut state = self.queue.lock().unwrap();
+        state.pending = Some(Box::new(save));
+        if state.scheduled {
+            return Task::none();
+        }
+
+        let (tx, rx) = iced::futures::channel::oneshot::channel();
+        let queue = Arc::clone(&self.queue);
         let store = Arc::clone(&self.store);
-        let lock = Arc::clone(&self.lock);
-        let seq_counter = Arc::clone(&self.seq);
-        let my_seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
-        spawn_blocking(move || {
-            let _guard = lock.lock().unwrap();
-            if seq_counter.load(Ordering::Acquire) > my_seq {
-                return superseded;
+        let admitted = sought_fs::spawn_worker(sought_fs::WorkerLane::Persistence, move || {
+            let mut result = None;
+            loop {
+                let next = {
+                    let mut state = queue.lock().unwrap();
+                    let next = state.pending.take();
+                    if next.is_none() {
+                        state.scheduled = false;
+                    }
+                    next
+                };
+                let Some(next) = next else {
+                    break;
+                };
+                result = Some(sought_fs::run_worker_job(|| next(&store)).unwrap_or_else(on_error));
             }
-            save(&store)
-        })
+            if let Some(result) = result {
+                let _ = tx.send(result);
+            }
+        });
+        match admitted {
+            Ok(job) => {
+                state.scheduled = true;
+                // Persistence must continue if the screen that requested it goes away.
+                job.detach();
+                Task::future(await_worker_response(rx, on_error))
+            }
+            // The pending snapshot is still present. A later enqueue can submit work again.
+            Err(error) => Task::done(on_error(error)),
+        }
     }
 }
 
-pub(super) fn spawn_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Task<T> {
+async fn await_worker_response<T>(
+    rx: iced::futures::channel::oneshot::Receiver<T>,
+    on_error: impl FnOnce(sought_fs::WorkerError) -> T,
+) -> T {
+    rx.await.unwrap_or_else(|_| on_error(sought_fs::WorkerError::NoResponse))
+}
+
+fn worker_task<T: Send + 'static>(
+    lane: sought_fs::WorkerLane,
+    work: impl FnOnce() -> T + Send + 'static,
+    on_error: impl FnOnce(sought_fs::WorkerError) -> T + Send + 'static,
+) -> Task<T> {
     Task::future(async move {
         let (tx, rx) = iced::futures::channel::oneshot::channel();
-        sought_fs::spawn_worker(move || {
-            let _ = tx.send(f());
-        });
-        rx.await.expect("background task panicked")
+        let result = match sought_fs::spawn_worker(lane, move || {
+            let _ = tx.send(sought_fs::run_worker_job(work));
+        }) {
+            Ok(_job) => await_worker_response(rx, Err).await,
+            Err(error) => Err(error),
+        };
+        result.unwrap_or_else(on_error)
     })
 }
 
-pub(super) fn spawn_blocking_stream<T: Send + 'static>(
-    f: impl FnOnce(iced::futures::channel::mpsc::UnboundedSender<T>) + Send + 'static,
-) -> Task<T> {
-    let (tx, rx) = iced::futures::channel::mpsc::unbounded();
-    std::thread::spawn(move || {
-        f(tx);
-    });
-    Task::stream(rx)
+pub(super) fn spawn_blocking(f: impl FnOnce() -> Message + Send + 'static) -> Task<Message> {
+    spawn_blocking_with_failure(f, Message::BackgroundTaskFailed)
+}
+
+pub(super) fn spawn_blocking_with_failure(
+    f: impl FnOnce() -> Message + Send + 'static,
+    failed: impl FnOnce(sought_fs::WorkerError) -> Message + Send + 'static,
+) -> Task<Message> {
+    worker_task(sought_fs::WorkerLane::Interactive, f, failed)
+}
+
+fn spawn_blocking_stream(
+    work: impl FnOnce(iced::futures::channel::mpsc::Sender<Message>) + Send + 'static,
+    finished: Message,
+    failed: impl Fn(sought_fs::WorkerError) -> Message + Copy + Send + 'static,
+) -> Task<Message> {
+    use iced::futures::{SinkExt, StreamExt, executor::block_on, stream};
+
+    Task::stream(stream::once(async move {
+        let (mut tx, rx) = iced::futures::channel::mpsc::channel(4);
+        match sought_fs::spawn_worker(sought_fs::WorkerLane::Stream, move || {
+            let sender = tx.clone();
+            let terminal = match sought_fs::run_worker_job(|| work(sender)) {
+                Ok(()) => finished,
+                Err(error) => failed(error),
+            };
+            let _ = block_on(tx.send(terminal));
+        }) {
+            Ok(job) => rx.map(move |message| {
+                let _keep_alive = &job;
+                message
+            }).left_stream(),
+            Err(error) => stream::iter([failed(error)]).right_stream(),
+        }
+    }).flatten())
 }
 
 impl Sought {
@@ -162,27 +239,58 @@ impl Sought {
         target: PathBuf,
         mode: LoadMode,
     ) -> Task<Message> {
+        self.start_load_tab_on(side, tab_id, target, mode, None)
+    }
+
+    fn start_load_tab_on(
+        &mut self,
+        side: Side,
+        tab_id: u64,
+        target: PathBuf,
+        mode: LoadMode,
+        provider: Option<Arc<dyn sought_fs::FileSystem>>,
+    ) -> Task<Message> {
         let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) else {
             return Task::none();
         };
         let generation = tab.begin_load();
-        let fs = Arc::clone(&tab.fs);
+        let fs = provider.unwrap_or_else(|| Arc::clone(&tab.fs));
         let sort = tab.sort;
 
-        spawn_blocking(move || {
-            let result = fs.read_directory_unsorted(&target).map(|mut entries| {
-                sort_entries_by(&mut entries, sort);
-                LoadedDirectory::from(entries)
-            });
-            Message::DirectoryLoaded {
+        let lane = if fs.local_path(&target).is_some() {
+            sought_fs::WorkerLane::Interactive
+        } else {
+            sought_fs::WorkerLane::SlowIo
+        };
+        let request_target = target.clone();
+        let request_mode = mode.clone();
+        let (task, handle) = worker_task(
+            lane,
+            move || {
+                let result = fs.read_directory_unsorted(&request_target).map(|mut entries| {
+                    sort_entries_by(&mut entries, sort);
+                    LoadedDirectory::from(entries)
+                });
+                Message::DirectoryLoaded {
+                    side,
+                    tab_id,
+                    generation,
+                    target: request_target,
+                    mode: request_mode,
+                    result,
+                }
+            },
+            move |error| Message::DirectoryLoaded {
                 side,
                 tab_id,
                 generation,
                 target,
                 mode,
-                result,
-            }
-        })
+                result: Err(error.to_string()),
+            },
+        ).abortable();
+        tab.load_task = Some(handle.abort_on_drop());
+        task
     }
 
     pub(super) fn start_load_active(
@@ -190,6 +298,28 @@ impl Sought {
         side: Side,
         target: PathBuf,
         mode: LoadMode,
+    ) -> Task<Message> {
+        self.start_load_active_on(side, target, mode, None)
+    }
+
+    /// Drive targets and resolvable local history entries can leave a placeholder tab.
+    pub(super) fn start_load_local_active(
+        &mut self,
+        side: Side,
+        target: PathBuf,
+        mode: LoadMode,
+    ) -> Task<Message> {
+        let group = self.panel_tabs(side);
+        let provider = group.active_tab().has_unavailable_location().then(|| group.local_fs());
+        self.start_load_active_on(side, target, mode, provider)
+    }
+
+    fn start_load_active_on(
+        &mut self,
+        side: Side,
+        target: PathBuf,
+        mode: LoadMode,
+        provider: Option<Arc<dyn sought_fs::FileSystem>>,
     ) -> Task<Message> {
         let is_dir_change = matches!(
             mode,
@@ -206,7 +336,7 @@ impl Sought {
             self.console.clear_context();
         }
         let tab_id = self.panel_tabs(side).active_tab().id;
-        self.start_load_tab(side, tab_id, target, mode)
+        self.start_load_tab_on(side, tab_id, target, mode, provider)
     }
 
     /// Schedule one viewport at a time. When it finishes, update checks the latest viewport again.
@@ -283,7 +413,7 @@ impl Sought {
                 None | Some("application/x-executable")
             ) && !tab.icon_work.sniffed_paths.contains(&entry.path)
             {
-                let executable = entry.attr_text.starts_with('-') && entry.attr_text.contains('x');
+                let executable = entry.flags.executable;
                 pending_files.push((entry.path.clone(), entry.display_file_name(), executable));
             }
         }
@@ -299,12 +429,14 @@ impl Sought {
         work.in_flight = true;
 
         spawn_blocking_stream(move |tx| {
+            use iced::futures::{SinkExt, executor::block_on};
             let emit =
                 |mimes: Vec<(PathBuf, String)>, sniffed: Vec<PathBuf>, icons: ResolvedIcons| {
                     if !cancel.load(Ordering::Relaxed)
+                        && !tx.is_closed()
                         && (!icons.is_empty() || !mimes.is_empty() || !sniffed.is_empty())
                     {
-                        let _ = tx.unbounded_send(Message::MimeAndIconsReady {
+                        let _ = block_on(tx.clone().send(Message::MimeAndIconsReady {
                             side,
                             tab_id,
                             generation,
@@ -312,7 +444,7 @@ impl Sought {
                             sniffed,
                             icon_size,
                             icons,
-                        });
+                        }));
                     }
                 };
 
@@ -321,7 +453,7 @@ impl Sought {
             let mut sniff_candidates = Vec::new();
             let mut resolved_sniffed = Vec::new();
             for (path, name, executable) in pending_files {
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) || tx.is_closed() {
                     return;
                 }
                 if let Some(mime) = detect_mime_from_bytes(&name, None, false, false) {
@@ -345,7 +477,7 @@ impl Sought {
 
             // Keep each native call short, especially AppKit batches dispatched to the main thread.
             for entries in platform_entries.chunks(NATIVE_ICON_BATCH_SIZE) {
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) || tx.is_closed() {
                     return;
                 }
                 emit(
@@ -360,7 +492,7 @@ impl Sought {
             let mut phase2_sniffed = Vec::new();
             let mut last_flush = Instant::now();
             for (path, name, executable) in sniff_candidates {
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) || tx.is_closed() {
                     return;
                 }
                 if let Some(mime) = fs.detect_mime(&path, &name, false, executable)
@@ -387,12 +519,16 @@ impl Sought {
                 phase2_sniffed,
                 resolver.resolve_mimes(&phase2_mime_names),
             );
-        })
-        .chain(Task::done(Message::ViewportIconsFinished {
+        }, Message::ViewportIconsFinished {
             side,
             tab_id,
             generation,
-        }))
+        }, move |error| Message::ViewportIconsFailed {
+            side,
+            tab_id,
+            generation,
+            error,
+        })
     }
 
     pub(super) fn apply_resolved_icons(&mut self, icons: ResolvedIcons) {
@@ -427,18 +563,18 @@ impl Sought {
             file_frecency: self.palette.file_frecency_records(),
             action_frecency: self.palette.action_frecency_records(),
         };
-        self.session_writer
-            .enqueue(Message::SessionSaved(Ok(())), move |store| {
-                Message::SessionSaved(store.save(&session))
-            })
+        self.session_writer.enqueue(
+            move |store| Message::SessionSaved(store.save(&session)),
+            |error| Message::SessionSaved(Err(error.to_string())),
+        )
     }
 
     pub(super) fn persist_config(&self) -> Task<Message> {
         let config = self.config.clone();
-        self.config_writer
-            .enqueue(Message::ConfigSaved(Ok(())), move |store| {
-                Message::ConfigSaved(store.save(&config))
-            })
+        self.config_writer.enqueue(
+            move |store| Message::ConfigSaved(store.save(&config)),
+            |error| Message::ConfigSaved(Err(error.to_string())),
+        )
     }
 
     pub(super) fn refresh_config_warnings(&self) -> Task<Message> {
@@ -484,7 +620,7 @@ impl Sought {
     pub(super) fn history_back(&mut self, side: Side) -> Task<Message> {
         let target = self.panel_tabs(side).active_tab().history.back_target();
         if let Some((index, path)) = target {
-            self.start_load_active(side, path, LoadMode::History { index })
+            self.start_load_local_active(side, path, LoadMode::History { index })
         } else {
             Task::none()
         }
@@ -493,7 +629,7 @@ impl Sought {
     pub(super) fn history_forward(&mut self, side: Side) -> Task<Message> {
         let target = self.panel_tabs(side).active_tab().history.forward_target();
         if let Some((index, path)) = target {
-            self.start_load_active(side, path, LoadMode::History { index })
+            self.start_load_local_active(side, path, LoadMode::History { index })
         } else {
             Task::none()
         }
@@ -502,7 +638,7 @@ impl Sought {
     pub(super) fn history_jump(&mut self, side: Side, index: usize) -> Task<Message> {
         let target = self.panel_tabs(side).active_tab().history.entry_target(index);
         if let Some(path) = target {
-            self.start_load_active(side, path, LoadMode::History { index })
+            self.start_load_local_active(side, path, LoadMode::History { index })
         } else {
             Task::none()
         }
@@ -564,6 +700,7 @@ impl Sought {
         let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
         let fallback_h = self.fallback_viewport_height();
         let is_active_tab = self.panel_tabs(side).active_tab().id == tab_id;
+        let local_fs = self.panel_tabs(side).local_fs();
 
         let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) else {
             return Task::none();
@@ -571,10 +708,17 @@ impl Sought {
         if tab.generation != generation {
             return Task::none();
         }
+        tab.load_task = None;
 
         match result {
             Ok(entries) => {
-                let session_dirty = match &mode {
+                let leaving_unavailable = tab.has_unavailable_location();
+                if leaving_unavailable {
+                    // A placeholder never produces a listing. Only a successful explicit
+                    // local navigation reaches this branch while the tab is unavailable.
+                    tab.fs = local_fs;
+                }
+                let session_dirty = leaving_unavailable || match &mode {
                     LoadMode::Navigate | LoadMode::GoUp { .. } => tab.cwd != target,
                     LoadMode::History { index } => tab.cwd != target || tab.history.index != *index,
                     LoadMode::Reload { .. } => false,
@@ -724,5 +868,88 @@ impl Sought {
             self.active_panel_mut().error = Some(err);
         }
         self.reload_all_tabs(has_err, None)
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+    use iced::futures::{executor::block_on, StreamExt};
+    use std::sync::mpsc;
+
+    #[test]
+    fn dropped_worker_response_becomes_a_typed_error() {
+        let (tx, rx) = iced::futures::channel::oneshot::channel::<Result<(), sought_fs::WorkerError>>();
+        drop(tx);
+        assert_eq!(
+            block_on(await_worker_response(rx, Err)),
+            Err(sought_fs::WorkerError::NoResponse)
+        );
+    }
+
+    #[test]
+    fn a_slow_persistence_job_retains_the_latest_snapshot() {
+        let timeout = Duration::from_secs(5);
+        let store = Arc::new(Mutex::new(Vec::new()));
+        let writer = CoalescedWriter::new(Arc::clone(&store));
+        let (writing_tx, writing_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (saved_tx, saved_rx) = mpsc::channel();
+        let on_error = |error: sought_fs::WorkerError| Message::SessionSaved(Err(error.to_string()));
+        let first = writer.enqueue(move |store| {
+            writing_tx.send(()).unwrap();
+            release_rx.recv_timeout(timeout).unwrap();
+            store.lock().unwrap().push(0);
+            Message::SessionSaved(Ok(()))
+        }, on_error);
+        writing_rx.recv_timeout(timeout).unwrap();
+
+        // More submissions than the persistence lane could have queued separately.
+        for value in 1..64 {
+            drop(writer.enqueue(move |store| {
+                store.lock().unwrap().push(value);
+                Message::SessionSaved(Ok(()))
+            }, on_error));
+        }
+        drop(writer.enqueue(move |store| {
+            store.lock().unwrap().push(64);
+            saved_tx.send(()).unwrap();
+            Message::SessionSaved(Ok(()))
+        }, on_error));
+
+        drop(first);
+        release_tx.send(()).unwrap();
+        saved_rx.recv_timeout(timeout).unwrap();
+        assert_eq!(*store.lock().unwrap(), vec![0, 64]);
+    }
+
+    #[test]
+    fn dropping_a_full_stream_wakes_its_producer() {
+        use iced::futures::SinkExt;
+
+        let (begin_tx, begin_rx) = mpsc::channel();
+        let (filled_tx, filled_rx) = mpsc::channel();
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let message = || Message::SessionSaved(Ok(()));
+        let task = spawn_blocking_stream(move |mut tx| {
+            block_on(tx.send(message())).unwrap();
+            begin_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            loop {
+                match tx.try_send(message()) {
+                    Ok(()) => {}
+                    Err(err) if err.is_full() => break,
+                    Err(_) => panic!("receiver closed before backpressure"),
+                }
+            }
+            filled_tx.send(()).unwrap();
+            let closed = block_on(tx.send(message())).is_err();
+            closed_tx.send(closed).unwrap();
+        }, message(), Message::BackgroundTaskFailed);
+        let mut stream = iced_runtime::task::into_stream(task).unwrap();
+        assert!(block_on(stream.next()).is_some());
+        begin_tx.send(()).unwrap();
+        filled_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(stream);
+        assert!(closed_rx.recv_timeout(Duration::from_secs(5)).unwrap());
     }
 }

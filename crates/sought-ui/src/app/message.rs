@@ -81,6 +81,7 @@ pub enum LoadMode {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    BackgroundTaskFailed(sought_fs::WorkerError),
     RowClicked(Side, usize),
     RowLeftPressed(Side, usize),
     LeftPointerReleased,
@@ -298,6 +299,12 @@ pub enum Message {
         sniffed: Vec<PathBuf>,
         icon_size: u16,
         icons: ResolvedIcons,
+    },
+    ViewportIconsFailed {
+        side: Side,
+        tab_id: u64,
+        generation: u64,
+        error: sought_fs::WorkerError,
     },
     ViewportIconsFinished {
         side: Side,

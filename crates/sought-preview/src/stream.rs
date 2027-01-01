@@ -1,6 +1,6 @@
 use crate::registry::{PreviewContext, PreviewEvent};
 use iced::Task;
-use sought_fs::{spawn_worker, FileSystem};
+use sought_fs::{spawn_worker, FileSystem, WorkerError, WorkerLane};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,16 +8,30 @@ use std::sync::Arc;
 
 const DOCUMENT_READ_STEP: usize = 64 * 1024;
 
-/// Run a one-shot background job on the shared `sought-worker-*` pool from `sought-fs`.
+/// Run a one-shot preview job on the bounded slow I/O lane.
 pub(crate) fn run_on_worker<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
+    fallback: impl FnOnce(WorkerError) -> T + Send + 'static,
 ) -> Task<T> {
     Task::future(async move {
         let (tx, rx) = iced::futures::channel::oneshot::channel();
-        spawn_worker(move || {
-            let _ = tx.send(f());
-        });
-        rx.await.expect("preview worker task panicked")
+        let result = match spawn_worker(WorkerLane::SlowIo, move || {
+            let _ = tx.send(sought_fs::run_worker_job(f));
+        }) {
+            Ok(_job) => rx.await.unwrap_or(Err(WorkerError::NoResponse)),
+            Err(error) => Err(error),
+        };
+        result.unwrap_or_else(fallback)
+    })
+}
+
+pub(crate) fn run_preview_worker(
+    generation: u64,
+    work: impl FnOnce() -> PreviewEvent + Send + 'static,
+) -> Task<PreviewEvent> {
+    run_on_worker(work, move |error| PreviewEvent::LoadError {
+        generation,
+        message: error.to_string(),
     })
 }
 
@@ -31,7 +45,7 @@ pub fn read_chunk_task(
     let path = ctx.path.clone();
     let cancel = Arc::clone(&ctx.cancel);
     let generation = ctx.generation;
-    run_on_worker(move || {
+    run_preview_worker(generation, move || {
         if cancel.load(Ordering::Acquire) {
             return PreviewEvent::LoadError {
                 generation,
@@ -57,9 +71,20 @@ pub(crate) fn read_chunk_sync(
     path: &std::path::Path,
     offset: u64,
     chunk_bytes: usize,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<(Vec<u8>, Option<u64>, bool, bool), String> {
-    let total_size = fs.file_size(path).ok();
+    let context = sought_fs::RequestContext::default().with_cancellation(Arc::clone(cancel));
+    context.check_cancelled().map_err(|_| "Cancelled".to_string())?;
+    let total_size = match fs.lookup_metadata(path, &context) {
+        Ok(Some(metadata)) => metadata.size.exact(),
+        Ok(None) => None,
+        Err(error) if error.kind == sought_fs::LookupErrorKind::Unsupported => {
+            fs.file_size(path).ok().filter(|size| *size > 0)
+        }
+        // Opening the reader provides the actionable error for this read.
+        Err(_) => None,
+    };
+    context.check_cancelled().map_err(|_| "Cancelled".to_string())?;
     let seek_handle = fs.open_read_seek(path)?;
     let seekable = seek_handle.is_some();
 
@@ -132,87 +157,101 @@ pub fn load_document_task(ctx: &PreviewContext, force_override: bool) -> Task<Pr
     let generation = ctx.generation;
     let max_bytes = (ctx.config.clamped_max_auto_load_mb() as u64) * 1024 * 1024;
 
-    let (tx, rx) = iced::futures::channel::mpsc::unbounded();
-    std::thread::Builder::new()
-        .name("sought-preview-stream".to_string())
-        .spawn(move || {
-            if cancel.load(Ordering::Acquire) {
-                return;
-            }
-            let total_size = fs.file_size(&path).ok();
-            if !force_override
-                && let Some(size) = total_size
-                && size > max_bytes
-            {
-                let _ = tx.unbounded_send(PreviewEvent::DocumentTooLarge {
-                    generation,
-                    file_size: size,
-                    limit_bytes: max_bytes,
-                });
-                return;
-            }
+    use iced::futures::{SinkExt, StreamExt, executor::block_on, stream};
 
-            let mut reader = match fs.open_read(&path) {
-                Ok(r) => r,
-                Err(message) => {
-                    let _ = tx.unbounded_send(PreviewEvent::LoadError { generation, message });
+    let produce = move |mut tx: iced::futures::channel::mpsc::Sender<PreviewEvent>| {
+        if cancel.load(Ordering::Acquire) || tx.is_closed() {
+            return;
+        }
+        let total_size = fs.file_size(&path).ok();
+        if !force_override
+            && let Some(size) = total_size
+            && size > max_bytes
+        {
+            let _ = block_on(tx.send(PreviewEvent::DocumentTooLarge {
+                generation,
+                file_size: size,
+                limit_bytes: max_bytes,
+            }));
+            return;
+        }
+
+        let mut reader = match fs.open_read(&path) {
+            Ok(r) => r,
+            Err(message) => {
+                let _ = block_on(tx.send(PreviewEvent::LoadError { generation, message }));
+                return;
+            }
+        };
+
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; DOCUMENT_READ_STEP];
+        let mut last_report = 0u64;
+
+        loop {
+            if cancel.load(Ordering::Acquire) || tx.is_closed() {
+                return;
+            }
+            let n = match reader.read(&mut chunk) {
+                Ok(n) => n,
+                Err(err) => {
+                    let _ = block_on(tx.send(PreviewEvent::LoadError {
+                        generation,
+                        message: format!("Read error: {err}"),
+                    }));
                     return;
                 }
             };
-
-            let mut bytes = Vec::new();
-            let mut chunk = [0u8; DOCUMENT_READ_STEP];
-            let mut last_report = 0u64;
-
-            loop {
-                if cancel.load(Ordering::Acquire) {
+            if n == 0 {
+                break;
+            }
+            let next_len = bytes.len() as u64 + n as u64;
+            if !force_override && next_len > max_bytes {
+                let _ = block_on(tx.send(PreviewEvent::DocumentTooLarge {
+                    generation,
+                    file_size: total_size.unwrap_or(next_len),
+                    limit_bytes: max_bytes,
+                }));
+                return;
+            }
+            bytes.extend_from_slice(&chunk[..n]);
+            if next_len - last_report >= 256 * 1024 {
+                last_report = next_len;
+                if block_on(tx.send(PreviewEvent::DocumentProgress {
+                    generation,
+                    bytes_loaded: next_len,
+                    total_size,
+                })).is_err()
+                {
                     return;
                 }
-                let n = match reader.read(&mut chunk) {
-                    Ok(n) => n,
-                    Err(err) => {
-                        let _ = tx.unbounded_send(PreviewEvent::LoadError {
-                            generation,
-                            message: format!("Read error: {err}"),
-                        });
-                        return;
-                    }
-                };
-                if n == 0 {
-                    break;
-                }
-                let next_len = bytes.len() as u64 + n as u64;
-                if !force_override && next_len > max_bytes {
-                    let _ = tx.unbounded_send(PreviewEvent::DocumentTooLarge {
-                        generation,
-                        file_size: total_size.unwrap_or(next_len),
-                        limit_bytes: max_bytes,
-                    });
-                    return;
-                }
-                bytes.extend_from_slice(&chunk[..n]);
-                if next_len - last_report >= 256 * 1024 {
-                    last_report = next_len;
-                    if tx
-                        .unbounded_send(PreviewEvent::DocumentProgress {
-                            generation,
-                            bytes_loaded: next_len,
-                            total_size,
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
             }
+        }
 
-            if !cancel.load(Ordering::Acquire) {
-                let _ = tx.unbounded_send(PreviewEvent::DocumentLoaded { generation, bytes });
+        if !cancel.load(Ordering::Acquire) {
+            let _ = block_on(tx.send(PreviewEvent::DocumentLoaded { generation, bytes }));
+        }
+    };
+    let failed = move |error: WorkerError| PreviewEvent::LoadError {
+        generation,
+        message: error.to_string(),
+    };
+    Task::stream(stream::once(async move {
+        let (mut tx, rx) = iced::futures::channel::mpsc::channel(4);
+        match spawn_worker(WorkerLane::Stream, move || {
+            let sender = tx.clone();
+            if let Err(error) = sought_fs::run_worker_job(|| produce(sender)) {
+                let _ = block_on(tx.send(failed(error)));
             }
-        })
-        .ok();
+        }) {
+            Ok(job) => rx.map(move |event| {
+                let _keep_alive = &job;
+                event
+            }).left_stream(),
+            Err(error) => stream::iter([failed(error)]).right_stream(),
+        }
+    }).flatten())
 
-    Task::stream(rx)
 }
 
 /// Read up to `sample_len` bytes from the start of a file to sniff binary vs text content.
@@ -238,7 +277,7 @@ mod tests {
         let fs = MockFs::new(true);
         let data: Vec<u8> = (0u8..=255).cycle().take(1024).collect();
         fs.add_file("/data.bin", data.clone());
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
 
         let (chunk, total, eof, seekable) =
             read_chunk_sync(&fs, std::path::Path::new("/data.bin"), 0, 256, &cancel).unwrap();
@@ -254,11 +293,28 @@ mod tests {
     }
 
     #[test]
+    fn unknown_or_estimated_length_does_not_end_preview_early() {
+        let fs = MockFs::new(true);
+        let path = std::path::Path::new("/generated");
+        fs.add_file(path, b"still producing bytes".to_vec());
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        for hint in [sought_fs::SizeHint::Unknown, sought_fs::SizeHint::Estimated(0)] {
+            fs.set_metadata_size_hint(path, hint);
+            let (bytes, total, eof, _) = read_chunk_sync(&fs, path, 0, 5, &cancel).unwrap();
+            assert_eq!(bytes, b"still");
+            assert_eq!(total, None);
+            assert!(!eof);
+        }
+    }
+
+    #[test]
     fn read_chunk_respects_cancellation() {
         let fs = MockFs::new(true);
         fs.add_file("/file.txt", vec![b'a'; 1024]);
-        let cancel = AtomicBool::new(true);
+        let cancel = Arc::new(AtomicBool::new(true));
         let res = read_chunk_sync(&fs, std::path::Path::new("/file.txt"), 0, 512, &cancel);
         assert_eq!(res.unwrap_err(), "Cancelled");
+        assert_eq!(fs.metadata_lookup_count(), 0);
     }
 }

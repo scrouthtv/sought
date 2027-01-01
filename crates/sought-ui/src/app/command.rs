@@ -1,6 +1,6 @@
 use super::dialogs::base_window_settings;
 use super::message::{FsRef, LoadMode, Message, Side, CONSOLE_INPUT_ID};
-use super::tasks::spawn_blocking;
+use super::tasks::spawn_blocking_with_failure;
 use super::Sought;
 use iced::widget::operation;
 use iced::widget::Id;
@@ -161,13 +161,15 @@ impl Sought {
                 let max_back = panel.history.index;
                 let msg = if max_back == 0 {
                     "cd: no earlier directory in history".to_string()
+                } else if steps <= max_back {
+                    format!("cd: history entry -{steps} is unavailable")
                 } else {
                     format!("cd: history offset -{steps} out of range (max -{max_back})")
                 };
                 self.console.set_output(ConsoleOutput::err(raw, msg));
                 return Task::none();
             };
-            if !fs.exists(&target) || !fs.is_dir(&target) {
+            if !panel.has_unavailable_location() && (!fs.exists(&target) || !fs.is_dir(&target)) {
                 self.console.set_output(ConsoleOutput::err(
                     raw,
                     format!("cd: directory not found: {}", target.display()),
@@ -175,7 +177,7 @@ impl Sought {
                 return Task::none();
             }
             self.console.clear_output();
-            return self.start_load_active(side, target, LoadMode::History { index });
+            return self.start_load_local_active(side, target, LoadMode::History { index });
         }
 
         let sep = fs.path_separator();
@@ -225,7 +227,9 @@ impl Sought {
         let run_id = self.console.start_run(command.clone(), in_terminal);
         let cmd_for_task = command.clone();
 
-        spawn_blocking(move || {
+        let failed_cwd = cwd.clone();
+        let failed_fs = Arc::clone(&fs);
+        spawn_blocking_with_failure(move || {
             let result = if in_terminal {
                 launcher
                     .run_command_in_terminal(&cmd_for_task, &local_cwd, &env)
@@ -245,6 +249,13 @@ impl Sought {
                 reload_fs: FsRef(fs),
                 in_terminal,
             }
+        }, move |error| Message::ConsoleCommandFinished {
+            id: run_id,
+            command,
+            result: Err(error.to_string()),
+            reload_cwd: failed_cwd,
+            reload_fs: FsRef(failed_fs),
+            in_terminal,
         })
     }
 

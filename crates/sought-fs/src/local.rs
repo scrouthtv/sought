@@ -28,6 +28,60 @@ fn directory_link_is_cyclic(
         .any(|ancestor| canonicalize(ancestor).as_ref() == Some(&target))
 }
 
+fn local_size_hint(stat_size: u64) -> crate::SizeHint {
+    if stat_size == 0 {
+        crate::SizeHint::Estimated(0)
+    } else {
+        crate::SizeHint::Exact(stat_size)
+    }
+}
+
+fn entry_flags(
+    name: &str,
+    node: Option<&fs::Metadata>,
+    target: Option<&fs::Metadata>,
+) -> crate::EntryFlags {
+    let mut flags = crate::EntryFlags {
+        hidden: name.starts_with('.'),
+        readonly: target.is_some_and(|meta| meta.permissions().readonly()),
+        ..crate::EntryFlags::default()
+    };
+    #[cfg(not(windows))]
+    let _ = node;
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        flags.hidden |= node.is_some_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0);
+    }
+    if let Some(meta) = target {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+            use crate::SpecialKind;
+
+            flags.executable = meta.is_file() && meta.permissions().mode() & 0o111 != 0;
+            let file_type = meta.file_type();
+            flags.special = if file_type.is_fifo() {
+                Some(SpecialKind::Fifo)
+            } else if file_type.is_socket() {
+                Some(SpecialKind::Socket)
+            } else if file_type.is_block_device() {
+                Some(SpecialKind::BlockDevice)
+            } else if file_type.is_char_device() {
+                Some(SpecialKind::CharacterDevice)
+            } else {
+                None
+            };
+        }
+        if !meta.is_file() && !meta.is_dir() && !meta.is_symlink() && flags.special.is_none() {
+            flags.special = Some(crate::SpecialKind::Other);
+        }
+    }
+    flags
+}
+
 impl FileSystem for LocalFs {
     fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
         let mut entries = self.read_directory_unsorted(path)?;
@@ -107,6 +161,7 @@ impl FileSystem for LocalFs {
                 ext,
                 path: entry_path,
                 kind,
+                flags: entry_flags(&raw_name, meta_for_display.as_ref(), target_meta.as_ref()),
                 size_bytes,
                 size_text,
                 date_text,
@@ -280,8 +335,76 @@ impl FileSystem for LocalFs {
             .map_err(|err| format!("Cannot copy '{}' to '{}': {err}", src.display(), dest.display()))
     }
 
+    fn lookup_metadata(
+        &self,
+        path: &Path,
+        context: &crate::RequestContext,
+    ) -> Result<Option<crate::EntryMetadata>, crate::LookupError> {
+        use std::io::ErrorKind;
+
+        context.charge(0, 1)?;
+        let node = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(crate::LookupError::from_io(error)),
+        };
+        let is_link = node.is_symlink();
+        let followed = if is_link {
+            context.check_cancelled()?;
+            // The link was found. Following it only supplies target hints.
+            fs::metadata(path).ok()
+        } else {
+            None
+        };
+        context.check_cancelled()?;
+        let target = if is_link { followed.as_ref() } else { Some(&node) };
+        let kind = match (is_link, target.is_some_and(fs::Metadata::is_dir)) {
+            (true, true) => EntryKind::SymlinkDir,
+            (true, false) => EntryKind::SymlinkFile,
+            (false, true) => EntryKind::Dir,
+            (false, false) => EntryKind::File,
+        };
+        let mut metadata = crate::EntryMetadata::new(kind);
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        metadata.flags = entry_flags(&name, Some(&node), target);
+        // Some virtual kernel files are regular files with a reported length of zero.
+        metadata.size = target
+            .filter(|meta| meta.is_file())
+            .map_or(crate::SizeHint::Unknown, |meta| local_size_hint(meta.len()));
+        metadata.modified = target.unwrap_or(&node).modified().ok();
+        Ok(Some(metadata))
+    }
+
     fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
         fs::canonicalize(path).ok()
+    }
+
+    fn list_move_source(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
+        let listing = fs::read_dir(path).map_err(|error| error.to_string())?;
+        listing
+            .map(|entry| {
+                let entry = entry.map_err(|error| error.to_string())?;
+                self.stat_entry(&entry.path())
+            })
+            .collect()
+    }
+
+    fn move_source_stamp(&self, path: &Path) -> Result<Option<crate::MoveSourceStamp>, String> {
+        local_move_stamp(path).map_err(|error| format!("Cannot verify '{}': {error}", path.display()))
+    }
+
+    fn remove_copied_source(&self, path: &Path, expected: &crate::MoveSourceStamp) -> Result<(), String> {
+        let current = self.move_source_stamp(path)?;
+        // Removing the copied children changes their parent directory's revision.
+        // Match its identity here and let the empty-only removal check its contents.
+        if !current.as_ref().is_some_and(|stamp| {
+            stamp.identity == expected.identity && stamp.directory == expected.directory
+                && (expected.directory || stamp.revision == expected.revision)
+        }) {
+            return Err(format!("Source changed: '{}'", path.display()));
+        }
+        let result = if expected.directory { fs::remove_dir(path) } else { fs::remove_file(path) };
+        result.map_err(|error| format!("Cannot remove '{}': {error}", path.display()))
     }
 
     fn local_path(&self, path: &Path) -> Option<PathBuf> {
@@ -378,6 +501,7 @@ impl FileSystem for LocalFs {
             ext,
             path: path.to_path_buf(),
             kind,
+            flags: entry_flags(&raw_name, Some(&sym_meta), target_meta.as_ref()),
             size_bytes,
             size_text,
             date_text,
@@ -388,9 +512,80 @@ impl FileSystem for LocalFs {
     }
 }
 
+#[cfg(unix)]
+fn local_move_stamp(path: &Path) -> std::io::Result<Option<crate::MoveSourceStamp>> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Ok(None);
+    }
+    Ok(Some(crate::MoveSourceStamp {
+        identity: vec![metadata.dev(), metadata.ino()],
+        revision: vec![
+            metadata.size(),
+            metadata.mtime() as u64,
+            metadata.mtime_nsec() as u64,
+            metadata.ctime() as u64,
+            metadata.ctime_nsec() as u64,
+        ],
+        directory: metadata.is_dir(),
+    }))
+}
+
+#[cfg(windows)]
+fn local_move_stamp(path: &Path) -> std::io::Result<Option<crate::MoveSourceStamp>> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, GetFileInformationByHandle,
+    };
+    let file = OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // The open file keeps the handle valid. The API initializes info on success.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let info = unsafe { info.assume_init() };
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || (info.nFileIndexHigh == 0 && info.nFileIndexLow == 0)
+    {
+        return Ok(None);
+    }
+    let combine = |high, low| (u64::from(high) << 32) | u64::from(low);
+    let time = |value: windows_sys::Win32::Foundation::FILETIME| {
+        combine(value.dwHighDateTime, value.dwLowDateTime)
+    };
+    Ok(Some(crate::MoveSourceStamp {
+        identity: vec![
+            u64::from(info.dwVolumeSerialNumber),
+            combine(info.nFileIndexHigh, info.nFileIndexLow),
+            time(info.ftCreationTime),
+        ],
+        revision: vec![
+            combine(info.nFileSizeHigh, info.nFileSizeLow),
+            time(info.ftLastWriteTime),
+        ],
+        directory: info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+    }))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn local_move_stamp(_path: &Path) -> std::io::Result<Option<crate::MoveSourceStamp>> {
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_from_a_local_stat_preserves_the_value_without_promising_eof() {
+        assert_eq!(local_size_hint(0), crate::SizeHint::Estimated(0));
+        assert_eq!(local_size_hint(12), crate::SizeHint::Exact(12));
+    }
 
     #[test]
     fn only_a_link_to_an_ancestor_in_the_source_is_cyclic() {

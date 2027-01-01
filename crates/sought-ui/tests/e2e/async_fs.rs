@@ -130,6 +130,47 @@ fn async_mime_sniffing_populates_extensionless_script() {
 }
 
 #[test]
+fn executable_mime_uses_typed_flags_instead_of_display_attributes() {
+    use sought_fs::{MockFs, MockMeta};
+    use std::sync::Arc;
+
+    let fs = Arc::new(MockFs::new(false));
+    fs.add_file_with_meta(
+        "/work/typed_binary",
+        b"".to_vec(),
+        MockMeta {
+            attr_text: "custom display".into(),
+            is_executable: true,
+            ..MockMeta::default()
+        },
+    );
+    fs.add_file_with_meta(
+        "/work/ordinary",
+        b"".to_vec(),
+        MockMeta {
+            attr_text: "-rwxr-xr-x".into(),
+            ..MockMeta::default()
+        },
+    );
+    let h = TestHarness::with_fs_and_stores(
+        fs,
+        PathBuf::from("/work"),
+        PathBuf::from("/work"),
+        MemoryConfigStore::new(),
+        MemorySessionStore::new(),
+    );
+
+    let mime = |name| {
+        h.app.active_panel().visible_entries()
+            .find(|entry| entry.name == name)
+            .unwrap()
+            .mime_type.as_deref()
+    };
+    assert_eq!(mime("typed_binary"), Some("application/x-executable"));
+    assert_eq!(mime("ordinary"), None);
+}
+
+#[test]
 fn reload_after_deleting_the_cursor_row_uses_the_fallback() {
     use sought_fs::{FileSystem, MockFs};
     use std::path::Path;
@@ -304,4 +345,32 @@ fn a_small_viewport_change_reuses_icon_overscan() {
 
     h.update(measure(1400.0 + 9.0 * row_height));
     assert!(has_shell_mime(&h, "script_080"));
+}
+
+#[test]
+fn directory_worker_panic_reports_an_error_and_clears_loading() {
+    use sought_fs::MockFs;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let panic_next = Arc::new(AtomicBool::new(false));
+    let armed = Arc::clone(&panic_next);
+    let fs = Arc::new(MockFs::new(false).with_directory_read_hook(move |_| {
+        assert!(!armed.swap(false, Ordering::SeqCst), "fixture worker panic");
+    }));
+    fs.add_dir("/a/sub");
+    fs.add_dir("/b");
+    let mut h = TestHarness::with_fs_and_stores(
+        fs,
+        PathBuf::from("/a"),
+        PathBuf::from("/b"),
+        MemoryConfigStore::new(),
+        MemorySessionStore::new(),
+    );
+    panic_next.store(true, Ordering::SeqCst);
+    h.update(Message::BreadcrumbClicked(Side::Left, PathBuf::from("/a/sub")));
+    let active = h.app.active_panel();
+    assert_eq!(active.cwd, PathBuf::from("/a"));
+    assert!(!active.loading);
+    assert!(active.error.as_deref().is_some_and(|error| error.contains("failed unexpectedly")));
 }
