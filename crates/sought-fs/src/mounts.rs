@@ -76,6 +76,20 @@ impl fmt::Display for MountError {
 
 impl std::error::Error for MountError {}
 
+impl From<std::io::Error> for MountError {
+    fn from(error: std::io::Error) -> Self {
+        if let Some(inner) = error.get_ref() {
+            if let Some(error) = inner.downcast_ref::<Self>() {
+                return error.clone();
+            }
+            if let Some(error) = inner.downcast_ref::<LookupError>() {
+                return error.clone().into();
+            }
+        }
+        LookupError::from_io(error).into()
+    }
+}
+
 pub type MountResult<T> = Result<T, MountError>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -216,6 +230,14 @@ impl LiveMount {
             resolve_native_path(base, components)
         }
     }
+
+    fn split_parent_and_name<'a>(&self, path: &'a Path) -> MountResult<(&'a Path, &'a OsStr)> {
+        if let Some(provider) = &self.provider {
+            provider.split_parent_and_name(path)
+        } else {
+            split_native_path(path)
+        }
+    }
 }
 
 impl Location {
@@ -248,6 +270,13 @@ fn resolve_native_path(base: &Path, components: &[Vec<u8>]) -> MountResult<PathB
         path.push(name);
     }
     Ok(path)
+}
+
+fn split_native_path(path: &Path) -> MountResult<(&Path, &OsStr)> {
+    Ok((
+        path.parent().ok_or_else(invalid_path)?,
+        path.file_name().ok_or_else(invalid_path)?,
+    ))
 }
 
 fn invalid_path() -> MountError {
@@ -346,6 +375,12 @@ pub trait VfsProvider: Send + Sync {
         Err(unsupported())
     }
 
+    /// Split a backing entry in this namespace. Providers using a custom path
+    /// encoding should implement this alongside `resolve_path`.
+    fn split_parent_and_name<'a>(&self, path: &'a Path) -> MountResult<(&'a Path, &'a OsStr)> {
+        split_native_path(path)
+    }
+
     /// Decode components in this namespace. Providers can use a non-native encoding.
     fn resolve_path(&self, base: &Path, components: &[Vec<u8>]) -> MountResult<PathBuf> {
         resolve_native_path(base, components)
@@ -441,6 +476,7 @@ impl MountRegistry {
                 id: MountId(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
                 namespace: MountNamespace {
                     fs: local,
+                    // The local provider spans native volumes. Use local(path) for a concrete location.
                     root: PathBuf::from("/"),
                 },
                 provider: None,
@@ -533,7 +569,10 @@ impl MountRegistry {
             samples: Vec::new(),
         };
         let source = EntryBytes(entry.clone());
-        let name = entry.location.path.file_name().unwrap_or_default();
+        let (_, name) = entry
+            .location
+            .mount
+            .split_parent_and_name(&entry.location.path)?;
         let mut providers: Vec<_> = self.providers.values().collect();
         providers.sort_unstable_by_key(|provider| provider.id());
         let mut recognized = None;
@@ -583,8 +622,7 @@ impl MountRegistry {
                 "Invalid mount pipeline depth",
             ));
         }
-        let parent_path = primary.location.path.parent().ok_or_else(invalid_path)?;
-        let name = primary.location.path.file_name().ok_or_else(invalid_path)?;
+        let (parent_path, name) = parent.split_parent_and_name(&primary.location.path)?;
         let mut entries = vec![primary.clone()];
         let mut stages = Vec::new();
         // Sibling references describe original volumes and must precede any transform.

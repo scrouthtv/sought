@@ -34,7 +34,7 @@ impl ProbeData<'_> {
         self.samples.iter().find_map(|(range, bytes)| {
             let start = usize::try_from(request.offset.checked_sub(range.offset)?).ok()?;
             let end = start.checked_add(request.len)?;
-            if end > range.len {
+            if end > range.len && bytes.len() == range.len {
                 return None;
             }
             Some(&bytes[start.min(bytes.len())..end.min(bytes.len())])
@@ -187,7 +187,6 @@ impl ProbeSession {
                     "Mount probe budget exceeded",
                 ));
             }
-            self.budget.reads -= 1;
             let mut reader = if request.offset == 0 {
                 source.open(context)?
             } else if let Some(reader) = source.open_range(request.offset, context)? {
@@ -195,6 +194,7 @@ impl ProbeSession {
             } else {
                 return Ok(ProbeResult::Need(request));
             };
+            self.budget.reads -= 1;
             self.budget.bytes -= request.len;
             context.charge(request.len as u64, 0)?;
             let mut bytes = Vec::new();
@@ -202,9 +202,7 @@ impl ProbeSession {
             while bytes.len() < request.len {
                 context.check_cancelled()?;
                 let size = (request.len - bytes.len()).min(buffer.len());
-                let read = reader
-                    .read(&mut buffer[..size])
-                    .map_err(LookupError::from_io)?;
+                let read = reader.read(&mut buffer[..size]).map_err(MountError::from)?;
                 if read == 0 {
                     break;
                 }

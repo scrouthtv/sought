@@ -346,14 +346,10 @@ fn bad_mount_candidates_leave_the_parent_usable() {
 #[test]
 fn range_probe_states_and_transform_depth_are_explicit() {
     let (_, mut registry) = local_fixture();
-    for (id, status, _) in [
-        ("locked", ProbeResult::Locked, MountErrorKind::Locked),
-        ("corrupt", ProbeResult::Corrupt, MountErrorKind::Corrupt),
-        (
-            "method",
-            ProbeResult::UnsupportedMethod,
-            MountErrorKind::UnsupportedMethod,
-        ),
+    for (id, status) in [
+        ("locked", ProbeResult::Locked),
+        ("corrupt", ProbeResult::Corrupt),
+        ("method", ProbeResult::UnsupportedMethod),
     ] {
         registry
             .register(Arc::new(Fixture {
@@ -464,6 +460,176 @@ fn a_provider_reentering_the_same_key_fails_without_leaving_a_reservation() {
     assert!(
         registry
             .open_root("reentrant", &root, &access, &context)
+            .is_ok()
+    );
+}
+
+#[test]
+fn mount_io_errors_preserve_scope_expiry_and_cancellation() {
+    let expired = MountError::new(MountErrorKind::AccessExpired, "expired");
+    let wrapped = io::Error::new(io::ErrorKind::PermissionDenied, expired.clone());
+    assert_eq!(MountError::from(wrapped), expired);
+
+    let cancelled = LookupError::new(LookupErrorKind::Cancelled, "cancelled");
+    assert_eq!(
+        MountError::from(io::Error::other(cancelled)).kind,
+        MountErrorKind::Lookup(LookupErrorKind::Cancelled)
+    );
+}
+
+#[test]
+fn weak_mount_cache_reopens_an_unused_namespace() {
+    let (_, mut registry) = local_fixture();
+    let fixture = Arc::new(Fixture::new("remote"));
+    registry.register(fixture.clone()).unwrap();
+    let root = Fixture::root();
+    let access = AccessScope::default();
+    let context = RequestContext::default();
+    let first = registry
+        .open_root("remote", &root, &access, &context)
+        .unwrap();
+    let old_id = first.id();
+    let weak = Arc::downgrade(&first);
+    drop(first);
+    assert!(weak.upgrade().is_none());
+    let reopened = registry
+        .open_root("remote", &root, &access, &context)
+        .unwrap();
+    assert_ne!(reopened.id(), old_id);
+    assert_eq!(fixture.opens.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn unsupported_range_leaves_budget_for_a_prefix_and_eof_is_shared() {
+    use super::probe::ProbeSession;
+    let context = RequestContext::default();
+    let mut session = ProbeSession {
+        budget: ProbeBudget { bytes: 8, reads: 1 },
+        samples: Vec::new(),
+    };
+    let mut range = Fixture::new("range");
+    range.signature = ProbeRead { offset: 4, len: 2 };
+    assert_eq!(
+        session
+            .probe(&range, OsStr::new("entry"), &Decoded, &context)
+            .unwrap(),
+        ProbeResult::Need(range.signature)
+    );
+    let mut prefix = Fixture::new("prefix");
+    prefix.signature.len = 4;
+    assert_eq!(
+        session
+            .probe(&prefix, OsStr::new("entry"), &Decoded, &context)
+            .unwrap(),
+        ProbeResult::Match
+    );
+    prefix.signature.len = 8;
+    assert_eq!(
+        session
+            .probe(&prefix, OsStr::new("entry"), &Decoded, &context)
+            .unwrap(),
+        ProbeResult::Match
+    );
+    assert_eq!(session.budget.reads, 0);
+}
+
+#[test]
+fn layers_probe_and_find_siblings_using_the_backing_providers_path_rules() {
+    struct CustomPaths;
+    impl VfsProvider for CustomPaths {
+        fn id(&self) -> &str {
+            "custom-paths"
+        }
+
+        fn open_root(
+            &self,
+            _: &RootSpec,
+            _: &AccessScope,
+            _: &RequestContext,
+        ) -> MountResult<MountNamespace> {
+            let fs = MockFs::new(false);
+            fs.add_file("/root|main", b"OK");
+            fs.add_file("/root|sibling", b"OK");
+            Ok(MountNamespace {
+                fs: Arc::new(fs),
+                root: "/root".into(),
+            })
+        }
+
+        fn split_parent_and_name<'a>(&self, path: &'a Path) -> MountResult<(&'a Path, &'a OsStr)> {
+            let (parent, name) = path
+                .to_str()
+                .and_then(|path| path.rsplit_once('|'))
+                .ok_or_else(invalid_path)?;
+            Ok((Path::new(parent), OsStr::new(name)))
+        }
+
+        fn resolve_path(&self, base: &Path, components: &[Vec<u8>]) -> MountResult<PathBuf> {
+            let mut path = base.to_str().ok_or_else(invalid_path)?.to_owned();
+            for component in components {
+                path.push('|');
+                path.push_str(std::str::from_utf8(component).map_err(|_| invalid_path())?);
+            }
+            Ok(path.into())
+        }
+    }
+
+    struct NamedLayer(Fixture);
+    impl VfsProvider for NamedLayer {
+        fn id(&self) -> &str {
+            self.0.id()
+        }
+        fn probe(&self, data: &ProbeData<'_>) -> ProbeResult {
+            assert_eq!(data.name, "main");
+            self.0.probe(data)
+        }
+        fn sibling_names(&self, name: &OsStr, options: &[u8]) -> MountResult<Vec<Vec<u8>>> {
+            assert_eq!(name, "main");
+            self.0.sibling_names(name, options)
+        }
+        fn open_layer(
+            &self,
+            primary: Arc<dyn LayerBytes>,
+            siblings: &[Arc<dyn LayerBytes>],
+            options: &[u8],
+            access: &AccessScope,
+            context: &RequestContext,
+        ) -> MountResult<LayerOutput> {
+            assert_eq!(siblings.len(), 1);
+            self.0
+                .open_layer(primary, siblings, options, access, context)
+        }
+    }
+
+    let (_, mut registry) = local_fixture();
+    registry.register(Arc::new(CustomPaths)).unwrap();
+    registry
+        .register(Arc::new(NamedLayer(Fixture {
+            sibling: Some("sibling"),
+            ..Fixture::new("layer")
+        })))
+        .unwrap();
+    let access = AccessScope::default();
+    let context = RequestContext::default();
+    let mount = registry
+        .open_root("custom-paths", &Fixture::root(), &access, &context)
+        .unwrap();
+    let entry = Location {
+        mount,
+        path: "/root|main".into(),
+    }
+    .entry_ref(&context)
+    .unwrap();
+    let budget = ProbeBudget::default();
+    assert_eq!(
+        registry
+            .identify_layer(&entry, &access, budget, &context)
+            .unwrap(),
+        "layer"
+    );
+    assert!(
+        registry
+            .open_layer(&entry, &pipeline(&["layer"]), &access, budget, &context)
             .is_ok()
     );
 }

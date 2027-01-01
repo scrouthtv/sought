@@ -270,7 +270,11 @@ impl<'de> Deserialize<'de> for SavedLocation {
             ));
         }
         match value.try_into::<Record>() {
-            Ok(Record::Local { path, .. }) if path.is_valid() => Ok(Self::Local(path)),
+            Ok(Record::Local { path, .. })
+                if version == Some(LOCATION_VERSION) && path.is_valid() =>
+            {
+                Ok(Self::Local(path))
+            }
             Ok(Record::Mounted {
                 root, layers, path, ..
             }) if root.is_valid()
@@ -336,6 +340,52 @@ tabs = ["/local", { kind = "mounted", version = 99, extra_locator = "future-id" 
         assert!(restored.left.tabs[1].local_path().is_none());
         let store = MemorySessionStore::with_session(restored);
         assert_eq!(store.load().unwrap(), Some(session));
+    }
+
+    #[test]
+    fn only_mounted_transform_records_use_version_two() {
+        let mut session = SessionState::default();
+        let mut location = SavedLocation::Mounted {
+            root: SavedRoot::Remote {
+                provider: "sftp".into(),
+                connection_id: "fixture".into(),
+            },
+            layers: vec![SavedLayer {
+                provider: "zip".into(),
+                transforms: vec![],
+                source: SavedPath {
+                    components: vec![b"archive".to_vec()],
+                },
+                entry_id: None,
+            }],
+            path: SavedPath::default(),
+        };
+        session.left.tabs = vec![location.clone()];
+        let legacy = toml::to_string(&session).unwrap();
+        assert!(legacy.contains("version = 1"));
+        assert_eq!(toml::from_str::<SessionState>(&legacy).unwrap(), session);
+
+        let SavedLocation::Mounted { layers, .. } = &mut location else {
+            unreachable!()
+        };
+        layers[0].transforms.push("fixture-transform".into());
+        session.left.tabs = vec![location];
+        let pipeline = toml::to_string(&session).unwrap();
+        assert!(pipeline.contains("version = 2"));
+        for malformed in [
+            pipeline.replace("version = 2", "version = 1"),
+            pipeline.replace("fixture-transform", ""),
+            r#"[left]
+tabs = [{ version = 2, kind = "local", path = { encoding = "text", units = "/tmp" } }]
+"#
+            .into(),
+        ] {
+            let restored: SessionState = toml::from_str(&malformed).unwrap();
+            assert!(matches!(
+                restored.left.tabs[0],
+                SavedLocation::Unavailable(_)
+            ));
+        }
     }
 
     #[cfg(unix)]
