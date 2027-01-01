@@ -460,7 +460,10 @@ impl FileSystem for LocalFs {
     }
 
     fn move_source_stamp(&self, path: &Path) -> Result<Option<crate::MoveSourceStamp>, String> {
-        local_move_stamp(path).map_err(|error| format!("Cannot verify '{}': {error}", path.display()))
+        match local_move_stamp(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            result => result.map_err(|error| format!("Cannot verify '{}': {error}", path.display())),
+        }
     }
 
     fn remove_copied_source(&self, path: &Path, expected: &crate::MoveSourceStamp) -> Result<(), String> {

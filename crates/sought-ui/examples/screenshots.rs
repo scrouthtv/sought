@@ -245,6 +245,7 @@ fn capture_main_screen(palette: AppPalette, output_path: &Path) {
     };
 
     let (mut app, init_task) = Sought::with_deps(AppDeps {
+        mounts: Arc::new(sought_fs::mounts::MountRegistry::new(Arc::clone(&fs_dyn))),
         left_fs: Arc::clone(&fs_dyn),
         right_fs: fs_dyn,
         left_start: PathBuf::from("/home/alex/projects/sought"),
@@ -309,6 +310,7 @@ fn capture_console_screenshot(
     let fs_dyn: Arc<dyn FileSystem> = fs as Arc<dyn FileSystem>;
 
     let (mut app, init_task) = Sought::with_deps(AppDeps {
+        mounts: Arc::new(sought_fs::mounts::MountRegistry::new(Arc::clone(&fs_dyn))),
         left_fs: Arc::clone(&fs_dyn),
         right_fs: fs_dyn,
         left_start: PathBuf::from("/home/alex/projects/sought"),
@@ -373,6 +375,7 @@ fn capture_quick_view_code(palette: AppPalette, output_path: &Path) {
     };
 
     let (mut app, init_task) = Sought::with_deps(AppDeps {
+        mounts: Arc::new(sought_fs::mounts::MountRegistry::new(Arc::clone(&fs_dyn))),
         left_fs: Arc::clone(&fs_dyn),
         right_fs: fs_dyn,
         left_start: PathBuf::from("/home/alex/projects/sought"),
@@ -437,6 +440,7 @@ fn capture_preview_image_window(palette: AppPalette, image_bytes: Vec<u8>, outpu
     let fs_dyn: Arc<dyn FileSystem> = Arc::new(fs);
 
     let (mut app, init_task) = Sought::with_deps(AppDeps {
+        mounts: Arc::new(sought_fs::mounts::MountRegistry::new(Arc::clone(&fs_dyn))),
         left_fs: Arc::clone(&fs_dyn),
         right_fs: fs_dyn,
         left_start: PathBuf::from("/home/alex/projects/sought"),
@@ -516,6 +520,7 @@ fn capture_conflict_dialog(palette: AppPalette, output_path: &Path) {
     let fs_dyn: Arc<dyn FileSystem> = Arc::new(fs);
 
     let (mut app, init_task) = Sought::with_deps(AppDeps {
+        mounts: Arc::new(sought_fs::mounts::MountRegistry::new(Arc::clone(&fs_dyn))),
         left_fs: Arc::clone(&fs_dyn),
         right_fs: fs_dyn,
         left_start: PathBuf::from("/home/alex/projects/sought"),
@@ -586,6 +591,7 @@ fn capture_conflict_dialog(palette: AppPalette, output_path: &Path) {
 fn capture_options_color_window(palette: AppPalette, output_path: &Path) {
     let fs_dyn: Arc<dyn FileSystem> = Arc::new(build_showcase_fs());
     let (mut app, init_task) = Sought::with_deps(AppDeps {
+        mounts: Arc::new(sought_fs::mounts::MountRegistry::new(Arc::clone(&fs_dyn))),
         left_fs: Arc::clone(&fs_dyn),
         right_fs: fs_dyn,
         left_start: PathBuf::from("/home/alex/projects/sought"),

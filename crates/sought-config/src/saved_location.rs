@@ -2,6 +2,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::path::{Path, PathBuf};
 
 const LOCATION_VERSION: u32 = 1;
+const TRANSFORM_LOCATION_VERSION: u32 = 2;
 
 /// A session locator contains provider references and path data, never live handles or grants.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +45,8 @@ pub enum SavedRoot {
 #[serde(deny_unknown_fields)]
 pub struct SavedLayer {
     pub provider: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transforms: Vec<String>,
     pub source: SavedPath,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_id: Option<Vec<u8>>,
@@ -167,6 +170,10 @@ impl SavedPath {
 impl SavedLayer {
     fn is_valid(&self) -> bool {
         valid_reference(&self.provider)
+            && self
+                .transforms
+                .iter()
+                .all(|provider| valid_reference(provider))
             && !self.source.components.is_empty()
             && self.source.is_valid()
     }
@@ -201,7 +208,11 @@ impl Serialize for SavedLocation {
             }
             .serialize(serializer),
             Self::Mounted { root, layers, path } => Record::Mounted {
-                version,
+                version: if layers.iter().any(|layer| !layer.transforms.is_empty()) {
+                    TRANSFORM_LOCATION_VERSION
+                } else {
+                    version
+                },
                 root: root.clone(),
                 layers: layers.clone(),
                 path: path.clone(),
@@ -243,25 +254,35 @@ impl<'de> Deserialize<'de> for SavedLocation {
                 unavailable(None, None)
             });
         }
-        if version != Some(LOCATION_VERSION) {
-            let future_record = if version.is_some_and(|version| version > LOCATION_VERSION) {
-                value
-                    .as_table()
-                    .and_then(|table| toml::to_string(table).ok())
-                    .map(String::into_boxed_str)
-            } else {
-                None
-            };
+        if !matches!(version, Some(LOCATION_VERSION | TRANSFORM_LOCATION_VERSION)) {
+            let future_record =
+                if version.is_some_and(|version| version > TRANSFORM_LOCATION_VERSION) {
+                    value
+                        .as_table()
+                        .and_then(|table| toml::to_string(table).ok())
+                        .map(String::into_boxed_str)
+                } else {
+                    None
+                };
             return Ok(unavailable(
                 version.filter(|version| *version != 0),
                 future_record,
             ));
         }
         match value.try_into::<Record>() {
-            Ok(Record::Local { path, .. }) if path.is_valid() => Ok(Self::Local(path)),
+            Ok(Record::Local { path, .. })
+                if version == Some(LOCATION_VERSION) && path.is_valid() =>
+            {
+                Ok(Self::Local(path))
+            }
             Ok(Record::Mounted {
                 root, layers, path, ..
-            }) if root.is_valid() && path.is_valid() && layers.iter().all(SavedLayer::is_valid) => {
+            }) if root.is_valid()
+                && path.is_valid()
+                && layers.iter().all(SavedLayer::is_valid)
+                && (version == Some(TRANSFORM_LOCATION_VERSION)
+                    || layers.iter().all(|layer| layer.transforms.is_empty())) =>
+            {
                 Ok(Self::Mounted { root, layers, path })
             }
             _ => Ok(unavailable(version, None)),
@@ -295,6 +316,7 @@ tabs = ["/local", { kind = "mounted", version = 99, extra_locator = "future-id" 
             layers: [1, 2]
                 .map(|id| SavedLayer {
                     provider: "zip".into(),
+                    transforms: vec!["test-transform".into()],
                     source: same_name.clone(),
                     entry_id: Some(vec![id, 0xff]),
                 })
@@ -312,11 +334,58 @@ tabs = ["/local", { kind = "mounted", version = 99, extra_locator = "future-id" 
             assert!(!output.contains(field), "{output}");
         }
         assert!(output.contains("future-id"));
+        assert!(output.contains("version = 2"));
         let restored: SessionState = toml::from_str(&output).unwrap();
         assert_eq!(restored, session);
         assert!(restored.left.tabs[1].local_path().is_none());
         let store = MemorySessionStore::with_session(restored);
         assert_eq!(store.load().unwrap(), Some(session));
+    }
+
+    #[test]
+    fn only_mounted_transform_records_use_version_two() {
+        let mut session = SessionState::default();
+        let mut location = SavedLocation::Mounted {
+            root: SavedRoot::Remote {
+                provider: "sftp".into(),
+                connection_id: "fixture".into(),
+            },
+            layers: vec![SavedLayer {
+                provider: "zip".into(),
+                transforms: vec![],
+                source: SavedPath {
+                    components: vec![b"archive".to_vec()],
+                },
+                entry_id: None,
+            }],
+            path: SavedPath::default(),
+        };
+        session.left.tabs = vec![location.clone()];
+        let legacy = toml::to_string(&session).unwrap();
+        assert!(legacy.contains("version = 1"));
+        assert_eq!(toml::from_str::<SessionState>(&legacy).unwrap(), session);
+
+        let SavedLocation::Mounted { layers, .. } = &mut location else {
+            unreachable!()
+        };
+        layers[0].transforms.push("fixture-transform".into());
+        session.left.tabs = vec![location];
+        let pipeline = toml::to_string(&session).unwrap();
+        assert!(pipeline.contains("version = 2"));
+        for malformed in [
+            pipeline.replace("version = 2", "version = 1"),
+            pipeline.replace("fixture-transform", ""),
+            r#"[left]
+tabs = [{ version = 2, kind = "local", path = { encoding = "text", units = "/tmp" } }]
+"#
+            .into(),
+        ] {
+            let restored: SessionState = toml::from_str(&malformed).unwrap();
+            assert!(matches!(
+                restored.left.tabs[0],
+                SavedLocation::Unavailable(_)
+            ));
+        }
     }
 
     #[cfg(unix)]

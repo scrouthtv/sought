@@ -407,3 +407,19 @@ fn external_inbound_hover_tracks_pos_paths_and_renders_badge() {
     assert_eq!(hover.pos, None);
     h.assert_window_renders(h.main_window(), TEST_WINDOW_SIZE);
 }
+
+#[test]
+fn external_drop_cannot_copy_the_current_folder_into_itself() {
+    let mut h = TestHarness::new_with_local_mock_fixture();
+    let folder = h.app.active_panel().cwd.clone();
+
+    h.update(Message::ExternalInbound(ExternalInboundEvent::Dropped {
+        paths: vec![folder],
+        pos: None,
+    }));
+    h.wait_for_active_op();
+
+    let error = h.app.active_panel().error.as_deref().unwrap();
+    assert!(error.contains("into itself or a subfolder"), "{error}");
+    assert!(!h.fs_exists("/home/alex/projects/sought/sought"));
+}
