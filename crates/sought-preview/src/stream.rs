@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const DOCUMENT_READ_STEP: usize = 64 * 1024;
+const DOCUMENT_READ_STEP: usize = 512 * 1024;
+const DOCUMENT_PROGRESS_STEP: u64 = 1024 * 1024;
 
 /// Run a one-shot preview job on the bounded slow I/O lane.
 pub(crate) fn run_on_worker<T: Send + 'static>(
@@ -184,8 +185,11 @@ pub fn load_document_task(ctx: &PreviewContext, force_override: bool) -> Task<Pr
             }
         };
 
-        let mut bytes = Vec::new();
-        let mut chunk = [0u8; DOCUMENT_READ_STEP];
+        let initial_cap = total_size
+            .map(|s| (s.min(max_bytes) as usize).min(64 * 1024 * 1024))
+            .unwrap_or(0);
+        let mut bytes = Vec::with_capacity(initial_cap);
+        let mut chunk = vec![0u8; DOCUMENT_READ_STEP];
         let mut last_report = 0u64;
 
         loop {
@@ -215,16 +219,13 @@ pub fn load_document_task(ctx: &PreviewContext, force_override: bool) -> Task<Pr
                 return;
             }
             bytes.extend_from_slice(&chunk[..n]);
-            if next_len - last_report >= 256 * 1024 {
+            if next_len - last_report >= DOCUMENT_PROGRESS_STEP {
                 last_report = next_len;
-                if block_on(tx.send(PreviewEvent::DocumentProgress {
+                let _ = tx.try_send(PreviewEvent::DocumentProgress {
                     generation,
                     bytes_loaded: next_len,
                     total_size,
-                })).is_err()
-                {
-                    return;
-                }
+                });
             }
         }
 

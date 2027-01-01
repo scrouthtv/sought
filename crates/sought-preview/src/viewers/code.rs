@@ -57,15 +57,31 @@ const INITIAL_CODE_CHUNK_BYTES: usize = 32 * 1024;
 const STREAM_CODE_CHUNK_CAP_BYTES: usize = 128 * 1024;
 
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
+static SYNTAX_WARMUP_STARTED: AtomicBool = AtomicBool::new(false);
 
 fn syntax_set() -> &'static SyntaxSet {
     SYNTAX_SET.get_or_init(two_face::syntax::extra_newlines)
 }
 
-/// Fast, zero-allocation static check used by `CodeModule::matches` on the UI thread so
+fn warm_syntax_set_async() {
+    if SYNTAX_SET.get().is_none()
+        && !SYNTAX_WARMUP_STARTED.swap(true, Ordering::AcqRel)
+    {
+        let _ = sought_fs::spawn_worker(sought_fs::WorkerLane::SlowIo, || {
+            let _ = syntax_set();
+        });
+    }
+}
+
+/// Fast, zero-allocation check used by `CodeModule::matches` on the UI thread so
 /// browsing directories in `Ctrl+Q` Quick View NEVER triggers `two_face::syntax::extra_newlines()`
-/// decompression on the main thread.
+/// decompression on the main thread. Once `SYNTAX_SET` finishes warming up on the background
+/// worker lane, it is queried directly in O(1) for 100% coverage of all bundled syntaxes.
 fn is_known_code_file(path: &Path, ext: &str, mime: Option<&str>) -> bool {
+    if let Some(ss) = SYNTAX_SET.get() {
+        return detect_syntax_in(ss, path, ext, mime).is_some();
+    }
+    warm_syntax_set_async();
     if !ext.is_empty() {
         let lower = ext.to_ascii_lowercase();
         if matches!(
@@ -108,6 +124,9 @@ fn is_known_code_file(path: &Path, ext: &str, mime: Option<&str>) -> bool {
                 | "zsh"
                 | "fish"
                 | "ksh"
+                | "csh"
+                | "tcsh"
+                | "nu"
                 | "ps1"
                 | "psm1"
                 | "bat"
@@ -153,7 +172,15 @@ fn is_known_code_file(path: &Path, ext: &str, mime: Option<&str>) -> bool {
                 | "mdown"
                 | "mkd"
                 | "rst"
+                | "adoc"
+                | "asciidoc"
+                | "org"
+                | "typ"
+                | "typst"
                 | "tex"
+                | "ltx"
+                | "cls"
+                | "dtx"
                 | "sty"
                 | "bib"
                 | "diff"
@@ -167,6 +194,8 @@ fn is_known_code_file(path: &Path, ext: &str, mime: Option<&str>) -> bool {
                 | "tf"
                 | "tfvars"
                 | "hcl"
+                | "cue"
+                | "kdl"
                 | "proto"
                 | "graphql"
                 | "gql"
@@ -176,6 +205,10 @@ fn is_known_code_file(path: &Path, ext: &str, mime: Option<&str>) -> bool {
                 | "cmake"
                 | "gradle"
                 | "groovy"
+                | "bzl"
+                | "bazel"
+                | "star"
+                | "ninja"
                 | "vim"
                 | "el"
                 | "lisp"
@@ -183,6 +216,8 @@ fn is_known_code_file(path: &Path, ext: &str, mime: Option<&str>) -> bool {
                 | "cljs"
                 | "cljc"
                 | "edn"
+                | "rkt"
+                | "scm"
                 | "v"
                 | "sv"
                 | "vhd"
@@ -192,8 +227,11 @@ fn is_known_code_file(path: &Path, ext: &str, mime: Option<&str>) -> bool {
                 | "dockerfile"
                 | "makefile"
                 | "mk"
+                | "just"
                 | "awk"
                 | "sed"
+                | "jq"
+                | "tcl"
                 | "graphqls"
                 | "ron"
                 | "wgsl"
@@ -203,6 +241,29 @@ fn is_known_code_file(path: &Path, ext: &str, mime: Option<&str>) -> bool {
                 | "hlsl"
                 | "sol"
                 | "prisma"
+                | "gleam"
+                | "odin"
+                | "elm"
+                | "purs"
+                | "d"
+                | "cr"
+                | "pas"
+                | "f"
+                | "f90"
+                | "f95"
+                | "for"
+                | "ada"
+                | "adb"
+                | "ads"
+                | "wat"
+                | "wast"
+                | "wit"
+                | "csv"
+                | "tsv"
+                | "log"
+                | "service"
+                | "desktop"
+                | "spec"
                 | "lock"
         ) {
             return true;
@@ -481,7 +542,15 @@ fn classify_scope(stack: &ScopeStack) -> (SyntaxRole, bool, bool) {
 /// Find a syntax definition for `path` / `ext` / `mime` (excluding Plain Text).
 /// Call only on background worker threads (or tests) to avoid `SYNTAX_SET` init on the UI thread.
 pub fn detect_syntax(path: &Path, ext: &str, mime: Option<&str>) -> Option<&'static SyntaxReference> {
-    let ss = syntax_set();
+    detect_syntax_in(syntax_set(), path, ext, mime)
+}
+
+fn detect_syntax_in(
+    ss: &'static SyntaxSet,
+    path: &Path,
+    ext: &str,
+    mime: Option<&str>,
+) -> Option<&'static SyntaxReference> {
     let plain_name = ss.find_syntax_plain_text().name.as_str();
 
     let candidate = if !ext.is_empty() {
@@ -1745,6 +1814,11 @@ impl CodeLineCache {
                 })
                 .collect()
         };
+        let shaping = if plain.is_ascii() {
+            adv_text::Shaping::Basic
+        } else {
+            adv_text::Shaping::Auto
+        };
         let code_paragraph =
             <iced::Renderer as adv_text::Renderer>::Paragraph::with_spans::<()>(AdvText {
                 content: &adv_spans,
@@ -1754,7 +1828,7 @@ impl CodeLineCache {
                 font: base_font,
                 align_x: adv_text::Alignment::Default,
                 align_y: Vertical::Top,
-                shaping: adv_text::Shaping::Auto,
+                shaping,
                 wrapping: text::Wrapping::None,
             });
         let min_code_width = code_paragraph.min_bounds().width;
@@ -2240,11 +2314,13 @@ mod tests {
     #[test]
     fn detect_syntax_and_fast_matcher_agree_on_common_files() {
         assert!(is_known_code_file(Path::new("/a/main.rs"), "rs", None));
+        assert!(is_known_code_file(Path::new("/a/paper.typ"), "typ", None));
         assert!(is_known_code_file(Path::new("/a/Makefile"), "", None));
         assert!(!is_known_code_file(Path::new("/a/notes.txt"), "txt", Some("text/plain")));
         assert!(!is_known_code_file(Path::new("/a/plainfile"), "", None));
 
         assert!(detect_syntax(Path::new("/a/main.rs"), "rs", None).is_some());
+        assert!(detect_syntax(Path::new("/a/paper.typ"), "typ", None).is_some());
         assert!(detect_syntax(Path::new("/a/config.toml"), "toml", None).is_some());
         assert!(detect_syntax(Path::new("/a/app.ts"), "ts", None).is_some());
         assert!(detect_syntax(Path::new("/a/main.go"), "go", None).is_some());

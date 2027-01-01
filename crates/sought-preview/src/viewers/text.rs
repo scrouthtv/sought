@@ -1,4 +1,4 @@
-use crate::block_cache::{BlockCache, BLOCK_SIZE};
+use crate::block_cache::BLOCK_SIZE;
 use crate::cursor::{
     byte_idx_to_char_idx, char_idx_to_byte_idx, primary_modifier, TextCursorState, TextPos,
     Utf8ChunkDecoder,
@@ -49,8 +49,11 @@ const MULTI_CLICK_MAX_DIST_SQ: f32 = 36.0;
 /// Seekable files larger than 2 MiB automatically use a Total Commander Lister–style O(1)-RAM
 /// sliding byte window paired with a byte-mapped virtual scrollbar.
 const TEXT_WINDOWED_THRESHOLD: u64 = 2 * 1024 * 1024;
-/// Sliding window size kept in RAM for large seekable text files (128 KiB — fast <0.5 ms reads).
-const TEXT_WINDOW_BYTES: usize = 128 * 1024;
+/// Sliding window size kept in RAM for large seekable text files (64 KiB — ~1,000–1,500 lines,
+/// aligned 1:1 with `BLOCK_SIZE` for sub-millisecond reads & background decodes).
+const TEXT_WINDOW_BYTES: usize = BLOCK_SIZE;
+/// Number of pre-decoded 64 KiB text windows kept in LRU RAM (~1 MiB max) for 0 ms scrubbing.
+const DECODED_WINDOW_CACHE_CAP: usize = 16;
 /// Maximum RAM retained for non-seekable / streaming-only files before trimming old lines.
 const TEXT_STREAM_MAX_RAM_BYTES: usize = 4 * 1024 * 1024;
 
@@ -247,8 +250,54 @@ struct DecodedTextChunk {
     partial_line: String,
     partial_line_chars: usize,
     stream: TextStreamState,
-    /// Raw bytes for 64 KiB block caching when operating in windowed mode.
-    raw_bytes: Option<Vec<u8>>,
+}
+
+#[derive(Clone)]
+struct CachedDecodedWindow {
+    buffer: String,
+    line_ranges: Vec<(usize, usize)>,
+    line_char_lens: Vec<usize>,
+    line_byte_offsets: Vec<u64>,
+    partial_line: String,
+    partial_line_chars: usize,
+    max_line_chars: usize,
+    window_base: u64,
+    window_end: u64,
+    eof: bool,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct DecodedWindowCache {
+    entries: HashMap<u64, CachedDecodedWindow>,
+    clock: u64,
+}
+
+impl DecodedWindowCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.clock = 0;
+    }
+
+    fn get(&mut self, aligned_start: u64) -> Option<CachedDecodedWindow> {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        let entry = self.entries.get_mut(&aligned_start)?;
+        entry.last_used = tick;
+        Some(entry.clone())
+    }
+
+    fn insert(&mut self, aligned_start: u64, mut window: CachedDecodedWindow) {
+        self.clock = self.clock.wrapping_add(1);
+        window.last_used = self.clock;
+        if self.entries.len() >= DECODED_WINDOW_CACHE_CAP
+            && !self.entries.contains_key(&aligned_start)
+            && let Some((&evict_key, _)) = self.entries.iter().min_by_key(|(_, e)| e.last_used)
+        {
+            self.entries.remove(&evict_key);
+        }
+        self.entries.insert(aligned_start, window);
+    }
 }
 
 type DecodedLines = (String, Vec<(usize, usize)>, Vec<usize>, Vec<u64>);
@@ -450,10 +499,6 @@ fn read_and_decode_text_task(
         let partial_line = stream.partial_line.clone();
         let partial_line_chars = stream.partial_line_chars;
 
-        let keep_raw = replace_window
-            || (seekable && total_size.is_some_and(|t| t > TEXT_WINDOWED_THRESHOLD));
-        let raw_bytes = keep_raw.then_some(bytes);
-
         PreviewEvent::Opaque {
             generation,
             payload: Arc::new(Mutex::new(Some(DecodedTextChunk {
@@ -472,7 +517,6 @@ fn read_and_decode_text_task(
                 partial_line,
                 partial_line_chars,
                 stream,
-                raw_bytes,
             }))),
         }
     })
@@ -493,6 +537,9 @@ struct TextInstance {
     line_byte_offsets: Vec<u64>,
     pending_scroll_byte: Option<u64>,
     pending_virtual_ratio: Option<f32>,
+    /// Ignore the next programmatic `Scrolled` event for edge-sliding so `VirtualScrollTo`
+    /// never ping-pongs window reloads.
+    suppress_edge_slide: bool,
     /// Single contiguous backing buffer for all completed lines (avoids per-line heap `String`s).
     buffer: String,
     /// `(start_byte, end_byte)` slices into `buffer`.
@@ -504,8 +551,8 @@ struct TextInstance {
     partial_line: String,
     partial_line_chars: usize,
     stream: TextStreamState,
-    /// Bounded 64 KiB LRU block cache (max 1 MiB) for instant windowed seeks.
-    block_cache: BlockCache,
+    /// Bounded 16-slot LRU cache of pre-decoded 64 KiB windows (~1 MiB max) for 0 ms scrubbing.
+    decoded_cache: DecodedWindowCache,
     scroll_x: f32,
     scroll_y: f32,
     viewport_width: f32,
@@ -538,12 +585,13 @@ impl TextInstance {
         self.partial_line.clear();
         self.partial_line_chars = 0;
         self.stream.reset();
-        self.block_cache.clear();
+        self.decoded_cache.clear();
         self.bytes_loaded = 0;
         self.window_base_offset = 0;
         self.window_end_offset = 0;
         self.pending_scroll_byte = None;
         self.pending_virtual_ratio = None;
+        self.suppress_edge_slide = false;
         self.cursor.reset();
     }
 
@@ -603,29 +651,6 @@ impl TextInstance {
         (pos, thumb_ratio)
     }
 
-    fn cache_aligned_blocks(&mut self, base_offset: u64, bytes: &[u8]) {
-        let bs_u64 = BLOCK_SIZE as u64;
-        let aligned_start = (base_offset / bs_u64) * bs_u64;
-        let first_skip = if base_offset == aligned_start {
-            0
-        } else {
-            (aligned_start + bs_u64 - base_offset) as usize
-        };
-        let mut rel = first_skip;
-        while rel < bytes.len() {
-            let block_off = base_offset + rel as u64;
-            let end = (rel + BLOCK_SIZE).min(bytes.len());
-            let slice = &bytes[rel..end];
-            let is_eof_block = self
-                .total_size
-                .is_some_and(|t| block_off + slice.len() as u64 >= t);
-            if slice.len() == BLOCK_SIZE || is_eof_block {
-                self.block_cache.insert(block_off, slice.to_vec());
-            }
-            rel += BLOCK_SIZE;
-        }
-    }
-
     fn seek_window(
         &mut self,
         ctx: &PreviewContext,
@@ -639,52 +664,55 @@ impl TextInstance {
         if total < u64::MAX && read_start + TEXT_WINDOW_BYTES as u64 > total {
             read_start = total.saturating_sub(TEXT_WINDOW_BYTES as u64);
         }
-        // Align read start down to 64 KiB boundary so reads hit/populate the LRU BlockCache cleanly.
         let bs_u64 = BLOCK_SIZE as u64;
         let aligned_start = (read_start / bs_u64) * bs_u64;
-        let want_end = (read_start.saturating_add(TEXT_WINDOW_BYTES as u64)).min(total);
-        let want_len = want_end
-            .saturating_sub(aligned_start)
-            .min((TEXT_WINDOW_BYTES + BLOCK_SIZE) as u64) as usize;
+        let read_len = if clamped_target >= aligned_start + TEXT_WINDOW_BYTES as u64 {
+            TEXT_WINDOW_BYTES * 2
+        } else {
+            TEXT_WINDOW_BYTES
+        };
 
-        if want_len > 0 {
-            let mut cached_bytes = vec![0u8; want_len];
-            let got = self.block_cache.read_into(aligned_start, &mut cached_bytes);
-            if got == want_len {
-                let bytes_len = cached_bytes.len() as u64;
-                let eof = total < u64::MAX && aligned_start.saturating_add(bytes_len) >= total;
-                let skip = snap_window_to_line_start(&cached_bytes, aligned_start);
-                let window_base = aligned_start.saturating_add(skip as u64);
-                let window_end = aligned_start.saturating_add(bytes_len);
-                let mut stream = TextStreamState::default();
-                let (
-                    completed_buf,
-                    completed_ranges,
-                    completed_char_lens,
-                    completed_byte_offsets,
-                ) = stream.decode_chunk(&cached_bytes[skip..], window_base, eof);
-                let partial_line = stream.partial_line.clone();
-                let partial_line_chars = stream.partial_line_chars;
-                self.pending_scroll_byte = Some(clamped_target);
-                return self.apply_decoded_chunk(DecodedTextChunk {
-                    offset: aligned_start,
-                    bytes_len,
-                    total_size: self.total_size,
-                    eof,
-                    seekable: true,
-                    replace_window: true,
-                    window_base,
-                    window_end,
-                    completed_buf,
-                    completed_ranges,
-                    completed_char_lens,
-                    completed_byte_offsets,
-                    partial_line,
-                    partial_line_chars,
-                    stream,
-                    raw_bytes: None,
-                });
-            }
+        // O(1) RAM fast path: reuse pre-decoded window with zero UTF-8 decoding on the UI thread.
+        if let Some(cached) = self.decoded_cache.get(aligned_start)
+            && clamped_target >= cached.window_base
+            && (clamped_target < cached.window_end || cached.eof)
+        {
+            self.buffer = cached.buffer;
+            self.line_ranges = cached.line_ranges;
+            self.line_char_lens = cached.line_char_lens;
+            self.line_byte_offsets = cached.line_byte_offsets;
+            self.partial_line = cached.partial_line;
+            self.partial_line_chars = cached.partial_line_chars;
+            self.max_line_chars = cached.max_line_chars;
+            self.window_base_offset = cached.window_base;
+            self.window_end_offset = cached.window_end;
+            self.bytes_loaded = cached.window_end;
+            self.eof = cached.eof;
+            self.cursor.clear_selection();
+
+            let line_h = self.effective_line_height();
+            let vp_h = if self.viewport_height > 0.0 {
+                self.viewport_height
+            } else {
+                600.0
+            };
+            let max_scroll =
+                (self.displayed_line_count() as f32 * line_h + 12.0 - vp_h).max(0.0);
+            let target_line = self
+                .line_byte_offsets
+                .partition_point(|&b| b <= clamped_target)
+                .saturating_sub(1);
+            self.scroll_y = (target_line as f32 * line_h).clamp(0.0, max_scroll);
+            self.cursor.cursor = TextPos {
+                line: target_line.min(self.displayed_line_count().saturating_sub(1)),
+                col: 0,
+            };
+            self.suppress_edge_slide = true;
+            let x = if self.word_wrap { 0.0 } else { self.scroll_x };
+            return operation::scroll_to(
+                Id::from(self.scroll_id.clone()),
+                AbsoluteOffset { x, y: self.scroll_y },
+            );
         }
 
         self.loading = true;
@@ -692,7 +720,7 @@ impl TextInstance {
         read_and_decode_text_task(
             ctx,
             aligned_start,
-            want_len.max(TEXT_WINDOW_BYTES),
+            read_len,
             TextStreamState::default(),
             true,
         )
@@ -702,9 +730,6 @@ impl TextInstance {
         self.seekable = chunk.seekable;
         self.total_size = chunk.total_size;
         self.eof = chunk.eof;
-        if let Some(raw) = &chunk.raw_bytes {
-            self.cache_aligned_blocks(chunk.offset, raw);
-        }
 
         if chunk.replace_window || self.is_windowed() {
             self.buffer = chunk.completed_buf;
@@ -726,6 +751,25 @@ impl TextInstance {
             self.bytes_loaded = chunk.window_end;
             self.cursor.clear_selection();
 
+            if chunk.offset.is_multiple_of(BLOCK_SIZE as u64) {
+                self.decoded_cache.insert(
+                    chunk.offset,
+                    CachedDecodedWindow {
+                        buffer: self.buffer.clone(),
+                        line_ranges: self.line_ranges.clone(),
+                        line_char_lens: self.line_char_lens.clone(),
+                        line_byte_offsets: self.line_byte_offsets.clone(),
+                        partial_line: self.partial_line.clone(),
+                        partial_line_chars: self.partial_line_chars,
+                        max_line_chars: self.max_line_chars,
+                        window_base: self.window_base_offset,
+                        window_end: self.window_end_offset,
+                        eof: self.eof,
+                        last_used: 0,
+                    },
+                );
+            }
+
             let mut tasks = Vec::new();
             let line_h = self.effective_line_height();
             let vp_h = if self.viewport_height > 0.0 {
@@ -746,6 +790,7 @@ impl TextInstance {
                     col: 0,
                 };
                 let x = if self.word_wrap { 0.0 } else { self.scroll_x };
+                self.suppress_edge_slide = true;
                 tasks.push(operation::scroll_to(
                     Id::from(self.scroll_id.clone()),
                     AbsoluteOffset { x, y: self.scroll_y },
@@ -1428,6 +1473,11 @@ impl TextLineCache {
             return self.entries.get_mut(&key).expect("just verified key");
         }
         let display = if content.is_empty() { " " } else { content };
+        let shaping = if display.is_ascii() {
+            adv_text::Shaping::Basic
+        } else {
+            adv_text::Shaping::Auto
+        };
         let mut paragraph = adv_text::paragraph::Plain::default();
         paragraph.update(AdvText {
             content: display,
@@ -1437,7 +1487,7 @@ impl TextLineCache {
             font,
             align_x: adv_text::Alignment::Default,
             align_y: Vertical::Top,
-            shaping: adv_text::Shaping::Auto,
+            shaping,
             wrapping: text::Wrapping::None,
         });
         let min_text_width = paragraph.min_bounds().width;
@@ -1979,15 +2029,18 @@ impl PreviewInstance for TextInstance {
                 self.content_width = vp.content_bounds().width;
                 self.content_height = vp.content_bounds().height;
                 if self.is_windowed() {
-                    if !self.loading && self.content_height > 0.0 {
+                    if self.suppress_edge_slide {
+                        self.suppress_edge_slide = false;
+                        return Task::none();
+                    }
+                    if !self.loading && self.content_height > self.viewport_height * 1.5 {
                         let near_bottom =
                             self.scroll_y + self.viewport_height >= self.content_height * 0.90;
                         let near_top = self.scroll_y <= self.content_height * 0.10;
                         if near_bottom && !self.eof {
                             let top_byte = self.current_top_byte();
                             return self.seek_window(ctx, top_byte, 1);
-                        }
-                        if near_top && self.window_base_offset > 0 {
+                        } else if near_top && self.window_base_offset > 0 {
                             let top_byte = self.current_top_byte();
                             return self.seek_window(ctx, top_byte, 3);
                         }
@@ -2028,6 +2081,7 @@ impl PreviewInstance for TextInstance {
                     let max_scroll =
                         (self.displayed_line_count() as f32 * line_h + 12.0 - vp_h).max(0.0);
                     self.scroll_y = (target_line as f32 * line_h).clamp(0.0, max_scroll);
+                    self.suppress_edge_slide = true;
                     let x = if self.word_wrap { 0.0 } else { self.scroll_x };
                     return operation::scroll_to(
                         Id::from(self.scroll_id.clone()),
@@ -2595,7 +2649,6 @@ mod tests {
             partial_line: String::new(),
             partial_line_chars: 0,
             stream: TextStreamState::default(),
-            raw_bytes: None,
         };
         let _ = inst.apply_decoded_chunk(chunk);
         assert!(inst.is_windowed());

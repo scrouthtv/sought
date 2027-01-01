@@ -3,7 +3,7 @@ use crate::pan_zoom::{PanZoomArea, PanZoomState};
 use crate::registry::{
     PreviewContext, PreviewEvent, PreviewInstance, PreviewModule, SearchOutcome, SearchQuery,
 };
-use crate::stream::{load_document_task, run_preview_worker, search_utf8_stream};
+use crate::stream::{run_preview_worker, search_utf8_stream};
 use crate::styles::{centered_message, divider_style, to_color, too_large_view};
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
@@ -17,10 +17,18 @@ use iced::{
     Background, Border, Color, ContentFit, Element, Event, Length, Padding, Point, Rectangle,
     Shadow, Size, Task,
 };
-use sought_fs::format_size;
+use sought_fs::{format_size, spawn_worker, WorkerError, WorkerLane};
 use sought_theme::AppPalette;
 use std::io::Cursor;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+
+/// Cap the GPU display texture's longest edge at 2048 px so 24–100 MP images upload a crisp
+/// ≤ 16 MiB texture instead of stalling `wgpu` with 150–400 MiB RGBA uploads, while retaining
+/// the full-resolution zero-copy RGBA buffer for pixel-exact `Ctrl+C` cropping.
+const MAX_DISPLAY_DIM: u32 = 2048;
+const IMAGE_READ_STEP: usize = 512 * 1024;
+const IMAGE_PROGRESS_STEP: u64 = 2 * 1024 * 1024;
 
 /// Built-in image viewer accepting `image/*` (including raster formats and SVG).
 pub struct ImageModule;
@@ -136,15 +144,37 @@ fn pixel_rect_to_screen(rect: PixelRect, displayed: Rectangle, img_w: u32, img_h
     )
 }
 
-fn crop_and_encode_png(rgba: &image::RgbaImage, rect: PixelRect) -> Result<Vec<u8>, String> {
-    let x = rect.x.min(rgba.width());
-    let y = rect.y.min(rgba.height());
-    let w = rect.w.min(rgba.width().saturating_sub(x));
-    let h = rect.h.min(rgba.height().saturating_sub(y));
+struct DecodedRgba {
+    width: u32,
+    height: u32,
+    handle: iced_image::Handle,
+}
+
+fn crop_and_encode_png(rgba: &DecodedRgba, rect: PixelRect) -> Result<Vec<u8>, String> {
+    let x = rect.x.min(rgba.width);
+    let y = rect.y.min(rgba.height);
+    let w = rect.w.min(rgba.width.saturating_sub(x));
+    let h = rect.h.min(rgba.height.saturating_sub(y));
     if w == 0 || h == 0 {
         return Err("Selection is empty".to_string());
     }
-    let cropped = image::imageops::crop_imm(rgba, x, y, w, h).to_image();
+    let src: &[u8] = match &rgba.handle {
+        iced_image::Handle::Rgba { pixels, .. } => pixels.as_ref(),
+        _ => return Err("Image buffer unavailable".to_string()),
+    };
+    let stride = rgba.width as usize * 4;
+    let row_bytes = w as usize * 4;
+    let mut cropped_raw = Vec::with_capacity(row_bytes * h as usize);
+    for row in y..(y + h) {
+        let start = row as usize * stride + x as usize * 4;
+        let end = start + row_bytes;
+        if end > src.len() {
+            return Err("Image buffer truncated".to_string());
+        }
+        cropped_raw.extend_from_slice(&src[start..end]);
+    }
+    let cropped = image::RgbaImage::from_raw(w, h, cropped_raw)
+        .ok_or_else(|| "Failed to construct cropped image".to_string())?;
     let mut buf = Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(cropped)
         .write_to(&mut buf, image::ImageFormat::Png)
@@ -152,10 +182,254 @@ fn crop_and_encode_png(rgba: &image::RgbaImage, rect: PixelRect) -> Result<Vec<u
     Ok(buf.into_inner())
 }
 
+/// Scan the JPEG APP1 (`Exif\0\0`) segment in `bytes` for an embedded JPEG thumbnail
+/// (`FF D8 ... FF D9`) so huge camera JPEGs can paint an instant preview in < 5 ms while the
+/// full-resolution image streams and decodes in the background.
+fn extract_exif_jpeg_thumbnail(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < 20 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut pos = 2usize;
+    while pos + 4 <= bytes.len() {
+        if bytes[pos] != 0xFF {
+            return None;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return None;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        // Stop at Start of Scan (SOS) or EOI.
+        if marker == 0xDA || marker == 0xD9 {
+            return None;
+        }
+        if pos + 2 > bytes.len() {
+            return None;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            return None;
+        }
+        let seg_data = &bytes[pos + 2..pos + seg_len];
+        if marker == 0xE1 && seg_data.starts_with(b"Exif\0\0") {
+            let exif = &seg_data[6..];
+            // Find embedded JPEG SOI (`FF D8 FF`) followed by EOI (`FF D9`).
+            if let Some(soi) = exif.windows(3).position(|w| w == [0xFF, 0xD8, 0xFF])
+                && let Some(rel_eoi) = exif[soi + 3..]
+                    .windows(2)
+                    .rposition(|w| w == [0xFF, 0xD9])
+            {
+                let end = soi + 3 + rel_eoi + 2;
+                if end - soi >= 64 {
+                    return Some(&exif[soi..end]);
+                }
+            }
+        }
+        pos += seg_len;
+    }
+    None
+}
+
+fn decode_raster_to_payload(bytes: &[u8]) -> ImagePayload {
+    match image::load_from_memory(bytes) {
+        Ok(img) => {
+            let rgba = img.to_rgba8();
+            let orig_w = rgba.width();
+            let orig_h = rgba.height();
+            let display_handle = if orig_w.max(orig_h) > MAX_DISPLAY_DIM {
+                let scale = MAX_DISPLAY_DIM as f32 / orig_w.max(orig_h) as f32;
+                let dw = ((orig_w as f32 * scale).round() as u32).max(1);
+                let dh = ((orig_h as f32 * scale).round() as u32).max(1);
+                let resized = image::imageops::resize(
+                    &rgba,
+                    dw,
+                    dh,
+                    image::imageops::FilterType::Triangle,
+                );
+                iced_image::Handle::from_rgba(dw, dh, resized.into_raw())
+            } else {
+                // Zero-copy: share the underlying `Bytes` inside `Handle::Rgba` via O(1) clone.
+                let full_handle = iced_image::Handle::from_rgba(orig_w, orig_h, rgba.into_raw());
+                return ImagePayload::Decoded {
+                    rgba: Arc::new(DecodedRgba {
+                        width: orig_w,
+                        height: orig_h,
+                        handle: full_handle.clone(),
+                    }),
+                    handle: full_handle,
+                    bytes_len: bytes.len() as u64,
+                };
+            };
+            let full_handle = iced_image::Handle::from_rgba(orig_w, orig_h, rgba.into_raw());
+            ImagePayload::Decoded {
+                rgba: Arc::new(DecodedRgba {
+                    width: orig_w,
+                    height: orig_h,
+                    handle: full_handle,
+                }),
+                handle: display_handle,
+                bytes_len: bytes.len() as u64,
+            }
+        }
+        Err(err) => ImagePayload::DecodeFailed(format!("Failed to decode image: {err}")),
+    }
+}
+
+/// Stream, optionally paint an embedded EXIF thumbnail on chunk 1, and decode a raster or SVG
+/// image in a single background worker without redundant UI-thread round-trips.
+fn load_and_decode_image_task(
+    ctx: &PreviewContext,
+    is_svg: bool,
+    force_override: bool,
+) -> Task<PreviewEvent> {
+    let fs = Arc::clone(&ctx.fs);
+    let path = ctx.path.clone();
+    let cancel = Arc::clone(&ctx.cancel);
+    let generation = ctx.generation;
+    let max_bytes = (ctx.config.clamped_max_auto_load_mb() as u64) * 1024 * 1024;
+
+    use iced::futures::{executor::block_on, stream, SinkExt, StreamExt};
+
+    let produce = move |mut tx: iced::futures::channel::mpsc::Sender<PreviewEvent>| {
+        if cancel.load(Ordering::Acquire) || tx.is_closed() {
+            return;
+        }
+        let total_size = fs.file_size(&path).ok();
+        if !force_override
+            && let Some(size) = total_size
+            && size > max_bytes
+        {
+            let _ = block_on(tx.send(PreviewEvent::DocumentTooLarge {
+                generation,
+                file_size: size,
+                limit_bytes: max_bytes,
+            }));
+            return;
+        }
+
+        let mut reader = match fs.open_read(&path) {
+            Ok(r) => r,
+            Err(message) => {
+                let _ = block_on(tx.send(PreviewEvent::LoadError { generation, message }));
+                return;
+            }
+        };
+
+        let initial_cap = total_size
+            .map(|s| (s.min(max_bytes) as usize).min(64 * 1024 * 1024))
+            .unwrap_or(0);
+        let mut bytes = Vec::with_capacity(initial_cap);
+        let mut chunk = vec![0u8; IMAGE_READ_STEP];
+        let mut last_report = 0u64;
+        let mut checked_exif = is_svg;
+
+        loop {
+            if cancel.load(Ordering::Acquire) || tx.is_closed() {
+                return;
+            }
+            let n = match reader.read(&mut chunk) {
+                Ok(n) => n,
+                Err(err) => {
+                    let _ = block_on(tx.send(PreviewEvent::LoadError {
+                        generation,
+                        message: format!("Read error: {err}"),
+                    }));
+                    return;
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            let next_len = bytes.len() as u64 + n as u64;
+            if !force_override && next_len > max_bytes {
+                let _ = block_on(tx.send(PreviewEvent::DocumentTooLarge {
+                    generation,
+                    file_size: total_size.unwrap_or(next_len),
+                    limit_bytes: max_bytes,
+                }));
+                return;
+            }
+            bytes.extend_from_slice(&chunk[..n]);
+
+            // For large JPEGs (> 512 KiB), paint the embedded EXIF thumbnail immediately while
+            // the rest of the file finishes streaming and decoding.
+            if !checked_exif && bytes.len() >= 64 * 1024 {
+                checked_exif = true;
+                if total_size.is_none_or(|s| s > 512 * 1024)
+                    && let Some(thumb) = extract_exif_jpeg_thumbnail(&bytes)
+                    && let Ok(img) = image::load_from_memory(thumb)
+                {
+                    let rgba = img.to_rgba8();
+                    let handle =
+                        iced_image::Handle::from_rgba(rgba.width(), rgba.height(), rgba.into_raw());
+                    let _ = tx.try_send(PreviewEvent::Opaque {
+                        generation,
+                        payload: Arc::new(ImagePayload::Preview { handle }),
+                    });
+                }
+            }
+
+            if next_len - last_report >= IMAGE_PROGRESS_STEP {
+                last_report = next_len;
+                let _ = tx.try_send(PreviewEvent::DocumentProgress {
+                    generation,
+                    bytes_loaded: next_len,
+                    total_size,
+                });
+            }
+        }
+
+        if cancel.load(Ordering::Acquire) || tx.is_closed() {
+            return;
+        }
+        if is_svg {
+            let _ = block_on(tx.send(PreviewEvent::DocumentLoaded { generation, bytes }));
+        } else {
+            let payload = decode_raster_to_payload(&bytes);
+            if !cancel.load(Ordering::Acquire) {
+                let _ = block_on(tx.send(PreviewEvent::Opaque {
+                    generation,
+                    payload: Arc::new(payload),
+                }));
+            }
+        }
+    };
+
+    let failed = move |error: WorkerError| PreviewEvent::LoadError {
+        generation,
+        message: error.to_string(),
+    };
+    Task::stream(stream::once(async move {
+        let (mut tx, rx) = iced::futures::channel::mpsc::channel(4);
+        match spawn_worker(WorkerLane::Stream, move || {
+            let sender = tx.clone();
+            if let Err(error) = sought_fs::run_worker_job(|| produce(sender)) {
+                let _ = block_on(tx.send(failed(error)));
+            }
+        }) {
+            Ok(job) => rx
+                .map(move |event| {
+                    let _keep_alive = &job;
+                    event
+                })
+                .left_stream(),
+            Err(error) => stream::once(async move { failed(error) }).right_stream(),
+        }
+    })
+    .flatten())
+}
+
 enum ImagePayload {
-    Decoded {
-        rgba: Arc<image::RgbaImage>,
+    Preview {
         handle: iced_image::Handle,
+    },
+    Decoded {
+        rgba: Arc<DecodedRgba>,
+        handle: iced_image::Handle,
+        bytes_len: u64,
     },
     DecodeFailed(String),
 }
@@ -431,7 +705,7 @@ struct ImageInstance {
     is_svg: bool,
     bytes_len: u64,
     pan_zoom: PanZoomState,
-    decoded_rgba: Option<Arc<image::RgbaImage>>,
+    decoded_rgba: Option<Arc<DecodedRgba>>,
     img_size: Option<(u32, u32)>,
     sel_anchor: Option<(u32, u32)>,
     sel_cursor: Option<(u32, u32)>,
@@ -469,7 +743,7 @@ impl PreviewInstance for ImageInstance {
         self.decoded_rgba = None;
         self.img_size = None;
         self.clear_selection();
-        load_document_task(ctx, false)
+        load_and_decode_image_task(ctx, self.is_svg, false)
     }
 
     fn update(&mut self, ctx: &PreviewContext, event: PreviewEvent) -> Task<PreviewEvent> {
@@ -479,10 +753,13 @@ impl PreviewInstance for ImageInstance {
                 bytes_loaded,
                 total_size,
             } if generation == ctx.generation => {
-                self.state = ImageState::Progress {
-                    loaded: bytes_loaded,
-                    total: total_size,
-                };
+                // Keep showing an instant EXIF preview thumbnail if one is already on screen.
+                if !matches!(self.state, ImageState::Raster(_)) {
+                    self.state = ImageState::Progress {
+                        loaded: bytes_loaded,
+                        total: total_size,
+                    };
+                }
                 Task::none()
             }
             PreviewEvent::DocumentTooLarge {
@@ -505,31 +782,10 @@ impl PreviewInstance for ImageInstance {
                     self.state = ImageState::Svg(svg::Handle::from_memory(bytes));
                     Task::none()
                 } else {
-                    // Decode raster image ONCE off the UI thread so neither the UI/render thread
-                    // nor a duplicate worker pass decodes the same image twice.
                     let generation = ctx.generation;
-                    run_preview_worker(generation, move || match image::load_from_memory(&bytes) {
-                        Ok(img) => {
-                            let rgba = img.to_rgba8();
-                            let handle = iced_image::Handle::from_rgba(
-                                rgba.width(),
-                                rgba.height(),
-                                rgba.as_raw().clone(),
-                            );
-                            PreviewEvent::Opaque {
-                                generation,
-                                payload: Arc::new(ImagePayload::Decoded {
-                                    rgba: Arc::new(rgba),
-                                    handle,
-                                }),
-                            }
-                        }
-                        Err(err) => PreviewEvent::Opaque {
-                            generation,
-                            payload: Arc::new(ImagePayload::DecodeFailed(format!(
-                                "Failed to decode image: {err}"
-                            ))),
-                        },
+                    run_preview_worker(generation, move || PreviewEvent::Opaque {
+                        generation,
+                        payload: Arc::new(decode_raster_to_payload(&bytes)),
                     })
                 }
             }
@@ -539,8 +795,18 @@ impl PreviewInstance for ImageInstance {
             } if generation == ctx.generation => {
                 if let Some(img_payload) = payload.downcast_ref::<ImagePayload>() {
                     match img_payload {
-                        ImagePayload::Decoded { rgba, handle } => {
-                            self.img_size = Some((rgba.width(), rgba.height()));
+                        ImagePayload::Preview { handle } => {
+                            if !matches!(self.state, ImageState::Raster(_)) {
+                                self.state = ImageState::Raster(handle.clone());
+                            }
+                        }
+                        ImagePayload::Decoded {
+                            rgba,
+                            handle,
+                            bytes_len,
+                        } => {
+                            self.bytes_len = *bytes_len;
+                            self.img_size = Some((rgba.width, rgba.height));
                             self.decoded_rgba = Some(Arc::clone(rgba));
                             self.state = ImageState::Raster(handle.clone());
                         }
@@ -586,7 +852,7 @@ impl PreviewInstance for ImageInstance {
             }
             PreviewEvent::ForceLoad => {
                 self.state = ImageState::Loading;
-                load_document_task(ctx, true)
+                load_and_decode_image_task(ctx, self.is_svg, true)
             }
             PreviewEvent::PanZoom(ev) => {
                 self.pan_zoom.apply(ev);
@@ -889,8 +1155,13 @@ mod tests {
 
         // Crop & PNG encode round-trip.
         let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 0, 128, 255]));
+        let decoded_rgba = DecodedRgba {
+            width: 16,
+            height: 16,
+            handle: iced_image::Handle::from_rgba(16, 16, img.into_raw()),
+        };
         let png = crop_and_encode_png(
-            &img,
+            &decoded_rgba,
             PixelRect {
                 x: 2,
                 y: 4,
