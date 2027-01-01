@@ -554,7 +554,7 @@ pub(crate) fn local_open_stamp(file: &File) -> std::io::Result<Option<crate::Mov
 }
 
 #[cfg(unix)]
-fn stamp_from_metadata(metadata: &fs::Metadata) -> Option<crate::MoveSourceStamp> {
+pub(crate) fn stamp_from_metadata(metadata: &fs::Metadata) -> Option<crate::MoveSourceStamp> {
     use std::os::unix::fs::MetadataExt;
     if !metadata.is_file() && !metadata.is_dir() {
         return None;

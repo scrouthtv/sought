@@ -427,14 +427,12 @@ impl crate::StagedWrite for MockStagedWrite {
 
         let Self { fs, path, buf } = *self;
         let mut state = fs.state.lock().unwrap();
-        let destination = if state.dirs.contains(&path) {
+        let destination = if state.meta.get(&path).is_some_and(|meta| meta.is_symlink) {
+            WriteDestination::Other
+        } else if state.dirs.contains(&path) {
             WriteDestination::Directory
         } else if state.files.contains_key(&path) {
-            if state.meta.get(&path).is_some_and(|meta| meta.is_symlink) {
-                WriteDestination::Other
-            } else {
-                WriteDestination::File(state.revisions.get(&path).copied().map(mock_revision))
-            }
+            WriteDestination::File(state.revisions.get(&path).copied().map(mock_revision))
         } else {
             WriteDestination::Absent
         };

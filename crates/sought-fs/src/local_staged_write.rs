@@ -68,7 +68,16 @@ pub(crate) fn inspect(path: &Path) -> Result<WriteDestination, LookupError> {
     }
     // Local file identity and stat times give a change detector. Even an atomic
     // rename cannot compare this token atomically on all supported systems.
-    let stamp = crate::local::local_move_stamp(path).map_err(LookupError::from_io)?;
+    #[cfg(unix)]
+    let stamp = crate::local::stamp_from_metadata(&metadata);
+    #[cfg(not(unix))]
+    let stamp = match crate::local::local_move_stamp(path) {
+        Ok(stamp) => stamp,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(WriteDestination::Absent);
+        }
+        Err(error) => return Err(LookupError::from_io(error)),
+    };
     Ok(WriteDestination::File(
         stamp.filter(|stamp| !stamp.directory).map(revision),
     ))
@@ -89,6 +98,8 @@ struct Stage {
     directory: PathBuf,
     path: PathBuf,
     cleaned: bool,
+    #[cfg(windows)]
+    published_link: bool,
 }
 
 impl Stage {
@@ -104,7 +115,8 @@ impl Stage {
             return Ok(());
         }
         #[cfg(windows)]
-        if let Ok(metadata) = fs::symlink_metadata(&self.path)
+        if !self.published_link
+            && let Ok(metadata) = fs::symlink_metadata(&self.path)
             && metadata.is_file()
             && metadata.permissions().readonly()
         {
@@ -134,6 +146,7 @@ impl Drop for Stage {
 }
 
 struct LocalStagedWrite {
+    // Close the writer before Stage::drop removes the directory on Windows.
     writer: File,
     stage: Stage,
     destination: PathBuf,
@@ -174,6 +187,8 @@ pub(crate) fn begin(
             path: directory.join("file"),
             directory,
             cleaned: false,
+            #[cfg(windows)]
+            published_link: false,
         };
         let writer = OpenOptions::new()
             .write(true)
@@ -223,7 +238,7 @@ impl StagedWrite for LocalStagedWrite {
     }
 
     fn commit(
-        self: Box<Self>,
+        mut self: Box<Self>,
         expected: &ExpectedDestination,
         context: &RequestContext,
     ) -> CommitOutcome {
@@ -253,23 +268,38 @@ impl StagedWrite for LocalStagedWrite {
         }
 
         let published = match expected {
-            ExpectedDestination::Replace(_) => fs::rename(&self.stage.path, destination),
+            ExpectedDestination::Replace(_) => {
+                fs::rename(&self.stage.path, destination).map(|()| false)
+            }
             ExpectedDestination::Absent => rename_noreplace(&self.stage.path, destination)
                 .and_then(|renamed| {
                     if renamed {
-                        Ok(())
+                        Ok(false)
                     } else {
-                        fs::hard_link(&self.stage.path, destination)
+                        fs::hard_link(&self.stage.path, destination).map(|()| true)
                     }
                 }),
         };
         match published {
-            Ok(()) => CommitOutcome::Committed {
-                revision: crate::local::local_open_stamp(&self.writer)
-                    .ok()
-                    .flatten()
-                    .map(revision),
-            },
+            Ok(linked) => {
+                if linked {
+                    #[cfg(windows)]
+                    {
+                        self.stage.published_link = true;
+                    }
+                    // Unlinking the private name changes ctime on Unix. A cleanup
+                    // retry after returning must not make the reported stamp stale.
+                    if self.stage.cleanup().is_err() {
+                        return CommitOutcome::Committed { revision: None };
+                    }
+                }
+                CommitOutcome::Committed {
+                    revision: crate::local::local_open_stamp(&self.writer)
+                        .ok()
+                        .flatten()
+                        .map(revision),
+                }
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => CommitOutcome::Conflict,
             Err(error) => {
                 let error = publication_error(error);
@@ -294,10 +324,23 @@ impl StagedWrite for LocalStagedWrite {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<bool> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
+    noreplace_result(renameat_with(
+        CWD,
+        source,
+        CWD,
+        destination,
+        RenameFlags::NOREPLACE,
+    ))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn noreplace_result(result: Result<(), rustix::io::Errno>) -> io::Result<bool> {
     use rustix::io::Errno;
-    match renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE) {
+    match result {
         Ok(()) => Ok(true),
         Err(Errno::XDEV | Errno::NOSYS | Errno::OPNOTSUPP | Errno::INVAL) => Ok(false),
+        #[cfg(target_os = "macos")]
+        Err(Errno::NOTSUP) => Ok(false),
         Err(error) => Err(error.into()),
     }
 }
@@ -335,4 +378,51 @@ pub(crate) fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) fn rename_noreplace(_source: &Path, _destination: &Path) -> io::Result<bool> {
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ambiguous_publication_errors_remain_distinct_from_definite_denial() {
+        for kind in [
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::Interrupted,
+        ] {
+            assert_eq!(
+                publication_error(io::Error::from(kind)).kind,
+                LookupErrorKind::Offline
+            );
+        }
+        assert_eq!(
+            publication_error(io::Error::from(io::ErrorKind::PermissionDenied)).kind,
+            LookupErrorKind::PermissionDenied
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn unavailable_noreplace_support_falls_back_but_conflicts_do_not() {
+        use rustix::io::Errno;
+        assert!(noreplace_result(Ok(())).unwrap());
+        for errno in [
+            Errno::NOTSUP,
+            Errno::OPNOTSUPP,
+            Errno::XDEV,
+            Errno::NOSYS,
+            Errno::INVAL,
+        ] {
+            assert!(!noreplace_result(Err(errno)).unwrap());
+        }
+        assert_eq!(
+            noreplace_result(Err(Errno::EXIST)).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            publication_error(Errno::STALE.into()).kind,
+            LookupErrorKind::Offline
+        );
+    }
 }

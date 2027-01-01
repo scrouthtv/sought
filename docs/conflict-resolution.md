@@ -15,6 +15,7 @@ Conflict handling is split cleanly between the headless filesystem crate (`sough
 | File | Responsibility |
 | --- | --- |
 | `crates/sought-fs/src/staged_write.rs` | Defines expected destination conditions and the staged writer’s publication outcomes. |
+| `crates/sought-fs/src/local_staged_write.rs` | Implements local staging, publication and cleanup. |
 | `crates/sought-fs/src/local.rs` | `LocalFs::stat_entry` using `symlink_metadata`/`metadata`. |
 | `crates/sought-fs/src/mock.rs` | `MockFs::stat_entry` using in-memory `MockState` for deterministic tests and screenshots. |
 | `crates/sought-fs/src/ops.rs` | Defines `ConflictResolution`, `FileConflict`, `auto_rename_path`, `start_copy_interactive`, `start_move_interactive`, and the `Condvar`-based pause/resume protocol. |
@@ -75,7 +76,7 @@ sequenceDiagram
 
 ---
 
-## Publication and cancellation
+### Publication and cancellation
 
 Copy and streaming move open a destination-side stage using `begin_staged_write`. Flush checks buffered writes. Only `commit` publishes the data. Use `abort` for pre-publication cancellation and failures. The provider can return a confirmed commit with a new revision, an abort, a destination conflict, a definite failure, or an unknown outcome.
 
