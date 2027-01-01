@@ -664,6 +664,7 @@ fn placeholder_file_entry(path: &Path) -> sought_fs::FileEntry {
         attr_text: String::new(),
         modified: None,
         mime_type: None,
+        flags: sought_fs::EntryFlags::default(),
     }
 }
 
@@ -1375,7 +1376,9 @@ impl Sought {
         for tab in self.left.tabs.iter().chain(&self.right.tabs) {
             push_seeded(tab.cwd.clone());
             for hist in &tab.history.entries {
-                push_seeded(hist.clone());
+                if let Some(path) = hist.local_path() {
+                    push_seeded(path);
+                }
             }
         }
 
