@@ -1,3 +1,4 @@
+pub(crate) mod block_cache;
 pub(crate) mod cursor;
 pub mod pan_zoom;
 pub mod previewer;

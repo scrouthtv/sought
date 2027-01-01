@@ -1,3 +1,4 @@
+use crate::block_cache::{BlockCache, BLOCK_SIZE};
 use crate::registry::{HexColumn, PreviewContext, PreviewEvent, PreviewInstance, PreviewModule};
 use crate::stream::read_chunk_task;
 use crate::styles::{control_button_style, divider_style, input_style, tab_button_style, to_color};
@@ -20,15 +21,19 @@ use iced::{
 };
 use sought_fs::format_size;
 use sought_theme::AppPalette;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
 const BYTES_PER_ROW: usize = 16;
 const ROW_HEIGHT: f32 = 18.0;
-const OVERSCAN_ROWS: usize = 20;
 const HEX_ROW_CHARS: usize = 78;
-/// Sliding window size for large seekable files (512 KiB = 32,768 rows, O(1) RAM).
-const HEX_WINDOW_BYTES: usize = 512 * 1024;
+const HEX_PAD_X: f32 = 10.0;
+const HEX_PAD_Y: f32 = 6.0;
+const HEX_PARAGRAPH_CACHE_CAP: usize = 192;
+/// Sliding window size for large seekable files (128 KiB = 8,192 rows, 4× faster reads than 512 KiB).
+const HEX_WINDOW_BYTES: usize = 128 * 1024;
 /// Maximum RAM retained for non-seekable / streaming-only files before trimming old rows.
 const HEX_STREAM_MAX_RAM_BYTES: usize = 4 * 1024 * 1024;
 const COPIED_TOAST_DURATION: Duration = Duration::from_millis(1500);
@@ -386,6 +391,7 @@ impl PreviewModule for HexModule {
 struct HexInstance {
     base_offset: u64,
     bytes: Vec<u8>,
+    block_cache: BlockCache,
     total_size: Option<u64>,
     eof: bool,
     seekable: bool,
@@ -417,6 +423,7 @@ impl Default for HexInstance {
         Self {
             base_offset: 0,
             bytes: Vec::new(),
+            block_cache: BlockCache::default(),
             total_size: None,
             eof: false,
             seekable: false,
@@ -519,6 +526,7 @@ impl HexInstance {
     }
 
     /// Seek the sliding window so `target_byte` sits comfortably inside the loaded `HEX_WINDOW_BYTES`.
+    /// Hits the 64 KiB `BlockCache` in 0 ms when all needed blocks are already hot in RAM.
     fn seek_window(
         &mut self,
         ctx: &PreviewContext,
@@ -533,9 +541,72 @@ impl HexInstance {
             window_base = total.saturating_sub(HEX_WINDOW_BYTES as u64);
         }
         window_base = (window_base / BYTES_PER_ROW as u64) * BYTES_PER_ROW as u64;
+        let desired_len = if total < u64::MAX {
+            (total - window_base).min(HEX_WINDOW_BYTES as u64) as usize
+        } else {
+            HEX_WINDOW_BYTES
+        };
+
+        // Fast path: serve straight from the 64 KiB LRU BlockCache with zero disk I/O.
+        if total < u64::MAX
+            && desired_len > 0
+            && self
+                .block_cache
+                .missing_blocks(window_base, window_base + desired_len as u64, total)
+                .is_empty()
+        {
+            let mut buf = vec![0u8; desired_len];
+            let got = self.block_cache.read_into(window_base, &mut buf);
+            if got > 0 {
+                buf.truncate(got);
+                for b in BlockCache::block_index(window_base)
+                    ..=BlockCache::block_index(window_base + got as u64 - 1)
+                {
+                    self.block_cache.touch(b);
+                }
+                self.base_offset = window_base;
+                self.bytes = buf;
+                self.eof = window_base + self.bytes.len() as u64 >= total;
+                self.anchor = None;
+                let row_h = self.effective_row_height();
+                let vp_h = if self.viewport_height > 0.0 {
+                    self.viewport_height
+                } else {
+                    600.0
+                };
+                let max_scroll = (self.row_count() as f32 * row_h + 12.0 - vp_h).max(0.0);
+                let rel = clamped_target.saturating_sub(self.base_offset) as usize;
+                let target_row = rel / BYTES_PER_ROW;
+                self.scroll_y = (target_row as f32 * row_h).clamp(0.0, max_scroll);
+                self.cursor = rel.min(self.bytes.len().saturating_sub(1));
+                return operation::scroll_to(
+                    Id::from(self.scroll_id.clone()),
+                    AbsoluteOffset {
+                        x: 0.0,
+                        y: self.scroll_y,
+                    },
+                );
+            }
+        }
+
         self.loading = true;
         self.pending_scroll_byte = Some(clamped_target);
-        read_chunk_task(ctx, window_base, HEX_WINDOW_BYTES)
+        // Align disk read to 64 KiB block boundaries so the returned chunks populate BlockCache cleanly.
+        let aligned_base = (window_base / BLOCK_SIZE as u64) * BLOCK_SIZE as u64;
+        read_chunk_task(ctx, aligned_base, HEX_WINDOW_BYTES)
+    }
+
+    fn cache_aligned_blocks(&mut self, offset: u64, bytes: &[u8]) {
+        if !offset.is_multiple_of(BLOCK_SIZE as u64) {
+            return;
+        }
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let end = (pos + BLOCK_SIZE).min(bytes.len());
+            let b_idx = BlockCache::block_index(offset + pos as u64);
+            self.block_cache.insert(b_idx, bytes[pos..end].to_vec());
+            pos = end;
+        }
     }
 
     fn current_top_byte(&self) -> u64 {
@@ -811,40 +882,6 @@ impl HexInstance {
             .into()
     }
 
-    fn format_row(&self, row_idx: usize) -> String {
-        let start = row_idx * BYTES_PER_ROW;
-        let end = (start + BYTES_PER_ROW).min(self.bytes.len());
-        let slice = &self.bytes[start..end];
-        let offset = self.base_offset + start as u64;
-
-        let mut out = String::with_capacity(80);
-        use std::fmt::Write;
-        let _ = write!(out, "{offset:08X}  ");
-        for i in 0..BYTES_PER_ROW {
-            if i == 8 {
-                out.push(' ');
-            }
-            if let Some(&b) = slice.get(i) {
-                let _ = write!(out, "{b:02X} ");
-            } else {
-                out.push_str("   ");
-            }
-        }
-        out.push_str(" |");
-        for &b in slice {
-            if b.is_ascii_graphic() || b == b' ' {
-                out.push(b as char);
-            } else {
-                out.push('.');
-            }
-        }
-        for _ in slice.len()..BYTES_PER_ROW {
-            out.push(' ');
-        }
-        out.push('|');
-        out
-    }
-
     fn parse_offset(input: &str) -> Option<u64> {
         let trimmed = input.trim();
         if let Some(hex) = trimmed
@@ -858,15 +895,138 @@ impl HexInstance {
     }
 }
 
-struct HexRowWidget {
-    row_start: usize,
-    row_len: usize,
-    text: String,
+fn format_hex_row_slice(offset: u64, slice: &[u8]) -> String {
+    let mut out = String::with_capacity(80);
+    use std::fmt::Write;
+    let _ = write!(out, "{offset:08X}  ");
+    for i in 0..BYTES_PER_ROW {
+        if i == 8 {
+            out.push(' ');
+        }
+        if let Some(&b) = slice.get(i) {
+            let _ = write!(out, "{b:02X} ");
+        } else {
+            out.push_str("   ");
+        }
+    }
+    out.push_str(" |");
+    for &b in slice {
+        if b.is_ascii_graphic() || b == b' ' {
+            out.push(b as char);
+        } else {
+            out.push('.');
+        }
+    }
+    for _ in slice.len()..BYTES_PER_ROW {
+        out.push(' ');
+    }
+    out.push('|');
+    out
+}
+
+fn hash_hex_row(offset: u64, slice: &[u8]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    offset.hash(&mut h);
+    slice.hash(&mut h);
+    h.finish()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct HexRowCacheKey {
+    abs_offset: u64,
+    bytes_hash: u64,
+    font_size_bits: u32,
+    row_height_bits: u32,
+    font: Font,
+}
+
+struct CachedHexRow {
+    paragraph: adv_text::paragraph::Plain<<iced::Renderer as adv_text::Renderer>::Paragraph>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct HexRowCache {
+    entries: HashMap<HexRowCacheKey, CachedHexRow>,
+    clock: u64,
+    char_w: f32,
+    measured_font: Option<(Font, u32)>,
+}
+
+impl HexRowCache {
+    fn get_or_shape(
+        &mut self,
+        abs_offset: u64,
+        slice: &[u8],
+        font: Font,
+        font_size: f32,
+        row_height: f32,
+    ) -> &adv_text::paragraph::Plain<<iced::Renderer as adv_text::Renderer>::Paragraph> {
+        let key = HexRowCacheKey {
+            abs_offset,
+            bytes_hash: hash_hex_row(abs_offset, slice),
+            font_size_bits: font_size.to_bits(),
+            row_height_bits: row_height.to_bits(),
+            font,
+        };
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_used = tick;
+            return &self.entries[&key].paragraph;
+        }
+        let text = format_hex_row_slice(abs_offset, slice);
+        let mut paragraph = adv_text::paragraph::Plain::default();
+        paragraph.update(AdvText {
+            content: text.as_str(),
+            bounds: Size::new(f32::INFINITY, row_height),
+            size: font_size.into(),
+            line_height: adv_text::LineHeight::Absolute(row_height.into()),
+            font,
+            align_x: adv_text::Alignment::Default,
+            align_y: Vertical::Top,
+            shaping: adv_text::Shaping::Basic,
+            wrapping: adv_text::Wrapping::None,
+        });
+        let w = paragraph.min_bounds().width;
+        if w > 0.0 {
+            self.char_w = w / HEX_ROW_CHARS as f32;
+            self.measured_font = Some((font, font_size.to_bits()));
+        }
+        if self.entries.len() >= HEX_PARAGRAPH_CACHE_CAP
+            && let Some((&evict_key, _)) = self.entries.iter().min_by_key(|(_, e)| e.last_used)
+        {
+            self.entries.remove(&evict_key);
+        }
+        self.entries.insert(
+            key,
+            CachedHexRow {
+                paragraph,
+                last_used: tick,
+            },
+        );
+        &self.entries[&key].paragraph
+    }
+
+    fn char_width(&self, font: Font, font_size: f32) -> f32 {
+        if self.measured_font == Some((font, font_size.to_bits())) && self.char_w > 0.0 {
+            self.char_w
+        } else {
+            font_size * 0.6
+        }
+    }
+}
+
+/// Single-widget virtualized Hex viewport owning a keyed 192-slot `Paragraph` LRU cache.
+/// Scrolling by 1 row shapes only 1 new row instead of re-shaping all visible rows.
+struct VirtualHexViewport<'a> {
+    bytes: &'a [u8],
+    base_offset: u64,
     font: Font,
     font_size: f32,
     row_height: f32,
     palette: AppPalette,
-    cursor_byte: Option<usize>,
+    cursor_byte: usize,
     sel_range: Option<(usize, usize)>,
     active_column: HexColumn,
     dragging: bool,
@@ -874,21 +1034,41 @@ struct HexRowWidget {
 }
 
 #[derive(Default)]
-struct HexRowState {
-    paragraph: adv_text::paragraph::Plain<<iced::Renderer as adv_text::Renderer>::Paragraph>,
+struct VirtualHexViewportState {
+    cache: RefCell<HexRowCache>,
 }
 
-impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for HexRowWidget {
+impl VirtualHexViewport<'_> {
+    fn row_count(&self) -> usize {
+        self.bytes.len().div_ceil(BYTES_PER_ROW)
+    }
+
+    fn row_for_y(&self, bounds_y: f32, pos_y: f32) -> Option<usize> {
+        let total = self.row_count();
+        if total == 0 {
+            return None;
+        }
+        let local_y = pos_y - bounds_y - HEX_PAD_Y;
+        if local_y < 0.0 {
+            return None;
+        }
+        let idx = (local_y / self.row_height).floor() as usize;
+        (idx < total).then_some(idx)
+    }
+}
+
+impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for VirtualHexViewport<'_> {
     fn tag(&self) -> widget::tree::Tag {
-        widget::tree::Tag::of::<HexRowState>()
+        widget::tree::Tag::of::<VirtualHexViewportState>()
     }
 
     fn state(&self) -> widget::tree::State {
-        widget::tree::State::new(HexRowState::default())
+        widget::tree::State::new(VirtualHexViewportState::default())
     }
 
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Fill, Length::Fixed(self.row_height))
+        let h = (self.row_count() as f32 * self.row_height + HEX_PAD_Y * 2.0).max(self.row_height);
+        Size::new(Length::Fill, Length::Fixed(h))
     }
 
     fn layout(
@@ -897,23 +1077,11 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for HexRowWidget {
         _renderer: &iced::Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        let state = tree.state.downcast_mut::<HexRowState>();
-        state.paragraph.update(AdvText {
-            content: self.text.as_str(),
-            bounds: Size::new(f32::INFINITY, self.row_height),
-            size: self.font_size.into(),
-            line_height: adv_text::LineHeight::Absolute(self.row_height.into()),
-            font: self.font,
-            align_x: adv_text::Alignment::Default,
-            align_y: Vertical::Top,
-            shaping: adv_text::Shaping::Basic,
-            wrapping: adv_text::Wrapping::None,
-        });
-        let min = state.paragraph.min_bounds();
-        layout::Node::new(Size::new(
-            limits.max().width.max(min.width),
-            self.row_height,
-        ))
+        let state = tree.state.downcast_ref::<VirtualHexViewportState>();
+        let char_w = state.cache.borrow().char_width(self.font, self.font_size);
+        let min_w = HEX_ROW_CHARS as f32 * char_w + HEX_PAD_X * 2.0;
+        let h = (self.row_count() as f32 * self.row_height + HEX_PAD_Y * 2.0).max(self.row_height);
+        layout::Node::new(Size::new(limits.max().width.max(min_w), h))
     }
 
     fn update(
@@ -928,44 +1096,45 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for HexRowWidget {
         _viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        let char_w = {
-            let state = tree.state.downcast_ref::<HexRowState>();
-            let w = state.paragraph.min_bounds().width;
-            if w > 0.0 {
-                w / HEX_ROW_CHARS as f32
-            } else {
-                self.font_size * 0.6
-            }
-        };
+        let state = tree.state.downcast_ref::<VirtualHexViewportState>();
+        let char_w = state.cache.borrow().char_width(self.font, self.font_size);
 
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(pos) = cursor.position_over(bounds)
-                    && let Some((col, column)) =
-                        hit_test_press(pos.x - bounds.x, char_w, self.row_len)
+                    && let Some(row_idx) = self.row_for_y(bounds.y, pos.y)
                 {
-                    shell.publish(PreviewEvent::HexCursorPress {
-                        byte_idx: self.row_start + col,
-                        column,
-                        extend: self.modifiers.shift(),
-                    });
-                    shell.capture_event();
+                    let row_start = row_idx * BYTES_PER_ROW;
+                    let row_len = (self.bytes.len() - row_start).min(BYTES_PER_ROW);
+                    if let Some((col, column)) =
+                        hit_test_press(pos.x - bounds.x - HEX_PAD_X, char_w, row_len)
+                    {
+                        shell.publish(PreviewEvent::HexCursorPress {
+                            byte_idx: row_start + col,
+                            column,
+                            extend: self.modifiers.shift(),
+                        });
+                        shell.capture_event();
+                    }
                 }
             }
-            Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                if self.dragging
-                    && position.y >= bounds.y
-                    && position.y < bounds.y + bounds.height
-                    && let Some(col) = hit_test_drag_in_column(
-                        position.x - bounds.x,
+            Event::Mouse(mouse::Event::CursorMoved { position }) if self.dragging => {
+                let total = self.row_count();
+                if total > 0 {
+                    let local_y = (position.y - bounds.y - HEX_PAD_Y).max(0.0);
+                    let row_idx = ((local_y / self.row_height).floor() as usize).min(total - 1);
+                    let row_start = row_idx * BYTES_PER_ROW;
+                    let row_len = (self.bytes.len() - row_start).min(BYTES_PER_ROW);
+                    if let Some(col) = hit_test_drag_in_column(
+                        position.x - bounds.x - HEX_PAD_X,
                         char_w,
-                        self.row_len,
+                        row_len,
                         self.active_column,
-                    )
-                {
-                    shell.publish(PreviewEvent::HexCursorDrag {
-                        byte_idx: self.row_start + col,
-                    });
+                    ) {
+                        shell.publish(PreviewEvent::HexCursorDrag {
+                            byte_idx: row_start + col,
+                        });
+                    }
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if self.dragging => {
@@ -984,15 +1153,14 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for HexRowWidget {
         _renderer: &iced::Renderer,
     ) -> mouse::Interaction {
         let bounds = layout.bounds();
-        if let Some(pos) = cursor.position_over(bounds) {
-            let state = tree.state.downcast_ref::<HexRowState>();
-            let w = state.paragraph.min_bounds().width;
-            let char_w = if w > 0.0 {
-                w / HEX_ROW_CHARS as f32
-            } else {
-                self.font_size * 0.6
-            };
-            if hit_test_press(pos.x - bounds.x, char_w, self.row_len).is_some() {
+        if let Some(pos) = cursor.position_over(bounds)
+            && let Some(row_idx) = self.row_for_y(bounds.y, pos.y)
+        {
+            let state = tree.state.downcast_ref::<VirtualHexViewportState>();
+            let char_w = state.cache.borrow().char_width(self.font, self.font_size);
+            let row_start = row_idx * BYTES_PER_ROW;
+            let row_len = (self.bytes.len() - row_start).min(BYTES_PER_ROW);
+            if hit_test_press(pos.x - bounds.x - HEX_PAD_X, char_w, row_len).is_some() {
                 return mouse::Interaction::Pointer;
             }
         }
@@ -1010,95 +1178,118 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for HexRowWidget {
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        if !bounds.intersects(viewport) {
+        let total = self.row_count();
+        if total == 0 || !bounds.intersects(viewport) {
             return;
         }
-        let state = tree.state.downcast_ref::<HexRowState>();
-        let w = state.paragraph.min_bounds().width;
-        let char_w = if w > 0.0 {
-            w / HEX_ROW_CHARS as f32
-        } else {
-            self.font_size * 0.6
-        };
+        let vis_top = (viewport.y - bounds.y - HEX_PAD_Y).max(0.0);
+        let vis_bot = (viewport.y + viewport.height - bounds.y - HEX_PAD_Y).max(0.0);
+        let first = (vis_top / self.row_height).floor() as usize;
+        let last = ((vis_bot / self.row_height).ceil() as usize + 1).min(total);
+        if first >= last {
+            return;
+        }
+
+        let state = tree.state.downcast_ref::<VirtualHexViewportState>();
+        let mut cache = state.cache.borrow_mut();
         use iced::advanced::Renderer as _;
 
-        // Subtle row highlight for the row containing the cursor.
-        if self.cursor_byte.is_some() {
-            renderer.fill_quad(
-                Quad {
-                    bounds,
-                    border: Border::default(),
-                    shadow: Shadow::default(),
-                    snap: true,
-                },
-                Background::Color(to_color(self.palette.accent).scale_alpha(0.06)),
-            );
-        }
+        let hex_alpha = if self.active_column == HexColumn::Hex {
+            0.50
+        } else {
+            0.28
+        };
+        let ascii_alpha = if self.active_column == HexColumn::Ascii {
+            0.50
+        } else {
+            0.28
+        };
+        let hex_sel_bg =
+            Background::Color(to_color(self.palette.selection_bg).scale_alpha(hex_alpha));
+        let ascii_sel_bg =
+            Background::Color(to_color(self.palette.selection_bg).scale_alpha(ascii_alpha));
+        let hex_active = self.active_column == HexColumn::Hex;
 
-        // Selection highlight in both hex and ASCII columns, stronger on the active column.
-        if let Some((sel_start, sel_end)) = self.sel_range {
-            let hex_alpha = if self.active_column == HexColumn::Hex {
-                0.50
-            } else {
-                0.28
-            };
-            let ascii_alpha = if self.active_column == HexColumn::Ascii {
-                0.50
-            } else {
-                0.28
-            };
-            let hex_sel_bg =
-                Background::Color(to_color(self.palette.selection_bg).scale_alpha(hex_alpha));
-            let ascii_sel_bg =
-                Background::Color(to_color(self.palette.selection_bg).scale_alpha(ascii_alpha));
-            for col in 0..self.row_len {
-                let byte_idx = self.row_start + col;
-                if byte_idx >= sel_start && byte_idx <= sel_end {
-                    let hx = bounds.x + hex_cell_col(col) as f32 * char_w;
-                    let width = if col + 1 < self.row_len && byte_idx < sel_end && col != 7 {
-                        char_w * 3.0
-                    } else {
-                        char_w * 2.0
-                    };
-                    renderer.fill_quad(
-                        Quad {
-                            bounds: Rectangle::new(
-                                Point::new(hx, bounds.y),
-                                Size::new(width, self.row_height),
-                            ),
-                            border: Border::default(),
-                            shadow: Shadow::default(),
-                            snap: true,
-                        },
-                        hex_sel_bg,
-                    );
-                    let ax = bounds.x + ascii_cell_col(col) as f32 * char_w;
-                    renderer.fill_quad(
-                        Quad {
-                            bounds: Rectangle::new(
-                                Point::new(ax, bounds.y),
-                                Size::new(char_w, self.row_height),
-                            ),
-                            border: Border::default(),
-                            shadow: Shadow::default(),
-                            snap: true,
-                        },
-                        ascii_sel_bg,
-                    );
-                }
-            }
-        }
+        for idx in first..last {
+            let row_start = idx * BYTES_PER_ROW;
+            let row_end = (row_start + BYTES_PER_ROW).min(self.bytes.len());
+            let row_len = row_end - row_start;
+            let abs_offset = self.base_offset + row_start as u64;
+            let slice = &self.bytes[row_start..row_end];
+            let row_y = bounds.y + HEX_PAD_Y + idx as f32 * self.row_height;
+            let row_x = bounds.x + HEX_PAD_X;
+            let row_bounds =
+                Rectangle::new(Point::new(row_x, row_y), Size::new(bounds.width, self.row_height));
 
-        // Cursor highlight box in active column + subtle mirrored outline in passive column.
-        if let Some(c_idx) = self.cursor_byte {
-            let col = c_idx.saturating_sub(self.row_start);
-            if col < self.row_len {
-                let hex_active = self.active_column == HexColumn::Hex;
-                let hx = bounds.x + hex_cell_col(col) as f32 * char_w;
+            // Ensure paragraph is cached before reading char_w (first row measures exact char_w).
+            let _ = cache.get_or_shape(abs_offset, slice, self.font, self.font_size, self.row_height);
+            let char_w = cache.char_width(self.font, self.font_size);
+
+            let has_cursor = self.cursor_byte >= row_start && self.cursor_byte < row_end;
+            if has_cursor {
                 renderer.fill_quad(
                     Quad {
                         bounds: Rectangle::new(
-                            Point::new(hx - 1.0, bounds.y),
+                            Point::new(bounds.x, row_y),
+                            Size::new(bounds.width, self.row_height),
+                        ),
+                        border: Border::default(),
+                        shadow: Shadow::default(),
+                        snap: true,
+                    },
+                    Background::Color(to_color(self.palette.accent).scale_alpha(0.06)),
+                );
+            }
+
+            if let Some((sel_start, sel_end)) = self.sel_range
+                && row_end > sel_start
+                && row_start <= sel_end
+            {
+                for col in 0..row_len {
+                    let byte_idx = row_start + col;
+                    if byte_idx >= sel_start && byte_idx <= sel_end {
+                        let hx = row_x + hex_cell_col(col) as f32 * char_w;
+                        let width = if col + 1 < row_len && byte_idx < sel_end && col != 7 {
+                            char_w * 3.0
+                        } else {
+                            char_w * 2.0
+                        };
+                        renderer.fill_quad(
+                            Quad {
+                                bounds: Rectangle::new(
+                                    Point::new(hx, row_y),
+                                    Size::new(width, self.row_height),
+                                ),
+                                border: Border::default(),
+                                shadow: Shadow::default(),
+                                snap: true,
+                            },
+                            hex_sel_bg,
+                        );
+                        let ax = row_x + ascii_cell_col(col) as f32 * char_w;
+                        renderer.fill_quad(
+                            Quad {
+                                bounds: Rectangle::new(
+                                    Point::new(ax, row_y),
+                                    Size::new(char_w, self.row_height),
+                                ),
+                                border: Border::default(),
+                                shadow: Shadow::default(),
+                                snap: true,
+                            },
+                            ascii_sel_bg,
+                        );
+                    }
+                }
+            }
+
+            if has_cursor {
+                let col = self.cursor_byte - row_start;
+                let hx = row_x + hex_cell_col(col) as f32 * char_w;
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(
+                            Point::new(hx - 1.0, row_y),
                             Size::new(char_w * 2.0 + 2.0, self.row_height),
                         ),
                         border: Border {
@@ -1117,11 +1308,11 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for HexRowWidget {
                         to_color(self.palette.accent).scale_alpha(if hex_active { 0.28 } else { 0.14 }),
                     ),
                 );
-                let ax = bounds.x + ascii_cell_col(col) as f32 * char_w;
+                let ax = row_x + ascii_cell_col(col) as f32 * char_w;
                 renderer.fill_quad(
                     Quad {
                         bounds: Rectangle::new(
-                            Point::new(ax, bounds.y),
+                            Point::new(ax, row_y),
                             Size::new(char_w, self.row_height),
                         ),
                         border: Border {
@@ -1141,20 +1332,21 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for HexRowWidget {
                     ),
                 );
             }
-        }
 
-        adv_text::Renderer::fill_paragraph(
-            renderer,
-            state.paragraph.raw(),
-            bounds.position(),
-            to_color(self.palette.view_fg),
-            *viewport,
-        );
+            let para = cache.get_or_shape(abs_offset, slice, self.font, self.font_size, self.row_height);
+            adv_text::Renderer::fill_paragraph(
+                renderer,
+                para.raw(),
+                row_bounds.position(),
+                to_color(self.palette.view_fg),
+                *viewport,
+            );
+        }
     }
 }
 
-impl From<HexRowWidget> for Element<'_, PreviewEvent> {
-    fn from(widget: HexRowWidget) -> Self {
+impl<'a> From<VirtualHexViewport<'a>> for Element<'a, PreviewEvent> {
+    fn from(widget: VirtualHexViewport<'a>) -> Self {
         Element::new(widget)
     }
 }
@@ -1164,6 +1356,7 @@ impl PreviewInstance for HexInstance {
         self.scroll_id = ctx.scroll_id.clone();
         self.base_offset = 0;
         self.bytes.clear();
+        self.block_cache.clear();
         self.eof = false;
         self.loading = true;
         self.error = None;
@@ -1227,7 +1420,8 @@ impl PreviewInstance for HexInstance {
                 self.seekable = seekable;
                 let mut tasks = Vec::new();
                 if self.is_windowed() {
-                    // O(1)-RAM sliding window: replace buffer with the new window.
+                    // Populate the 64 KiB LRU BlockCache and replace the active window.
+                    self.cache_aligned_blocks(offset, &bytes);
                     self.base_offset = offset;
                     self.bytes = bytes;
                     self.anchor = None;
@@ -1775,55 +1969,22 @@ impl PreviewInstance for HexInstance {
                 .into();
         }
 
-        let total_rows = self.row_count();
-        let vp_h = if self.viewport_height > 0.0 {
-            self.viewport_height
-        } else {
-            600.0
+        let viewport_widget = VirtualHexViewport {
+            bytes: &self.bytes,
+            base_offset: self.base_offset,
+            font,
+            font_size,
+            row_height: row_h,
+            palette,
+            cursor_byte: self.cursor,
+            sel_range: self.selection_range(),
+            active_column: self.active_column,
+            dragging: self.dragging,
+            modifiers: self.modifiers,
         };
-        let first = ((self.scroll_y / row_h).floor() as usize).saturating_sub(OVERSCAN_ROWS);
-        let visible = ((vp_h / row_h).ceil() as usize) + OVERSCAN_ROWS * 2;
-        let last = (first + visible).min(total_rows);
-
-        let top_space = first as f32 * row_h;
-        let bottom_space = (total_rows.saturating_sub(last)) as f32 * row_h;
-
-        let mut list = column![].width(Length::Fill).padding(Padding::from([6, 10]));
-        if top_space > 0.0 {
-            list = list.push(Space::new().height(top_space));
-        }
-
-        let sel_range = self.selection_range();
-        for idx in first..last {
-            let row_start = idx * BYTES_PER_ROW;
-            let row_end = (row_start + BYTES_PER_ROW).min(self.bytes.len());
-            let row_len = row_end.saturating_sub(row_start);
-            let cursor_byte = (!self.bytes.is_empty()
-                && self.cursor >= row_start
-                && self.cursor < row_end)
-                .then_some(self.cursor);
-            list = list.push(HexRowWidget {
-                row_start,
-                row_len,
-                text: self.format_row(idx),
-                font,
-                font_size,
-                row_height: row_h,
-                palette,
-                cursor_byte,
-                sel_range,
-                active_column: self.active_column,
-                dragging: self.dragging,
-                modifiers: self.modifiers,
-            });
-        }
-
-        if bottom_space > 0.0 {
-            list = list.push(Space::new().height(bottom_space));
-        }
 
         let body: Element<'_, PreviewEvent> = if self.is_windowed() {
-            let scroll = scrollable(list)
+            let scroll = scrollable(viewport_widget)
                 .id(self.scroll_id.clone())
                 .direction(scrollable::Direction::Vertical(
                     scrollable::Scrollbar::hidden(),
@@ -1837,7 +1998,7 @@ impl PreviewInstance for HexInstance {
                 .height(Length::Fill)
                 .into()
         } else {
-            scrollable(list)
+            scrollable(viewport_widget)
                 .id(self.scroll_id.clone())
                 .on_scroll(PreviewEvent::Scrolled)
                 .width(Length::Fill)

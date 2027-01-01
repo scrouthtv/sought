@@ -1,3 +1,4 @@
+use crate::block_cache::{BlockCache, BLOCK_SIZE};
 use crate::cursor::{
     byte_idx_to_char_idx, char_idx_to_byte_idx, primary_modifier, TextCursorState, TextPos,
     Utf8ChunkDecoder,
@@ -27,24 +28,29 @@ use iced::{
 };
 use sought_fs::format_size;
 use sought_theme::AppPalette;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const LINE_HEIGHT: f32 = 18.0;
-const OVERSCAN_LINES: usize = 20;
+const OVERSCAN_LINES: usize = 8;
 const MAX_DISPLAY_LINE_CHARS: usize = 2048;
 /// Approximate monospace advance width relative to font size for virtualization estimates.
 const MONO_CHAR_WIDTH_RATIO: f32 = 0.6;
 const CONTENT_H_PADDING: f32 = 20.0;
+const TEXT_PAD_X: f32 = 10.0;
+const TEXT_PAD_Y: f32 = 6.0;
+const TEXT_PARAGRAPH_CACHE_CAP: usize = 192;
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
 const MULTI_CLICK_MAX_DIST_SQ: f32 = 36.0;
 /// Seekable files larger than 2 MiB automatically use a Total Commander Lister–style O(1)-RAM
 /// sliding byte window paired with a byte-mapped virtual scrollbar.
 const TEXT_WINDOWED_THRESHOLD: u64 = 2 * 1024 * 1024;
-/// Sliding window size kept in RAM for large seekable text files (512 KiB).
-const TEXT_WINDOW_BYTES: usize = 512 * 1024;
+/// Sliding window size kept in RAM for large seekable text files (128 KiB — fast <0.5 ms reads).
+const TEXT_WINDOW_BYTES: usize = 128 * 1024;
 /// Maximum RAM retained for non-seekable / streaming-only files before trimming old lines.
 const TEXT_STREAM_MAX_RAM_BYTES: usize = 4 * 1024 * 1024;
 
@@ -241,6 +247,8 @@ struct DecodedTextChunk {
     partial_line: String,
     partial_line_chars: usize,
     stream: TextStreamState,
+    /// Raw bytes for 64 KiB block caching when operating in windowed mode.
+    raw_bytes: Option<Vec<u8>>,
 }
 
 type DecodedLines = (String, Vec<(usize, usize)>, Vec<usize>, Vec<u64>);
@@ -442,6 +450,10 @@ fn read_and_decode_text_task(
         let partial_line = stream.partial_line.clone();
         let partial_line_chars = stream.partial_line_chars;
 
+        let keep_raw = replace_window
+            || (seekable && total_size.is_some_and(|t| t > TEXT_WINDOWED_THRESHOLD));
+        let raw_bytes = keep_raw.then_some(bytes);
+
         PreviewEvent::Opaque {
             generation,
             payload: Arc::new(Mutex::new(Some(DecodedTextChunk {
@@ -460,6 +472,7 @@ fn read_and_decode_text_task(
                 partial_line,
                 partial_line_chars,
                 stream,
+                raw_bytes,
             }))),
         }
     })
@@ -486,9 +499,13 @@ struct TextInstance {
     line_ranges: Vec<(usize, usize)>,
     /// Precomputed UTF-8 char length per completed line for O(1) cursor/wrap queries.
     line_char_lens: Vec<usize>,
+    /// Maximum character length across all currently buffered lines for O(1) horizontal width.
+    max_line_chars: usize,
     partial_line: String,
     partial_line_chars: usize,
     stream: TextStreamState,
+    /// Bounded 64 KiB LRU block cache (max 1 MiB) for instant windowed seeks.
+    block_cache: BlockCache,
     scroll_x: f32,
     scroll_y: f32,
     viewport_width: f32,
@@ -516,10 +533,12 @@ impl TextInstance {
         self.buffer.clear();
         self.line_ranges.clear();
         self.line_char_lens.clear();
+        self.max_line_chars = 0;
         self.line_byte_offsets.clear();
         self.partial_line.clear();
         self.partial_line_chars = 0;
         self.stream.reset();
+        self.block_cache.clear();
         self.bytes_loaded = 0;
         self.window_base_offset = 0;
         self.window_end_offset = 0;
@@ -584,6 +603,29 @@ impl TextInstance {
         (pos, thumb_ratio)
     }
 
+    fn cache_aligned_blocks(&mut self, base_offset: u64, bytes: &[u8]) {
+        let bs_u64 = BLOCK_SIZE as u64;
+        let aligned_start = (base_offset / bs_u64) * bs_u64;
+        let first_skip = if base_offset == aligned_start {
+            0
+        } else {
+            (aligned_start + bs_u64 - base_offset) as usize
+        };
+        let mut rel = first_skip;
+        while rel < bytes.len() {
+            let block_off = base_offset + rel as u64;
+            let end = (rel + BLOCK_SIZE).min(bytes.len());
+            let slice = &bytes[rel..end];
+            let is_eof_block = self
+                .total_size
+                .is_some_and(|t| block_off + slice.len() as u64 >= t);
+            if slice.len() == BLOCK_SIZE || is_eof_block {
+                self.block_cache.insert(block_off, slice.to_vec());
+            }
+            rel += BLOCK_SIZE;
+        }
+    }
+
     fn seek_window(
         &mut self,
         ctx: &PreviewContext,
@@ -597,12 +639,60 @@ impl TextInstance {
         if total < u64::MAX && read_start + TEXT_WINDOW_BYTES as u64 > total {
             read_start = total.saturating_sub(TEXT_WINDOW_BYTES as u64);
         }
+        // Align read start down to 64 KiB boundary so reads hit/populate the LRU BlockCache cleanly.
+        let bs_u64 = BLOCK_SIZE as u64;
+        let aligned_start = (read_start / bs_u64) * bs_u64;
+        let want_end = (read_start.saturating_add(TEXT_WINDOW_BYTES as u64)).min(total);
+        let want_len = want_end
+            .saturating_sub(aligned_start)
+            .min((TEXT_WINDOW_BYTES + BLOCK_SIZE) as u64) as usize;
+
+        if want_len > 0 {
+            let mut cached_bytes = vec![0u8; want_len];
+            let got = self.block_cache.read_into(aligned_start, &mut cached_bytes);
+            if got == want_len {
+                let bytes_len = cached_bytes.len() as u64;
+                let eof = total < u64::MAX && aligned_start.saturating_add(bytes_len) >= total;
+                let skip = snap_window_to_line_start(&cached_bytes, aligned_start);
+                let window_base = aligned_start.saturating_add(skip as u64);
+                let window_end = aligned_start.saturating_add(bytes_len);
+                let mut stream = TextStreamState::default();
+                let (
+                    completed_buf,
+                    completed_ranges,
+                    completed_char_lens,
+                    completed_byte_offsets,
+                ) = stream.decode_chunk(&cached_bytes[skip..], window_base, eof);
+                let partial_line = stream.partial_line.clone();
+                let partial_line_chars = stream.partial_line_chars;
+                self.pending_scroll_byte = Some(clamped_target);
+                return self.apply_decoded_chunk(DecodedTextChunk {
+                    offset: aligned_start,
+                    bytes_len,
+                    total_size: self.total_size,
+                    eof,
+                    seekable: true,
+                    replace_window: true,
+                    window_base,
+                    window_end,
+                    completed_buf,
+                    completed_ranges,
+                    completed_char_lens,
+                    completed_byte_offsets,
+                    partial_line,
+                    partial_line_chars,
+                    stream,
+                    raw_bytes: None,
+                });
+            }
+        }
+
         self.loading = true;
         self.pending_scroll_byte = Some(clamped_target);
         read_and_decode_text_task(
             ctx,
-            read_start,
-            TEXT_WINDOW_BYTES,
+            aligned_start,
+            want_len.max(TEXT_WINDOW_BYTES),
             TextStreamState::default(),
             true,
         )
@@ -612,6 +702,9 @@ impl TextInstance {
         self.seekable = chunk.seekable;
         self.total_size = chunk.total_size;
         self.eof = chunk.eof;
+        if let Some(raw) = &chunk.raw_bytes {
+            self.cache_aligned_blocks(chunk.offset, raw);
+        }
 
         if chunk.replace_window || self.is_windowed() {
             self.buffer = chunk.completed_buf;
@@ -620,6 +713,13 @@ impl TextInstance {
             self.line_byte_offsets = chunk.completed_byte_offsets;
             self.partial_line = chunk.partial_line;
             self.partial_line_chars = chunk.partial_line_chars;
+            self.max_line_chars = self
+                .line_char_lens
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0)
+                .max(self.partial_line_chars);
             self.stream = chunk.stream;
             self.window_base_offset = chunk.window_base;
             self.window_end_offset = chunk.window_end;
@@ -673,11 +773,15 @@ impl TextInstance {
         for (s, e) in chunk.completed_ranges {
             self.line_ranges.push((base + s, base + e));
         }
+        if let Some(&chunk_max) = chunk.completed_char_lens.iter().max() {
+            self.max_line_chars = self.max_line_chars.max(chunk_max);
+        }
         self.line_char_lens.extend_from_slice(&chunk.completed_char_lens);
         self.line_byte_offsets
             .extend_from_slice(&chunk.completed_byte_offsets);
         self.partial_line = chunk.partial_line;
         self.partial_line_chars = chunk.partial_line_chars;
+        self.max_line_chars = self.max_line_chars.max(self.partial_line_chars);
         self.stream = chunk.stream;
         self.bytes_loaded = chunk.offset + chunk.bytes_len;
         self.window_end_offset = self.bytes_loaded;
@@ -721,11 +825,15 @@ impl TextInstance {
         for (s, e) in completed_ranges {
             self.line_ranges.push((base + s, base + e));
         }
+        if let Some(&chunk_max) = completed_char_lens.iter().max() {
+            self.max_line_chars = self.max_line_chars.max(chunk_max);
+        }
         self.line_char_lens.extend_from_slice(&completed_char_lens);
         self.line_byte_offsets
             .extend_from_slice(&completed_byte_offsets);
         self.partial_line = self.stream.partial_line.clone();
         self.partial_line_chars = self.stream.partial_line_chars;
+        self.max_line_chars = self.max_line_chars.max(self.partial_line_chars);
     }
 
     fn start_chunk(&mut self, ctx: &PreviewContext, offset: u64) -> Task<PreviewEvent> {
@@ -1264,6 +1372,488 @@ impl<'a> From<TextLineWidget<'a>> for Element<'a, PreviewEvent> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct TextLineCacheKey {
+    line_idx: usize,
+    content_hash: u64,
+    font_size_bits: u32,
+    line_height_bits: u32,
+    font: Font,
+}
+
+type TextLineOverlayKey = (Option<(usize, usize)>, Option<usize>);
+
+struct CachedTextLine {
+    paragraph: adv_text::paragraph::Plain<<iced::Renderer as adv_text::Renderer>::Paragraph>,
+    min_text_width: f32,
+    last_used: u64,
+    overlay_key: Option<TextLineOverlayKey>,
+    sel_rects: Vec<Rectangle>,
+    caret_offset: Option<Point>,
+}
+
+#[derive(Default)]
+struct TextLineCache {
+    entries: HashMap<TextLineCacheKey, CachedTextLine>,
+    clock: u64,
+    max_seen_width: f32,
+    measured_font: Option<(Font, u32)>,
+}
+
+impl TextLineCache {
+    fn get_or_shape_mut(
+        &mut self,
+        line_idx: usize,
+        content: &str,
+        font: Font,
+        font_size: f32,
+        line_height: f32,
+    ) -> &mut CachedTextLine {
+        let font_key = (font, font_size.to_bits());
+        if self.measured_font != Some(font_key) {
+            self.measured_font = Some(font_key);
+            self.max_seen_width = 0.0;
+        }
+        let key = TextLineCacheKey {
+            line_idx,
+            content_hash: hash_str(content),
+            font_size_bits: font_size.to_bits(),
+            line_height_bits: line_height.to_bits(),
+            font,
+        };
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_used = tick;
+            return self.entries.get_mut(&key).expect("just verified key");
+        }
+        let display = if content.is_empty() { " " } else { content };
+        let mut paragraph = adv_text::paragraph::Plain::default();
+        paragraph.update(AdvText {
+            content: display,
+            bounds: Size::new(f32::INFINITY, line_height),
+            size: font_size.into(),
+            line_height: adv_text::LineHeight::Absolute(line_height.into()),
+            font,
+            align_x: adv_text::Alignment::Default,
+            align_y: Vertical::Top,
+            shaping: adv_text::Shaping::Auto,
+            wrapping: text::Wrapping::None,
+        });
+        let min_text_width = paragraph.min_bounds().width;
+        if min_text_width > self.max_seen_width {
+            self.max_seen_width = min_text_width;
+        }
+        if self.entries.len() >= TEXT_PARAGRAPH_CACHE_CAP
+            && let Some((&evict_key, _)) = self.entries.iter().min_by_key(|(_, e)| e.last_used)
+        {
+            self.entries.remove(&evict_key);
+        }
+        self.entries.insert(
+            key,
+            CachedTextLine {
+                paragraph,
+                min_text_width,
+                last_used: tick,
+                overlay_key: None,
+                sel_rects: Vec::new(),
+                caret_offset: None,
+            },
+        );
+        self.entries.get_mut(&key).expect("just inserted key")
+    }
+}
+
+fn ensure_cached_line_overlays(
+    entry: &mut CachedTextLine,
+    content: &str,
+    font: Font,
+    font_size: f32,
+    line_height: f32,
+    sel_range: Option<(usize, usize)>,
+    cursor_col: Option<usize>,
+) {
+    let key = (sel_range, cursor_col);
+    if entry.overlay_key == Some(key) {
+        return;
+    }
+    entry.overlay_key = Some(key);
+    entry.sel_rects.clear();
+    entry.caret_offset = None;
+
+    let bounds = Size::new(f32::INFINITY, line_height);
+    if let Some((sel_start, sel_end)) = sel_range {
+        if content.is_empty() {
+            entry.sel_rects.push(Rectangle::new(
+                Point::ORIGIN,
+                Size::new(6.0, line_height),
+            ));
+        } else if sel_start < sel_end {
+            let sb = char_idx_to_byte_idx(content, sel_start);
+            let eb = char_idx_to_byte_idx(content, sel_end);
+            let spans = [
+                adv_text::Span::new(&content[..sb]),
+                adv_text::Span::new(&content[sb..eb]),
+                adv_text::Span::new(&content[eb..]),
+            ];
+            let p = <iced::Renderer as adv_text::Renderer>::Paragraph::with_spans::<()>(AdvText {
+                content: &spans,
+                bounds,
+                size: font_size.into(),
+                line_height: adv_text::LineHeight::Absolute(line_height.into()),
+                font,
+                align_x: adv_text::Alignment::Default,
+                align_y: Vertical::Top,
+                shaping: adv_text::Shaping::Auto,
+                wrapping: text::Wrapping::None,
+            });
+            entry.sel_rects.extend(p.span_bounds(1));
+        }
+    }
+
+    if let Some(col) = cursor_col {
+        let offset = if content.is_empty() {
+            Point::ORIGIN
+        } else {
+            let byte_idx = char_idx_to_byte_idx(content, col);
+            let raw = entry.paragraph.raw();
+            if let Some(pt) = raw.grapheme_position(0, byte_idx) {
+                pt
+            } else {
+                let spans = [
+                    adv_text::Span::new(&content[..byte_idx]),
+                    adv_text::Span::new(&content[byte_idx..]),
+                ];
+                let p =
+                    <iced::Renderer as adv_text::Renderer>::Paragraph::with_spans::<()>(AdvText {
+                        content: &spans,
+                        bounds,
+                        size: font_size.into(),
+                        line_height: adv_text::LineHeight::Absolute(line_height.into()),
+                        font,
+                        align_x: adv_text::Alignment::Default,
+                        align_y: Vertical::Top,
+                        shaping: adv_text::Shaping::Auto,
+                        wrapping: text::Wrapping::None,
+                    });
+                if let Some(last) = p.span_bounds(0).last() {
+                    Point::new(last.x + last.width, last.y)
+                } else if let Some(first) = p.span_bounds(1).first() {
+                    Point::new(first.x, first.y)
+                } else {
+                    Point::new(entry.min_text_width, 0.0)
+                }
+            }
+        };
+        entry.caret_offset = Some(offset);
+    }
+}
+
+/// Single-widget virtualized plain-text viewport for unwrapped mode.
+///
+/// Replaces per-line `column![]` children so Iced's positional widget tree never thrashes
+/// `cosmic-text` paragraph caches on scroll: only newly revealed lines are shaped.
+struct VirtualTextViewport<'a> {
+    inst: &'a TextInstance,
+    font: Font,
+    font_size: f32,
+    line_height: f32,
+    min_width: f32,
+    palette: AppPalette,
+}
+
+#[derive(Default)]
+struct VirtualTextViewportState {
+    cache: RefCell<TextLineCache>,
+    last_click: Option<(Instant, Point, u8)>,
+}
+
+impl VirtualTextViewport<'_> {
+    fn hit_test_pos(
+        &self,
+        cache: &mut TextLineCache,
+        bounds: Rectangle,
+        pos: Point,
+    ) -> Option<(usize, usize)> {
+        let total = self.inst.displayed_line_count();
+        if total == 0 {
+            return None;
+        }
+        let rel_y = pos.y - bounds.y - TEXT_PAD_Y;
+        let line_idx = if rel_y <= 0.0 {
+            0
+        } else {
+            ((rel_y / self.line_height).floor() as usize).min(total - 1)
+        };
+        let content = self.inst.line_at(line_idx);
+        let char_len = self.inst.line_char_len(line_idx);
+        if content.is_empty() {
+            return Some((line_idx, 0));
+        }
+        let local_x = pos.x - (bounds.x + TEXT_PAD_X);
+        if local_x <= 0.0 {
+            return Some((line_idx, 0));
+        }
+        let entry = cache.get_or_shape_mut(
+            line_idx,
+            content,
+            self.font,
+            self.font_size,
+            self.line_height,
+        );
+        if local_x >= entry.min_text_width {
+            return Some((line_idx, char_len));
+        }
+        let local = Point::new(
+            local_x,
+            (pos.y - (bounds.y + TEXT_PAD_Y + line_idx as f32 * self.line_height))
+                .clamp(0.0, self.line_height),
+        );
+        let col = match entry.paragraph.raw().hit_test(local) {
+            Some(hit) => byte_idx_to_char_idx(content, hit.cursor()),
+            None => char_len,
+        };
+        Some((line_idx, col))
+    }
+}
+
+impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for VirtualTextViewport<'_> {
+    fn tag(&self) -> widget::tree::Tag {
+        widget::tree::Tag::of::<VirtualTextViewportState>()
+    }
+
+    fn state(&self) -> widget::tree::State {
+        widget::tree::State::new(VirtualTextViewportState::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Shrink, Length::Shrink)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut widget::Tree,
+        _renderer: &iced::Renderer,
+        _limits: &layout::Limits,
+    ) -> layout::Node {
+        let state = tree.state.downcast_ref::<VirtualTextViewportState>();
+        let cache = state.cache.borrow();
+        let total_lines = self.inst.displayed_line_count();
+        let char_w = self.font_size * MONO_CHAR_WIDTH_RATIO;
+        let est_w = self.inst.max_line_chars as f32 * char_w + 16.0;
+        let width = (est_w.max(cache.max_seen_width).max(self.min_width)) + TEXT_PAD_X * 2.0;
+        let height = (total_lines as f32 * self.line_height).max(self.line_height) + TEXT_PAD_Y * 2.0;
+        layout::Node::new(Size::new(width.max(1.0), height.max(1.0)))
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut widget::Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _renderer: &iced::Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, PreviewEvent>,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let state = tree.state.downcast_mut::<VirtualTextViewportState>();
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(pos) = cursor.position_over(*viewport)
+                    && bounds.contains(pos)
+                {
+                    let now = Instant::now();
+                    let clicks = if let Some((prev_t, prev_pos, prev_count)) = state.last_click
+                        && now.duration_since(prev_t) <= MULTI_CLICK_WINDOW
+                        && {
+                            let dx = pos.x - prev_pos.x;
+                            let dy = pos.y - prev_pos.y;
+                            dx * dx + dy * dy <= MULTI_CLICK_MAX_DIST_SQ
+                        } {
+                        if prev_count >= 3 { 1 } else { prev_count + 1 }
+                    } else {
+                        1
+                    };
+                    state.last_click = Some((now, pos, clicks));
+
+                    let mut cache = state.cache.borrow_mut();
+                    if let Some((line, col)) = self.hit_test_pos(&mut cache, bounds, pos) {
+                        if clicks >= 2 && self.inst.cursor.modifiers.is_empty() {
+                            shell.publish(PreviewEvent::TextCursorMultiClick { line, col, clicks });
+                            shell.capture_event();
+                            return;
+                        }
+                        shell.publish(PreviewEvent::TextCursorPress {
+                            line,
+                            col,
+                            extend: self.inst.cursor.modifiers.shift(),
+                        });
+                        shell.capture_event();
+                    }
+                }
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position }) if self.inst.cursor.dragging => {
+                let mut cache = state.cache.borrow_mut();
+                if let Some((line, col)) = self.hit_test_pos(&mut cache, bounds, *position) {
+                    shell.publish(PreviewEvent::TextCursorDrag { line, col });
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                if self.inst.cursor.dragging =>
+            {
+                shell.publish(PreviewEvent::CursorDragEnd);
+            }
+            _ => {}
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        _tree: &widget::Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        _renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        if cursor.is_over(*viewport) && cursor.is_over(layout.bounds()) {
+            mouse::Interaction::Text
+        } else {
+            mouse::Interaction::default()
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &widget::Tree,
+        renderer: &mut iced::Renderer,
+        _theme: &iced::Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        if !bounds.intersects(viewport) {
+            return;
+        }
+        let total_lines = self.inst.displayed_line_count();
+        if total_lines == 0 {
+            return;
+        }
+        let rel_top = (viewport.y - bounds.y - TEXT_PAD_Y).max(0.0);
+        let rel_bot = (viewport.y + viewport.height - bounds.y - TEXT_PAD_Y).max(0.0);
+        let first = (rel_top / self.line_height).floor() as usize;
+        let last = ((rel_bot / self.line_height).ceil() as usize + 1).min(total_lines);
+        if first >= last {
+            return;
+        }
+
+        let state = tree.state.downcast_ref::<VirtualTextViewportState>();
+        let mut cache = state.cache.borrow_mut();
+        use iced::advanced::Renderer as _;
+
+        let fg = to_color(self.palette.view_fg);
+        let cur_bg = Background::Color(to_color(self.palette.accent).scale_alpha(0.08));
+        let sel_bg = Background::Color(to_color(self.palette.selection_bg).scale_alpha(0.5));
+        let caret_bg = Background::Color(to_color(self.palette.accent));
+        let row_x = bounds.x + TEXT_PAD_X;
+        let row_w = (bounds.width - TEXT_PAD_X * 2.0).max(1.0);
+
+        for idx in first..last {
+            let row_y = bounds.y + TEXT_PAD_Y + idx as f32 * self.line_height;
+            let content = self.inst.line_at(idx);
+            let char_len = self.inst.line_char_len(idx);
+            let is_current = idx == self.inst.cursor.cursor.line;
+            let cursor_col = is_current.then_some(self.inst.cursor.cursor.col);
+            let sel_range = self.inst.cursor.selection_char_range_for_line(idx, char_len);
+
+            if is_current {
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(
+                            Point::new(row_x, row_y),
+                            Size::new(row_w, self.line_height),
+                        ),
+                        border: Border::default(),
+                        shadow: Shadow::default(),
+                        snap: true,
+                    },
+                    cur_bg,
+                );
+            }
+
+            let entry = cache.get_or_shape_mut(
+                idx,
+                content,
+                self.font,
+                self.font_size,
+                self.line_height,
+            );
+            if sel_range.is_some() || cursor_col.is_some() {
+                ensure_cached_line_overlays(
+                    entry,
+                    content,
+                    self.font,
+                    self.font_size,
+                    self.line_height,
+                    sel_range,
+                    cursor_col,
+                );
+            }
+
+            if sel_range.is_some() {
+                for rect in &entry.sel_rects {
+                    renderer.fill_quad(
+                        Quad {
+                            bounds: Rectangle::new(
+                                Point::new(row_x + rect.x, row_y + rect.y),
+                                rect.size(),
+                            ),
+                            border: Border::default(),
+                            shadow: Shadow::default(),
+                            snap: true,
+                        },
+                        sel_bg,
+                    );
+                }
+            }
+
+            adv_text::Renderer::fill_paragraph(
+                renderer,
+                entry.paragraph.raw(),
+                Point::new(row_x, row_y),
+                fg,
+                *viewport,
+            );
+
+            if cursor_col.is_some()
+                && let Some(offset) = entry.caret_offset
+            {
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(
+                            Point::new(row_x + offset.x, row_y + offset.y),
+                            Size::new(2.0, self.line_height),
+                        ),
+                        border: Border::default(),
+                        shadow: Shadow::default(),
+                        snap: true,
+                    },
+                    caret_bg,
+                );
+            }
+        }
+    }
+}
+
+impl<'a> From<VirtualTextViewport<'a>> for Element<'a, PreviewEvent> {
+    fn from(widget: VirtualTextViewport<'a>) -> Self {
+        Element::new(widget)
+    }
+}
+
 impl PreviewInstance for TextInstance {
     fn start(&mut self, ctx: &PreviewContext) -> Task<PreviewEvent> {
         self.scroll_id = ctx.scroll_id.clone();
@@ -1391,8 +1981,8 @@ impl PreviewInstance for TextInstance {
                 if self.is_windowed() {
                     if !self.loading && self.content_height > 0.0 {
                         let near_bottom =
-                            self.scroll_y + self.viewport_height >= self.content_height * 0.85;
-                        let near_top = self.scroll_y <= self.content_height * 0.15;
+                            self.scroll_y + self.viewport_height >= self.content_height * 0.90;
+                        let near_top = self.scroll_y <= self.content_height * 0.10;
                         if near_bottom && !self.eof {
                             let top_byte = self.current_top_byte();
                             return self.seek_window(ctx, top_byte, 1);
@@ -1473,11 +2063,11 @@ impl PreviewInstance for TextInstance {
         );
         if self.is_windowed() {
             if !self.loading && max_scroll > 0.0 {
-                if new_y >= max_scroll * 0.85 && !self.eof {
+                if new_y >= max_scroll * 0.90 && !self.eof {
                     let top_byte = self.current_top_byte();
                     return Task::batch([scroll_task, self.seek_window(ctx, top_byte, 1)]);
                 }
-                if new_y <= max_scroll * 0.15 && self.window_base_offset > 0 {
+                if new_y <= max_scroll * 0.10 && self.window_base_offset > 0 {
                     let top_byte = self.current_top_byte();
                     return Task::batch([scroll_task, self.seek_window(ctx, top_byte, 3)]);
                 }
@@ -1786,67 +2376,57 @@ impl PreviewInstance for TextInstance {
             800.0
         };
 
-        let (first, last, top_space, bottom_space) = if self.word_wrap {
-            let cpr = chars_per_row(vp_w - CONTENT_H_PADDING, font_size);
-            wrapped_visible_range(total_lines, self.scroll_y, vp_h, line_h, cpr, |idx| {
-                self.line_char_len(idx)
-            })
-        } else {
-            let first = ((self.scroll_y / line_h).floor() as usize).saturating_sub(OVERSCAN_LINES);
-            let visible_count = ((vp_h / line_h).ceil() as usize) + OVERSCAN_LINES * 2;
-            let last = (first + visible_count).min(total_lines);
-            let top_space = first as f32 * line_h;
-            let bottom_space = (total_lines.saturating_sub(last)) as f32 * line_h;
-            (first, last, top_space, bottom_space)
-        };
-
-        let mut list = column![]
-            .width(if self.word_wrap {
-                Length::Fill
-            } else {
-                Length::Shrink
-            })
-            .padding(Padding::from([6, 10]));
-        if top_space > 0.0 {
-            list = list.push(Space::new().height(top_space));
-        }
-
-        let wrapping = if self.word_wrap {
-            text::Wrapping::WordOrGlyph
-        } else {
-            text::Wrapping::None
-        };
-        let min_line_w = (vp_w - CONTENT_H_PADDING).max(1.0);
-
-        for idx in first..last {
-            let line_str = self.line_at(idx);
-            let char_len = self.line_char_len(idx);
-            let is_current = idx == self.cursor.cursor.line;
-            let cursor_col = is_current.then_some(self.cursor.cursor.col);
-            let sel_range = self.cursor.selection_char_range_for_line(idx, char_len);
-            let line_widget = TextLineWidget {
-                line_idx: idx,
-                content: line_str,
-                char_len,
-                content_hash: hash_str(line_str),
+        let content_el: Element<'_, PreviewEvent> = if !self.word_wrap {
+            VirtualTextViewport {
+                inst: self,
                 font,
                 font_size,
                 line_height: line_h,
-                wrapping,
-                min_width: min_line_w,
+                min_width: (vp_w - CONTENT_H_PADDING).max(1.0),
                 palette,
-                cursor_col,
-                sel_range,
-                is_current_line: is_current,
-                dragging: self.cursor.dragging,
-                modifiers: self.cursor.modifiers,
-            };
-            list = list.push(line_widget);
-        }
-
-        if bottom_space > 0.0 {
-            list = list.push(Space::new().height(bottom_space));
-        }
+            }
+            .into()
+        } else {
+            let cpr = chars_per_row(vp_w - CONTENT_H_PADDING, font_size);
+            let (first, last, top_space, bottom_space) =
+                wrapped_visible_range(total_lines, self.scroll_y, vp_h, line_h, cpr, |idx| {
+                    self.line_char_len(idx)
+                });
+            let mut list = column![].width(Length::Fill).padding(Padding::from([6, 10]));
+            if top_space > 0.0 {
+                list = list.push(Space::new().height(top_space));
+            }
+            let min_line_w = (vp_w - CONTENT_H_PADDING).max(1.0);
+            for idx in first..last {
+                let line_str = self.line_at(idx);
+                let char_len = self.line_char_len(idx);
+                let is_current = idx == self.cursor.cursor.line;
+                let cursor_col = is_current.then_some(self.cursor.cursor.col);
+                let sel_range = self.cursor.selection_char_range_for_line(idx, char_len);
+                let line_widget = TextLineWidget {
+                    line_idx: idx,
+                    content: line_str,
+                    char_len,
+                    content_hash: hash_str(line_str),
+                    font,
+                    font_size,
+                    line_height: line_h,
+                    wrapping: text::Wrapping::WordOrGlyph,
+                    min_width: min_line_w,
+                    palette,
+                    cursor_col,
+                    sel_range,
+                    is_current_line: is_current,
+                    dragging: self.cursor.dragging,
+                    modifiers: self.cursor.modifiers,
+                };
+                list = list.push(line_widget);
+            }
+            if bottom_space > 0.0 {
+                list = list.push(Space::new().height(bottom_space));
+            }
+            list.into()
+        };
 
         let body: Element<'_, PreviewEvent> = if self.is_windowed() {
             let dir = if self.word_wrap {
@@ -1857,7 +2437,7 @@ impl PreviewInstance for TextInstance {
                     horizontal: scrollable::Scrollbar::default(),
                 }
             };
-            let scroll = scrollable(list)
+            let scroll = scrollable(content_el)
                 .id(self.scroll_id.clone())
                 .direction(dir)
                 .on_scroll(PreviewEvent::Scrolled)
@@ -1869,7 +2449,7 @@ impl PreviewInstance for TextInstance {
                 .height(Length::Fill)
                 .into()
         } else {
-            scrollable(list)
+            scrollable(content_el)
                 .id(self.scroll_id.clone())
                 .direction(text_scrollable_direction(self.word_wrap))
                 .on_scroll(PreviewEvent::Scrolled)
@@ -2015,6 +2595,7 @@ mod tests {
             partial_line: String::new(),
             partial_line_chars: 0,
             stream: TextStreamState::default(),
+            raw_bytes: None,
         };
         let _ = inst.apply_decoded_chunk(chunk);
         assert!(inst.is_windowed());

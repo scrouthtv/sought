@@ -1,5 +1,6 @@
 use crate::cursor::{
-    primary_modifier, SelectableSpansWidget, StyledRun, TextCursorState, TextPos, Utf8ChunkDecoder,
+    byte_idx_to_char_idx, char_idx_to_byte_idx, primary_modifier, SelectableSpansWidget, StyledRun,
+    TextCursorState, TextPos, Utf8ChunkDecoder,
 };
 use crate::registry::{
     PreviewContext, PreviewEvent, PreviewInstance, PreviewModule, SearchOutcome, SearchQuery,
@@ -10,23 +11,40 @@ use crate::viewers::text::{
     chars_per_row, is_unsafe_display_char, text_scrollable_direction, wrap_toggle_button,
     wrapped_visible_range,
 };
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::renderer::{self, Quad};
+use iced::advanced::text::{self as adv_text, Paragraph as _, Text as AdvText};
+use iced::advanced::widget::{self, Widget};
+use iced::advanced::{Clipboard, Shell};
 use iced::alignment::{Horizontal, Vertical};
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
+use iced::mouse;
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::widget::{column, container, row, scrollable, text, Id, Space};
-use iced::{Element, Font, Length, Padding, Task};
+use iced::{
+    Background, Border, Element, Event, Font, Length, Padding, Point, Rectangle, Shadow, Size, Task,
+};
 use sought_fs::{format_size, FileEntry};
 use sought_theme::{AppPalette, Rgb, SyntaxPalette};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use two_face::re_exports::syntect::parsing::{
     ParseState, Scope, ScopeStack, ScopeStackOp, SyntaxReference, SyntaxSet,
 };
 
 const LINE_HEIGHT: f32 = 18.0;
-const OVERSCAN_LINES: usize = 20;
+const CODE_PAD_X: f32 = 10.0;
+const CODE_PAD_Y: f32 = 6.0;
+const CODE_GUTTER_GAP: f32 = 6.0;
+const CODE_PARAGRAPH_CACHE_CAP: usize = 192;
+const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
+const MULTI_CLICK_MAX_DIST_SQ: f32 = 36.0;
 const MAX_DISPLAY_LINE_CHARS: usize = 2048;
 /// Cap incremental syntax highlighting at 4 MiB so giant generated/log files never exhaust RAM;
 /// users can switch to O(1)-RAM windowed Text mode with one click.
@@ -681,7 +699,7 @@ impl LexerState {
         Ok(out)
     }
 
-    #[cfg(test)]
+#[cfg(test)]
     fn push_bytes(&mut self, chunk: &[u8], eof: bool) -> Vec<Vec<HighlightedSpan>> {
         let cancel = AtomicBool::new(false);
         self.push_bytes_cancellable(chunk, eof, &cancel)
@@ -880,6 +898,7 @@ struct CodeInstance {
     lines: Vec<Vec<HighlightedSpan>>,
     plain_lines: Vec<String>,
     line_char_lens: Vec<usize>,
+    max_line_chars: usize,
     lexer: Option<LexerState>,
     scroll_x: f32,
     scroll_y: f32,
@@ -1032,6 +1051,7 @@ impl PreviewInstance for CodeInstance {
         self.lines.clear();
         self.plain_lines.clear();
         self.line_char_lens.clear();
+        self.max_line_chars = 0;
         self.cursor.reset();
         self.lexer = None;
         self.syntax_name.clear();
@@ -1077,6 +1097,7 @@ impl PreviewInstance for CodeInstance {
                                 self.lines.clear();
                                 self.plain_lines.clear();
                                 self.line_char_lens.clear();
+                                self.max_line_chars = 0;
                                 self.cursor.reset();
                                 self.bytes_loaded = 0;
                             }
@@ -1084,6 +1105,9 @@ impl PreviewInstance for CodeInstance {
                             self.total_size = total_size;
                             self.eof = eof;
                             self.syntax_name = syntax_name;
+                            if let Some(&chunk_max) = char_lens.iter().max() {
+                                self.max_line_chars = self.max_line_chars.max(chunk_max);
+                            }
                             self.lines.extend(lines);
                             self.plain_lines.extend(plain_lines);
                             self.line_char_lens.extend(char_lens);
@@ -1454,113 +1478,98 @@ impl PreviewInstance for CodeInstance {
         };
 
         let gutter_w = self.line_number_width();
-        let code_min_w = (vp_w - CONTENT_H_PADDING - gutter_w - 6.0).max(1.0);
-        let (first, last, top_space, bottom_space) = if self.word_wrap {
-            let cpr = chars_per_row(code_min_w, font_size);
-            wrapped_visible_range(total_lines, self.scroll_y, vp_h, line_h, cpr, |idx| {
-                self.line_char_len(idx)
-            })
-        } else {
-            let first = ((self.scroll_y / line_h).floor() as usize).saturating_sub(OVERSCAN_LINES);
-            let visible_count = ((vp_h / line_h).ceil() as usize) + OVERSCAN_LINES * 2;
-            let last = (first + visible_count).min(total_lines);
-            let top_space = first as f32 * line_h;
-            let bottom_space = (total_lines.saturating_sub(last)) as f32 * line_h;
-            (first, last, top_space, bottom_space)
-        };
-
-        let mut list = column![]
-            .width(if self.word_wrap {
-                Length::Fill
-            } else {
-                Length::Shrink
-            })
-            .padding(Padding::from([6, 10]));
-        if top_space > 0.0 {
-            list = list.push(Space::new().height(top_space));
-        }
-
-        let wrapping = if self.word_wrap {
-            text::Wrapping::WordOrGlyph
-        } else {
-            text::Wrapping::None
-        };
-
-        for (idx, line_spans) in self.lines.iter().enumerate().take(last).skip(first) {
-            let gutter = container(
-                text(format!("{}", idx + 1))
-                    .font(base_font)
-                    .size(gutter_size)
-                    .color(to_color(palette.muted_fg))
-                    .wrapping(text::Wrapping::None),
-            )
-            .width(gutter_w)
-            .align_x(Horizontal::Right)
-            .padding(Padding::from([0, 8]));
-
-            let runs: Vec<StyledRun> = line_spans
-                .iter()
-                .map(|s| {
-                    let mut font = base_font;
-                    if s.bold {
-                        font.weight = iced::font::Weight::Bold;
-                    }
-                    if s.italic {
-                        font.style = iced::font::Style::Italic;
-                    }
-                    StyledRun {
-                        text: s.text.clone(),
-                        font,
-                        size: font_size,
-                        color: to_color(s.role.color(syntax_palette)),
-                        link: None,
-                    }
-                })
-                .collect();
-            let line_len = self.line_char_len(idx);
-            let is_current = idx == self.cursor.cursor.line;
-            let cursor_col = is_current.then_some(self.cursor.cursor.col);
-            let sel_range = self.cursor.selection_char_range_for_line(idx, line_len);
-            let code_el: Element<'_, PreviewEvent> = SelectableSpansWidget::new(
-                idx,
-                runs,
+        let code_min_w = (vp_w - CONTENT_H_PADDING - gutter_w - CODE_GUTTER_GAP).max(1.0);
+        let content_el: Element<'_, PreviewEvent> = if !self.word_wrap {
+            VirtualCodeViewport {
+                inst: self,
                 base_font,
                 font_size,
-                line_h,
-                wrapping,
+                gutter_size,
+                gutter_w,
+                line_height: line_h,
+                code_min_w,
                 palette,
-                cursor_col,
-                sel_range,
-                is_current,
-                self.cursor.dragging,
-                self.cursor.modifiers,
-            )
-            .min_width(code_min_w)
-            .into();
+                syntax_palette,
+            }
+            .into()
+        } else {
+            let cpr = chars_per_row(code_min_w, font_size);
+            let (first, last, top_space, bottom_space) =
+                wrapped_visible_range(total_lines, self.scroll_y, vp_h, line_h, cpr, |idx| {
+                    self.line_char_len(idx)
+                });
 
-            let row_align = if self.word_wrap {
-                Vertical::Top
-            } else {
-                Vertical::Center
-            };
-            let line_row = row![gutter, code_el].align_y(row_align).spacing(6);
-            let line_el = if self.word_wrap {
-                container(line_row)
+            let mut list = column![].width(Length::Fill).padding(Padding::from([6, 10]));
+            if top_space > 0.0 {
+                list = list.push(Space::new().height(top_space));
+            }
+
+            for (idx, line_spans) in self.lines.iter().enumerate().take(last).skip(first) {
+                let gutter = container(
+                    text(format!("{}", idx + 1))
+                        .font(base_font)
+                        .size(gutter_size)
+                        .color(to_color(palette.muted_fg))
+                        .wrapping(text::Wrapping::None),
+                )
+                .width(gutter_w)
+                .align_x(Horizontal::Right)
+                .padding(Padding::from([0, 8]));
+
+                let runs: Vec<StyledRun> = line_spans
+                    .iter()
+                    .map(|s| {
+                        let mut font = base_font;
+                        if s.bold {
+                            font.weight = iced::font::Weight::Bold;
+                        }
+                        if s.italic {
+                            font.style = iced::font::Style::Italic;
+                        }
+                        StyledRun {
+                            text: s.text.clone(),
+                            font,
+                            size: font_size,
+                            color: to_color(s.role.color(syntax_palette)),
+                            link: None,
+                        }
+                    })
+                    .collect();
+                let line_len = self.line_char_len(idx);
+                let is_current = idx == self.cursor.cursor.line;
+                let cursor_col = is_current.then_some(self.cursor.cursor.col);
+                let sel_range = self.cursor.selection_char_range_for_line(idx, line_len);
+                let code_el: Element<'_, PreviewEvent> = SelectableSpansWidget::new(
+                    idx,
+                    runs,
+                    base_font,
+                    font_size,
+                    line_h,
+                    text::Wrapping::WordOrGlyph,
+                    palette,
+                    cursor_col,
+                    sel_range,
+                    is_current,
+                    self.cursor.dragging,
+                    self.cursor.modifiers,
+                )
+                .min_width(code_min_w)
+                .into();
+
+                let line_row = row![gutter, code_el].align_y(Vertical::Top).spacing(6);
+                let line_el = container(line_row)
                     .width(Length::Fill)
-                    .align_y(Vertical::Top)
-            } else {
-                container(line_row)
-                    .height(line_h)
-                    .align_y(Vertical::Center)
-            };
-            list = list.push(line_el);
-        }
+                    .align_y(Vertical::Top);
+                list = list.push(line_el);
+            }
 
-        if bottom_space > 0.0 {
-            list = list.push(Space::new().height(bottom_space));
-        }
+            if bottom_space > 0.0 {
+                list = list.push(Space::new().height(bottom_space));
+            }
+            list.into()
+        };
 
-        let body = scrollable(list)
+        let body = scrollable(content_el)
             .id(self.scroll_id.clone())
             .direction(text_scrollable_direction(self.word_wrap))
             .on_scroll(PreviewEvent::Scrolled)
@@ -1635,6 +1644,592 @@ impl PreviewInstance for CodeInstance {
         } else {
             format!("{base}  |  {pos}")
         }
+    }
+}
+
+fn hash_code_line(plain: &str, palette: AppPalette) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    plain.hash(&mut h);
+    (palette.view_fg.r, palette.view_fg.g, palette.view_fg.b).hash(&mut h);
+    (palette.view_bg.r, palette.view_bg.g, palette.view_bg.b).hash(&mut h);
+    (palette.accent.r, palette.accent.g, palette.accent.b).hash(&mut h);
+    h.finish()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct CodeLineCacheKey {
+    line_idx: usize,
+    content_hash: u64,
+    font_size_bits: u32,
+    line_height_bits: u32,
+    font: Font,
+}
+
+type CodeLineOverlayKey = (Option<(usize, usize)>, Option<usize>);
+
+struct CachedCodeLine {
+    code_paragraph: <iced::Renderer as adv_text::Renderer>::Paragraph,
+    gutter_paragraph: adv_text::paragraph::Plain<<iced::Renderer as adv_text::Renderer>::Paragraph>,
+    min_code_width: f32,
+    gutter_width: f32,
+    gutter_height: f32,
+    last_used: u64,
+    overlay_key: Option<CodeLineOverlayKey>,
+    sel_rects: Vec<Rectangle>,
+    caret_offset: Option<Point>,
+}
+
+#[derive(Default)]
+struct CodeLineCache {
+    entries: HashMap<CodeLineCacheKey, CachedCodeLine>,
+    clock: u64,
+    max_seen_code_width: f32,
+    measured_font: Option<(Font, u32)>,
+}
+
+impl CodeLineCache {
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_shape_mut(
+        &mut self,
+        line_idx: usize,
+        spans: &[HighlightedSpan],
+        plain: &str,
+        base_font: Font,
+        font_size: f32,
+        gutter_size: f32,
+        line_height: f32,
+        palette: AppPalette,
+        syntax_palette: SyntaxPalette,
+    ) -> &mut CachedCodeLine {
+        let font_key = (base_font, font_size.to_bits());
+        if self.measured_font != Some(font_key) {
+            self.measured_font = Some(font_key);
+            self.max_seen_code_width = 0.0;
+        }
+        let key = CodeLineCacheKey {
+            line_idx,
+            content_hash: hash_code_line(plain, palette),
+            font_size_bits: font_size.to_bits(),
+            line_height_bits: line_height.to_bits(),
+            font: base_font,
+        };
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_used = tick;
+            return self.entries.get_mut(&key).expect("just verified key");
+        }
+
+        let adv_spans: Vec<adv_text::Span<'_, (), Font>> = if spans.is_empty() {
+            vec![
+                adv_text::Span::new(" ")
+                    .font(base_font)
+                    .size(font_size)
+                    .color(to_color(palette.view_fg)),
+            ]
+        } else {
+            spans
+                .iter()
+                .map(|s| {
+                    let mut font = base_font;
+                    if s.bold {
+                        font.weight = iced::font::Weight::Bold;
+                    }
+                    if s.italic {
+                        font.style = iced::font::Style::Italic;
+                    }
+                    adv_text::Span::new(s.text.as_str())
+                        .font(font)
+                        .size(font_size)
+                        .color(to_color(s.role.color(syntax_palette)))
+                })
+                .collect()
+        };
+        let code_paragraph =
+            <iced::Renderer as adv_text::Renderer>::Paragraph::with_spans::<()>(AdvText {
+                content: &adv_spans,
+                bounds: Size::new(f32::INFINITY, line_height),
+                size: font_size.into(),
+                line_height: adv_text::LineHeight::Absolute(line_height.into()),
+                font: base_font,
+                align_x: adv_text::Alignment::Default,
+                align_y: Vertical::Top,
+                shaping: adv_text::Shaping::Auto,
+                wrapping: text::Wrapping::None,
+            });
+        let min_code_width = code_paragraph.min_bounds().width;
+        if min_code_width > self.max_seen_code_width {
+            self.max_seen_code_width = min_code_width;
+        }
+
+        let gutter_str = format!("{}", line_idx + 1);
+        let mut gutter_paragraph = adv_text::paragraph::Plain::default();
+        gutter_paragraph.update(AdvText {
+            content: gutter_str.as_str(),
+            bounds: Size::new(f32::INFINITY, line_height),
+            size: gutter_size.into(),
+            line_height: adv_text::LineHeight::Relative(1.2),
+            font: base_font,
+            align_x: adv_text::Alignment::Default,
+            align_y: Vertical::Top,
+            shaping: adv_text::Shaping::Basic,
+            wrapping: text::Wrapping::None,
+        });
+        let gutter_bounds = gutter_paragraph.min_bounds();
+
+        if self.entries.len() >= CODE_PARAGRAPH_CACHE_CAP
+            && let Some((&evict_key, _)) = self.entries.iter().min_by_key(|(_, e)| e.last_used)
+        {
+            self.entries.remove(&evict_key);
+        }
+        self.entries.insert(
+            key,
+            CachedCodeLine {
+                code_paragraph,
+                gutter_paragraph,
+                min_code_width,
+                gutter_width: gutter_bounds.width,
+                gutter_height: gutter_bounds.height,
+                last_used: tick,
+                overlay_key: None,
+                sel_rects: Vec::new(),
+                caret_offset: None,
+            },
+        );
+        self.entries.get_mut(&key).expect("just inserted key")
+    }
+}
+
+fn ensure_cached_code_overlays(
+    entry: &mut CachedCodeLine,
+    plain: &str,
+    base_font: Font,
+    font_size: f32,
+    line_height: f32,
+    sel_range: Option<(usize, usize)>,
+    cursor_col: Option<usize>,
+) {
+    let key = (sel_range, cursor_col);
+    if entry.overlay_key == Some(key) {
+        return;
+    }
+    entry.overlay_key = Some(key);
+    entry.sel_rects.clear();
+    entry.caret_offset = None;
+
+    let bounds = Size::new(f32::INFINITY, line_height);
+    if let Some((sel_start, sel_end)) = sel_range {
+        if plain.is_empty() {
+            entry.sel_rects.push(Rectangle::new(
+                Point::ORIGIN,
+                Size::new(6.0, line_height),
+            ));
+        } else if sel_start < sel_end {
+            let sb = char_idx_to_byte_idx(plain, sel_start);
+            let eb = char_idx_to_byte_idx(plain, sel_end);
+            let spans = [
+                adv_text::Span::new(&plain[..sb]),
+                adv_text::Span::new(&plain[sb..eb]),
+                adv_text::Span::new(&plain[eb..]),
+            ];
+            let p = <iced::Renderer as adv_text::Renderer>::Paragraph::with_spans::<()>(AdvText {
+                content: &spans,
+                bounds,
+                size: font_size.into(),
+                line_height: adv_text::LineHeight::Absolute(line_height.into()),
+                font: base_font,
+                align_x: adv_text::Alignment::Default,
+                align_y: Vertical::Top,
+                shaping: adv_text::Shaping::Auto,
+                wrapping: text::Wrapping::None,
+            });
+            entry.sel_rects.extend(p.span_bounds(1));
+        }
+    }
+
+    if let Some(col) = cursor_col {
+        let offset = if plain.is_empty() {
+            Point::ORIGIN
+        } else {
+            let byte_idx = char_idx_to_byte_idx(plain, col);
+            if let Some(pt) = entry.code_paragraph.grapheme_position(0, byte_idx) {
+                pt
+            } else {
+                let spans = [
+                    adv_text::Span::new(&plain[..byte_idx]),
+                    adv_text::Span::new(&plain[byte_idx..]),
+                ];
+                let p =
+                    <iced::Renderer as adv_text::Renderer>::Paragraph::with_spans::<()>(AdvText {
+                        content: &spans,
+                        bounds,
+                        size: font_size.into(),
+                        line_height: adv_text::LineHeight::Absolute(line_height.into()),
+                        font: base_font,
+                        align_x: adv_text::Alignment::Default,
+                        align_y: Vertical::Top,
+                        shaping: adv_text::Shaping::Auto,
+                        wrapping: text::Wrapping::None,
+                    });
+                if let Some(last) = p.span_bounds(0).last() {
+                    Point::new(last.x + last.width, last.y)
+                } else if let Some(first) = p.span_bounds(1).first() {
+                    Point::new(first.x, first.y)
+                } else {
+                    Point::new(entry.min_code_width, 0.0)
+                }
+            }
+        };
+        entry.caret_offset = Some(offset);
+    }
+}
+
+/// Single-widget virtualized syntax-highlighted code viewport for unwrapped mode.
+///
+/// Keeps a keyed LRU cache of shaped rich `Paragraph`s + line-number gutters so scrolling
+/// shapes only newly revealed lines instead of thrashing Iced's positional `column![]` tree.
+struct VirtualCodeViewport<'a> {
+    inst: &'a CodeInstance,
+    base_font: Font,
+    font_size: f32,
+    gutter_size: f32,
+    gutter_w: f32,
+    line_height: f32,
+    code_min_w: f32,
+    palette: AppPalette,
+    syntax_palette: SyntaxPalette,
+}
+
+#[derive(Default)]
+struct VirtualCodeViewportState {
+    cache: RefCell<CodeLineCache>,
+    last_click: Option<(Instant, Point, u8)>,
+}
+
+impl VirtualCodeViewport<'_> {
+    fn hit_test_pos(
+        &self,
+        cache: &mut CodeLineCache,
+        bounds: Rectangle,
+        pos: Point,
+    ) -> Option<(usize, usize)> {
+        let total = self.inst.lines.len();
+        if total == 0 {
+            return None;
+        }
+        let rel_y = pos.y - bounds.y - CODE_PAD_Y;
+        let line_idx = if rel_y <= 0.0 {
+            0
+        } else {
+            ((rel_y / self.line_height).floor() as usize).min(total - 1)
+        };
+        let plain = self
+            .inst
+            .plain_lines
+            .get(line_idx)
+            .map(String::as_str)
+            .unwrap_or("");
+        let char_len = self.inst.line_char_len(line_idx);
+        if plain.is_empty() {
+            return Some((line_idx, 0));
+        }
+        let code_x = bounds.x + CODE_PAD_X + self.gutter_w + CODE_GUTTER_GAP;
+        let local_x = pos.x - code_x;
+        if local_x <= 0.0 {
+            return Some((line_idx, 0));
+        }
+        let spans = &self.inst.lines[line_idx];
+        let entry = cache.get_or_shape_mut(
+            line_idx,
+            spans,
+            plain,
+            self.base_font,
+            self.font_size,
+            self.gutter_size,
+            self.line_height,
+            self.palette,
+            self.syntax_palette,
+        );
+        if local_x >= entry.min_code_width {
+            return Some((line_idx, char_len));
+        }
+        let local = Point::new(
+            local_x,
+            (pos.y - (bounds.y + CODE_PAD_Y + line_idx as f32 * self.line_height))
+                .clamp(0.0, self.line_height),
+        );
+        let col = match entry.code_paragraph.hit_test(local) {
+            Some(hit) => byte_idx_to_char_idx(plain, hit.cursor()),
+            None => char_len,
+        };
+        Some((line_idx, col))
+    }
+}
+
+impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for VirtualCodeViewport<'_> {
+    fn tag(&self) -> widget::tree::Tag {
+        widget::tree::Tag::of::<VirtualCodeViewportState>()
+    }
+
+    fn state(&self) -> widget::tree::State {
+        widget::tree::State::new(VirtualCodeViewportState::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Shrink, Length::Shrink)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut widget::Tree,
+        _renderer: &iced::Renderer,
+        _limits: &layout::Limits,
+    ) -> layout::Node {
+        let state = tree.state.downcast_ref::<VirtualCodeViewportState>();
+        let cache = state.cache.borrow();
+        let total_lines = self.inst.lines.len();
+        let char_w = self.font_size * MONO_CHAR_WIDTH_RATIO;
+        let est_code_w = self.inst.max_line_chars as f32 * char_w + 16.0;
+        let code_w = est_code_w
+            .max(cache.max_seen_code_width)
+            .max(self.code_min_w);
+        let width = CODE_PAD_X * 2.0 + self.gutter_w + CODE_GUTTER_GAP + code_w;
+        let height =
+            (total_lines as f32 * self.line_height).max(self.line_height) + CODE_PAD_Y * 2.0;
+        layout::Node::new(Size::new(width.max(1.0), height.max(1.0)))
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut widget::Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _renderer: &iced::Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, PreviewEvent>,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let state = tree.state.downcast_mut::<VirtualCodeViewportState>();
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(pos) = cursor.position_over(*viewport)
+                    && bounds.contains(pos)
+                {
+                    let now = Instant::now();
+                    let clicks = if let Some((prev_t, prev_pos, prev_count)) = state.last_click
+                        && now.duration_since(prev_t) <= MULTI_CLICK_WINDOW
+                        && {
+                            let dx = pos.x - prev_pos.x;
+                            let dy = pos.y - prev_pos.y;
+                            dx * dx + dy * dy <= MULTI_CLICK_MAX_DIST_SQ
+                        } {
+                        if prev_count >= 3 { 1 } else { prev_count + 1 }
+                    } else {
+                        1
+                    };
+                    state.last_click = Some((now, pos, clicks));
+
+                    let mut cache = state.cache.borrow_mut();
+                    if let Some((line, col)) = self.hit_test_pos(&mut cache, bounds, pos) {
+                        if clicks >= 2 && self.inst.cursor.modifiers.is_empty() {
+                            shell.publish(PreviewEvent::TextCursorMultiClick { line, col, clicks });
+                            shell.capture_event();
+                            return;
+                        }
+                        shell.publish(PreviewEvent::TextCursorPress {
+                            line,
+                            col,
+                            extend: self.inst.cursor.modifiers.shift(),
+                        });
+                        shell.capture_event();
+                    }
+                }
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position }) if self.inst.cursor.dragging => {
+                let mut cache = state.cache.borrow_mut();
+                if let Some((line, col)) = self.hit_test_pos(&mut cache, bounds, *position) {
+                    shell.publish(PreviewEvent::TextCursorDrag { line, col });
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                if self.inst.cursor.dragging =>
+            {
+                shell.publish(PreviewEvent::CursorDragEnd);
+            }
+            _ => {}
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        _tree: &widget::Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        _renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        if let Some(pos) = cursor.position_over(*viewport)
+            && layout.bounds().contains(pos)
+        {
+            let code_x = layout.bounds().x + CODE_PAD_X + self.gutter_w + CODE_GUTTER_GAP;
+            if pos.x >= code_x {
+                return mouse::Interaction::Text;
+            }
+        }
+        mouse::Interaction::default()
+    }
+
+    fn draw(
+        &self,
+        tree: &widget::Tree,
+        renderer: &mut iced::Renderer,
+        _theme: &iced::Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        if !bounds.intersects(viewport) {
+            return;
+        }
+        let total_lines = self.inst.lines.len();
+        if total_lines == 0 {
+            return;
+        }
+        let rel_top = (viewport.y - bounds.y - CODE_PAD_Y).max(0.0);
+        let rel_bot = (viewport.y + viewport.height - bounds.y - CODE_PAD_Y).max(0.0);
+        let first = (rel_top / self.line_height).floor() as usize;
+        let last = ((rel_bot / self.line_height).ceil() as usize + 1).min(total_lines);
+        if first >= last {
+            return;
+        }
+
+        let state = tree.state.downcast_ref::<VirtualCodeViewportState>();
+        let mut cache = state.cache.borrow_mut();
+        use iced::advanced::Renderer as _;
+
+        let fg = to_color(self.palette.view_fg);
+        let gutter_fg = to_color(self.palette.muted_fg);
+        let cur_bg = Background::Color(to_color(self.palette.accent).scale_alpha(0.08));
+        let sel_bg = Background::Color(to_color(self.palette.selection_bg).scale_alpha(0.5));
+        let caret_bg = Background::Color(to_color(self.palette.accent));
+        let gutter_right = bounds.x + CODE_PAD_X + self.gutter_w - 8.0;
+        let code_x = bounds.x + CODE_PAD_X + self.gutter_w + CODE_GUTTER_GAP;
+        let code_w = (bounds.x + bounds.width - CODE_PAD_X - code_x).max(1.0);
+
+        for idx in first..last {
+            let row_y = bounds.y + CODE_PAD_Y + idx as f32 * self.line_height;
+            let spans = &self.inst.lines[idx];
+            let plain = self
+                .inst
+                .plain_lines
+                .get(idx)
+                .map(String::as_str)
+                .unwrap_or("");
+            let char_len = self.inst.line_char_len(idx);
+            let is_current = idx == self.inst.cursor.cursor.line;
+            let cursor_col = is_current.then_some(self.inst.cursor.cursor.col);
+            let sel_range = self.inst.cursor.selection_char_range_for_line(idx, char_len);
+
+            if is_current {
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(
+                            Point::new(code_x, row_y),
+                            Size::new(code_w, self.line_height),
+                        ),
+                        border: Border::default(),
+                        shadow: Shadow::default(),
+                        snap: true,
+                    },
+                    cur_bg,
+                );
+            }
+
+            let entry = cache.get_or_shape_mut(
+                idx,
+                spans,
+                plain,
+                self.base_font,
+                self.font_size,
+                self.gutter_size,
+                self.line_height,
+                self.palette,
+                self.syntax_palette,
+            );
+            if sel_range.is_some() || cursor_col.is_some() {
+                ensure_cached_code_overlays(
+                    entry,
+                    plain,
+                    self.base_font,
+                    self.font_size,
+                    self.line_height,
+                    sel_range,
+                    cursor_col,
+                );
+            }
+
+            let gutter_y = row_y + ((self.line_height - entry.gutter_height) * 0.5).max(0.0);
+            let gutter_x = gutter_right - entry.gutter_width;
+            adv_text::Renderer::fill_paragraph(
+                renderer,
+                entry.gutter_paragraph.raw(),
+                Point::new(gutter_x, gutter_y),
+                gutter_fg,
+                *viewport,
+            );
+
+            if sel_range.is_some() {
+                for rect in &entry.sel_rects {
+                    renderer.fill_quad(
+                        Quad {
+                            bounds: Rectangle::new(
+                                Point::new(code_x + rect.x, row_y + rect.y),
+                                rect.size(),
+                            ),
+                            border: Border::default(),
+                            shadow: Shadow::default(),
+                            snap: true,
+                        },
+                        sel_bg,
+                    );
+                }
+            }
+
+            adv_text::Renderer::fill_paragraph(
+                renderer,
+                &entry.code_paragraph,
+                Point::new(code_x, row_y),
+                fg,
+                *viewport,
+            );
+
+            if cursor_col.is_some()
+                && let Some(offset) = entry.caret_offset
+            {
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(
+                            Point::new(code_x + offset.x, row_y + offset.y),
+                            Size::new(2.0, self.line_height),
+                        ),
+                        border: Border::default(),
+                        shadow: Shadow::default(),
+                        snap: true,
+                    },
+                    caret_bg,
+                );
+            }
+        }
+    }
+}
+
+impl<'a> From<VirtualCodeViewport<'a>> for Element<'a, PreviewEvent> {
+    fn from(widget: VirtualCodeViewport<'a>) -> Self {
+        Element::new(widget)
     }
 }
 
