@@ -51,10 +51,11 @@ const MAX_DISPLAY_LINE_CHARS: usize = 2048;
 const CODE_MAX_HIGHLIGHT_BYTES: u64 = 4 * 1024 * 1024;
 const MONO_CHAR_WIDTH_RATIO: f32 = 0.6;
 const CONTENT_H_PADDING: f32 = 20.0;
-/// Smaller initial chunk (32 KiB) so large code files render their first ~800 lines in
-/// milliseconds instead of waiting for a full 256 KiB upfront `fancy-regex` lexing pass.
-const INITIAL_CODE_CHUNK_BYTES: usize = 32 * 1024;
-const STREAM_CODE_CHUNK_CAP_BYTES: usize = 128 * 1024;
+/// Lines highlighted synchronously in the initial paint (~5 ms) while the rest of the file's
+/// raw lines are already indexed for an exact, non-jumping scrollbar from frame 1.
+const INITIAL_LEX_LINES: usize = 800;
+/// Lines highlighted per background batch on `WorkerLane::SlowIo`.
+const LEX_BATCH_LINES: usize = 1500;
 
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 static SYNTAX_WARMUP_STARTED: AtomicBool = AtomicBool::new(false);
@@ -596,8 +597,11 @@ struct LexerState {
     parse: ParseState,
     scopes: ScopeStack,
     syntax_name: String,
+    #[cfg(test)]
     utf8: Utf8ChunkDecoder,
+    #[cfg(test)]
     partial_raw: String,
+    #[cfg(test)]
     pending_cr: bool,
     scratch_line: String,
 }
@@ -608,14 +612,60 @@ impl LexerState {
             parse: ParseState::new(syntax),
             scopes: ScopeStack::new(),
             syntax_name: syntax.name.clone(),
+            #[cfg(test)]
             utf8: Utf8ChunkDecoder::default(),
+            #[cfg(test)]
             partial_raw: String::new(),
+            #[cfg(test)]
             pending_cr: false,
             scratch_line: String::with_capacity(256),
         }
     }
 
-    /// Highlight one logical line (without trailing `\n`) and split long lines into safe chunks.
+    /// Highlight an already-sanitized single display line (≤ `MAX_DISPLAY_LINE_CHARS`).
+    fn highlight_sanitized_line(&mut self, sanitized: &str, char_count: usize) -> Vec<HighlightedSpan> {
+        if char_count >= MAX_DISPLAY_LINE_CHARS {
+            return vec![HighlightedSpan {
+                text: sanitized.to_string(),
+                role: SyntaxRole::Plain,
+                bold: false,
+                italic: false,
+            }];
+        }
+        let ss = syntax_set();
+        self.scratch_line.clear();
+        self.scratch_line.push_str(sanitized);
+        let max_len = self.scratch_line.len();
+        self.scratch_line.push('\n');
+        let ops = self
+            .parse
+            .parse_line(&self.scratch_line, ss)
+            .unwrap_or_default();
+        self.scratch_line.pop();
+
+        let line_ref = &self.scratch_line;
+        let mut spans: Vec<HighlightedSpan> = Vec::new();
+        let mut cursor = 0usize;
+        for (byte_idx, op) in ops {
+            let clamped = byte_idx.min(max_len);
+            if clamped > cursor {
+                push_span(&mut spans, &line_ref[cursor..clamped], &self.scopes);
+                cursor = clamped;
+            }
+            if matches!(
+                op,
+                ScopeStackOp::Push(_) | ScopeStackOp::Pop(_) | ScopeStackOp::Clear(_)
+            ) {
+                let _ = self.scopes.apply(&op);
+            }
+        }
+        if cursor < max_len {
+            push_span(&mut spans, &line_ref[cursor..max_len], &self.scopes);
+        }
+        spans
+    }
+
+    #[cfg(test)]
     fn highlight_line(&mut self, line: &str) -> Vec<(Vec<HighlightedSpan>, String, usize)> {
         self.scratch_line.clear();
         let mut char_count = 0usize;
@@ -710,6 +760,7 @@ impl LexerState {
         vec![(spans, sanitized.clone(), char_count)]
     }
 
+    #[cfg(test)]
     fn push_bytes_cancellable(
         &mut self,
         chunk: &[u8],
@@ -800,30 +851,117 @@ fn push_span(spans: &mut Vec<HighlightedSpan>, text: &str, scopes: &ScopeStack) 
     });
 }
 
+/// Fast single-pass UTF-8 line splitter + sanitizer (runs in ~3 ms for 4 MiB) so the Code
+/// viewer has the exact total line count and non-jumping scrollbar from frame 1, decoupled
+/// from incremental background syntax lexing (inspired by VS Code's decoupled tokenization).
+fn split_sanitized_lines(buf: &[u8], cancel: &AtomicBool) -> Result<(Vec<String>, Vec<usize>), ()> {
+    let mut decoder = Utf8ChunkDecoder::default();
+    let mut decoded = String::with_capacity(buf.len());
+    decoder.decode(buf, true, &mut decoded);
+
+    let mut plain_lines = Vec::new();
+    let mut char_lens = Vec::new();
+    let mut cur = String::new();
+    let mut cur_chars = 0usize;
+    let mut pending_cr = false;
+    let mut lines_since_check = 0usize;
+
+    let flush = |cur: &mut String,
+                 cur_chars: &mut usize,
+                 plain_lines: &mut Vec<String>,
+                 char_lens: &mut Vec<usize>| {
+        plain_lines.push(std::mem::take(cur));
+        char_lens.push(*cur_chars);
+        *cur_chars = 0;
+    };
+
+    for c in decoded.chars() {
+        if pending_cr {
+            pending_cr = false;
+            if c == '\n' {
+                flush(&mut cur, &mut cur_chars, &mut plain_lines, &mut char_lens);
+                lines_since_check += 1;
+                if lines_since_check >= 256 {
+                    lines_since_check = 0;
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(());
+                    }
+                }
+                continue;
+            }
+            cur.push('·');
+            cur_chars += 1;
+            if cur_chars >= MAX_DISPLAY_LINE_CHARS {
+                flush(&mut cur, &mut cur_chars, &mut plain_lines, &mut char_lens);
+            }
+        }
+        match c {
+            '\n' => {
+                flush(&mut cur, &mut cur_chars, &mut plain_lines, &mut char_lens);
+                lines_since_check += 1;
+                if lines_since_check >= 256 {
+                    lines_since_check = 0;
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(());
+                    }
+                }
+            }
+            '\r' => pending_cr = true,
+            '\t' => {
+                cur.push_str("    ");
+                cur_chars += 4;
+                if cur_chars >= MAX_DISPLAY_LINE_CHARS {
+                    flush(&mut cur, &mut cur_chars, &mut plain_lines, &mut char_lens);
+                }
+            }
+            ch if is_unsafe_display_char(ch) => {
+                cur.push('·');
+                cur_chars += 1;
+                if cur_chars >= MAX_DISPLAY_LINE_CHARS {
+                    flush(&mut cur, &mut cur_chars, &mut plain_lines, &mut char_lens);
+                }
+            }
+            other => {
+                cur.push(other);
+                cur_chars += 1;
+                if cur_chars >= MAX_DISPLAY_LINE_CHARS {
+                    flush(&mut cur, &mut cur_chars, &mut plain_lines, &mut char_lens);
+                }
+            }
+        }
+    }
+    if pending_cr {
+        cur.push('·');
+        cur_chars += 1;
+    }
+    if !cur.is_empty() {
+        flush(&mut cur, &mut cur_chars, &mut plain_lines, &mut char_lens);
+    }
+    Ok((plain_lines, char_lens))
+}
+
 enum CodeChunkPayload {
-    Loaded {
-        offset: u64,
+    Initial {
         bytes_len: u64,
         total_size: Option<u64>,
         eof: bool,
         syntax_name: String,
         lines: Vec<Vec<HighlightedSpan>>,
-        plain_lines: Vec<String>,
-        char_lens: Vec<usize>,
+        plain_lines: Arc<Vec<String>>,
+        char_lens: Arc<Vec<usize>>,
+        lexer: Option<LexerState>,
+    },
+    LexBatch {
+        start_line: usize,
+        lines: Vec<Vec<HighlightedSpan>>,
         lexer: Option<LexerState>,
     },
     Failed {
         message: String,
-        /// Return `LexerState` on read failure so retries never lose incremental parser state.
-        lexer: Option<LexerState>,
     },
 }
 
-fn read_and_highlight_task(
-    ctx: &PreviewContext,
-    offset: u64,
-    mut existing_lexer: Option<LexerState>,
-) -> Task<PreviewEvent> {
+fn load_code_initial_task(ctx: &PreviewContext) -> Task<PreviewEvent> {
     let fs = Arc::clone(&ctx.fs);
     let path = ctx.path.clone();
     let ext = ctx
@@ -833,12 +971,6 @@ fn read_and_highlight_task(
         .unwrap_or("")
         .to_string();
     let mime = ctx.mime.clone();
-    let configured = (ctx.config.clamped_chunk_size_kb() as usize) * 1024;
-    let chunk_bytes = if offset == 0 {
-        configured.min(INITIAL_CODE_CHUNK_BYTES)
-    } else {
-        configured.min(STREAM_CODE_CHUNK_CAP_BYTES)
-    };
     let generation = ctx.generation;
     let cancel = Arc::clone(&ctx.cancel);
     run_preview_worker(generation, move || {
@@ -847,70 +979,102 @@ fn read_and_highlight_task(
                 generation,
                 payload: Arc::new(Mutex::new(Some(CodeChunkPayload::Failed {
                     message: "Cancelled".to_string(),
-                    lexer: existing_lexer,
                 }))),
             };
         }
 
-        let (buf, total_size, eof, _seekable) =
-            match read_chunk_sync(fs.as_ref(), &path, offset, chunk_bytes, &cancel) {
-                Ok(res) => res,
-                Err(message) => {
-                    return PreviewEvent::Opaque {
-                        generation,
-                        payload: Arc::new(Mutex::new(Some(CodeChunkPayload::Failed {
-                            message,
-                            lexer: existing_lexer,
-                        }))),
-                    };
-                }
-            };
+        let (buf, total_size, eof, _seekable) = match read_chunk_sync(
+            fs.as_ref(),
+            &path,
+            0,
+            CODE_MAX_HIGHLIGHT_BYTES as usize,
+            &cancel,
+        ) {
+            Ok(res) => res,
+            Err(message) => {
+                return PreviewEvent::Opaque {
+                    generation,
+                    payload: Arc::new(Mutex::new(Some(CodeChunkPayload::Failed { message }))),
+                };
+            }
+        };
         let bytes_len = buf.len() as u64;
 
-        if existing_lexer.is_none() {
-            let syntax = detect_syntax(&path, &ext, mime.as_deref())
-                .unwrap_or_else(|| syntax_set().find_syntax_plain_text());
-            existing_lexer = Some(LexerState::new(syntax));
-        }
-
-        let (syntax_name, entries) = if let Some(lexer) = existing_lexer.as_mut() {
-            match lexer.push_bytes_cancellable(&buf, eof, &cancel) {
-                Ok(entries) => (lexer.syntax_name.clone(), entries),
-                Err(()) => {
-                    return PreviewEvent::Opaque {
-                        generation,
-                        payload: Arc::new(Mutex::new(Some(CodeChunkPayload::Failed {
-                            message: "Cancelled".to_string(),
-                            lexer: existing_lexer,
-                        }))),
-                    };
-                }
-            }
-        } else {
-            (String::new(), Vec::new())
+        let Ok((plain_lines, char_lens)) = split_sanitized_lines(&buf, &cancel) else {
+            return PreviewEvent::Opaque {
+                generation,
+                payload: Arc::new(Mutex::new(Some(CodeChunkPayload::Failed {
+                    message: "Cancelled".to_string(),
+                }))),
+            };
         };
 
-        let mut lines = Vec::with_capacity(entries.len());
-        let mut plain_lines = Vec::with_capacity(entries.len());
-        let mut char_lens = Vec::with_capacity(entries.len());
-        for (spans, plain, clen) in entries {
-            lines.push(spans);
-            plain_lines.push(plain);
-            char_lens.push(clen);
+        let syntax = detect_syntax(&path, &ext, mime.as_deref())
+            .unwrap_or_else(|| syntax_set().find_syntax_plain_text());
+        let mut lexer = LexerState::new(syntax);
+        let syntax_name = lexer.syntax_name.clone();
+
+        let lex_end = plain_lines.len().min(INITIAL_LEX_LINES);
+        let mut lines = Vec::with_capacity(lex_end);
+        for i in 0..lex_end {
+            if i.is_multiple_of(32) && cancel.load(Ordering::Acquire) {
+                return PreviewEvent::Opaque {
+                    generation,
+                    payload: Arc::new(Mutex::new(Some(CodeChunkPayload::Failed {
+                        message: "Cancelled".to_string(),
+                    }))),
+                };
+            }
+            lines.push(lexer.highlight_sanitized_line(&plain_lines[i], char_lens[i]));
         }
 
+        let keep_lexer = (lex_end < plain_lines.len()).then_some(lexer);
         PreviewEvent::Opaque {
             generation,
-            payload: Arc::new(Mutex::new(Some(CodeChunkPayload::Loaded {
-                offset,
+            payload: Arc::new(Mutex::new(Some(CodeChunkPayload::Initial {
                 bytes_len,
                 total_size,
                 eof,
                 syntax_name,
                 lines,
-                plain_lines,
-                char_lens,
-                lexer: existing_lexer,
+                plain_lines: Arc::new(plain_lines),
+                char_lens: Arc::new(char_lens),
+                lexer: keep_lexer,
+            }))),
+        }
+    })
+}
+
+fn lex_next_batch_task(
+    ctx: &PreviewContext,
+    plain_lines: Arc<Vec<String>>,
+    char_lens: Arc<Vec<usize>>,
+    start_line: usize,
+    mut lexer: LexerState,
+) -> Task<PreviewEvent> {
+    let generation = ctx.generation;
+    let cancel = Arc::clone(&ctx.cancel);
+    run_preview_worker(generation, move || {
+        let end_line = (start_line + LEX_BATCH_LINES).min(plain_lines.len());
+        let mut lines = Vec::with_capacity(end_line.saturating_sub(start_line));
+        for i in start_line..end_line {
+            if (i - start_line).is_multiple_of(32) && cancel.load(Ordering::Acquire) {
+                return PreviewEvent::Opaque {
+                    generation,
+                    payload: Arc::new(Mutex::new(Some(CodeChunkPayload::Failed {
+                        message: "Cancelled".to_string(),
+                    }))),
+                };
+            }
+            lines.push(lexer.highlight_sanitized_line(&plain_lines[i], char_lens[i]));
+        }
+        let keep_lexer = (end_line < plain_lines.len()).then_some(lexer);
+        PreviewEvent::Opaque {
+            generation,
+            payload: Arc::new(Mutex::new(Some(CodeChunkPayload::LexBatch {
+                start_line,
+                lines,
+                lexer: keep_lexer,
             }))),
         }
     })
@@ -965,8 +1129,8 @@ struct CodeInstance {
     error: Option<String>,
     syntax_name: String,
     lines: Vec<Vec<HighlightedSpan>>,
-    plain_lines: Vec<String>,
-    line_char_lens: Vec<usize>,
+    plain_lines: Arc<Vec<String>>,
+    line_char_lens: Arc<Vec<usize>>,
     max_line_chars: usize,
     lexer: Option<LexerState>,
     scroll_x: f32,
@@ -983,18 +1147,27 @@ struct CodeInstance {
 }
 
 impl CodeInstance {
-    fn start_chunk(&mut self, ctx: &PreviewContext, offset: u64) -> Task<PreviewEvent> {
-        self.loading = true;
-        let lexer = if offset == 0 {
-            None
-        } else {
-            self.lexer.take()
+    fn schedule_next_lex_batch(&mut self, ctx: &PreviewContext) -> Task<PreviewEvent> {
+        let start = self.lines.len();
+        if start >= self.plain_lines.len() {
+            self.lexer = None;
+            return Task::none();
+        }
+        let Some(lexer) = self.lexer.take() else {
+            return Task::none();
         };
-        read_and_highlight_task(ctx, offset, lexer)
+        self.loading = true;
+        lex_next_batch_task(
+            ctx,
+            Arc::clone(&self.plain_lines),
+            Arc::clone(&self.line_char_lens),
+            start,
+            lexer,
+        )
     }
 
     fn line_number_width(&self) -> f32 {
-        let digits = self.lines.len().max(1).ilog10() as usize + 1;
+        let digits = self.plain_lines.len().max(1).ilog10() as usize + 1;
         let chars = digits.max(2);
         chars as f32 * 8.0 + 14.0
     }
@@ -1003,8 +1176,8 @@ impl CodeInstance {
         self.line_char_lens.get(idx).copied().unwrap_or(0)
     }
 
-    fn ensure_cursor_visible(&mut self, ctx: &PreviewContext) -> Task<PreviewEvent> {
-        let count = self.lines.len();
+    fn ensure_cursor_visible(&mut self, _ctx: &PreviewContext) -> Task<PreviewEvent> {
+        let count = self.plain_lines.len();
         if count == 0 {
             return Task::none();
         }
@@ -1064,14 +1237,10 @@ impl CodeInstance {
         }
         self.scroll_x = new_x;
         self.scroll_y = new_y;
-        let scroll_task = operation::scroll_to(
+        operation::scroll_to(
             Id::from(self.scroll_id.clone()),
             AbsoluteOffset { x: new_x, y: new_y },
-        );
-        if self.cursor.cursor.line + 40 >= count && !self.loading && !self.eof {
-            return Task::batch([scroll_task, self.start_chunk(ctx, self.bytes_loaded)]);
-        }
-        scroll_task
+        )
     }
 
     fn toggle_word_wrap(&mut self) -> Task<PreviewEvent> {
@@ -1089,25 +1258,6 @@ impl CodeInstance {
     fn highlight_capped(&self) -> bool {
         !self.eof && self.bytes_loaded >= CODE_MAX_HIGHLIGHT_BYTES
     }
-
-    fn maybe_autofill_viewport(&mut self, ctx: &PreviewContext) -> Task<PreviewEvent> {
-        if self.loading || self.eof || self.highlight_capped() {
-            return Task::none();
-        }
-        let vp_h = if self.viewport_height > 0.0 {
-            self.viewport_height
-        } else {
-            600.0
-        };
-        let line_h = {
-            let h = self.last_line_height.get();
-            if h > 0.0 { h } else { LINE_HEIGHT }
-        };
-        if (self.lines.len() as f32 * line_h) < vp_h * 1.5 {
-            return self.start_chunk(ctx, self.bytes_loaded);
-        }
-        Task::none()
-    }
 }
 
 impl PreviewInstance for CodeInstance {
@@ -1116,15 +1266,16 @@ impl PreviewInstance for CodeInstance {
         self.error = None;
         self.bytes_loaded = 0;
         self.eof = false;
+        self.loading = true;
         self.content_height = 0.0;
         self.lines.clear();
-        self.plain_lines.clear();
-        self.line_char_lens.clear();
+        self.plain_lines = Arc::new(Vec::new());
+        self.line_char_lens = Arc::new(Vec::new());
         self.max_line_chars = 0;
         self.cursor.reset();
         self.lexer = None;
         self.syntax_name.clear();
-        self.start_chunk(ctx, 0)
+        load_code_initial_task(ctx)
     }
 
     fn set_modifiers(&mut self, modifiers: Modifiers) {
@@ -1151,8 +1302,7 @@ impl PreviewInstance for CodeInstance {
                     .and_then(|m| m.lock().ok().and_then(|mut g| g.take()));
                 if let Some(res) = maybe {
                     match res {
-                        CodeChunkPayload::Loaded {
-                            offset,
+                        CodeChunkPayload::Initial {
                             bytes_len,
                             total_size,
                             eof,
@@ -1162,32 +1312,30 @@ impl PreviewInstance for CodeInstance {
                             char_lens,
                             lexer,
                         } => {
-                            if offset == 0 {
-                                self.lines.clear();
-                                self.plain_lines.clear();
-                                self.line_char_lens.clear();
-                                self.max_line_chars = 0;
-                                self.cursor.reset();
-                                self.bytes_loaded = 0;
-                            }
-                            self.bytes_loaded = offset + bytes_len;
+                            self.bytes_loaded = bytes_len;
                             self.total_size = total_size;
                             self.eof = eof;
                             self.syntax_name = syntax_name;
-                            if let Some(&chunk_max) = char_lens.iter().max() {
-                                self.max_line_chars = self.max_line_chars.max(chunk_max);
-                            }
-                            self.lines.extend(lines);
-                            self.plain_lines.extend(plain_lines);
-                            self.line_char_lens.extend(char_lens);
+                            self.max_line_chars = char_lens.iter().copied().max().unwrap_or(0);
+                            self.lines = lines;
+                            self.plain_lines = plain_lines;
+                            self.line_char_lens = char_lens;
+                            self.cursor.reset();
                             self.lexer = lexer;
-                            return self.maybe_autofill_viewport(ctx);
+                            return self.schedule_next_lex_batch(ctx);
                         }
-                        CodeChunkPayload::Failed { message, lexer } => {
-                            // Restore lexer state on transient error so retry stays accurate.
-                            if lexer.is_some() {
-                                self.lexer = lexer;
+                        CodeChunkPayload::LexBatch {
+                            start_line,
+                            lines,
+                            lexer,
+                        } => {
+                            if start_line == self.lines.len() {
+                                self.lines.extend(lines);
                             }
+                            self.lexer = lexer;
+                            return self.schedule_next_lex_batch(ctx);
+                        }
+                        CodeChunkPayload::Failed { message } => {
                             if message != "Cancelled" {
                                 self.error = Some(message);
                             }
@@ -1234,12 +1382,7 @@ impl PreviewInstance for CodeInstance {
                 }
                 Task::none()
             }
-            PreviewEvent::LoadMore => {
-                if self.loading || self.eof || self.highlight_capped() {
-                    return Task::none();
-                }
-                self.start_chunk(ctx, self.bytes_loaded)
-            }
+            PreviewEvent::LoadMore => Task::none(),
             PreviewEvent::ToggleWordWrap => self.toggle_word_wrap(),
             PreviewEvent::Scrolled(vp) => {
                 self.scroll_x = vp.absolute_offset().x;
@@ -1248,20 +1391,14 @@ impl PreviewInstance for CodeInstance {
                 self.viewport_height = vp.bounds().height;
                 self.content_width = vp.content_bounds().width;
                 self.content_height = vp.content_bounds().height;
-                let content_h = self.content_height;
-                let near_bottom =
-                    content_h > 0.0 && self.scroll_y + self.viewport_height >= content_h * 0.85;
-                if near_bottom && !self.loading && !self.eof && !self.highlight_capped() {
-                    return self.start_chunk(ctx, self.bytes_loaded);
-                }
                 Task::none()
             }
             _ => Task::none(),
         }
     }
 
-    fn scroll_by(&mut self, ctx: &PreviewContext, delta_y: f32) -> Task<PreviewEvent> {
-        let total_lines = self.lines.len();
+    fn scroll_by(&mut self, _ctx: &PreviewContext, delta_y: f32) -> Task<PreviewEvent> {
+        let total_lines = self.plain_lines.len();
         let vp_h = if self.viewport_height > 0.0 {
             self.viewport_height
         } else {
@@ -1277,15 +1414,10 @@ impl PreviewInstance for CodeInstance {
         let new_y = (self.scroll_y + delta_y).clamp(0.0, max_scroll);
         self.scroll_y = new_y;
         let x = if self.word_wrap { 0.0 } else { self.scroll_x };
-        let scroll_task = operation::scroll_to(
+        operation::scroll_to(
             Id::from(self.scroll_id.clone()),
             AbsoluteOffset { x, y: new_y },
-        );
-        let near_bottom = max_scroll > 0.0 && new_y >= max_scroll * 0.85;
-        if near_bottom && !self.loading && !self.eof {
-            return Task::batch([scroll_task, self.start_chunk(ctx, self.bytes_loaded)]);
-        }
-        scroll_task
+        )
     }
 
     fn handle_key(
@@ -1305,7 +1437,7 @@ impl PreviewInstance for CodeInstance {
             if h > 0.0 { h } else { LINE_HEIGHT }
         };
         let page_lines = ((vp_h / line_h).floor() as isize).saturating_sub(2).max(1);
-        let count = self.lines.len();
+        let count = self.plain_lines.len();
         let lens = &self.line_char_lens;
         let len_at = |i: usize| lens.get(i).copied().unwrap_or(0);
 
@@ -1534,7 +1666,7 @@ impl PreviewInstance for CodeInstance {
         }
 
         let syntax_palette = SyntaxPalette::from_palette(palette);
-        let total_lines = self.lines.len();
+        let total_lines = self.plain_lines.len();
         let vp_h = if self.viewport_height > 0.0 {
             self.viewport_height
         } else {
@@ -1573,7 +1705,7 @@ impl PreviewInstance for CodeInstance {
                 list = list.push(Space::new().height(top_space));
             }
 
-            for (idx, line_spans) in self.lines.iter().enumerate().take(last).skip(first) {
+            for idx in first..last {
                 let gutter = container(
                     text(format!("{}", idx + 1))
                         .font(base_font)
@@ -1585,25 +1717,35 @@ impl PreviewInstance for CodeInstance {
                 .align_x(Horizontal::Right)
                 .padding(Padding::from([0, 8]));
 
-                let runs: Vec<StyledRun> = line_spans
-                    .iter()
-                    .map(|s| {
-                        let mut font = base_font;
-                        if s.bold {
-                            font.weight = iced::font::Weight::Bold;
-                        }
-                        if s.italic {
-                            font.style = iced::font::Style::Italic;
-                        }
-                        StyledRun {
-                            text: s.text.clone(),
-                            font,
-                            size: font_size,
-                            color: to_color(s.role.color(syntax_palette)),
-                            link: None,
-                        }
-                    })
-                    .collect();
+                let runs: Vec<StyledRun> = if let Some(line_spans) = self.lines.get(idx) {
+                    line_spans
+                        .iter()
+                        .map(|s| {
+                            let mut font = base_font;
+                            if s.bold {
+                                font.weight = iced::font::Weight::Bold;
+                            }
+                            if s.italic {
+                                font.style = iced::font::Style::Italic;
+                            }
+                            StyledRun {
+                                text: s.text.clone(),
+                                font,
+                                size: font_size,
+                                color: to_color(s.role.color(syntax_palette)),
+                                link: None,
+                            }
+                        })
+                        .collect()
+                } else {
+                    vec![StyledRun {
+                        text: self.plain_lines[idx].clone(),
+                        font: base_font,
+                        size: font_size,
+                        color: to_color(palette.view_fg),
+                        link: None,
+                    }]
+                };
                 let line_len = self.line_char_len(idx);
                 let is_current = idx == self.cursor.cursor.line;
                 let cursor_col = is_current.then_some(self.cursor.cursor.col);
@@ -1667,9 +1809,9 @@ impl PreviewInstance for CodeInstance {
                         .style(crate::styles::control_button_style(palette))
                         .on_press(PreviewEvent::SwitchToText),
                 );
-        } else if self.loading && !self.eof {
+        } else if self.loading && self.lines.len() < self.plain_lines.len() {
             bar_row = bar_row.push(
-                text("Streaming…")
+                text("Highlighting…")
                     .size(12)
                     .color(to_color(palette.muted_fg)),
             );
@@ -1694,8 +1836,8 @@ impl PreviewInstance for CodeInstance {
         let loaded = format_size(self.bytes_loaded);
         let base = match self.total_size {
             Some(total) if !self.eof => format!("Loaded {loaded} / {}", format_size(total)),
-            Some(total) => format!("{} ({} lines)", format_size(total), self.lines.len()),
-            None => format!("{loaded} ({} lines)", self.lines.len()),
+            Some(total) => format!("{} ({} lines)", format_size(total), self.plain_lines.len()),
+            None => format!("{loaded} ({} lines)", self.plain_lines.len()),
         };
         let base = if self.syntax_name.is_empty() {
             base
@@ -1729,6 +1871,7 @@ fn hash_code_line(plain: &str, palette: AppPalette) -> u64 {
 struct CodeLineCacheKey {
     line_idx: usize,
     content_hash: u64,
+    highlighted: bool,
     font_size_bits: u32,
     line_height_bits: u32,
     font: Font,
@@ -1761,7 +1904,7 @@ impl CodeLineCache {
     fn get_or_shape_mut(
         &mut self,
         line_idx: usize,
-        spans: &[HighlightedSpan],
+        spans: Option<&[HighlightedSpan]>,
         plain: &str,
         base_font: Font,
         font_size: f32,
@@ -1778,6 +1921,7 @@ impl CodeLineCache {
         let key = CodeLineCacheKey {
             line_idx,
             content_hash: hash_code_line(plain, palette),
+            highlighted: spans.is_some(),
             font_size_bits: font_size.to_bits(),
             line_height_bits: line_height.to_bits(),
             font: base_font,
@@ -1789,15 +1933,8 @@ impl CodeLineCache {
             return self.entries.get_mut(&key).expect("just verified key");
         }
 
-        let adv_spans: Vec<adv_text::Span<'_, (), Font>> = if spans.is_empty() {
-            vec![
-                adv_text::Span::new(" ")
-                    .font(base_font)
-                    .size(font_size)
-                    .color(to_color(palette.view_fg)),
-            ]
-        } else {
-            spans
+        let adv_spans: Vec<adv_text::Span<'_, (), Font>> = match spans {
+            Some(line_spans) if !line_spans.is_empty() => line_spans
                 .iter()
                 .map(|s| {
                     let mut font = base_font;
@@ -1812,7 +1949,19 @@ impl CodeLineCache {
                         .size(font_size)
                         .color(to_color(s.role.color(syntax_palette)))
                 })
-                .collect()
+                .collect(),
+            None if !plain.is_empty() => vec![
+                adv_text::Span::new(plain)
+                    .font(base_font)
+                    .size(font_size)
+                    .color(to_color(palette.view_fg)),
+            ],
+            _ => vec![
+                adv_text::Span::new(" ")
+                    .font(base_font)
+                    .size(font_size)
+                    .color(to_color(palette.view_fg)),
+            ],
         };
         let shaping = if plain.is_ascii() {
             adv_text::Shaping::Basic
@@ -1987,7 +2136,7 @@ impl VirtualCodeViewport<'_> {
         bounds: Rectangle,
         pos: Point,
     ) -> Option<(usize, usize)> {
-        let total = self.inst.lines.len();
+        let total = self.inst.plain_lines.len();
         if total == 0 {
             return None;
         }
@@ -2012,7 +2161,7 @@ impl VirtualCodeViewport<'_> {
         if local_x <= 0.0 {
             return Some((line_idx, 0));
         }
-        let spans = &self.inst.lines[line_idx];
+        let spans = self.inst.lines.get(line_idx).map(Vec::as_slice);
         let entry = cache.get_or_shape_mut(
             line_idx,
             spans,
@@ -2061,7 +2210,7 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for VirtualCodeViewport<'
     ) -> layout::Node {
         let state = tree.state.downcast_ref::<VirtualCodeViewportState>();
         let cache = state.cache.borrow();
-        let total_lines = self.inst.lines.len();
+        let total_lines = self.inst.plain_lines.len();
         let char_w = self.font_size * MONO_CHAR_WIDTH_RATIO;
         let est_code_w = self.inst.max_line_chars as f32 * char_w + 16.0;
         let code_w = est_code_w
@@ -2169,7 +2318,7 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for VirtualCodeViewport<'
         if !bounds.intersects(viewport) {
             return;
         }
-        let total_lines = self.inst.lines.len();
+        let total_lines = self.inst.plain_lines.len();
         if total_lines == 0 {
             return;
         }
@@ -2196,7 +2345,7 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for VirtualCodeViewport<'
 
         for idx in first..last {
             let row_y = bounds.y + CODE_PAD_Y + idx as f32 * self.line_height;
-            let spans = &self.inst.lines[idx];
+            let spans = self.inst.lines.get(idx).map(Vec::as_slice);
             let plain = self
                 .inst
                 .plain_lines

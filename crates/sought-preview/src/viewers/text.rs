@@ -250,6 +250,9 @@ struct DecodedTextChunk {
     partial_line: String,
     partial_line_chars: usize,
     stream: TextStreamState,
+    /// True when the file was detected as binary and decoded in pure-ASCII safe mode
+    /// (avoiding random RTL/BiDi/unassigned UTF-8 sequences that stall font fallback & skew selection).
+    binary_ascii: bool,
 }
 
 #[derive(Clone)]
@@ -308,6 +311,154 @@ impl TextStreamState {
         self.partial_line.clear();
         self.partial_line_chars = 0;
         self.pending_cr = false;
+    }
+
+    /// Fast, pure-ASCII decoder for binary files viewed in Text mode (Total Commander Lister style).
+    /// Maps printable ASCII (`0x20..=0x7E`) verbatim, tabs to 4 spaces, `\r\n`/`\n` to newlines,
+    /// and all non-printable / high bytes (`0x00..=0x1F`, `0x7F..=0xFF`) to `'.'`.
+    /// Guarantees 100% pure-ASCII LTR output so `cosmic-text` uses `Shaping::Basic` with zero
+    /// font-fallback scans and pixel-exact linear mouse selection.
+    fn decode_binary_ascii_chunk(
+        &mut self,
+        chunk: &[u8],
+        base_byte_offset: u64,
+        eof: bool,
+    ) -> DecodedLines {
+        let mut completed_buf = String::with_capacity(chunk.len());
+        let mut completed_ranges = Vec::new();
+        let mut completed_char_lens = Vec::new();
+        let mut completed_byte_offsets = Vec::new();
+        let mut cur_line_byte = base_byte_offset;
+        let mut raw_byte_pos = base_byte_offset;
+
+        let flush = |partial: &mut String,
+                     partial_chars: &mut usize,
+                     buf: &mut String,
+                     ranges: &mut Vec<(usize, usize)>,
+                     lens: &mut Vec<usize>,
+                     offsets: &mut Vec<u64>,
+                     line_start: &mut u64,
+                     now_byte: u64| {
+            let start = buf.len();
+            buf.push_str(partial);
+            let end = buf.len();
+            ranges.push((start, end));
+            lens.push(*partial_chars);
+            offsets.push(*line_start);
+            *line_start = now_byte;
+            partial.clear();
+            *partial_chars = 0;
+        };
+
+        for &b in chunk {
+            raw_byte_pos = raw_byte_pos.saturating_add(1);
+            if self.pending_cr {
+                self.pending_cr = false;
+                if b == b'\n' {
+                    flush(
+                        &mut self.partial_line,
+                        &mut self.partial_line_chars,
+                        &mut completed_buf,
+                        &mut completed_ranges,
+                        &mut completed_char_lens,
+                        &mut completed_byte_offsets,
+                        &mut cur_line_byte,
+                        raw_byte_pos,
+                    );
+                    continue;
+                }
+                self.partial_line.push('.');
+                self.partial_line_chars += 1;
+                if self.partial_line_chars >= MAX_DISPLAY_LINE_CHARS {
+                    flush(
+                        &mut self.partial_line,
+                        &mut self.partial_line_chars,
+                        &mut completed_buf,
+                        &mut completed_ranges,
+                        &mut completed_char_lens,
+                        &mut completed_byte_offsets,
+                        &mut cur_line_byte,
+                        raw_byte_pos,
+                    );
+                }
+            }
+            match b {
+                b'\n' => {
+                    flush(
+                        &mut self.partial_line,
+                        &mut self.partial_line_chars,
+                        &mut completed_buf,
+                        &mut completed_ranges,
+                        &mut completed_char_lens,
+                        &mut completed_byte_offsets,
+                        &mut cur_line_byte,
+                        raw_byte_pos,
+                    );
+                }
+                b'\r' => self.pending_cr = true,
+                b'\t' => {
+                    self.partial_line.push_str("    ");
+                    self.partial_line_chars += 4;
+                    if self.partial_line_chars >= MAX_DISPLAY_LINE_CHARS {
+                        flush(
+                            &mut self.partial_line,
+                            &mut self.partial_line_chars,
+                            &mut completed_buf,
+                            &mut completed_ranges,
+                            &mut completed_char_lens,
+                            &mut completed_byte_offsets,
+                            &mut cur_line_byte,
+                            raw_byte_pos,
+                        );
+                    }
+                }
+                0x20..=0x7E => {
+                    self.partial_line.push(b as char);
+                    self.partial_line_chars += 1;
+                    if self.partial_line_chars >= MAX_DISPLAY_LINE_CHARS {
+                        flush(
+                            &mut self.partial_line,
+                            &mut self.partial_line_chars,
+                            &mut completed_buf,
+                            &mut completed_ranges,
+                            &mut completed_char_lens,
+                            &mut completed_byte_offsets,
+                            &mut cur_line_byte,
+                            raw_byte_pos,
+                        );
+                    }
+                }
+                _ => {
+                    self.partial_line.push('.');
+                    self.partial_line_chars += 1;
+                    if self.partial_line_chars >= MAX_DISPLAY_LINE_CHARS {
+                        flush(
+                            &mut self.partial_line,
+                            &mut self.partial_line_chars,
+                            &mut completed_buf,
+                            &mut completed_ranges,
+                            &mut completed_char_lens,
+                            &mut completed_byte_offsets,
+                            &mut cur_line_byte,
+                            raw_byte_pos,
+                        );
+                    }
+                }
+            }
+        }
+
+        if eof && self.pending_cr {
+            self.pending_cr = false;
+            self.partial_line.push('.');
+            self.partial_line_chars += 1;
+        }
+
+        (
+            completed_buf,
+            completed_ranges,
+            completed_char_lens,
+            completed_byte_offsets,
+        )
     }
 
     fn decode_chunk(
@@ -466,6 +617,7 @@ fn read_and_decode_text_task(
     chunk_bytes: usize,
     mut stream: TextStreamState,
     replace_window: bool,
+    binary_hint: bool,
 ) -> Task<PreviewEvent> {
     let fs = Arc::clone(&ctx.fs);
     let path = ctx.path.clone();
@@ -484,6 +636,7 @@ fn read_and_decode_text_task(
                 Err(message) => return PreviewEvent::LoadError { generation, message },
             };
         let bytes_len = bytes.len() as u64;
+        let binary_ascii = binary_hint || is_likely_binary(&bytes);
         let skip = if replace_window {
             snap_window_to_line_start(&bytes, offset)
         } else {
@@ -495,7 +648,11 @@ fn read_and_decode_text_task(
             stream.reset();
         }
         let (completed_buf, completed_ranges, completed_char_lens, completed_byte_offsets) =
-            stream.decode_chunk(&bytes[skip..], window_base, eof);
+            if binary_ascii {
+                stream.decode_binary_ascii_chunk(&bytes[skip..], window_base, eof)
+            } else {
+                stream.decode_chunk(&bytes[skip..], window_base, eof)
+            };
         let partial_line = stream.partial_line.clone();
         let partial_line_chars = stream.partial_line_chars;
 
@@ -517,6 +674,7 @@ fn read_and_decode_text_task(
                 partial_line,
                 partial_line_chars,
                 stream,
+                binary_ascii,
             }))),
         }
     })
@@ -528,6 +686,7 @@ struct TextInstance {
     total_size: Option<u64>,
     eof: bool,
     seekable: bool,
+    binary_ascii: bool,
     loading: bool,
     error: Option<String>,
     /// File byte range currently buffered in `buffer` (used in windowed & streaming-cap modes).
@@ -592,6 +751,7 @@ impl TextInstance {
         self.pending_scroll_byte = None;
         self.pending_virtual_ratio = None;
         self.suppress_edge_slide = false;
+        self.binary_ascii = false;
         self.cursor.reset();
     }
 
@@ -723,6 +883,7 @@ impl TextInstance {
             read_len,
             TextStreamState::default(),
             true,
+            self.binary_ascii,
         )
     }
 
@@ -730,6 +891,7 @@ impl TextInstance {
         self.seekable = chunk.seekable;
         self.total_size = chunk.total_size;
         self.eof = chunk.eof;
+        self.binary_ascii |= chunk.binary_ascii;
 
         if chunk.replace_window || self.is_windowed() {
             self.buffer = chunk.completed_buf;
@@ -897,7 +1059,8 @@ impl TextInstance {
         } else {
             self.stream.clone()
         };
-        read_and_decode_text_task(ctx, offset, chunk_bytes, stream, false)
+        let binary_hint = if offset == 0 { false } else { self.binary_ascii };
+        read_and_decode_text_task(ctx, offset, chunk_bytes, stream, false, binary_hint)
     }
 
     fn displayed_line_count(&self) -> usize {
@@ -1199,6 +1362,11 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for TextLineWidget<'_> {
         } else {
             Size::new(limits.max().width, f32::INFINITY)
         };
+        let shaping = if display.is_ascii() {
+            adv_text::Shaping::Basic
+        } else {
+            adv_text::Shaping::Auto
+        };
         state.paragraph.update(AdvText {
             content: display,
             bounds,
@@ -1207,7 +1375,7 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for TextLineWidget<'_> {
             font: self.font,
             align_x: adv_text::Alignment::Default,
             align_y: Vertical::Top,
-            shaping: adv_text::Shaping::Auto,
+            shaping,
             wrapping: self.wrapping,
         });
         let min = state.paragraph.min_bounds();
@@ -2649,6 +2817,7 @@ mod tests {
             partial_line: String::new(),
             partial_line_chars: 0,
             stream: TextStreamState::default(),
+            binary_ascii: false,
         };
         let _ = inst.apply_decoded_chunk(chunk);
         assert!(inst.is_windowed());
