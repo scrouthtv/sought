@@ -48,6 +48,7 @@ use sought_config::{
 };
 use sought_console::Console;
 use sought_drives::{DriveManager, SystemDriveManager};
+use sought_fs::mounts::MountRegistry;
 use sought_fs::{FileOpKind, FileSystem, LocalFs};
 use sought_theme::{detect_theme, AppPalette, Rgb};
 use std::collections::HashMap;
@@ -91,6 +92,7 @@ pub struct Sought {
     config_writer: CoalescedWriter<dyn ConfigStore>,
     session_writer: CoalescedWriter<dyn SessionStore>,
     launcher: Arc<dyn Launcher>,
+    mounts: Arc<MountRegistry>,
     config: Config,
     config_warnings: Vec<String>,
     config_error: Option<String>,
@@ -108,6 +110,7 @@ pub struct Sought {
 /// Injected dependencies for constructing [`Sought`] in production, E2E tests,
 /// or headless screenshot generation without touching the local filesystem or OS.
 pub struct AppDeps {
+    pub mounts: Arc<MountRegistry>,
     pub left_fs: Arc<dyn FileSystem>,
     pub right_fs: Arc<dyn FileSystem>,
     pub left_start: PathBuf,
@@ -181,6 +184,7 @@ impl Sought {
             config_writer: CoalescedWriter::new(deps.config_store),
             session_writer: CoalescedWriter::new(deps.session_store),
             launcher: deps.launcher,
+            mounts: deps.mounts,
             config,
             config_warnings,
             config_error,
@@ -225,8 +229,9 @@ impl Sought {
             None => Arc::new(NullSessionStore),
         };
 
-        let left_fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
-        let right_fs: Arc<dyn FileSystem> = Arc::clone(&left_fs);
+        let mounts = Arc::new(MountRegistry::new(Arc::new(LocalFs)));
+        let left_fs = Arc::clone(mounts.local_fs());
+        let right_fs = Arc::clone(mounts.local_fs());
         let fallback_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let left_start = dirs::home_dir().unwrap_or_else(|| fallback_cwd.clone());
         let right_start = root_dir().unwrap_or(fallback_cwd);
@@ -247,6 +252,7 @@ impl Sought {
         let clipboard_attach = Arc::clone(&clipboard);
         let (app, initial_loads) = Self::from_deps(
             AppDeps {
+                mounts,
                 left_fs,
                 right_fs,
                 left_start,

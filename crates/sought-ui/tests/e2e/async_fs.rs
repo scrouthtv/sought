@@ -84,6 +84,7 @@ fn async_mime_sniffing_populates_extensionless_script() {
         crate::common::build_fixture_drives(),
     ));
     let (app, init_task) = Sought::with_deps(AppDeps {
+        mounts: Arc::new(sought_fs::mounts::MountRegistry::new(Arc::clone(&fs))),
         left_fs: Arc::clone(&fs),
         right_fs: fs,
         left_start: dir.clone(),

@@ -6,6 +6,7 @@ pub mod local;
 pub mod metadata;
 pub mod mime;
 pub mod mock;
+pub mod mounts;
 pub mod ops;
 pub mod watch;
 pub mod worker;
@@ -163,6 +164,7 @@ pub trait FileSystem: Send + Sync {
     fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, String>;
     /// Optional seekable read handle for random-access file previewing (e.g. Hex offset jumps).
     /// Returns `Ok(None)` if this backend only supports sequential streaming via [`Self::open_read`].
+    /// Callers may seek to arbitrary offsets, so providers must not implement this by sequential discard.
     fn open_read_seek(&self, _path: &Path) -> Result<Option<Box<dyn ReadSeek>>, String> {
         Ok(None)
     }

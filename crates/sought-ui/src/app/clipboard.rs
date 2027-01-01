@@ -7,7 +7,7 @@ use sought_clipboard::{
     Clipboard, ClipboardContent, ClipboardData, ClipboardDataKind, FileTransferKind,
 };
 use sought_fs::{
-    start_move_interactive, start_paste_copy_interactive, FileSystem, LocalFs,
+    start_move_interactive, start_paste_copy_interactive, FileSystem,
 };
 use std::collections::HashSet;
 use std::io::Write;
@@ -246,7 +246,7 @@ impl Sought {
                             )
                         } else {
                             (
-                                Arc::new(LocalFs) as Arc<dyn FileSystem>,
+                                Arc::clone(self.mounts.local_fs()),
                                 os_files.paths,
                                 os_files.kind,
                                 false,
@@ -254,7 +254,7 @@ impl Sought {
                         }
                     } else {
                         (
-                            Arc::new(LocalFs) as Arc<dyn FileSystem>,
+                            Arc::clone(self.mounts.local_fs()),
                             os_files.paths,
                             os_files.kind,
                             false,

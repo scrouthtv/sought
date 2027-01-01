@@ -187,3 +187,20 @@ fn clipboard_edit_menu_and_context_menu_render_and_text_inputs_isolated() {
         sought_clipboard::ClipboardContent::Empty
     );
 }
+
+#[test]
+fn external_clipboard_cannot_copy_the_current_folder_into_itself() {
+    use sought_clipboard::{Clipboard, FileTransferKind};
+
+    let mut h = TestHarness::new_with_local_mock_fixture();
+    let folder = h.app.active_panel().cwd.clone();
+    h.clipboard.set_files(&[folder], FileTransferKind::Copy).unwrap();
+    assert!(h.app.clipboard.internal.is_none());
+
+    h.press_char_with_mods("v", primary_mod());
+    h.wait_for_active_op();
+
+    let error = h.app.active_panel().error.as_deref().unwrap();
+    assert!(error.contains("into itself or a subfolder"), "{error}");
+    assert!(!h.fs_exists("/home/alex/projects/sought/sought"));
+}
