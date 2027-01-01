@@ -12,7 +12,7 @@ use iced::advanced::{Clipboard, Shell};
 use iced::alignment::Vertical;
 use iced::keyboard::{Key, Modifiers};
 use iced::mouse;
-use iced::widget::{column, container, image as iced_image, row, svg, text, Space};
+use iced::widget::{column, container, image as iced_image, row, stack, svg, text, Space};
 use iced::{
     Background, Border, Color, ContentFit, Element, Event, Length, Padding, Point, Rectangle,
     Shadow, Size, Task,
@@ -182,41 +182,43 @@ fn crop_and_encode_png(rgba: &DecodedRgba, rect: PixelRect) -> Result<Vec<u8>, S
     Ok(buf.into_inner())
 }
 
-/// Scan the JPEG APP1 (`Exif\0\0`) segment in `bytes` for an embedded JPEG thumbnail
-/// (`FF D8 ... FF D9`) so huge camera JPEGs can paint an instant preview in < 5 ms while the
-/// full-resolution image streams and decodes in the background.
-fn extract_exif_jpeg_thumbnail(bytes: &[u8]) -> Option<&[u8]> {
+/// Scan JPEG header segments in `bytes` for BOTH an embedded EXIF APP1 thumbnail
+/// (`FF D8 ... FF D9`) and the main image's SOF dimensions `(full_w, full_h)` so the preview
+/// thumbnail can be aspect-matched to the exact final layout rectangle (preventing black-bar
+/// jumps, orientation flashes, and toolbar relayout flicker).
+fn extract_exif_preview_and_dims(bytes: &[u8]) -> (Option<&[u8]>, Option<(u32, u32)>) {
     if bytes.len() < 20 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
-        return None;
+        return (None, None);
     }
+    let mut thumb: Option<&[u8]> = None;
+    let mut full_dims: Option<(u32, u32)> = None;
     let mut pos = 2usize;
     while pos + 4 <= bytes.len() {
         if bytes[pos] != 0xFF {
-            return None;
+            break;
         }
         while pos < bytes.len() && bytes[pos] == 0xFF {
             pos += 1;
         }
         if pos >= bytes.len() {
-            return None;
+            break;
         }
         let marker = bytes[pos];
         pos += 1;
         // Stop at Start of Scan (SOS) or EOI.
         if marker == 0xDA || marker == 0xD9 {
-            return None;
+            break;
         }
         if pos + 2 > bytes.len() {
-            return None;
+            break;
         }
         let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
         if seg_len < 2 || pos + seg_len > bytes.len() {
-            return None;
+            break;
         }
         let seg_data = &bytes[pos + 2..pos + seg_len];
-        if marker == 0xE1 && seg_data.starts_with(b"Exif\0\0") {
+        if thumb.is_none() && marker == 0xE1 && seg_data.starts_with(b"Exif\0\0") {
             let exif = &seg_data[6..];
-            // Find embedded JPEG SOI (`FF D8 FF`) followed by EOI (`FF D9`).
             if let Some(soi) = exif.windows(3).position(|w| w == [0xFF, 0xD8, 0xFF])
                 && let Some(rel_eoi) = exif[soi + 3..]
                     .windows(2)
@@ -224,13 +226,48 @@ fn extract_exif_jpeg_thumbnail(bytes: &[u8]) -> Option<&[u8]> {
             {
                 let end = soi + 3 + rel_eoi + 2;
                 if end - soi >= 64 {
-                    return Some(&exif[soi..end]);
+                    thumb = Some(&exif[soi..end]);
                 }
             }
+        } else if full_dims.is_none()
+            && matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF)
+            && seg_data.len() >= 5
+        {
+            let h = u16::from_be_bytes([seg_data[1], seg_data[2]]) as u32;
+            let w = u16::from_be_bytes([seg_data[3], seg_data[4]]) as u32;
+            if w > 0 && h > 0 {
+                full_dims = Some((w, h));
+            }
+        }
+        if thumb.is_some() && full_dims.is_some() {
+            break;
         }
         pos += seg_len;
     }
-    None
+    (thumb, full_dims)
+}
+
+/// Center-crop an EXIF thumbnail to match the full image's aspect ratio (stripping 4:3 letterbox
+/// bars commonly baked into 160×120 camera thumbnails) so swapping to full-res never jumps.
+fn crop_thumb_to_aspect(rgba: &image::RgbaImage, target_w: u32, target_h: u32) -> image::RgbaImage {
+    let tw = rgba.width();
+    let th = rgba.height();
+    if tw == 0 || th == 0 || target_w == 0 || target_h == 0 {
+        return rgba.clone();
+    }
+    let thumb_ar = tw as f64 / th as f64;
+    let target_ar = target_w as f64 / target_h as f64;
+    if (thumb_ar - target_ar).abs() / target_ar < 0.02 {
+        return rgba.clone();
+    }
+    let (cw, ch) = if thumb_ar > target_ar {
+        (((th as f64 * target_ar).round() as u32).clamp(1, tw), th)
+    } else {
+        (tw, ((tw as f64 / target_ar).round() as u32).clamp(1, th))
+    };
+    let x = (tw - cw) / 2;
+    let y = (th - ch) / 2;
+    image::imageops::crop_imm(rgba, x, y, cw, ch).to_image()
 }
 
 /// Fast O(output_pixels) integer nearest-stride downscaler for huge images (> 4096 px).
@@ -374,20 +411,38 @@ fn load_and_decode_image_task(
             bytes.extend_from_slice(&chunk[..n]);
 
             // For large JPEGs (> 512 KiB), paint the embedded EXIF thumbnail immediately while
-            // the rest of the file finishes streaming and decoding.
+            // the rest of the file finishes streaming and decoding, cropping it to the main
+            // image's SOF aspect ratio so swapping to full-res never jumps or flickers.
             if !checked_exif && bytes.len() >= 64 * 1024 {
                 checked_exif = true;
-                if total_size.is_none_or(|s| s > 512 * 1024)
-                    && let Some(thumb) = extract_exif_jpeg_thumbnail(&bytes)
-                    && let Ok(img) = image::load_from_memory(thumb)
-                {
-                    let rgba = img.to_rgba8();
-                    let handle =
-                        iced_image::Handle::from_rgba(rgba.width(), rgba.height(), rgba.into_raw());
-                    let _ = tx.try_send(PreviewEvent::Opaque {
-                        generation,
-                        payload: Arc::new(ImagePayload::Preview { handle }),
-                    });
+                if total_size.is_none_or(|s| s > 512 * 1024) {
+                    let (maybe_thumb, full_dims) = extract_exif_preview_and_dims(&bytes);
+                    if let Some(thumb) = maybe_thumb
+                        && let Ok(img) = image::load_from_memory(thumb)
+                    {
+                        let rgba = img.to_rgba8();
+                        let same_orient = full_dims.is_none_or(|(fw, fh)| {
+                            (rgba.width() >= rgba.height()) == (fw >= fh)
+                        });
+                        if same_orient {
+                            let matched = match full_dims {
+                                Some((fw, fh)) => crop_thumb_to_aspect(&rgba, fw, fh),
+                                None => rgba,
+                            };
+                            let handle = iced_image::Handle::from_rgba(
+                                matched.width(),
+                                matched.height(),
+                                matched.into_raw(),
+                            );
+                            let _ = tx.try_send(PreviewEvent::Opaque {
+                                generation,
+                                payload: Arc::new(ImagePayload::Preview {
+                                    handle,
+                                    full_size: full_dims,
+                                }),
+                            });
+                        }
+                    }
                 }
             }
 
@@ -444,6 +499,7 @@ fn load_and_decode_image_task(
 enum ImagePayload {
     Preview {
         handle: iced_image::Handle,
+        full_size: Option<(u32, u32)>,
     },
     Decoded {
         rgba: Arc<DecodedRgba>,
@@ -724,6 +780,7 @@ struct ImageInstance {
     is_svg: bool,
     bytes_len: u64,
     pan_zoom: PanZoomState,
+    preview_handle: Option<iced_image::Handle>,
     decoded_rgba: Option<Arc<DecodedRgba>>,
     img_size: Option<(u32, u32)>,
     sel_anchor: Option<(u32, u32)>,
@@ -759,6 +816,7 @@ impl PreviewInstance for ImageInstance {
                 .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
         self.state = ImageState::Loading;
         self.pan_zoom = PanZoomState::default();
+        self.preview_handle = None;
         self.decoded_rgba = None;
         self.img_size = None;
         self.clear_selection();
@@ -814,8 +872,12 @@ impl PreviewInstance for ImageInstance {
             } if generation == ctx.generation => {
                 if let Some(img_payload) = payload.downcast_ref::<ImagePayload>() {
                     match img_payload {
-                        ImagePayload::Preview { handle } => {
+                        ImagePayload::Preview { handle, full_size } => {
                             if !matches!(self.state, ImageState::Raster(_)) {
+                                self.preview_handle = Some(handle.clone());
+                                if let Some(dims) = full_size {
+                                    self.img_size = Some(*dims);
+                                }
                                 self.state = ImageState::Raster(handle.clone());
                             }
                         }
@@ -1006,12 +1068,28 @@ impl PreviewInstance for ImageInstance {
                 .height(Length::Fill)
                 .into(),
             ImageState::Raster(handle) => {
-                let img = iced_image(handle.clone())
+                let full_img = iced_image(handle.clone())
                     .content_fit(ContentFit::Contain)
                     .width(Length::Fill)
                     .height(Length::Fill);
+                // Keep the already-uploaded EXIF preview underneath the full-res image (JPEGs
+                // are opaque) so swapping handles never produces a 1-frame blank flicker.
+                let img_el: Element<'_, PreviewEvent> = if let Some(prev) = &self.preview_handle
+                    && self.decoded_rgba.is_some()
+                {
+                    let prev_img = iced_image(prev.clone())
+                        .content_fit(ContentFit::Contain)
+                        .width(Length::Fill)
+                        .height(Length::Fill);
+                    stack![prev_img, full_img]
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .into()
+                } else {
+                    full_img.into()
+                };
                 let overlay = ImageSelectionOverlay {
-                    content: img.into(),
+                    content: img_el,
                     img_size: self.img_size,
                     selection: self.active_selection(),
                     dragging: self.dragging_selection,
