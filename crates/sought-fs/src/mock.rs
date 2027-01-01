@@ -30,6 +30,15 @@ struct MockState {
     metadata_calls: usize,
     metadata_errors: HashMap<PathBuf, crate::LookupError>,
     metadata_size_hints: HashMap<PathBuf, crate::SizeHint>,
+    preview_access: HashMap<
+        PathBuf,
+        (
+            crate::AccessCost,
+            crate::Residency,
+            Option<crate::SpecialKind>,
+        ),
+    >,
+    sequential_files: HashMap<PathBuf, crate::MockSequentialFile>,
     meta: HashMap<PathBuf, MockMeta>,
     rename_calls: usize,
 }
@@ -136,6 +145,35 @@ impl MockFs {
     ) -> Self {
         self.directory_read_hook = Some(Arc::new(hook));
         self
+    }
+
+    pub fn add_sequential_file(
+        &self,
+        path: impl Into<PathBuf>,
+        data: Vec<u8>,
+        settings: crate::MockSequentialFile,
+    ) {
+        let path = path.into();
+        self.add_file(path.clone(), data);
+        self.state
+            .lock()
+            .unwrap()
+            .sequential_files
+            .insert(path, settings);
+    }
+
+    pub fn set_preview_access(
+        &self,
+        path: impl Into<PathBuf>,
+        open_cost: crate::AccessCost,
+        residency: crate::Residency,
+        special: Option<crate::SpecialKind>,
+    ) {
+        self.state
+            .lock()
+            .unwrap()
+            .preview_access
+            .insert(path.into(), (open_cost, residency, special));
     }
 
     pub fn add_dir(&self, path: impl Into<PathBuf>) {
@@ -299,13 +337,27 @@ impl FileSystem for MockFs {
             (false, false) => EntryKind::File,
         };
         let mut metadata = crate::EntryMetadata::new(kind);
-        metadata.flags = mock_flags(&path.file_name().unwrap_or_default().to_string_lossy(), mock);
-        metadata.size = state.metadata_size_hints.get(path).copied().unwrap_or_else(|| {
-            file.map_or(crate::SizeHint::Unknown, |bytes| crate::SizeHint::Exact(bytes.len() as u64))
-        });
+        metadata.flags = mock_flags(
+            &path.file_name().unwrap_or_default().to_string_lossy(),
+            mock,
+        );
+        metadata.size = state
+            .metadata_size_hints
+            .get(path)
+            .copied()
+            .unwrap_or_else(|| {
+                file.map_or(crate::SizeHint::Unknown, |bytes| {
+                    crate::SizeHint::Exact(bytes.len() as u64)
+                })
+            });
         metadata.modified = mock.and_then(|meta| meta.modified);
         metadata.open_cost = crate::AccessCost::Cheap;
         metadata.residency = crate::Residency::Resident;
+        if let Some(&(cost, residency, special)) = state.preview_access.get(path) {
+            metadata.open_cost = cost;
+            metadata.residency = residency;
+            metadata.flags.special = special;
+        }
         Ok(Some(metadata))
     }
 
@@ -446,11 +498,40 @@ impl FileSystem for MockFs {
         Ok(())
     }
 
+    fn open_byte_source(
+        &self,
+        path: &Path,
+        metadata: Option<&crate::EntryMetadata>,
+        context: &crate::RequestContext,
+    ) -> Result<crate::ByteSource, crate::LookupError> {
+        context.check_cancelled()?;
+        let mut hints = metadata.map_or_else(
+            crate::ByteSourceHints::default,
+            crate::ByteSourceHints::from,
+        );
+        let state = self.state.lock().unwrap();
+        let data = state.files.get(path).cloned().ok_or_else(|| {
+            crate::LookupError::new(
+                crate::LookupErrorKind::Other,
+                format!("missing file: {}", path.display()),
+            )
+        })?;
+        if let Some(settings) = state.sequential_files.get(path) {
+            return settings.open(data, hints);
+        }
+        hints.reopenability = crate::Reopenability::Reopenable;
+        Ok(crate::ByteSource::legacy_seekable(
+            Box::new(Cursor::new(data)),
+            hints,
+        ))
+    }
+
     fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, String> {
-        let data = self
-            .state
-            .lock()
-            .unwrap()
+        let state = self.state.lock().unwrap();
+        if state.sequential_files.contains_key(path) {
+            return Err("Use the byte-source interface for a one-shot mock stream".into());
+        }
+        let data = state
             .files
             .get(path)
             .cloned()
@@ -459,10 +540,11 @@ impl FileSystem for MockFs {
     }
 
     fn open_read_seek(&self, path: &Path) -> Result<Option<Box<dyn ReadSeek>>, String> {
-        let data = self
-            .state
-            .lock()
-            .unwrap()
+        let state = self.state.lock().unwrap();
+        if state.sequential_files.contains_key(path) {
+            return Ok(None);
+        }
+        let data = state
             .files
             .get(path)
             .cloned()
@@ -591,14 +673,12 @@ impl FileSystem for MockFs {
         if let Some(mime) = detect_mime_from_bytes(raw_name, None, false, false) {
             return Some(mime);
         }
-        let sample = self
-            .state
-            .lock()
-            .unwrap()
-            .files
-            .get(path)
-            .map(|bytes| bytes[..bytes.len().min(512)].to_vec());
-        detect_mime_from_bytes(raw_name, sample.as_deref(), false, is_executable)
+        let state = self.state.lock().unwrap();
+        let sample = (!state.sequential_files.contains_key(path))
+            .then(|| state.files.get(path))
+            .flatten()
+            .map(|bytes| &bytes[..bytes.len().min(512)]);
+        detect_mime_from_bytes(raw_name, sample, false, is_executable)
     }
 
     fn try_rename(&self, src: &Path, dest: &Path) -> Result<bool, String> {

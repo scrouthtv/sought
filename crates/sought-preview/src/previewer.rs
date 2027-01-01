@@ -1,18 +1,18 @@
 use crate::registry::{
-    is_likely_binary, PreviewContext, PreviewEvent, PreviewInstance, PreviewModule, PreviewRegistry,
+    PreviewContext, PreviewEvent, PreviewInstance, PreviewModule, PreviewRegistry,
 };
-use crate::stream::sniff_binary_sample;
+use crate::stream::{new_session, sniff_binary_sample};
 use crate::styles::{divider_style, panel_frame_style, tab_button_style, to_color, toolbar_style};
 use iced::alignment::Vertical;
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
-use iced::widget::{button, column, container, row, text, Space};
+use iced::widget::{Space, button, column, container, row, text};
 use iced::{Element, Length, Padding, Task};
 use sought_config::{FontSpec, PreviewConfig};
-use sought_fs::{format_size, FileEntry, FileSystem};
+use sought_fs::{FileEntry, FileSystem, format_size};
 use sought_theme::AppPalette;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static NEXT_SCROLL_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -35,7 +35,7 @@ pub enum PreviewMessage {
     /// Binary-sniff completed for choosing the initial default viewer (Text vs Hex).
     SniffReady {
         generation: u64,
-        binary: bool,
+        result: Result<bool, sought_fs::LookupError>,
     },
     /// User requested closing the previewer (`Escape`, `Q`, or close button).
     Close,
@@ -58,6 +58,7 @@ pub struct Previewer {
     matching_modules: Vec<Arc<dyn PreviewModule>>,
     active_idx: usize,
     instance: Option<Box<dyn PreviewInstance>>,
+    initial_error: Option<sought_fs::LookupError>,
     generation_counter: u64,
 }
 
@@ -85,6 +86,8 @@ impl Previewer {
             config,
             generation: 1,
             cancel,
+            intent: sought_fs::RequestIntent::Interactive,
+            session: new_session(),
             scroll_id: format!("sought-preview-scroll-{scroll_num}"),
         };
         let mut previewer = Self {
@@ -94,6 +97,7 @@ impl Previewer {
             matching_modules,
             active_idx: 0,
             instance: None,
+            initial_error: None,
             generation_counter: 1,
         };
         let task = previewer.start_initial_load();
@@ -110,10 +114,41 @@ impl Previewer {
     ) -> Task<PreviewMessage> {
         let same_target = Arc::ptr_eq(&self.ctx.fs, &fs)
             && self.entry.path == entry.path
-            && self.entry.mime_type == entry.mime_type;
+            && self.entry.modified == entry.modified
+            && self.entry.size_bytes == entry.size_bytes
+            && self.entry.kind == entry.kind;
         if same_target {
             self.ctx.config = config;
-            return Task::none();
+            let mime_changed = self.entry.mime_type != entry.mime_type;
+            self.entry = entry;
+            if !mime_changed || self.entry.kind.is_dir_like() {
+                return Task::none();
+            }
+            // MIME enrichment is still the same source. Keep its replay prefix and cursor,
+            // including when a MIME update makes a new viewer available.
+            self.ctx.mime = self.entry.mime_type.clone();
+            let current = self.matching_modules.get(self.active_idx).cloned();
+            self.matching_modules = self
+                .registry
+                .matching_for(self.ctx.mime.as_deref(), &self.entry);
+            if let Some(idx) = self.matching_modules.iter().position(|module| {
+                current
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, module))
+            }) && self.instance.is_some()
+                && self.matching_modules[idx].priority() >= self.matching_modules[0].priority()
+            {
+                self.active_idx = idx;
+                return Task::none();
+            }
+            self.cancel();
+            self.generation_counter += 1;
+            self.ctx.generation = self.generation_counter;
+            self.ctx.cancel = Arc::new(AtomicBool::new(false));
+            self.active_idx = 0;
+            self.instance = None;
+            self.initial_error = None;
+            return self.start_initial_load();
         }
         self.cancel();
         self.generation_counter += 1;
@@ -132,11 +167,14 @@ impl Previewer {
             config,
             generation: self.generation_counter,
             cancel,
+            intent: sought_fs::RequestIntent::Hover,
+            session: new_session(),
             scroll_id: self.ctx.scroll_id.clone(),
         };
         self.entry = entry;
         self.active_idx = 0;
         self.instance = None;
+        self.initial_error = None;
         self.start_initial_load()
     }
 
@@ -214,22 +252,21 @@ impl Previewer {
             return self.activate_module(0);
         }
         // Otherwise sniff a small header off the UI thread to pick Text vs Hex.
-        let fs = Arc::clone(&self.ctx.fs);
-        let path = self.ctx.path.clone();
-        let generation = self.ctx.generation;
-        let cancel = Arc::clone(&self.ctx.cancel);
-        crate::stream::run_on_worker(move || {
-            if cancel.load(Ordering::Acquire) {
-                return PreviewMessage::SniffReady {
-                    generation,
-                    binary: false,
-                };
-            }
-            let binary = sniff_binary_sample(&fs, &path, 4096)
-                .map(|b| is_likely_binary(&b))
-                .unwrap_or(false);
-            PreviewMessage::SniffReady { generation, binary }
-        }, move |_| PreviewMessage::SniffReady { generation, binary: false })
+        let ctx = self.ctx.clone();
+        let generation = ctx.generation;
+        crate::stream::run_on_worker(
+            move || PreviewMessage::SniffReady {
+                generation,
+                result: sniff_binary_sample(&ctx),
+            },
+            move |error| PreviewMessage::SniffReady {
+                generation,
+                result: Err(sought_fs::LookupError::new(
+                    sought_fs::LookupErrorKind::Other,
+                    error.to_string(),
+                )),
+            },
+        )
     }
 
     fn activate_module(&mut self, idx: usize) -> Task<PreviewMessage> {
@@ -241,6 +278,7 @@ impl Previewer {
         self.ctx.generation = self.generation_counter;
         self.ctx.cancel = Arc::new(AtomicBool::new(false));
         self.active_idx = idx;
+        self.initial_error = None;
         let mut instance = module.create();
         let task = instance.start(&self.ctx).map(PreviewMessage::Event);
         self.instance = Some(instance);
@@ -254,13 +292,18 @@ impl Previewer {
                 self.cancel();
                 PreviewAction::Close
             }
-            PreviewMessage::SniffReady { generation, binary } => {
+            PreviewMessage::SniffReady { generation, result } => {
                 if generation != self.ctx.generation {
                     return PreviewAction::None;
                 }
-                let idx = self
-                    .registry
-                    .default_index(&self.matching_modules, binary);
+                let binary = match result {
+                    Ok(binary) => binary,
+                    Err(error) => {
+                        self.initial_error = Some(error);
+                        return PreviewAction::None;
+                    }
+                };
+                let idx = self.registry.default_index(&self.matching_modules, binary);
                 PreviewAction::Task(self.activate_module(idx))
             }
             PreviewMessage::SelectModule(idx) => {
@@ -289,6 +332,15 @@ impl Previewer {
                     return PreviewAction::Task(self.activate_module(idx));
                 }
                 PreviewAction::None
+            }
+            PreviewMessage::Event(PreviewEvent::SourceError { generation, error }) => {
+                if generation != self.ctx.generation {
+                    return PreviewAction::None;
+                }
+                self.update(PreviewMessage::Event(PreviewEvent::LoadError {
+                    generation,
+                    message: error.to_string(),
+                }))
             }
             PreviewMessage::Event(ev) => {
                 if let Some(instance) = &mut self.instance {
@@ -425,9 +477,13 @@ impl Previewer {
             instance.view(palette, font).map(PreviewMessage::Event)
         } else {
             container(
-                text("Loading preview...")
-                    .size(13)
-                    .color(to_color(palette.muted_fg)),
+                text(
+                    self.initial_error
+                        .as_ref()
+                        .map_or("Loading preview...", |error| error.detail.as_str()),
+                )
+                .size(13)
+                .color(to_color(palette.muted_fg)),
             )
             .center_x(Length::Fill)
             .center_y(Length::Fill)
@@ -466,7 +522,35 @@ fn clamp_pinch_factor(factor: f32) -> Option<f32> {
 
 #[cfg(test)]
 mod tests {
-    use super::clamp_pinch_factor;
+    use super::*;
+
+    #[test]
+    fn old_sniff_result_cannot_start_a_viewer_for_the_new_entry() {
+        let fs = sought_fs::MockFs::new(true);
+        fs.add_file("/old", vec![0; 8000]);
+        fs.add_file("/new", vec![b'a'; 8000]);
+        let fs: Arc<dyn FileSystem> = Arc::new(fs);
+        let old = fs.stat_entry(std::path::Path::new("/old")).unwrap();
+        let new = fs.stat_entry(std::path::Path::new("/new")).unwrap();
+        let (mut previewer, _old_task) = Previewer::open(
+            Arc::new(crate::default_registry()),
+            Arc::clone(&fs),
+            old,
+            PreviewConfig::default(),
+        );
+        let old_context = previewer.ctx.clone();
+        let _new_task = previewer.set_entry(fs, new, PreviewConfig::default());
+        assert!(old_context.cancel.load(Ordering::Acquire));
+        assert!(matches!(
+            previewer.update(PreviewMessage::SniffReady {
+                generation: old_context.generation,
+                result: Ok(true),
+            }),
+            PreviewAction::None
+        ));
+        assert!(previewer.instance.is_none());
+        assert_eq!(previewer.entry().display_file_name(), "new");
+    }
 
     #[test]
     fn clamp_pinch_factor_guards_invalid_and_extreme_values() {

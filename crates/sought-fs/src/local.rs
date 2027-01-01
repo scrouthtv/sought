@@ -82,6 +82,25 @@ fn entry_flags(
     flags
 }
 
+/// Windows cloud placeholders expose recall attributes without requesting their data.
+#[cfg(windows)]
+fn is_local_placeholder(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    };
+    metadata.file_attributes()
+        & (FILE_ATTRIBUTE_OFFLINE
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN)
+        != 0
+}
+
+#[cfg(not(windows))]
+fn is_local_placeholder(_metadata: &fs::Metadata) -> bool {
+    false
+}
+
 impl FileSystem for LocalFs {
     fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
         let mut entries = self.read_directory_unsorted(path)?;
@@ -371,8 +390,58 @@ impl FileSystem for LocalFs {
         metadata.size = target
             .filter(|meta| meta.is_file())
             .map_or(crate::SizeHint::Unknown, |meta| local_size_hint(meta.len()));
+        if let Some(target) = target.filter(|meta| meta.is_file()) {
+            if is_local_placeholder(target) {
+                metadata.open_cost = crate::AccessCost::Expensive;
+                metadata.residency = crate::Residency::Partial;
+            } else {
+                metadata.open_cost = crate::AccessCost::Cheap;
+            }
+        }
         metadata.modified = target.unwrap_or(&node).modified().ok();
         Ok(Some(metadata))
+    }
+
+    fn open_byte_source(
+        &self,
+        path: &Path,
+        metadata: Option<&crate::EntryMetadata>,
+        context: &crate::RequestContext,
+    ) -> Result<crate::ByteSource, crate::LookupError> {
+        context.check_cancelled()?;
+        if metadata.is_none() {
+            // Metadata lookup may already have returned an error. Recheck the node type
+            // before opening to avoid blocking on an unclassified special file.
+            let node = fs::metadata(path).map_err(crate::LookupError::from_io)?;
+            if !node.is_file() {
+                return Err(crate::LookupError::new(
+                    crate::LookupErrorKind::Unsupported,
+                    "Source is not a regular file",
+                ));
+            }
+        } else if metadata.is_some_and(|entry| !entry.allows_preview_content(context.intent())) {
+            return Err(crate::LookupError::new(
+                crate::LookupErrorKind::Unsupported,
+                "Source is unavailable for this read",
+            ));
+        }
+        context.check_cancelled()?;
+        let file = File::open(path).map_err(crate::LookupError::from_io)?;
+        let mut hints = metadata.map_or_else(
+            crate::ByteSourceHints::default,
+            crate::ByteSourceHints::from,
+        );
+        let opened = file.metadata().map_err(crate::LookupError::from_io)?;
+        if !opened.is_file() {
+            return Err(crate::LookupError::new(
+                crate::LookupErrorKind::Unsupported,
+                "Source is not a regular file",
+            ));
+        }
+        hints.length = local_size_hint(opened.len());
+        hints.reopenability = crate::Reopenability::Reopenable;
+        context.check_cancelled()?;
+        Ok(crate::ByteSource::legacy_seekable(Box::new(file), hints))
     }
 
     fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
@@ -439,7 +508,8 @@ impl FileSystem for LocalFs {
         {
             // Only sniff regular files; opening a FIFO (named pipe) blocks indefinitely
             // and opening device nodes can hang or trigger side effects.
-            let is_regular_file = fs::metadata(path).map(|m| m.is_file()).unwrap_or(false);
+            let is_regular_file =
+                fs::metadata(path).is_ok_and(|m| m.is_file() && !is_local_placeholder(&m));
             if is_regular_file {
                 let mut buf = [0u8; 512];
                 if let Some(sample) = File::open(path)

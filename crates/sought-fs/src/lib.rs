@@ -1,3 +1,5 @@
+mod bytes;
+pub use bytes::{ByteReader, ByteSource, ByteSourceHints, ReadAt, Reopenability};
 mod move_source;
 pub use move_source::MoveSourceStamp;
 pub mod filter;
@@ -6,6 +8,8 @@ pub mod local;
 pub mod metadata;
 pub mod mime;
 pub mod mock;
+mod mock_sequential;
+pub use mock_sequential::MockSequentialFile;
 pub mod ops;
 pub mod watch;
 pub mod worker;
@@ -166,6 +170,28 @@ pub trait FileSystem: Send + Sync {
     fn open_read_seek(&self, _path: &Path) -> Result<Option<Box<dyn ReadSeek>>, String> {
         Ok(None)
     }
+    /// Open a byte source using metadata the caller already has. Legacy providers retain
+    /// their cursor for the lifetime of the source. Returning no seek handle must leave
+    /// the provider's streaming open available.
+    fn open_byte_source(
+        &self,
+        path: &Path,
+        metadata: Option<&EntryMetadata>,
+        context: &RequestContext,
+    ) -> Result<ByteSource, LookupError> {
+        let open_error = |error: String| LookupError::new(LookupErrorKind::Other, error);
+        context.check_cancelled()?;
+        let hints = metadata.map_or_else(ByteSourceHints::default, ByteSourceHints::from);
+        let source = if let Some(reader) = self.open_read_seek(path).map_err(open_error)? {
+            ByteSource::legacy_seekable(reader, hints)
+        } else {
+            context.check_cancelled()?;
+            ByteSource::legacy(self.open_read(path).map_err(open_error)?, hints)
+        };
+        context.check_cancelled()?;
+        Ok(source)
+    }
+
     /// Create a new file for streaming writes, failing if it already exists.
     fn create_write(&self, _path: &Path) -> Result<Box<dyn Write + Send>, String> {
         Err("Filesystem mutation unsupported".into())
@@ -278,6 +304,29 @@ pub trait FileSystem: Send + Sync {
         is_executable: bool,
     ) -> Option<String> {
         detect_mime_from_bytes(raw_name, None, is_dir, is_executable)
+    }
+
+    /// Background content sniffing requires a provider's metadata to indicate a cheap
+    /// read. The name-only fallback never opens the file or asks for credentials.
+    fn detect_mime_background(
+        &self,
+        path: &Path,
+        raw_name: &str,
+        is_executable: bool,
+        context: &RequestContext,
+    ) -> Option<String> {
+        if let Some(mime) = detect_mime_from_bytes(raw_name, None, false, false) {
+            return Some(mime);
+        }
+        let metadata = self.lookup_metadata(path, context).ok().flatten();
+        if metadata.is_some_and(|entry| {
+            entry.open_cost == AccessCost::Cheap
+                && entry.allows_preview_content(RequestIntent::Background)
+        }) && context.check_cancelled().is_ok()
+        {
+            return self.detect_mime(path, raw_name, false, is_executable);
+        }
+        detect_mime_from_bytes(raw_name, None, false, is_executable)
     }
 
     /// Returns a [`FileEntry`] describing a single path (used by conflict dialogs).

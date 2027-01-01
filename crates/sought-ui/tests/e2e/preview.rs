@@ -236,3 +236,83 @@ fn native_pinch_zoom_routes_to_standalone_window_and_quick_view() {
     });
     h.assert_window_renders(h.main_window(), TEST_WINDOW_SIZE);
 }
+
+#[test]
+fn one_shot_preview_reuses_the_sniff_reader_across_chunks() {
+    let mut h = TestHarness::new_with_fixture();
+    let stream = sought_fs::MockSequentialFile::default().with_max_read(3071);
+    let path = "/home/alex/projects/sought/one-shot.bin";
+    h.fs.add_sequential_file(path, vec![0; 2 * 1024 * 1024], stream.clone());
+    h.press_char_with_mods("r", primary_mod());
+    let index = h.cursor_index_of(Side::Left, "one-shot.bin");
+    h.update(Message::RowClicked(Side::Left, index));
+    h.press_named(Named::F3);
+    let window = *h.app.preview.windows.keys().next().unwrap();
+    assert_eq!(
+        h.app.preview.windows[&window].active_module_label(),
+        Some("Hex")
+    );
+    let first = stream.bytes_read();
+    assert!(first > 4096);
+    h.update(Message::PreviewWindow(
+        window,
+        sought_preview::PreviewMessage::Event(sought_preview::PreviewEvent::LoadMore),
+    ));
+    assert!(stream.bytes_read() > first);
+    assert_eq!(stream.open_count(), 1);
+    h.assert_window_renders(window, Size::new(900.0, 680.0));
+}
+
+#[test]
+fn automatic_quick_view_leaves_expensive_and_special_entries_unopened() {
+    use sought_fs::{AccessCost, MockSequentialFile, Residency, SpecialKind};
+
+    let mut h = TestHarness::new_with_fixture();
+    let expensive = MockSequentialFile::default();
+    let special = MockSequentialFile::default();
+    let expensive_path = "/home/alex/projects/sought/cold-placeholder";
+    let special_path = "/home/alex/projects/sought/named-pipe";
+    h.fs.add_sequential_file(expensive_path, vec![b'a'; 128], expensive.clone());
+    h.fs.add_sequential_file(special_path, vec![b'a'; 128], special.clone());
+    h.fs.set_preview_access(
+        expensive_path,
+        AccessCost::Expensive,
+        Residency::Partial,
+        None,
+    );
+    h.fs.set_preview_access(
+        special_path,
+        AccessCost::Cheap,
+        Residency::Resident,
+        Some(SpecialKind::Fifo),
+    );
+    h.press_char_with_mods("r", primary_mod());
+    h.update(Message::SetOpenFolderOnSingleClick(true));
+    let readme = h.cursor_index_of(Side::Left, "README.md");
+    h.update(Message::RowClicked(Side::Left, readme));
+    h.update(Message::ToggleQuickView);
+    for (name, y) in [("cold-placeholder", 240.0), ("named-pipe", 280.0)] {
+        let index = h.cursor_index_of(Side::Left, name);
+        h.update(Message::CursorMoved(iced::Point::new(120.0, y)));
+        h.update(Message::RowHovered(Side::Left, index));
+        assert_eq!(
+            h.app
+                .preview
+                .quick_view
+                .as_ref()
+                .unwrap()
+                .previewer
+                .entry()
+                .display_file_name(),
+            name,
+        );
+    }
+    assert_eq!(expensive.open_count(), 0);
+    assert_eq!(special.open_count(), 0);
+
+    let index = h.cursor_index_of(Side::Left, "cold-placeholder");
+    h.update(Message::RowClicked(Side::Left, index));
+    h.press_named(Named::F3);
+    assert_eq!(expensive.open_count(), 1);
+    assert_eq!(special.open_count(), 0);
+}
