@@ -715,3 +715,155 @@ fn escape_keeps_the_first_page_and_discards_a_buffered_completion() {
     );
     assert!(!h.app.active_panel().loading);
 }
+
+#[test]
+fn watch_restart_preserves_navigation_into_the_other_panels_directory() {
+    use sought_fs::DirWatchEvent;
+    use sought_ui::app::{WATCH_CREATE_DEBOUNCE, WATCH_EVENT_DEBOUNCE};
+    use std::path::Path;
+    use std::time::Instant;
+
+    let mut h = directory_fixture(sought_fs::MockFs::new(false));
+    h.fs.add_file("/other/old.txt", b"old");
+    let now = Instant::now() + WATCH_CREATE_DEBOUNCE;
+    let watches = h.app.flush_watches_at(now);
+    h.run_task(watches);
+    let load = h
+        .app
+        .update(Message::BreadcrumbClicked(Side::Left, "/other".into()));
+    let old_page = directory_page_message(load);
+    assert_eq!(h.app.active_panel().cwd, Path::new("/start"));
+
+    h.fs.add_file("/other/new.txt", b"new");
+    h.fs.emit_directory_watch_event(Path::new("/other"), DirWatchEvent::Rescan);
+    h.app.drain_watch_notifications_for_test(now);
+    h.update(old_page);
+    assert_eq!(h.app.active_panel().cwd, Path::new("/start"));
+
+    let refresh = h.app.flush_watches_at(now + WATCH_EVENT_DEBOUNCE);
+    h.run_task(refresh);
+    assert_eq!(h.app.active_panel().cwd, Path::new("/other"));
+    assert_eq!(h.active_entry_names(), ["..", "new.txt", "old.txt"]);
+}
+
+#[test]
+fn watch_restart_preserves_post_create_selection_and_clears_the_previous_error() {
+    use sought_fs::DirWatchEvent;
+    use sought_ui::app::{WATCH_CREATE_DEBOUNCE, WATCH_EVENT_DEBOUNCE};
+    use std::path::Path;
+    use std::time::Instant;
+
+    let mut h = directory_fixture(sought_fs::MockFs::new(false));
+    let now = Instant::now() + WATCH_CREATE_DEBOUNCE;
+    let watches = h.app.flush_watches_at(now);
+    h.run_task(watches);
+    let tab_id = h.app.active_panel().id;
+    let finished = |result| Message::CreateDirFinished {
+        side: Side::Left,
+        tab_id,
+        name: "new".into(),
+        result,
+    };
+    h.update(finished(Err("previous error".into())));
+    h.fs.add_dir("/start/new");
+    let reload = h.app.update(finished(Ok(())));
+    let old_page = directory_page_message(reload);
+    h.fs.emit_directory_watch_event(Path::new("/start"), DirWatchEvent::Rescan);
+    h.app.drain_watch_notifications_for_test(now);
+    h.update(old_page);
+
+    // Turning off watching drops the watcher but still resumes the user's request.
+    h.update(Message::SetAutoRefresh(false));
+    let refresh = h.app.flush_watches_at(now + WATCH_EVENT_DEBOUNCE);
+    h.run_task(refresh);
+    assert_eq!(h.app.active_panel().cursor_entry().unwrap().name, "new");
+    assert!(h.app.active_panel().error.is_none());
+}
+
+#[test]
+fn failed_later_refresh_page_keeps_the_complete_snapshot() {
+    use sought_fs::{DirectoryBatch, LookupError, LookupErrorKind, MockFs};
+    use sought_ui::app::ListingStatus;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let attempts = AtomicUsize::new(0);
+    let fs = MockFs::new(false).with_directory_cursor(move |path, _| {
+        if path != Path::new("/paged") || attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            return None;
+        }
+        Some(Ok(Box::new(ScriptedDirectory {
+            pages: [
+                DirectoryBatch {
+                    entries: vec![listed_file("replacement.txt")],
+                    end: None,
+                },
+                DirectoryBatch {
+                    entries: vec![],
+                    end: Some(Err(LookupError::new(LookupErrorKind::Offline, "offline"))),
+                },
+            ]
+            .into(),
+            gate: None,
+        })))
+    });
+    let mut h = directory_fixture(fs);
+    h.fs.add_file("/paged/original.txt", b"original");
+    h.update(Message::BreadcrumbClicked(Side::Left, "/paged".into()));
+    let reload = h.app.update(Message::ReloadActive);
+    let page = directory_page_message(reload);
+    assert!(matches!(&page, Message::DirectoryPage { update, .. } if update.listing.is_none()));
+    let next = h.app.update(page);
+    assert_eq!(h.active_entry_names(), ["..", "original.txt"]);
+    h.run_task(next);
+    assert_eq!(h.active_entry_names(), ["..", "original.txt"]);
+    assert_eq!(h.app.active_panel().listing_status, ListingStatus::Stale);
+    assert_eq!(h.app.active_panel().error.as_deref(), Some("offline"));
+}
+
+#[test]
+fn denial_after_a_visible_first_page_clears_protected_rows() {
+    use sought_fs::{DirectoryBatch, LookupError, LookupErrorKind, MockFs};
+    use sought_ui::app::ListingStatus;
+    use std::path::Path;
+
+    let fs = MockFs::new(false).with_directory_cursor(|path, _| {
+        (path == Path::new("/paged")).then(|| {
+            let cursor: Box<dyn sought_fs::DirectoryCursor> = Box::new(ScriptedDirectory {
+                pages: [
+                    DirectoryBatch {
+                        entries: vec![listed_file("protected.txt")],
+                        end: None,
+                    },
+                    DirectoryBatch {
+                        entries: vec![],
+                        end: Some(Err(LookupError::new(
+                            LookupErrorKind::PermissionDenied,
+                            "access expired",
+                        ))),
+                    },
+                ]
+                .into(),
+                gate: None,
+            });
+            Ok(cursor)
+        })
+    });
+    let mut h = directory_fixture(fs);
+    let load = h
+        .app
+        .update(Message::BreadcrumbClicked(Side::Left, "/paged".into()));
+    let next = h.app.update(directory_page_message(load));
+    assert_eq!(h.active_entry_names(), ["protected.txt"]);
+    h.run_task(next);
+    assert!(h.active_entry_names().is_empty());
+    assert_eq!(
+        h.app.active_panel().listing_status,
+        ListingStatus::Unavailable
+    );
+    assert_eq!(
+        h.app.active_panel().error.as_deref(),
+        Some("access expired")
+    );
+    assert!(!h.app.active_panel().loading);
+}

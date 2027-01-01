@@ -499,12 +499,23 @@ impl PanelState {
 
     pub(super) fn cancel_directory_load(&mut self) {
         if self.directory_load.take().is_some() {
-            self.generation = self.generation.wrapping_add(1);
-            self.cancel_background_mime();
-            self.icon_work.in_flight = false;
-            self.icon_work.checked_viewport = None;
-            self.loading = false;
+            self.stop_directory_work();
         }
+    }
+
+    pub(super) fn invalidate_directory_load(&mut self) {
+        if let Some(load) = &mut self.directory_load {
+            load.invalidate();
+            self.stop_directory_work();
+        }
+    }
+
+    fn stop_directory_work(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.cancel_background_mime();
+        self.icon_work.in_flight = false;
+        self.icon_work.checked_viewport = None;
+        self.loading = false;
     }
 
     pub(super) fn has_listed_rows(&self) -> bool {
@@ -1364,6 +1375,7 @@ impl TabGroup {
                         );
                         tab.unavailable_location = Some(location.clone());
                         tab.error = Some(UNAVAILABLE_LOCATION.into());
+                        tab.listing_status = ListingStatus::Unavailable;
                         tab
                     }
                 };
@@ -1842,6 +1854,35 @@ mod tests {
         group.open_path(PathBuf::from("/delta"), "test-scroll");
         assert_eq!(group.active, 2);
         assert_eq!(group.active_tab().cwd, PathBuf::from("/delta"));
+    }
+
+    #[test]
+    fn listing_update_restores_the_top_row_and_subrow_offset() {
+        let mut panel = PanelState::new_empty(Arc::new(DummyFs), "/test".into(), "test-scroll");
+        panel.all_entries = (0..20)
+            .map(|i| Arc::new(make_entry(&format!("file_{i:02}.txt"), EntryKind::File)))
+            .collect();
+        index_test_entries(&mut panel);
+        let height = panel.row_height;
+        panel.viewport_height = height * 5.0;
+        panel.scroll_y = height * 3.0 + 2.0;
+        let anchor = panel.scroll_anchor();
+        let mut rows = vec![Arc::new(make_entry("earlier.txt", EntryKind::File))];
+        rows.extend(panel.all_entries.iter().cloned());
+        panel.apply_loaded(
+            panel.cwd.clone(),
+            LoadedDirectory::new(rows),
+            LoadMode::Reload {
+                select_name: None,
+                scroll_into_view: false,
+                preserve_error: true,
+            },
+            QuickFilterCase::default(),
+            false,
+        );
+        let _ = panel.restore_scroll_anchor(anchor.clone(), panel.viewport_height);
+        assert_eq!(panel.scroll_anchor(), anchor);
+        assert_eq!(panel.scroll_y, height * 4.0 + 2.0);
     }
 
     #[test]

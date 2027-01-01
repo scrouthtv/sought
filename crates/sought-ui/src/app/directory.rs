@@ -43,10 +43,10 @@ pub struct DirectorySort {
 pub(super) struct DirectoryLoad {
     input: Arc<DirectoryInput>,
     mode: LoadMode,
-    keep_snapshot: bool,
     applied: bool,
     sequence: u64,
     handle: Option<iced::task::Handle>,
+    invalidated: bool,
 }
 
 impl DirectoryLoad {
@@ -56,6 +56,31 @@ impl DirectoryLoad {
 
     pub(super) fn fs(&self) -> &Arc<dyn FileSystem> {
         &self.input.fs
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.invalidated = true;
+        self.input.context.cancel();
+        self.handle.take();
+    }
+
+    pub(super) fn restart(&self) -> Option<(PathBuf, LoadMode, Arc<dyn FileSystem>)> {
+        self.invalidated.then(|| {
+            let mode = if self.applied {
+                let select_name = match &self.mode {
+                    LoadMode::GoUp { select_name } => select_name.clone(),
+                    _ => None,
+                };
+                LoadMode::Reload {
+                    scroll_into_view: select_name.is_some(),
+                    select_name,
+                    preserve_error: true,
+                }
+            } else {
+                self.mode.clone()
+            };
+            (self.path().to_owned(), mode, Arc::clone(self.fs()))
+        })
     }
 }
 
@@ -71,6 +96,7 @@ struct DirectoryInput {
     path: PathBuf,
     context: RequestContext,
     lane: WorkerLane,
+    keep_snapshot: bool,
     pages: Mutex<DirectoryPages>,
 }
 
@@ -79,7 +105,7 @@ struct DirectoryPages {
     cursor: Option<Box<dyn DirectoryCursor>>,
     rows: Vec<Arc<FileEntry>>,
     paths: HashSet<PathBuf>,
-    sort: SortSpec,
+    published_rows: usize,
     end: Option<Result<(), LookupError>>,
 }
 
@@ -144,31 +170,25 @@ impl DirectoryInput {
             };
         }
 
-        // Sorting a new page then merging keeps the comparison work linear in
-        // the accumulated rows. Metadata is shared, including across snapshots.
-        if pages.sort != sort {
-            pages.rows.append(&mut new_rows);
+        pages.rows.append(&mut new_rows);
+        let complete = matches!(pages.end, Some(Ok(())));
+        // Publish the first usable page promptly. Double the accumulated row count
+        // between intermediate snapshots so rebuilding their indexes has linear total cost.
+        let publish = if self.keep_snapshot {
+            complete
+        } else {
+            complete
+                || (!denied
+                    && !pages.rows.is_empty()
+                    && (!read
+                        || pages.end.is_some()
+                        || pages.rows.len() >= pages.published_rows.saturating_mul(2)))
+        };
+        let listing = publish.then(|| {
             pages.rows.sort_by(|a, b| compare_entries(a, b, sort));
-            pages.sort = sort;
-        } else if !new_rows.is_empty() {
-            new_rows.sort_by(|a, b| compare_entries(a, b, sort));
-            let previous = std::mem::take(&mut pages.rows);
-            let mut merged = Vec::with_capacity(previous.len() + new_rows.len());
-            let mut old = previous.into_iter().peekable();
-            for entry in new_rows {
-                while old
-                    .peek()
-                    .is_some_and(|prior| !compare_entries(prior, &entry, sort).is_gt())
-                {
-                    merged.push(old.next().unwrap());
-                }
-                merged.push(entry);
-            }
-            merged.extend(old);
-            pages.rows = merged;
-        }
-        let listing = (!pages.rows.is_empty() || matches!(pages.end, Some(Ok(()))))
-            .then(|| LoadedDirectory::new(pages.rows.clone()));
+            pages.published_rows = pages.rows.len();
+            LoadedDirectory::new(pages.rows.clone())
+        });
         DirectoryUpdate {
             sequence,
             sort,
@@ -185,8 +205,9 @@ impl Sought {
         let tab = self.panel_tabs_mut(side).active_tab_mut();
         tab.change_sort(key);
         let Some(mut rows) = tab.entries_for_sort(PAGE_LIMIT.get()) else {
+            let anchor = tab.scroll_anchor();
             tab.resort_entries(case_mode);
-            return tab.scroll_cursor_into_view(fallback_h);
+            return tab.restore_scroll_anchor(anchor, fallback_h);
         };
         let request = DirectorySort {
             side,
@@ -284,16 +305,23 @@ impl Sought {
         } else {
             RequestIntent::Interactive
         };
+        let keep_snapshot = matches!(mode, LoadMode::Reload { .. })
+            && (tab.has_listed_rows()
+                || matches!(
+                    tab.listing_status,
+                    ListingStatus::Complete | ListingStatus::Stale
+                ));
         tab.directory_load = Some(DirectoryLoad {
-            keep_snapshot: matches!(mode, LoadMode::Reload { .. }) && tab.has_listed_rows(),
             mode,
             applied: false,
             sequence: 0,
+            invalidated: false,
             input: Arc::new(DirectoryInput {
                 fs,
                 path: target,
                 context: RequestContext::new(intent, ResourceLimits::default()),
                 lane,
+                keep_snapshot,
                 pages: Mutex::default(),
             }),
             handle: None,
@@ -371,7 +399,7 @@ impl Sought {
         let Some(mut load) = tab.directory_load.take() else {
             return Task::none();
         };
-        if update.sequence != load.sequence {
+        if load.invalidated || update.sequence != load.sequence {
             tab.directory_load = Some(load);
             return Task::none();
         }
@@ -404,7 +432,7 @@ impl Sought {
             tab.listing_status = ListingStatus::Unavailable;
             publish = true;
         } else if !inaccessible
-            && (!load.keep_snapshot || finished)
+            && (!load.input.keep_snapshot || complete)
             && let Some(entries) = update.listing
         {
             let mode = if load.applied {
@@ -470,7 +498,9 @@ impl Sought {
         tab.loading = !finished;
         if let Some(error) = failure {
             if target == tab.cwd && !inaccessible {
-                tab.listing_status = if error.kind == LookupErrorKind::Offline
+                tab.listing_status = if tab.has_unavailable_location() {
+                    ListingStatus::Unavailable
+                } else if load.input.keep_snapshot
                     || (!publish && !load.applied && tab.has_listed_rows())
                 {
                     ListingStatus::Stale

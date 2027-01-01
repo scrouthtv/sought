@@ -547,11 +547,11 @@ impl Sought {
         }
         if self.config.file_browsing.auto_refresh {
             subs.push(self.watch.subscription());
-            if self.watch.has_pending_events() {
-                subs.push(time::every(WATCH_EVENT_TICK).map(|_| Message::FsWatchTick));
-            } else if self.watch.has_pending_creates() {
-                subs.push(time::every(WATCH_CREATE_TICK).map(|_| Message::FsWatchTick));
-            }
+        }
+        if self.watch.has_pending_events() {
+            subs.push(time::every(WATCH_EVENT_TICK).map(|_| Message::FsWatchTick));
+        } else if self.config.file_browsing.auto_refresh && self.watch.has_pending_creates() {
+            subs.push(time::every(WATCH_CREATE_TICK).map(|_| Message::FsWatchTick));
         }
         subs.push(self.drives.subscription());
         Subscription::batch(subs)

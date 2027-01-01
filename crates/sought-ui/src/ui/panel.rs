@@ -789,7 +789,7 @@ pub fn view_panel<'a>(
         if panel.listing_status == crate::app::ListingStatus::Partial {
             format!("Loading… {} items so far", panel.entry_count())
         } else {
-            "Loading...".to_string()
+            "Loading…".to_string()
         }
     } else if panel.listing_status != crate::app::ListingStatus::Complete {
         let status = match panel.listing_status {

@@ -145,7 +145,7 @@ pub trait SessionStore: Send + Sync {
 
 - **Startup**: `Sought::from_deps` loads the saved session via `deps.session_store.load()`. If loading fails (for example, corrupt TOML), a warning is logged to `stderr` and default starting directories are used instead.
 - **Initial loading**. Restored tabs read directories in bounded background pages. The first page becomes usable immediately. The footer reports the count so far while the directory is loading.
-- **Refresh**. The tab keeps its current snapshot while fetching a replacement. A watch event marks that snapshot stale and cancels any in-flight listing for the same location before the debounced refresh. Hidden tabs refresh on activation.
+- **Refresh**. The tab keeps its current snapshot until a replacement listing completes. A failed refresh keeps the old rows and displays the provider error. A watch event marks that snapshot stale and cancels any in-flight listing for the same location before the debounced refresh. Hidden tabs refresh on activation.
 - **Partial results**. A failed page leaves rows visible with an incomplete or stale status and the provider's error. Revoked access clears the listing and shows an unavailable state. Escape, when the panel has focus, cancels the load and leaves any published pages marked incomplete.
 - **Sorting and selection**. Newly listed rows join the current sort. The cursor, marks and scroll anchor follow provider paths across pages. Search and filter settings remain active as more rows arrive.
 - **Missing folders**: Restored tabs whose folders no longer exist on disk are **kept** rather than dropped or redirected; the read error is displayed inside that tab so the user can see what went missing or navigate elsewhere.

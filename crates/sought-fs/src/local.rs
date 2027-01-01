@@ -178,10 +178,11 @@ impl DirectoryCursor for LocalDirectory {
                 break;
             }
             let entry = if let Some(parent) = self.parent.take() {
-                parent
+                context.charge(0, 1).map(|()| parent)
             } else {
                 match self.entries.next() {
-                    Some(Ok(entry)) => local_entry(entry, self.fields, self.now),
+                    Some(Ok(entry)) => context.charge(0, 1)
+                        .map(|()| local_entry(entry, self.fields, self.now)),
                     Some(Err(error)) => {
                         end = Some(Err(LookupError::from_io(error)));
                         break;
@@ -192,11 +193,13 @@ impl DirectoryCursor for LocalDirectory {
                     }
                 }
             };
-            if let Err(error) = context.charge(0, 1) {
-                end = Some(Err(error));
-                break;
+            match entry {
+                Ok(entry) => entries.push(entry),
+                Err(error) => {
+                    end = Some(Err(error));
+                    break;
+                }
             }
-            entries.push(entry);
         }
         DirectoryBatch { entries, end }
     }
