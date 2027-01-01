@@ -466,3 +466,77 @@ fn check_f6_conflict_keeps_sources(resolution: sought_fs::ConflictResolution, ex
         expect_notice,
     );
 }
+
+#[test]
+fn approved_overwrite_reports_denial_and_preserves_both_files() {
+    check_f6_publication_failure(
+        sought_fs::MockWriteFault::Fail(sought_fs::LookupError::new(
+            sought_fs::LookupErrorKind::PermissionDenied,
+            "Replacement authorization expired",
+        )),
+        b"old",
+        "Replacement authorization expired",
+    );
+}
+
+#[test]
+fn unconfirmed_move_publication_preserves_source_and_reports_uncertainty() {
+    check_f6_publication_failure(
+        sought_fs::MockWriteFault::LoseCommitReply,
+        b"incoming",
+        "Check the destination before retrying",
+    );
+}
+
+fn check_f6_publication_failure(
+    fault: sought_fs::MockWriteFault,
+    expected_dest: &[u8],
+    notice: &str,
+) {
+    let destination = PathBuf::from("/right/file");
+    let fs = sought_fs::MockFs::new(true).with_staged_write_hook({
+        let destination = destination.clone();
+        move |path, phase| {
+            (path == destination && phase == sought_fs::MockWritePhase::Commit)
+                .then(|| fault.clone())
+        }
+    });
+    fs.add_file("/left/file", b"incoming");
+    fs.add_file(&destination, b"old");
+    let mut h = TestHarness::with_fs_and_stores(
+        std::sync::Arc::new(fs),
+        PathBuf::from("/left"),
+        PathBuf::from("/right"),
+        sought_config::MemoryConfigStore::new(),
+        sought_config::MemorySessionStore::new(),
+    );
+    let row = h.cursor_index_of(Side::Left, "file");
+    h.update(Message::RowClicked(Side::Left, row));
+    h.press_named(Named::F6);
+    h.update(Message::DialogConfirm);
+    for _ in 0..200 {
+        h.update(Message::PollActiveOp);
+        if h.app.selected_conflict_resolution().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(h.app.selected_conflict_resolution().is_some());
+    h.update(Message::ResolveConflict(
+        sought_fs::ConflictResolution::Overwrite,
+    ));
+    h.wait_for_active_op();
+
+    assert_eq!(
+        h.fs.read_file_bytes(Path::new("/left/file")).unwrap(),
+        b"incoming"
+    );
+    assert_eq!(h.fs.read_file_bytes(&destination).unwrap(), expected_dest);
+    assert!(
+        h.app
+            .active_panel()
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains(notice))
+    );
+}

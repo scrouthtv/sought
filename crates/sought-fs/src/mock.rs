@@ -34,6 +34,23 @@ struct MockState {
     rename_calls: usize,
 }
 
+/// Checkpoint for an injected staged-write failure or a concurrent test action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MockWritePhase {
+    Begin,
+    Write,
+    Commit,
+}
+
+#[derive(Debug, Clone)]
+pub enum MockWriteFault {
+    ShortWrite(usize),
+    Fail(crate::LookupError),
+    LoseCommitReply,
+}
+
+type MockWriteHook = dyn Fn(&Path, MockWritePhase) -> Option<MockWriteFault> + Send + Sync;
+
 impl MockState {
     fn touch(&mut self, path: &Path) {
         self.next_revision += 1;
@@ -106,6 +123,7 @@ pub struct MockFs {
     allow_rename: bool,
     expose_local_paths: bool,
     directory_read_hook: Option<Arc<DirectoryReadHook>>,
+    write_hook: Option<Arc<MockWriteHook>>,
 }
 
 impl MockFs {
@@ -118,6 +136,7 @@ impl MockFs {
             allow_rename,
             expose_local_paths: false,
             directory_read_hook: None,
+            write_hook: None,
         }
     }
 
@@ -126,6 +145,15 @@ impl MockFs {
     /// a local filesystem with a mock launcher.
     pub fn with_local_paths(mut self, expose: bool) -> Self {
         self.expose_local_paths = expose;
+        self
+    }
+
+    /// Inject write faults or coordinate a race before the mock acquires its state lock.
+    pub fn with_staged_write_hook(
+        mut self,
+        hook: impl Fn(&Path, MockWritePhase) -> Option<MockWriteFault> + Send + Sync + 'static,
+    ) -> Self {
+        self.write_hook = Some(Arc::new(hook));
         self
     }
 
@@ -206,6 +234,88 @@ impl MockFs {
         self.state.lock().unwrap().failed_move_listings.insert(path.into());
     }
 
+    fn rename(&self, src: &Path, dest: &Path, no_replace: bool) -> Result<bool, String> {
+        if !self.allow_rename {
+            return Ok(false);
+        }
+        let mut state = self.state.lock().unwrap();
+        if no_replace && (state.files.contains_key(dest) || state.dirs.contains(dest)) {
+            return Err(format!("Destination changed: '{}'", dest.display()));
+        }
+        state.rename_calls += 1;
+
+        if let Some(bytes) = state.files.remove(src) {
+            state.revisions.remove(src);
+            state.touch(dest);
+            state.files.insert(dest.to_path_buf(), bytes);
+            if let Some(m) = state.meta.remove(src) {
+                state.meta.insert(dest.to_path_buf(), m);
+            }
+            drop(state);
+            if let Some(parent) = src.parent() {
+                notify_watchers(&self.watchers, parent);
+            }
+            if let Some(parent) = dest.parent()
+                && dest.parent() != src.parent()
+            {
+                notify_watchers(&self.watchers, parent);
+            }
+            return Ok(true);
+        }
+        if state.dirs.contains(src) {
+            let moved_dirs: Vec<PathBuf> = state
+                .dirs
+                .iter()
+                .filter(|d| d.starts_with(src))
+                .cloned()
+                .collect();
+            for d in moved_dirs {
+                state.dirs.remove(&d);
+                let rel = d.strip_prefix(src).unwrap();
+                let target = dest.join(rel);
+                state.dirs.insert(target.clone());
+                state.revisions.remove(&d);
+                state.touch(&target);
+            }
+            let moved_files: Vec<(PathBuf, Vec<u8>)> = state
+                .files
+                .iter()
+                .filter(|(f, _)| f.starts_with(src))
+                .map(|(f, b)| (f.clone(), b.clone()))
+                .collect();
+            for (f, b) in moved_files {
+                state.files.remove(&f);
+                let rel = f.strip_prefix(src).unwrap();
+                let target = dest.join(rel);
+                state.files.insert(target.clone(), b);
+                state.revisions.remove(&f);
+                state.touch(&target);
+            }
+            let moved_meta: Vec<(PathBuf, MockMeta)> = state
+                .meta
+                .iter()
+                .filter(|(p, _)| p.starts_with(src))
+                .map(|(p, m)| (p.clone(), m.clone()))
+                .collect();
+            for (p, m) in moved_meta {
+                state.meta.remove(&p);
+                let rel = p.strip_prefix(src).unwrap();
+                state.meta.insert(dest.join(rel), m);
+            }
+            drop(state);
+            if let Some(parent) = src.parent() {
+                notify_watchers(&self.watchers, parent);
+            }
+            if let Some(parent) = dest.parent()
+                && dest.parent() != src.parent()
+            {
+                notify_watchers(&self.watchers, parent);
+            }
+            return Ok(true);
+        }
+        Err(format!("missing source: {}", src.display()))
+    }
+
     pub fn rename_calls(&self) -> usize {
         self.state.lock().unwrap().rename_calls
     }
@@ -265,6 +375,100 @@ impl MockFs {
     }
 }
 
+fn mock_revision(revision: u64) -> crate::Revision {
+    crate::Revision::Validator(revision.to_le_bytes().into())
+}
+
+struct MockStagedWrite {
+    fs: MockFs,
+    path: PathBuf,
+    buf: Vec<u8>,
+}
+
+impl MockStagedWrite {
+    fn fault(&self, phase: MockWritePhase) -> Option<MockWriteFault> {
+        self.fs
+            .write_hook
+            .as_ref()
+            .and_then(|hook| hook(&self.path, phase))
+    }
+}
+
+impl Write for MockStagedWrite {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let count = match self.fault(MockWritePhase::Write) {
+            Some(MockWriteFault::Fail(error)) => return Err(std::io::Error::other(error)),
+            Some(MockWriteFault::ShortWrite(limit)) => data.len().min(limit),
+            _ => data.len(),
+        };
+        self.buf.extend_from_slice(&data[..count]);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl crate::StagedWrite for MockStagedWrite {
+    fn commit(
+        self: Box<Self>,
+        expected: &crate::ExpectedDestination,
+        context: &crate::RequestContext,
+    ) -> crate::CommitOutcome {
+        use crate::{CommitOutcome, WriteDestination};
+        let fault = self.fault(MockWritePhase::Commit);
+        if context.check_cancelled().is_err() {
+            return CommitOutcome::Aborted;
+        }
+        if let Some(MockWriteFault::Fail(error)) = fault {
+            return CommitOutcome::Failed(error);
+        }
+
+        let Self { fs, path, buf } = *self;
+        let mut state = fs.state.lock().unwrap();
+        let destination = if state.dirs.contains(&path) {
+            WriteDestination::Directory
+        } else if state.files.contains_key(&path) {
+            if state.meta.get(&path).is_some_and(|meta| meta.is_symlink) {
+                WriteDestination::Other
+            } else {
+                WriteDestination::File(state.revisions.get(&path).copied().map(mock_revision))
+            }
+        } else {
+            WriteDestination::Absent
+        };
+        if !expected.matches(&destination) {
+            return CommitOutcome::Conflict;
+        }
+        if context.check_cancelled().is_err() {
+            return CommitOutcome::Aborted;
+        }
+        state.files.insert(path.clone(), buf);
+        state.meta.remove(&path);
+        state.touch(&path);
+        let revision = mock_revision(state.next_revision);
+        drop(state);
+        if let Some(parent) = path.parent() {
+            notify_watchers(&fs.watchers, parent);
+        }
+        if matches!(fault, Some(MockWriteFault::LoseCommitReply)) {
+            CommitOutcome::Unknown(crate::LookupError::new(
+                crate::LookupErrorKind::Offline,
+                "Commit acknowledgement lost",
+            ))
+        } else {
+            CommitOutcome::Committed {
+                revision: Some(revision),
+            }
+        }
+    }
+
+    fn abort(self: Box<Self>) -> Result<(), crate::LookupError> {
+        Ok(())
+    }
+}
+
 fn mock_flags(name: &str, meta: Option<&MockMeta>) -> crate::EntryFlags {
     crate::EntryFlags {
         executable: meta.is_some_and(|meta| meta.is_executable),
@@ -299,10 +503,20 @@ impl FileSystem for MockFs {
             (false, false) => EntryKind::File,
         };
         let mut metadata = crate::EntryMetadata::new(kind);
-        metadata.flags = mock_flags(&path.file_name().unwrap_or_default().to_string_lossy(), mock);
-        metadata.size = state.metadata_size_hints.get(path).copied().unwrap_or_else(|| {
-            file.map_or(crate::SizeHint::Unknown, |bytes| crate::SizeHint::Exact(bytes.len() as u64))
-        });
+        metadata.flags = mock_flags(
+            &path.file_name().unwrap_or_default().to_string_lossy(),
+            mock,
+        );
+        metadata.size = state
+            .metadata_size_hints
+            .get(path)
+            .copied()
+            .unwrap_or_else(|| {
+                file.map_or(crate::SizeHint::Unknown, |bytes| {
+                    crate::SizeHint::Exact(bytes.len() as u64)
+                })
+            });
+        metadata.revision = state.revisions.get(path).copied().map(mock_revision);
         metadata.modified = mock.and_then(|meta| meta.modified);
         metadata.open_cost = crate::AccessCost::Cheap;
         metadata.residency = crate::Residency::Resident;
@@ -489,6 +703,26 @@ impl FileSystem for MockFs {
         }))
     }
 
+    fn begin_staged_write(
+        &self,
+        path: &Path,
+        context: &crate::RequestContext,
+    ) -> Result<Box<dyn crate::StagedWrite>, crate::LookupError> {
+        context.check_cancelled()?;
+        if let Some(MockWriteFault::Fail(error)) = self
+            .write_hook
+            .as_ref()
+            .and_then(|hook| hook(path, MockWritePhase::Begin))
+        {
+            return Err(error);
+        }
+        Ok(Box::new(MockStagedWrite {
+            fs: self.clone(),
+            path: path.to_path_buf(),
+            buf: Vec::new(),
+        }))
+    }
+
     fn remove_file(&self, path: &Path) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
         state.meta.remove(path);
@@ -602,84 +836,13 @@ impl FileSystem for MockFs {
     }
 
     fn try_rename(&self, src: &Path, dest: &Path) -> Result<bool, String> {
-        if !self.allow_rename {
-            return Ok(false);
-        }
-        let mut state = self.state.lock().unwrap();
-        state.rename_calls += 1;
-
-        if let Some(bytes) = state.files.remove(src) {
-            state.revisions.remove(src);
-            state.touch(dest);
-            state.files.insert(dest.to_path_buf(), bytes);
-            if let Some(m) = state.meta.remove(src) {
-                state.meta.insert(dest.to_path_buf(), m);
-            }
-            drop(state);
-            if let Some(parent) = src.parent() {
-                notify_watchers(&self.watchers, parent);
-            }
-            if let Some(parent) = dest.parent()
-                && dest.parent() != src.parent()
-            {
-                notify_watchers(&self.watchers, parent);
-            }
-            return Ok(true);
-        }
-        if state.dirs.contains(src) {
-            let moved_dirs: Vec<PathBuf> = state
-                .dirs
-                .iter()
-                .filter(|d| d.starts_with(src))
-                .cloned()
-                .collect();
-            for d in moved_dirs {
-                state.dirs.remove(&d);
-                let rel = d.strip_prefix(src).unwrap();
-                let target = dest.join(rel);
-                state.dirs.insert(target.clone());
-                state.revisions.remove(&d);
-                state.touch(&target);
-            }
-            let moved_files: Vec<(PathBuf, Vec<u8>)> = state
-                .files
-                .iter()
-                .filter(|(f, _)| f.starts_with(src))
-                .map(|(f, b)| (f.clone(), b.clone()))
-                .collect();
-            for (f, b) in moved_files {
-                state.files.remove(&f);
-                let rel = f.strip_prefix(src).unwrap();
-                let target = dest.join(rel);
-                state.files.insert(target.clone(), b);
-                state.revisions.remove(&f);
-                state.touch(&target);
-            }
-            let moved_meta: Vec<(PathBuf, MockMeta)> = state
-                .meta
-                .iter()
-                .filter(|(p, _)| p.starts_with(src))
-                .map(|(p, m)| (p.clone(), m.clone()))
-                .collect();
-            for (p, m) in moved_meta {
-                state.meta.remove(&p);
-                let rel = p.strip_prefix(src).unwrap();
-                state.meta.insert(dest.join(rel), m);
-            }
-            drop(state);
-            if let Some(parent) = src.parent() {
-                notify_watchers(&self.watchers, parent);
-            }
-            if let Some(parent) = dest.parent()
-                && dest.parent() != src.parent()
-            {
-                notify_watchers(&self.watchers, parent);
-            }
-            return Ok(true);
-        }
-        Err(format!("missing source: {}", src.display()))
+        self.rename(src, dest, false)
     }
 
+    fn try_rename_noreplace(&self, src: &Path, dest: &Path) -> Result<bool, crate::LookupError> {
+        self.rename(src, dest, true)
+            .map_err(|detail| crate::LookupError::new(crate::LookupErrorKind::Other, detail))
+    }
     fn stat_entry(&self, path: &Path) -> Result<FileEntry, String> {
         let state = self.state.lock().unwrap();
         let raw_name = path

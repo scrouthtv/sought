@@ -297,6 +297,37 @@ impl FileSystem for LocalFs {
         Ok(Box::new(file))
     }
 
+    fn inspect_write_destination(
+        &self,
+        path: &Path,
+        context: &crate::RequestContext,
+    ) -> Result<crate::WriteDestination, crate::LookupError> {
+        context.charge(0, 1)?;
+        crate::local_staged_write::inspect(path)
+    }
+
+    fn begin_staged_write(
+        &self,
+        path: &Path,
+        context: &crate::RequestContext,
+    ) -> Result<Box<dyn crate::StagedWrite>, crate::LookupError> {
+        context.check_cancelled()?;
+        crate::local_staged_write::begin(path, context)
+    }
+
+    #[cfg(unix)]
+    fn get_mode(&self, path: &Path) -> Option<u32> {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .ok()
+            .map(|metadata| metadata.permissions().mode() & 0o7777)
+    }
+
+    fn try_rename_noreplace(&self, src: &Path, dest: &Path) -> Result<bool, crate::LookupError> {
+        crate::local_staged_write::rename_noreplace(src, dest)
+            .map_err(crate::local_staged_write::publication_error)
+    }
+
     fn remove_file(&self, path: &Path) -> Result<(), String> {
         fs::remove_file(path)
             .map_err(|err| format!("Cannot remove file '{}': {err}", path.display()))
@@ -513,13 +544,22 @@ impl FileSystem for LocalFs {
 }
 
 #[cfg(unix)]
-fn local_move_stamp(path: &Path) -> std::io::Result<Option<crate::MoveSourceStamp>> {
+pub(crate) fn local_move_stamp(path: &Path) -> std::io::Result<Option<crate::MoveSourceStamp>> {
+    Ok(stamp_from_metadata(&fs::symlink_metadata(path)?))
+}
+
+#[cfg(unix)]
+pub(crate) fn local_open_stamp(file: &File) -> std::io::Result<Option<crate::MoveSourceStamp>> {
+    Ok(stamp_from_metadata(&file.metadata()?))
+}
+
+#[cfg(unix)]
+fn stamp_from_metadata(metadata: &fs::Metadata) -> Option<crate::MoveSourceStamp> {
     use std::os::unix::fs::MetadataExt;
-    let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_file() && !metadata.is_dir() {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(crate::MoveSourceStamp {
+    Some(crate::MoveSourceStamp {
         identity: vec![metadata.dev(), metadata.ino()],
         revision: vec![
             metadata.size(),
@@ -529,20 +569,29 @@ fn local_move_stamp(path: &Path) -> std::io::Result<Option<crate::MoveSourceStam
             metadata.ctime_nsec() as u64,
         ],
         directory: metadata.is_dir(),
-    }))
+    })
 }
 
 #[cfg(windows)]
-fn local_move_stamp(path: &Path) -> std::io::Result<Option<crate::MoveSourceStamp>> {
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+pub(crate) fn local_move_stamp(path: &Path) -> std::io::Result<Option<crate::MoveSourceStamp>> {
+    use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, GetFileInformationByHandle,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     };
     let file = OpenOptions::new()
         .access_mode(0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
+    local_open_stamp(&file)
+}
+
+#[cfg(windows)]
+pub(crate) fn local_open_stamp(file: &File) -> std::io::Result<Option<crate::MoveSourceStamp>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        GetFileInformationByHandle,
+    };
     let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
     // The open file keeps the handle valid. The API initializes info on success.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
@@ -573,7 +622,12 @@ fn local_move_stamp(path: &Path) -> std::io::Result<Option<crate::MoveSourceStam
 }
 
 #[cfg(not(any(unix, windows)))]
-fn local_move_stamp(_path: &Path) -> std::io::Result<Option<crate::MoveSourceStamp>> {
+pub(crate) fn local_move_stamp(_path: &Path) -> std::io::Result<Option<crate::MoveSourceStamp>> {
+    Ok(None)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn local_open_stamp(_file: &File) -> std::io::Result<Option<crate::MoveSourceStamp>> {
     Ok(None)
 }
 

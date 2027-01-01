@@ -10,6 +10,9 @@ mime_guess = "2"
 notify = "9"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [target.'cfg(unix)'.dependencies]
 unix_mode = "0.1"
 
