@@ -147,6 +147,7 @@ impl Sought {
                 self.console.focused = false;
                 return super::command::unfocus_all();
             }
+            self.cancel_active_directory();
             return Task::none();
         }
 

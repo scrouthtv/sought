@@ -4,12 +4,15 @@ mod move_source;
 pub use move_source::MoveSourceStamp;
 pub mod filter;
 pub mod format;
+mod listing;
+pub use listing::{DirectoryBatch, DirectoryCursor, ListingFields};
 pub mod local;
 pub mod metadata;
 pub mod mime;
 pub mod mock;
 mod mock_sequential;
 pub use mock_sequential::MockSequentialFile;
+pub mod mounts;
 pub mod ops;
 pub mod watch;
 pub mod worker;
@@ -129,6 +132,19 @@ pub trait FileSystem: Send + Sync {
     fn read_directory_unsorted(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
         self.read_directory(path)
     }
+    /// Open a cancellable, pull-based directory listing for display.
+    ///
+    /// The compatibility adapter must finish its legacy vector read before the first
+    /// page. Native cursors can emit earlier and interrupt work inside a page.
+    /// This API does not provide authoritative transfer or absence checks.
+    fn open_directory(
+        &self,
+        path: &Path,
+        _fields: ListingFields,
+        context: &RequestContext,
+    ) -> Result<Box<dyn DirectoryCursor>, LookupError> {
+        listing::vector_cursor(|| self.read_directory_unsorted(path), context)
+    }
     /// Recursively count files and bytes for transfer progress estimation.
     fn scan_totals(&self, path: &Path) -> Result<(usize, u64), String> {
         self.scan_totals_cancellable(path, &|| false)?
@@ -167,6 +183,7 @@ pub trait FileSystem: Send + Sync {
     fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, String>;
     /// Optional seekable read handle for random-access file previewing (e.g. Hex offset jumps).
     /// Returns `Ok(None)` if this backend only supports sequential streaming via [`Self::open_read`].
+    /// Callers may seek to arbitrary offsets, so providers must not implement this by sequential discard.
     fn open_read_seek(&self, _path: &Path) -> Result<Option<Box<dyn ReadSeek>>, String> {
         Ok(None)
     }
@@ -482,48 +499,51 @@ fn cmp_chars_ci(
 /// Sort entries: `..` first, then folders, then files.
 /// Within each group, sort according to `spec` (hidden files mixed with normal files).
 pub fn sort_entries_by(entries: &mut [FileEntry], spec: SortSpec) {
-    entries.sort_by(|a, b| {
-        let rank = |kind: EntryKind| match kind {
-            EntryKind::Parent => 0u8,
-            EntryKind::Dir | EntryKind::SymlinkDir => 1u8,
-            EntryKind::File | EntryKind::SymlinkFile => 2u8,
-        };
+    entries.sort_by(|a, b| compare_entries(a, b, spec));
+}
 
-        let ra = rank(a.kind);
-        let rb = rank(b.kind);
-        if ra != rb {
-            return ra.cmp(&rb);
-        }
+/// Compare two rows using the same ordering as a complete directory sort.
+pub fn compare_entries(a: &FileEntry, b: &FileEntry, spec: SortSpec) -> std::cmp::Ordering {
+    let rank = |kind: EntryKind| match kind {
+        EntryKind::Parent => 0u8,
+        EntryKind::Dir | EntryKind::SymlinkDir => 1u8,
+        EntryKind::File | EntryKind::SymlinkFile => 2u8,
+    };
 
-        let cmp_name = || {
-            cmp_chars_ci(
-                entry_name_chars(a, spec.ignore_leading_dot),
-                entry_name_chars(b, spec.ignore_leading_dot),
-            )
-            .then_with(|| {
-                entry_name_chars(a, spec.ignore_leading_dot)
-                    .cmp(entry_name_chars(b, spec.ignore_leading_dot))
-            })
-            .then_with(|| entry_name_chars(a, false).cmp(entry_name_chars(b, false)))
-        };
+    let ra = rank(a.kind);
+    let rb = rank(b.kind);
+    if ra != rb {
+        return ra.cmp(&rb);
+    }
 
-        let ord = match spec.key {
-            SortKey::Name => cmp_name(),
-            SortKey::Ext => cmp_chars_ci(a.ext.chars(), b.ext.chars()).then_with(cmp_name),
-            SortKey::Size => a
-                .size_bytes
-                .unwrap_or(0)
-                .cmp(&b.size_bytes.unwrap_or(0))
-                .then_with(cmp_name),
-            SortKey::Date => a.modified.cmp(&b.modified).then_with(cmp_name),
-            SortKey::Attr => a.attr_text.cmp(&b.attr_text).then_with(cmp_name),
-        };
+    let cmp_name = || {
+        cmp_chars_ci(
+            entry_name_chars(a, spec.ignore_leading_dot),
+            entry_name_chars(b, spec.ignore_leading_dot),
+        )
+        .then_with(|| {
+            entry_name_chars(a, spec.ignore_leading_dot)
+                .cmp(entry_name_chars(b, spec.ignore_leading_dot))
+        })
+        .then_with(|| entry_name_chars(a, false).cmp(entry_name_chars(b, false)))
+    };
 
-        match spec.order {
-            SortOrder::Asc => ord,
-            SortOrder::Desc => ord.reverse(),
-        }
-    });
+    let ord = match spec.key {
+        SortKey::Name => cmp_name(),
+        SortKey::Ext => cmp_chars_ci(a.ext.chars(), b.ext.chars()).then_with(cmp_name),
+        SortKey::Size => a
+            .size_bytes
+            .unwrap_or(0)
+            .cmp(&b.size_bytes.unwrap_or(0))
+            .then_with(cmp_name),
+        SortKey::Date => a.modified.cmp(&b.modified).then_with(cmp_name),
+        SortKey::Attr => a.attr_text.cmp(&b.attr_text).then_with(cmp_name),
+    };
+
+    match spec.order {
+        SortOrder::Asc => ord,
+        SortOrder::Desc => ord.reverse(),
+    }
 }
 
 #[cfg(test)]

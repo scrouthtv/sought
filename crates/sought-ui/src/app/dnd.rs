@@ -5,7 +5,7 @@ use crate::ui::panel::tab_widget_id;
 use iced::advanced::widget::operation::{self, Operation, Outcome};
 use iced::widget::Id;
 use iced::{window, Point, Rectangle, Task, Vector};
-use sought_fs::{EntryKind, FileOpKind, FileSystem, LocalFs};
+use sought_fs::{EntryKind, FileOpKind, FileSystem};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -908,7 +908,7 @@ impl Sought {
                         FileOpKind::Copy
                     };
                     return self.start_file_op_between(
-                        Arc::new(LocalFs),
+                        Arc::clone(self.mounts.local_fs()),
                         dst_fs,
                         kind,
                         dropped,

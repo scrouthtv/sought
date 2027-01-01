@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 pub struct EntryId(pub Box<[u8]>);
 
 /// A provider-scoped content validator. A hint alone cannot guard a write.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Revision {
     Validator(Box<[u8]>),
     Hint(Box<[u8]>),
