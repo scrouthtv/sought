@@ -194,7 +194,7 @@ impl ElevationState {
 
 impl Sought {
     pub(super) fn elevation_idle_timeout(&self) -> Duration {
-        sought_elevate::server::clamp_idle_timeout(self.config.elevation.idle_timeout_secs)
+        Duration::from_secs(self.config.elevation.clamped_idle_timeout_secs())
     }
 
     pub(super) fn prompt_elevation(
@@ -408,12 +408,14 @@ impl Sought {
                 } else {
                     elev_fs.set_readonly(&path, readonly)
                 };
+                let attributes = res.as_ref().ok().and_then(|_| elev_fs.stat_entry(&path).ok()).map(|entry| entry.attr_text);
                 Message::ApplyPropertiesPermissionsFinished {
                     window,
                     elevated: true,
                     path,
                     mode,
                     readonly,
+                    attributes,
                     error: res.err(),
                 }
                 })

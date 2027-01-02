@@ -1,3 +1,4 @@
+use sought_fs::{CommitOutcome, ExpectedDestination, LookupError, LookupErrorKind, MoveSourceStamp, RequestContext, StagedWrite, WriteDestination};
 use crate::client::IpcClient;
 use crate::protocol::{Request, Response};
 use sought_fs::{FileEntry, FileSystem, FsError, ReadSeek};
@@ -78,16 +79,20 @@ impl Drop for RemoteReader {
 struct RemoteWriter {
     client: Arc<IpcClient>,
     handle: u64,
+    finished: bool,
 }
 
 impl Write for RemoteWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let chunk = &buf[..buf.len().min(MAX_WRITE_CHUNK)];
+        if chunk.is_empty() {
+            return Ok(0);
+        }
         match self.client.call(&Request::WriteChunk {
             handle: self.handle,
             data: chunk.to_vec(),
         }) {
-            Ok(Response::U64(n)) => Ok(n as usize),
+            Ok(Response::U64(n)) if n <= chunk.len() as u64 => Ok(n as usize),
             Ok(Response::Err(err)) => Err(io::Error::other(err.to_string())),
             Ok(other) => Err(io::Error::other(format!("Unexpected write response: {other:?}"))),
             Err(err) => Err(io::Error::other(err.to_string())),
@@ -106,7 +111,50 @@ impl Write for RemoteWriter {
 
 impl Drop for RemoteWriter {
     fn drop(&mut self) {
-        let _ = self.client.call(&Request::CloseHandle { handle: self.handle });
+        if !self.finished {
+            let _ = self.client.call(&Request::CloseHandle { handle: self.handle });
+        }
+    }
+}
+
+fn lookup_response(response: Response) -> LookupError {
+    match response {
+        Response::LookupError(error) => error,
+        other => ElevatedFs::unexpected(other).into(),
+    }
+}
+
+impl StagedWrite for RemoteWriter {
+    fn set_unix_mode(&mut self, mode: u32) -> Result<(), LookupError> {
+        match self.client.call(&Request::StageMode { handle: self.handle, mode })? {
+            Response::Unit => Ok(()),
+            other => Err(lookup_response(other)),
+        }
+    }
+
+    fn commit(mut self: Box<Self>, expected: &ExpectedDestination, context: &RequestContext) -> CommitOutcome {
+        if context.check_cancelled().is_err() {
+            return match self.abort() {
+                Ok(()) => CommitOutcome::Aborted,
+                Err(error) => CommitOutcome::Failed(error),
+            };
+        }
+        let result = self.client.call(&Request::CommitStage { handle: self.handle, expected: expected.clone() });
+        self.finished = true;
+        match result {
+            Ok(Response::Commit(outcome)) => outcome,
+            Ok(other) => CommitOutcome::Unknown(lookup_response(other)),
+            Err(error) => CommitOutcome::Unknown(LookupError::new(LookupErrorKind::Offline, error.to_string())),
+        }
+    }
+
+    fn abort(mut self: Box<Self>) -> Result<(), LookupError> {
+        let response = self.client.call(&Request::AbortStage { handle: self.handle });
+        self.finished = true;
+        match response? {
+            Response::Unit => Ok(()),
+            other => Err(lookup_response(other)),
+        }
     }
 }
 
@@ -209,6 +257,7 @@ impl FileSystem for ElevatedFs {
             Response::Handle(handle) => Ok(Box::new(RemoteWriter {
                 client: Arc::clone(&self.client),
                 handle,
+                finished: false,
             })),
             other => Err(Self::unexpected(other)),
         }
@@ -223,6 +272,38 @@ impl FileSystem for ElevatedFs {
 
     fn remove_dir_all(&self, path: &Path) -> Result<(), FsError> {
         match self.client.call(&Request::RemoveDirAll { path: path.to_path_buf() })? {
+            Response::Unit => Ok(()),
+            other => Err(Self::unexpected(other)),
+        }
+    }
+
+    fn inspect_write_destination(&self, path: &Path, context: &RequestContext) -> Result<WriteDestination, LookupError> {
+        context.check_cancelled()?;
+        match self.client.call(&Request::InspectDestination { path: path.to_path_buf() })? {
+            Response::Destination(value) => Ok(value),
+            other => Err(lookup_response(other)),
+        }
+    }
+
+    fn begin_staged_write(&self, path: &Path, context: &RequestContext) -> Result<Box<dyn StagedWrite>, LookupError> {
+        context.check_cancelled()?;
+        match self.client.call(&Request::BeginStage { path: path.to_path_buf() })? {
+            Response::Handle(handle) => Ok(Box::new(RemoteWriter {
+                client: Arc::clone(&self.client), handle, finished: false,
+            })),
+            other => Err(lookup_response(other)),
+        }
+    }
+
+    fn move_source_stamp(&self, path: &Path) -> Result<Option<MoveSourceStamp>, FsError> {
+        match self.client.call(&Request::MoveStamp { path: path.to_path_buf() })? {
+            Response::MoveStamp(stamp) => Ok(stamp),
+            other => Err(Self::unexpected(other)),
+        }
+    }
+
+    fn remove_copied_source(&self, path: &Path, expected: &MoveSourceStamp) -> Result<(), FsError> {
+        match self.client.call(&Request::RemoveCopied { path: path.to_path_buf(), expected: expected.clone() })? {
             Response::Unit => Ok(()),
             other => Err(Self::unexpected(other)),
         }

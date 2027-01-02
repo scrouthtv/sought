@@ -135,6 +135,9 @@ impl Sought {
 
     pub(super) fn open_dialog(&mut self, dialog: Dialog) -> Task<Message> {
         self.menus.open = None;
+        if !matches!(dialog, Dialog::ElevationConfirm { .. }) {
+            self.elevation.pending = None;
+        }
         let selection = match &dialog {
             Dialog::Delete { .. } | Dialog::LockedTabNotice | Dialog::ElevationConfirm { .. } => {
                 DialogSelection::None
@@ -455,8 +458,16 @@ impl Sought {
 
     pub(super) fn open_properties(&mut self, side: Side, entry: FileEntry) -> Task<Message> {
         self.elevation.properties_meta = super::elevation::PropertiesMetaState::from_entry(&entry);
-        let owner_fs = Arc::clone(&self.panel_tabs(side).active_tab().fs);
-        self.elevation.properties_fs = Some(Arc::clone(&owner_fs));
+        let tab = self.panel_tabs(side).active_tab();
+        let base_fs = Arc::clone(&tab.fs);
+        let owner_fs = if tab.has_elevated_read_for(&entry.path)
+            && base_fs.local_path(&entry.path).as_deref() == Some(entry.path.as_path())
+        {
+            self.elevation.manager.active_elevated_fs().unwrap_or_else(|| Arc::clone(&base_fs))
+        } else {
+            Arc::clone(&base_fs)
+        };
+        self.elevation.properties_fs = Some(base_fs);
         let owner_path = entry.path.clone();
         let owner_task = spawn_blocking(move || {
             let owner = owner_fs.stat_owner(&owner_path);

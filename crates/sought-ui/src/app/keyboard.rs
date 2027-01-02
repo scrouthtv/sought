@@ -173,7 +173,7 @@ impl Sought {
             if self.windows.focused.is_some()
                 && self.windows.focused == self.windows.properties.as_ref().map(|(id, _)| *id)
             {
-                return self.close_properties();
+                return self.update(Message::ApplyPropertiesPermissions);
             }
         }
 

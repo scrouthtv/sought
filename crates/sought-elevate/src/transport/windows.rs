@@ -40,6 +40,7 @@ use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
     PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetProcessId, OpenProcess, WaitForMultipleObjects, WaitForSingleObject,
 };
@@ -90,6 +91,25 @@ fn trusted_sid(sid: PSID, installer: PSID) -> bool {
 
 /// Check the installed executable and the directories that control its pathname.
 pub(crate) fn verify_admin_protected_binary(path: &Path) -> Result<(), String> {
+    verify_protected_path(path, Some(false))
+}
+
+pub(crate) fn verify_protected_directory(path: &Path) -> Result<(), String> {
+    verify_protected_path(path, Some(true))
+}
+
+pub(crate) fn verify_protected_entry(path: &Path) -> Result<(), String> {
+    verify_protected_path(path, None)
+}
+
+fn verify_protected_path(path: &Path, leaf_directory: Option<bool>) -> Result<(), String> {
+    use std::path::{Component, Prefix};
+    if !matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    ) {
+        return Err("Administrator-protected paths require a local Windows volume".into());
+    }
     if !path.is_absolute() {
         return Err(format!("Helper binary path must be absolute: '{}'", path.display()));
     }
@@ -109,7 +129,7 @@ pub(crate) fn verify_admin_protected_binary(path: &Path) -> Result<(), String> {
             .open(part)
             .map_err(|error| format!("Open helper path component '{}': {error}", part.display()))?;
         let info = handle.metadata().map_err(|error| error.to_string())?;
-        if info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.is_dir() == (part == path) {
+        if info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || if part == path { leaf_directory.is_some_and(|directory| info.is_dir() != directory) } else { !info.is_dir() } {
             return Err(format!("Unexpected helper path component '{}'", part.display()));
         }
         let mut owner: PSID = std::ptr::null_mut();
@@ -134,8 +154,8 @@ pub(crate) fn verify_admin_protected_binary(path: &Path) -> Result<(), String> {
         if !trusted_sid(owner, installer.0) || dacl.is_null() {
             return Err(format!("Helper path component '{}' has an untrusted owner or unrestricted ACL", part.display()));
         }
-        // Directory creation rights alone cannot alter an existing protected child.
-        // Delete-child, attribute changes and ACL/ownership changes can affect the path.
+        // Creating a subdirectory beside an existing protected path is allowed at ancestors.
+        // File creation, deletion and metadata changes can affect the protected pathname.
         let mut mutation = DELETE | FILE_DELETE_CHILD | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA
             | WRITE_DAC | WRITE_OWNER | 0x1000_0000 | 0x4000_0000; // GENERIC_ALL | GENERIC_WRITE
         if part == path {
@@ -415,6 +435,12 @@ pub fn connect_as_helper(endpoint: &str, parent_pid: u32) -> Result<Box<dyn Byte
     if parent_pid == 0 {
         return Err("Refusing to connect without a valid parent PID".into());
     }
+    let prefix = format!(r"\\.\pipe\sought-elev-{parent_pid}-");
+    if endpoint.strip_prefix(&prefix).is_none_or(|suffix| {
+        suffix.len() != 32 || !suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }) {
+        return Err("Invalid local helper pipe name".into());
+    }
 
     // Open with FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION so the
     // server cannot impersonate our elevated token and read timeouts / parent death work cleanly.
@@ -523,24 +549,25 @@ pub fn spawn_and_connect(
 
     let io_event = create_manual_reset_event()?;
 
-    let mut params = String::new();
-    for arg in extra_args {
-        params.push_str(arg);
-        params.push(' ');
-    }
-    params.push_str(&format!(
-        "--ipc \"{name}\" --parent-pid {} --idle-timeout {}",
+    let prefix = match extra_args {
+        [] => "",
+        ["--elevated-helper"] => "--elevated-helper ",
+        _ => return Err(ElevationError::IpcError("Unexpected helper arguments".into())),
+    };
+    let params = format!(
+        r#"{prefix}--ipc "{name}" --parent-pid {} --idle-timeout {}"#,
         std::process::id(),
         idle_timeout.as_secs()
-    ));
+    );
 
-    let sys32 = std::env::var("SystemRoot")
-        .map(|r| format!("{r}\\System32"))
-        .unwrap_or_else(|_| r"C:\Windows\System32".to_string());
+    let mut dir_w = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(dir_w.as_mut_ptr(), dir_w.len() as u32) } as usize;
+    if len == 0 || len >= dir_w.len() {
+        return Err(ElevationError::IpcError("Could not locate the Windows system directory".into()));
+    }
     let verb_w = to_wide("runas");
-    let file_w = to_wide(&helper_bin.to_string_lossy());
+    let file_w = to_wide_nul(helper_bin.as_os_str());
     let params_w = to_wide(&params);
-    let dir_w = to_wide(&sys32);
 
     let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;

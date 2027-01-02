@@ -86,7 +86,7 @@ On local filesystems, the stage resides in a sibling temporary directory. Sought
 
 The operation counts files as complete after confirmed publication. Progress during a write includes staged bytes and rolls those bytes back if publication is unconfirmed. Cancellation after publication retains any move source whose cleanup has yet to complete and reports the already published items. For a disconnected or ambiguous commit, including a transport failure reported by a mounted filesystem, Sought keeps the source and asks the user to check the destination before retrying. It does not replay the write automatically. These are per-file guarantees. A merged tree can have successfully published files even when a later file fails. A confirmed local publication describes visibility, with no promise that directory metadata has reached durable storage.
 
-For [#65](https://github.com/scrouthtv/sought/pull/65), elevated providers need to bind the stage, condition and commit to the exact authorized operation and destination. Staging and publication use the same provider instance. The staged-write default reports unsupported, so a provider must implement the validated helper transaction before it can publish via elevated access.
+For [#65](https://github.com/scrouthtv/sought/pull/65), elevated providers need to bind the stage, condition and commit to the exact authorized operation and destination. Staging and publication use the same provider instance. The helper binds the privileged stage to an administrator-controlled destination. A confirmed ordinary permission denial before publication can prompt for a fresh privileged stage. Untrusted paths and lost commit replies preserve the move source and prevent an automatic retry.
 
 ---
 

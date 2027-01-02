@@ -132,6 +132,7 @@ pub enum Message {
         path: PathBuf,
         mode: Option<u32>,
         readonly: bool,
+        attributes: Option<String>,
         error: Option<FsError>,
     },
     ElevationAuthFinished {

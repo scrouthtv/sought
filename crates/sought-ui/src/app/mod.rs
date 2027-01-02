@@ -872,12 +872,14 @@ impl Sought {
                     } else {
                         fs.set_readonly(&path, readonly)
                     };
+                    let attributes = res.as_ref().ok().and_then(|_| fs.stat_entry(&path).ok()).map(|entry| entry.attr_text);
                     Message::ApplyPropertiesPermissionsFinished {
                         window,
                         elevated: false,
                         path,
                         mode,
                         readonly,
+                        attributes,
                         error: res.err(),
                     }
                 })
@@ -888,6 +890,7 @@ impl Sought {
                 path,
                 mode,
                 readonly,
+                attributes,
                 error,
             } => {
                 let Some((id, entry)) = self.windows.properties.as_mut() else {
@@ -921,6 +924,9 @@ impl Sought {
                 entry.mode = mode;
                 entry.readonly = mode.map_or(readonly, |mode| mode & 0o222 == 0);
                 entry.flags.readonly = entry.readonly;
+                if let Some(attributes) = attributes {
+                    entry.attr_text = attributes;
+                }
                 self.elevation.properties_meta.status_message =
                     Some("Permissions updated.".to_string());
                 self.reload_all_tabs(false, None)

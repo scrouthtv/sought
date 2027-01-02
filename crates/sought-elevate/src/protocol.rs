@@ -1,3 +1,4 @@
+use sought_fs::{CommitOutcome, ExpectedDestination, LookupError, LookupErrorKind, MoveSourceStamp, Revision, WriteDestination};
 use sought_fs::{EntryFlags, EntryKind, FileEntry, FsAction, FsError, SpecialKind};
 use std::io::{self, Read, SeekFrom, Write};
 use std::path::PathBuf;
@@ -34,6 +35,13 @@ pub enum Request {
     WriteChunk { handle: u64, data: Vec<u8> },
     FlushHandle { handle: u64 },
     CloseHandle { handle: u64 },
+    InspectDestination { path: PathBuf },
+    BeginStage { path: PathBuf },
+    StageMode { handle: u64, mode: u32 },
+    CommitStage { handle: u64, expected: ExpectedDestination },
+    AbortStage { handle: u64 },
+    MoveStamp { path: PathBuf },
+    RemoveCopied { path: PathBuf, expected: MoveSourceStamp },
     Ping,
     Shutdown,
 }
@@ -52,6 +60,10 @@ pub enum Response {
     OptHandle(Option<u64>),
     Bytes(Vec<u8>),
     Pong { idle_remaining_secs: u64 },
+    Destination(WriteDestination),
+    Commit(CommitOutcome),
+    LookupError(LookupError),
+    MoveStamp(Option<MoveSourceStamp>),
     Bye,
     Err(FsError),
 }
@@ -139,15 +151,18 @@ impl Enc {
         }
     }
     fn opt_time(&mut self, t: Option<SystemTime>) {
-        match t.and_then(|ts| ts.duration_since(UNIX_EPOCH).ok()) {
-            Some(d) => {
-                self.u8(1);
-                self.u64(d.as_secs());
-                self.u32(d.subsec_nanos());
-            }
-            None => self.u8(0),
-        }
+        let Some(time) = t else {
+            self.u8(0);
+            return;
+        };
+        let duration = match time.duration_since(UNIX_EPOCH) {
+            Ok(duration) => { self.u8(1); duration }
+            Err(error) => { self.u8(2); error.duration() }
+        };
+        self.u64(duration.as_secs());
+        self.u32(duration.subsec_nanos());
     }
+
     fn entry(&mut self, e: &FileEntry) {
         self.str(&e.name);
         self.str(&e.ext);
@@ -180,6 +195,34 @@ impl Enc {
             Some(SpecialKind::Other) => 5,
         });
     }
+    fn revision(&mut self, revision: Option<&Revision>) {
+        match revision {
+            None => self.u8(0),
+            Some(Revision::Hint(bytes)) => { self.u8(1); self.bytes(bytes); }
+            Some(Revision::Validator(bytes)) => { self.u8(2); self.bytes(bytes); }
+        }
+    }
+
+    fn lookup_error(&mut self, error: &LookupError) {
+        use LookupErrorKind::*;
+        self.u8(match error.kind {
+            PermissionDenied => 0, Unsupported => 1, ReadOnly => 2, Offline => 3,
+            AuthenticationRequired => 4, SourceChanged => 5, Corrupt => 6,
+            LimitExceeded => 7, Cancelled => 8, Other => 9,
+        });
+        self.str(&error.detail);
+    }
+
+    fn stamp(&mut self, stamp: &MoveSourceStamp) {
+        self.bool(stamp.directory);
+        for words in [&stamp.identity, &stamp.revision] {
+            self.u32(words.len() as u32);
+            for word in words {
+                self.u64(*word);
+            }
+        }
+    }
+
     fn action(&mut self, a: FsAction) {
         let tag = match a {
             FsAction::ReadDir => 0,
@@ -326,16 +369,21 @@ impl<'a> Dec<'a> {
         }
     }
     fn opt_time(&mut self) -> io::Result<Option<SystemTime>> {
-        if self.u8()? == 0 {
-            Ok(None)
-        } else {
-            let secs = self.u64()?;
-            let nanos = self.u32()?;
-            if nanos >= 1_000_000_000 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid timestamp nanoseconds"));
-            }
-            UNIX_EPOCH.checked_add(Duration::new(secs, nanos)).map(Some).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "timestamp out of range"))
+        let marker = self.u8()?;
+        if marker == 0 {
+            return Ok(None);
         }
+        let secs = self.u64()?;
+        let nanos = self.u32()?;
+        if nanos >= 1_000_000_000 {
+            return Err(invalid("Invalid timestamp nanoseconds"));
+        }
+        let duration = Duration::new(secs, nanos);
+        match marker {
+            1 => UNIX_EPOCH.checked_add(duration),
+            2 => UNIX_EPOCH.checked_sub(duration),
+            _ => return Err(invalid("Invalid timestamp tag")),
+        }.map(Some).ok_or_else(|| invalid("Timestamp out of range"))
     }
     fn entry(&mut self) -> io::Result<FileEntry> {
         let name = self.str()?;
@@ -386,6 +434,38 @@ impl<'a> Dec<'a> {
         };
         Ok(entry)
     }
+    fn revision(&mut self) -> io::Result<Option<Revision>> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(Revision::Hint(self.bytes()?.into_boxed_slice()))),
+            2 => Ok(Some(Revision::Validator(self.bytes()?.into_boxed_slice()))),
+            _ => Err(invalid("Invalid revision tag")),
+        }
+    }
+
+    fn lookup_error(&mut self) -> io::Result<LookupError> {
+        use LookupErrorKind::*;
+        let kind = match self.u8()? {
+            0 => PermissionDenied, 1 => Unsupported, 2 => ReadOnly, 3 => Offline,
+            4 => AuthenticationRequired, 5 => SourceChanged, 6 => Corrupt,
+            7 => LimitExceeded, 8 => Cancelled, 9 => Other,
+            _ => return Err(invalid("Invalid lookup error kind")),
+        };
+        Ok(LookupError::new(kind, self.str()?))
+    }
+
+    fn stamp(&mut self) -> io::Result<MoveSourceStamp> {
+        let directory = self.bool()?;
+        let mut words = || {
+            let count = self.u32()?;
+            if count > 32 {
+                return Err(invalid("Move stamp exceeds word limit"));
+            }
+            (0..count).map(|_| self.u64()).collect::<io::Result<Vec<_>>>()
+        };
+        Ok(MoveSourceStamp { directory, identity: words()?, revision: words()? })
+    }
+
     fn action(&mut self) -> io::Result<FsAction> {
         Ok(match self.u8()? {
             0 => FsAction::ReadDir,
@@ -436,6 +516,10 @@ impl<'a> Dec<'a> {
     }
 }
 
+fn invalid(detail: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, detail)
+}
+
 pub fn encode_request(req: &Request) -> Vec<u8> {
     let mut e = Enc::new();
     match req {
@@ -472,6 +556,19 @@ pub fn encode_request(req: &Request) -> Vec<u8> {
         Request::WriteChunk { handle, data } => { e.u8(21); e.u64(*handle); e.bytes(data); }
         Request::FlushHandle { handle } => { e.u8(22); e.u64(*handle); }
         Request::CloseHandle { handle } => { e.u8(23); e.u64(*handle); }
+        Request::InspectDestination { path } => { e.u8(27); e.path(path); }
+        Request::BeginStage { path } => { e.u8(28); e.path(path); }
+        Request::StageMode { handle, mode } => { e.u8(29); e.u64(*handle); e.u32(*mode); }
+        Request::CommitStage { handle, expected } => {
+            e.u8(30); e.u64(*handle);
+            e.revision(match expected {
+                ExpectedDestination::Absent => None,
+                ExpectedDestination::Replace(revision) => Some(revision),
+            });
+        }
+        Request::AbortStage { handle } => { e.u8(31); e.u64(*handle); }
+        Request::MoveStamp { path } => { e.u8(32); e.path(path); }
+        Request::RemoveCopied { path, expected } => { e.u8(33); e.path(path); e.stamp(expected); }
         Request::Ping => { e.u8(24); }
         Request::Shutdown => { e.u8(25); }
     }
@@ -480,7 +577,7 @@ pub fn encode_request(req: &Request) -> Vec<u8> {
 
 pub fn decode_request(data: &[u8]) -> io::Result<Request> {
     let mut d = Dec::new(data);
-    Ok(match d.u8()? {
+    let value = match d.u8()? {
         1 => Request::ReadDir { path: d.path()? },
         2 => Request::Stat { path: d.path()? },
         3 => Request::Exists { path: d.path()? },
@@ -517,13 +614,27 @@ pub fn decode_request(data: &[u8]) -> io::Result<Request> {
         23 => Request::CloseHandle { handle: d.u64()? },
         24 => Request::Ping,
         25 => Request::Shutdown,
+        27 => Request::InspectDestination { path: d.path()? },
+        28 => Request::BeginStage { path: d.path()? },
+        29 => Request::StageMode { handle: d.u64()?, mode: d.u32()? },
+        30 => Request::CommitStage {
+            handle: d.u64()?,
+            expected: d.revision()?.map_or(ExpectedDestination::Absent, ExpectedDestination::Replace),
+        },
+        31 => Request::AbortStage { handle: d.u64()? },
+        32 => Request::MoveStamp { path: d.path()? },
+        33 => Request::RemoveCopied { path: d.path()?, expected: d.stamp()? },
         other => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown Request tag: {other}"),
             ));
         }
-    })
+    };
+    if d.pos != data.len() {
+        return Err(invalid("Trailing data in IPC frame"));
+    }
+    Ok(value)
 }
 
 pub fn encode_response(resp: &Response) -> Vec<u8> {
@@ -552,6 +663,31 @@ pub fn encode_response(resp: &Response) -> Vec<u8> {
         Response::OptHandle(h) => { e.u8(10); e.opt_u64(*h); }
         Response::Bytes(b) => { e.u8(11); e.bytes(b); }
         Response::Pong { idle_remaining_secs } => { e.u8(12); e.u64(*idle_remaining_secs); }
+        Response::Destination(destination) => {
+            e.u8(15);
+            match destination {
+                WriteDestination::Absent => e.u8(0),
+                WriteDestination::Directory => e.u8(1),
+                WriteDestination::File(revision) => { e.u8(2); e.revision(revision.as_ref()); }
+                WriteDestination::Other => e.u8(3),
+            }
+        }
+        Response::Commit(outcome) => {
+            e.u8(16);
+            match outcome {
+                CommitOutcome::Committed { revision } => { e.u8(0); e.revision(revision.as_ref()); }
+                CommitOutcome::Aborted => e.u8(1),
+                CommitOutcome::Conflict => e.u8(2),
+                CommitOutcome::Failed(error) => { e.u8(3); e.lookup_error(error); }
+                CommitOutcome::Unknown(error) => { e.u8(4); e.lookup_error(error); }
+            }
+        }
+        Response::LookupError(error) => { e.u8(17); e.lookup_error(error); }
+        Response::MoveStamp(stamp) => {
+            e.u8(18);
+            e.bool(stamp.is_some());
+            if let Some(stamp) = stamp { e.stamp(stamp); }
+        }
         Response::Bye => { e.u8(13); }
         Response::Err(err) => { e.u8(14); e.fs_error(err); }
     }
@@ -560,7 +696,7 @@ pub fn encode_response(resp: &Response) -> Vec<u8> {
 
 pub fn decode_response(data: &[u8]) -> io::Result<Response> {
     let mut d = Dec::new(data);
-    Ok(match d.u8()? {
+    let value = match d.u8()? {
         1 => Response::Unit,
         2 => Response::Bool(d.bool()?),
         3 => Response::U64(d.u64()?),
@@ -587,13 +723,34 @@ pub fn decode_response(data: &[u8]) -> io::Result<Response> {
         12 => Response::Pong { idle_remaining_secs: d.u64()? },
         13 => Response::Bye,
         14 => Response::Err(d.fs_error()?),
+        15 => Response::Destination(match d.u8()? {
+            0 => WriteDestination::Absent,
+            1 => WriteDestination::Directory,
+            2 => WriteDestination::File(d.revision()?),
+            3 => WriteDestination::Other,
+            _ => return Err(invalid("Invalid destination kind")),
+        }),
+        16 => Response::Commit(match d.u8()? {
+            0 => CommitOutcome::Committed { revision: d.revision()? },
+            1 => CommitOutcome::Aborted,
+            2 => CommitOutcome::Conflict,
+            3 => CommitOutcome::Failed(d.lookup_error()?),
+            4 => CommitOutcome::Unknown(d.lookup_error()?),
+            _ => return Err(invalid("Invalid commit outcome")),
+        }),
+        17 => Response::LookupError(d.lookup_error()?),
+        18 => Response::MoveStamp(if d.bool()? { Some(d.stamp()?) } else { None }),
         other => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown Response tag: {other}"),
             ));
         }
-    })
+    };
+    if d.pos != data.len() {
+        return Err(invalid("Trailing data in IPC frame"));
+    }
+    Ok(value)
 }
 
 pub fn write_frame<W: Write>(w: &mut W, payload: &[u8]) -> io::Result<()> {

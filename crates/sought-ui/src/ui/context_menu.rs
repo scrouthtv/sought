@@ -3,7 +3,7 @@ use crate::app::{
     TabContextMenuState,
 };
 use crate::theme::{
-    console_input_style, dialog_button_style, divider_style,
+    console_input_style, dialog_button_style, dialog_primary_button_style, divider_style,
     flat_button_style, menu_dropdown_style, to_color, toolbar_style,
 };
 use iced::alignment::{Horizontal, Vertical};
@@ -662,6 +662,7 @@ pub fn view_properties_window<'a>(
                     text("Octal:").size(12).width(60),
                     text_input("0644", &meta.octal_input)
                         .on_input(Message::PropertiesOctalChanged)
+                        .on_submit(Message::ApplyPropertiesPermissions)
                         .size(12)
                         .width(80)
                         .padding(Padding::from([4, 6]))
@@ -694,7 +695,7 @@ pub fn view_properties_window<'a>(
             Space::new().width(Length::Fill),
             button(text("Apply").size(13))
                 .padding(Padding::from([6, 16]))
-                .style(dialog_button_style(palette))
+                .style(dialog_primary_button_style(palette))
                 .on_press(Message::ApplyPropertiesPermissions),
             button(text("Close").size(13))
                 .padding(Padding::from([6, 16]))

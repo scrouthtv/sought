@@ -427,6 +427,47 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn elevated_rpc_stages_then_rechecks_move_source() {
+        use sought_fs::{CommitOutcome, ExpectedDestination, RequestContext, WriteDestination};
+
+        let mock = Arc::new(MockFs::new(true));
+        let source = Path::new("/source");
+        let target = Path::new("/target");
+        mock.add_file(source, b"source");
+        mock.add_file(target, b"old");
+        let (client_socket, server_socket) = socket_pair();
+        let server_fs = Arc::clone(&mock);
+        let server = std::thread::spawn(move || {
+            server::serve_connection(server_socket, server_fs, Duration::from_secs(10));
+        });
+        let client = IpcClient::new(Box::new(client_socket), Duration::from_secs(10)).into_arc();
+        let elevated = ElevatedFs::new(Arc::clone(&client));
+        let context = RequestContext::default();
+        let source_stamp = elevated.move_source_stamp(source).unwrap().unwrap();
+        let WriteDestination::File(Some(revision)) = elevated.inspect_write_destination(target, &context).unwrap() else {
+            panic!("expected destination revision");
+        };
+        let expected = ExpectedDestination::Replace(revision);
+        let mut stage = elevated.begin_staged_write(target, &context).unwrap();
+        stage.write_all(b"discard").unwrap();
+        stage.abort().unwrap();
+        assert_eq!(mock.read_file_bytes(target).unwrap(), b"old");
+        let mut stage = elevated.begin_staged_write(target, &context).unwrap();
+        stage.write_all(b"source").unwrap();
+        assert!(matches!(stage.commit(&expected, &context), CommitOutcome::Committed { .. }));
+        assert_eq!(mock.read_file_bytes(target).unwrap(), b"source");
+
+        mock.add_file(source, b"replacement");
+        assert!(elevated.remove_copied_source(source, &source_stamp).is_err());
+        let current = elevated.move_source_stamp(source).unwrap().unwrap();
+        elevated.remove_copied_source(source, &current).unwrap();
+        assert!(!mock.exists(source));
+        client.call(&protocol::Request::Shutdown).unwrap();
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn one_shot_mode_serves_multi_request_preview_and_exits_on_drop() {
         let mock = Arc::new(MockFs::new(true));
         mock.add_file("/a.txt", b"preview-body".as_slice());

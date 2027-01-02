@@ -207,6 +207,27 @@ mod unix_impl {
         Ok(st)
     }
 
+    fn read_dirent(dir: &DirGuard) -> io::Result<Option<&CStr>> {
+        errno::set_errno(errno::Errno(0));
+        let entry = unsafe { libc::readdir(dir.0) };
+        if entry.is_null() {
+            let code = errno::errno().0;
+            return if code == 0 { Ok(None) } else { Err(io::Error::from_raw_os_error(code)) };
+        }
+        // The name remains valid until another read of this directory.
+        Ok(Some(unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }))
+    }
+
+    fn stat_nofollow(path: &Path) -> Result<libc::stat, FsError> {
+        if path == Path::new("/") {
+            let root = walk_dirs_nofollow(&[], path, FsAction::Stat)?;
+            return fstat_fd(root.as_raw_fd()).map_err(|error| FsError::from_io(FsAction::Stat, path, None, error));
+        }
+        let (parent, leaf) = open_parent_and_leaf(path, FsAction::Stat)?;
+        fstatat_nofollow(parent.as_raw_fd(), &leaf)
+            .map_err(|error| FsError::from_io(FsAction::Stat, path, None, error))
+    }
+
     fn fstatat_nofollow(parent_fd: RawFd, leaf: &CStr) -> io::Result<libc::stat> {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         let rc = unsafe {
@@ -349,12 +370,9 @@ mod unix_impl {
         let raw_dir_fd = unsafe { libc::dirfd(guard.0) };
 
         let mut child_names: Vec<CString> = Vec::new();
-        loop {
-            let entry = unsafe { libc::readdir(guard.0) };
-            if entry.is_null() {
-                break;
-            }
-            let name_c = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        while let Some(name_c) = read_dirent(&guard)
+            .map_err(|error| FsError::from_io(FsAction::RemoveDir, path_for_err, None, error))?
+        {
             let bytes = name_c.to_bytes();
             if bytes == b"." || bytes == b".." {
                 continue;
@@ -418,6 +436,41 @@ mod unix_impl {
     }
 
     impl FileSystem for super::SafeElevatedFs {
+        fn inspect_write_destination(&self, path: &Path, context: &sought_fs::RequestContext) -> Result<sought_fs::WriteDestination, sought_fs::LookupError> {
+            use sought_fs::WriteDestination;
+            context.check_cancelled()?;
+            if super::trusted_destination(path).is_ok() {
+                return sought_fs::LocalFs.inspect_write_destination(path, context);
+            }
+            // Native no-replace moves also work in directories that do not support staging.
+            match self.stat_entry(path) {
+                Ok(entry) => match entry.kind {
+                    EntryKind::Dir => Ok(WriteDestination::Directory),
+                    EntryKind::File if entry.flags.special.is_none() => Ok(WriteDestination::File(None)),
+                    _ => Ok(WriteDestination::Other),
+                },
+                Err(FsError::NotFound { .. }) => Ok(WriteDestination::Absent),
+                Err(error) => Err(error.into()),
+            }
+        }
+
+        fn begin_staged_write(&self, path: &Path, context: &sought_fs::RequestContext) -> Result<Box<dyn sought_fs::StagedWrite>, sought_fs::LookupError> {
+            context.check_cancelled()?;
+            super::trusted_destination(path)?;
+            let writer = sought_fs::LocalFs.begin_staged_write(path, context)?;
+            Ok(Box::new(super::ProtectedStage { path: path.to_path_buf(), writer }))
+        }
+
+        fn move_source_stamp(&self, path: &Path) -> Result<Option<sought_fs::MoveSourceStamp>, FsError> {
+            super::trusted_move_source(path).map_err(|error| FsError::Other(error.to_string()))?;
+            sought_fs::LocalFs.move_source_stamp(path)
+        }
+
+        fn remove_copied_source(&self, path: &Path, expected: &sought_fs::MoveSourceStamp) -> Result<(), FsError> {
+            super::trusted_move_source(path).map_err(|error| FsError::Other(error.to_string()))?;
+            sought_fs::LocalFs.remove_copied_source(path, expected)
+        }
+
         fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
             let mut entries = self.read_directory_unsorted(path)?;
             sort_entries(&mut entries);
@@ -445,12 +498,9 @@ mod unix_impl {
                 entries.push(FileEntry::parent(parent.to_path_buf()));
             }
 
-            loop {
-                let entry = unsafe { libc::readdir(guard.0) };
-                if entry.is_null() {
-                    break;
-                }
-                let name_c = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            while let Some(name_c) = read_dirent(&guard)
+                .map_err(|error| FsError::from_io(FsAction::ReadDir, path, None, error))?
+            {
                 let bytes = name_c.to_bytes();
                 if bytes == b"." || bytes == b".." {
                     continue;
@@ -458,8 +508,10 @@ mod unix_impl {
                 let os_name = OsString::from_vec(bytes.to_vec());
                 let raw_name = os_name.to_string_lossy().into_owned();
                 let entry_path = path.join(&os_name);
-                if let Ok(st) = fstatat_nofollow(raw_dir_fd, name_c) {
-                    entries.push(stat_to_entry(entry_path, &raw_name, &st, now));
+                match fstatat_nofollow(raw_dir_fd, name_c) {
+                    Ok(st) => entries.push(stat_to_entry(entry_path, &raw_name, &st, now)),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(FsError::from_io(FsAction::ReadDir, &entry_path, None, error)),
                 }
             }
             Ok(entries)
@@ -488,10 +540,7 @@ mod unix_impl {
         }
 
         fn file_size(&self, path: &Path) -> Result<u64, FsError> {
-            let (parent_fd, leaf) = open_parent_and_leaf(path, FsAction::Stat)?;
-            let st = fstatat_nofollow(parent_fd.as_raw_fd(), &leaf)
-                .map_err(|e| FsError::from_io(FsAction::Stat, path, None, e))?;
-            Ok(st.st_size.max(0) as u64)
+            Ok(stat_nofollow(path)?.st_size.max(0) as u64)
         }
 
         fn create_dir(&self, path: &Path) -> Result<(), FsError> {
@@ -640,22 +689,18 @@ mod unix_impl {
         }
 
         fn get_mode(&self, path: &Path) -> Option<u32> {
-            let (parent_fd, leaf) = open_parent_and_leaf(path, FsAction::Stat).ok()?;
-            let st = fstatat_nofollow(parent_fd.as_raw_fd(), &leaf).ok()?;
+            let st = stat_nofollow(path).ok()?;
             Some(mode_to_u32(st.st_mode) & 0o7777)
         }
 
         fn stat_owner(&self, path: &Path) -> Option<(String, String)> {
-            let (parent_fd, leaf) = open_parent_and_leaf(path, FsAction::Stat).ok()?;
-            let st = fstatat_nofollow(parent_fd.as_raw_fd(), &leaf).ok()?;
+            let st = stat_nofollow(path).ok()?;
             // Resolve UID/GID safely via LocalFs or numeric fallback.
             Some((st.st_uid.to_string(), st.st_gid.to_string()))
         }
 
         fn stat_entry(&self, path: &Path) -> Result<FileEntry, FsError> {
-            let (parent_fd, leaf) = open_parent_and_leaf(path, FsAction::Stat)?;
-            let st = fstatat_nofollow(parent_fd.as_raw_fd(), &leaf)
-                .map_err(|e| FsError::from_io(FsAction::Stat, path, None, e))?;
+            let st = stat_nofollow(path)?;
             let raw_name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -666,6 +711,108 @@ mod unix_impl {
         fn local_path(&self, path: &Path) -> Option<PathBuf> {
             Some(path.to_path_buf())
         }
+    }
+}
+
+// Delegate to the ordinary staged-write and revision implementation only where
+// an unprivileged process cannot replace path components or mutate the target.
+fn trusted_destination(path: &std::path::Path) -> Result<(), sought_fs::LookupError> {
+    trusted_path(path, true)
+}
+
+fn trusted_move_source(path: &std::path::Path) -> Result<(), sought_fs::LookupError> {
+    trusted_path(path, false)
+}
+
+fn trusted_path(path: &std::path::Path, may_be_missing: bool) -> Result<(), sought_fs::LookupError> {
+    use sought_fs::{LookupError, LookupErrorKind};
+    let verify = || -> Result<(), String> {
+        let parent = path.parent().ok_or_else(|| "A parent directory is required".to_string())?;
+        if path.file_name().is_none() {
+            return Err("An entry name is required".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::{os::unix::ffi::OsStrExt, os::unix::fs::MetadataExt};
+            if !path.is_absolute() || path.as_os_str().as_bytes().split(|byte| *byte == b'/')
+                .any(|component| matches!(component, b"." | b".."))
+            {
+                return Err("A canonical absolute path is required".into());
+            }
+            let parents: Vec<_> = parent.ancestors().collect();
+            let mut device = None;
+            for component in parents.into_iter().rev() {
+                let info = std::fs::symlink_metadata(component).map_err(|error| error.to_string())?;
+                let sticky_parent = component == parent && info.mode() & 0o1000 != 0;
+                if !info.is_dir() || info.uid() != 0 || (info.mode() & 0o022 != 0 && !sticky_parent)
+                    || device.is_some_and(|previous| previous != info.dev()) {
+                    return Err(format!("Directory '{}' is not administrator-protected", component.display()));
+                }
+                device = Some(info.dev());
+            }
+            match std::fs::symlink_metadata(path) {
+                Ok(info) if (info.is_file() || info.is_dir()) && info.uid() == 0 && info.mode() & 0o022 == 0 && device == Some(info.dev()) => Ok(()),
+                Ok(_) => Err("The existing entry is not administrator-protected".into()),
+                Err(error) if may_be_missing && error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.to_string()),
+            }
+        }
+        #[cfg(windows)]
+        {
+            let (drive, _) = parse_local_drive_path(path, sought_fs::FsAction::Stat).map_err(|error| error.to_string())?;
+            let physical_root = std::fs::canonicalize(&drive).map_err(|error| error.to_string())?;
+            if !physical_root.as_os_str().to_string_lossy().eq_ignore_ascii_case(&format!(r"\\?\{drive}")) {
+                return Err("Administrator-protected staging requires an unsubstituted local volume".into());
+            }
+            crate::transport::windows::verify_protected_directory(parent)?;
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => crate::transport::windows::verify_protected_entry(path),
+                Err(error) if may_be_missing && error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.to_string()),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (parent, may_be_missing);
+            Err("Administrator-protected publication is unavailable".into())
+        }
+    };
+    verify().map_err(|detail| LookupError::new(LookupErrorKind::Unsupported, detail))
+}
+
+struct ProtectedStage {
+    path: std::path::PathBuf,
+    writer: Box<dyn sought_fs::StagedWrite>,
+}
+
+impl std::io::Write for ProtectedStage {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.writer.write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+impl sought_fs::StagedWrite for ProtectedStage {
+    fn set_unix_mode(&mut self, mode: u32) -> Result<(), sought_fs::LookupError> {
+        self.writer.set_unix_mode(mode & 0o777)
+    }
+
+    fn commit(
+        self: Box<Self>,
+        expected: &sought_fs::ExpectedDestination,
+        context: &sought_fs::RequestContext,
+    ) -> sought_fs::CommitOutcome {
+        if let Err(error) = trusted_destination(&self.path) {
+            return sought_fs::CommitOutcome::Failed(error);
+        }
+        self.writer.commit(expected, context)
+    }
+
+    fn abort(self: Box<Self>) -> Result<(), sought_fs::LookupError> {
+        self.writer.abort()
     }
 }
 
@@ -732,7 +879,7 @@ mod windows_impl {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use windows_sys::Win32::Foundation::{
-        ERROR_INVALID_PARAMETER, ERROR_NOT_SAME_DEVICE, ERROR_NO_MORE_FILES, GENERIC_READ,
+        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_NOT_SAME_DEVICE, ERROR_NO_MORE_FILES, GENERIC_READ,
         GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
@@ -741,7 +888,7 @@ mod windows_impl {
         GetFileInformationByHandle, GetFileInformationByHandleEx, SetFileInformationByHandle,
         BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
-        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
         FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, SYNCHRONIZE,
@@ -1048,7 +1195,7 @@ mod windows_impl {
 
     fn delete_by_handle(h: &OwnedHandle, path: &Path, action: FsAction) -> Result<(), FsError> {
         let disp_ex = DispositionInfoEx {
-            flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+            flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
         };
         let ok = unsafe {
             SetFileInformationByHandle(
@@ -1062,7 +1209,7 @@ mod windows_impl {
             return Ok(());
         }
         let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+        if err.raw_os_error().is_some_and(|code| matches!(code as u32, ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED | ERROR_INVALID_FUNCTION)) {
             // Fallback for filesystems that do not support POSIX delete semantics (e.g. FAT32).
             let disp = DispositionInfo { delete_file: 1 };
             let ok2 = unsafe {
@@ -1117,10 +1264,30 @@ mod windows_impl {
                 return Err(FsError::from_io(action, path, None, err));
             }
             let base = buf.as_ptr().cast::<u8>();
+            let capacity = std::mem::size_of_val(buf.as_slice());
+            let name_offset = std::mem::offset_of!(FileIdBothDirInfo, file_name);
+            let malformed = || FsError::Other(format!("Invalid directory record for '{}'", path.display()));
             let mut offset = 0usize;
             loop {
+                if !offset.is_multiple_of(std::mem::align_of::<FileIdBothDirInfo>())
+                    || capacity.saturating_sub(offset) < std::mem::size_of::<FileIdBothDirInfo>()
+                {
+                    return Err(malformed());
+                }
                 let info = unsafe { &*base.add(offset).cast::<FileIdBothDirInfo>() };
-                let name_units = (info.file_name_length as usize) / 2;
+                let record_size = match info.next_entry_offset {
+                    0 => capacity - offset,
+                    size => size as usize,
+                };
+                let name_bytes = info.file_name_length as usize;
+                if record_size > capacity - offset
+                    || !name_bytes.is_multiple_of(2)
+                    || name_bytes == 0
+                    || name_bytes > record_size.saturating_sub(name_offset)
+                {
+                    return Err(malformed());
+                }
+                let name_units = name_bytes / 2;
                 let name_ptr = unsafe {
                     base.add(offset + std::mem::offset_of!(FileIdBothDirInfo, file_name))
                         .cast::<u16>()
@@ -1340,6 +1507,41 @@ mod windows_impl {
     }
 
     impl FileSystem for super::SafeElevatedFs {
+        fn inspect_write_destination(&self, path: &Path, context: &sought_fs::RequestContext) -> Result<sought_fs::WriteDestination, sought_fs::LookupError> {
+            use sought_fs::WriteDestination;
+            context.check_cancelled()?;
+            if super::trusted_destination(path).is_ok() {
+                return sought_fs::LocalFs.inspect_write_destination(path, context);
+            }
+            // Native no-replace moves also work in directories that do not support staging.
+            match self.stat_entry(path) {
+                Ok(entry) => match entry.kind {
+                    EntryKind::Dir => Ok(WriteDestination::Directory),
+                    EntryKind::File if entry.flags.special.is_none() => Ok(WriteDestination::File(None)),
+                    _ => Ok(WriteDestination::Other),
+                },
+                Err(FsError::NotFound { .. }) => Ok(WriteDestination::Absent),
+                Err(error) => Err(error.into()),
+            }
+        }
+
+        fn begin_staged_write(&self, path: &Path, context: &sought_fs::RequestContext) -> Result<Box<dyn sought_fs::StagedWrite>, sought_fs::LookupError> {
+            context.check_cancelled()?;
+            super::trusted_destination(path)?;
+            let writer = sought_fs::LocalFs.begin_staged_write(path, context)?;
+            Ok(Box::new(super::ProtectedStage { path: path.to_path_buf(), writer }))
+        }
+
+        fn move_source_stamp(&self, path: &Path) -> Result<Option<sought_fs::MoveSourceStamp>, FsError> {
+            super::trusted_move_source(path).map_err(|error| FsError::Other(error.to_string()))?;
+            sought_fs::LocalFs.move_source_stamp(path)
+        }
+
+        fn remove_copied_source(&self, path: &Path, expected: &sought_fs::MoveSourceStamp) -> Result<(), FsError> {
+            super::trusted_move_source(path).map_err(|error| FsError::Other(error.to_string()))?;
+            sought_fs::LocalFs.remove_copied_source(path, expected)
+        }
+
         fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
             let mut entries = self.read_directory_unsorted(path)?;
             sort_entries(&mut entries);
@@ -1355,7 +1557,8 @@ mod windows_impl {
                 entries.push(FileEntry::parent(parent.to_path_buf()));
             }
             for item in items {
-                let entry_path = path.join(&item.name);
+                use std::os::windows::ffi::OsStringExt;
+                let entry_path = path.join(std::ffi::OsString::from_wide(&item.name_utf16));
                 entries.push(item_to_entry(
                     entry_path,
                     &item.name,
@@ -1463,9 +1666,15 @@ mod windows_impl {
                 DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                 SHARE_ALL,
                 FILE_OPEN,
-                FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
             )
             .map_err(|e| FsError::from_io(FsAction::RemoveFile, path, None, e))?;
+            let info = query_handle_info(&h).map_err(|error| FsError::from_io(FsAction::RemoveFile, path, None, error))?;
+            if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0
+                && info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            {
+                return Err(FsError::Other("Remove-file requires a file or a reparse point".into()));
+            }
             delete_by_handle(&h, path, FsAction::RemoveFile)
         }
 
@@ -1480,8 +1689,10 @@ mod windows_impl {
                 FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
             )
             .map_err(|e| FsError::from_io(FsAction::RemoveDir, path, None, e))?;
-            check_handle_not_reparse(&dir_handle, path, FsAction::RemoveDir)?;
-            remove_dir_contents_by_handle(&dir_handle, path, 0)?;
+            let info = query_handle_info(&dir_handle).map_err(|error| FsError::from_io(FsAction::RemoveDir, path, None, error))?;
+            if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+                remove_dir_contents_by_handle(&dir_handle, path, 0)?;
+            }
             delete_by_handle(&dir_handle, path, FsAction::RemoveDir)
         }
 

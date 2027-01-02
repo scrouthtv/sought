@@ -316,10 +316,12 @@ pub fn run_polkit_dbus_service() -> Result<(), String> {
     conn.request_name(HELPER_BUS_NAME)
         .map_err(|e| format!("Failed to acquire bus name {HELPER_BUS_NAME}: {e}"))?;
 
-    // Park main thread; zbus dispatches incoming OpenSession calls on its internal executor.
-    loop {
-        std::thread::park();
+    // The object server dispatches requests on its executor. Observe connection
+    // termination here so the service can be activated again by D-Bus.
+    for message in zbus::blocking::MessageIterator::from(&conn) {
+        message.map_err(|error| format!("System D-Bus connection failed: {error}"))?;
     }
+    Err("System D-Bus connection closed".into())
 }
 
 fn try_open_polkit_session(idle_timeout: Duration) -> Result<Box<dyn ByteStream>, PolkitAttemptError> {

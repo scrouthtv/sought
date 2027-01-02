@@ -34,11 +34,17 @@ pub struct Config {
 #[serde(default)]
 pub struct ElevationConfig {
     /// Idle timeout in seconds before the elevated helper exits automatically.
-    /// Default: 300 (5 minutes). Set to `0` for one-shot mode (exits immediately
+    /// Default: 300 (5 minutes). Maximum: 3600. Set to `0` for one-shot mode (exits immediately
     /// after each single operation and never accepts further requests).
     pub idle_timeout_secs: u64,
     /// Highlight inaccessible/restricted entries in file panels.
     pub show_inaccessible_indicator: bool,
+}
+
+impl ElevationConfig {
+    pub fn clamped_idle_timeout_secs(&self) -> u64 {
+        self.idle_timeout_secs.min(3600)
+    }
 }
 
 impl Default for ElevationConfig {

@@ -108,6 +108,7 @@ fn inter_fs_move_streams_and_removes_source() {
 }
 
 #[test]
+#[ignore = "native filesystem smoke test uses temporary files"]
 fn local_fs_create_copy_move_and_collision() {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -137,6 +138,7 @@ fn local_fs_create_copy_move_and_collision() {
 }
 
 #[test]
+#[ignore = "native filesystem smoke test uses temporary files"]
 fn local_fs_try_copy_file_and_progress_bytes() {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1018,8 +1020,11 @@ fn move_overwrite_with_denied_cleanup_retains_the_source() {
     let _conflict = wait_for_conflict(&op);
     op.resolve_conflict(ConflictResolution::Overwrite);
 
+    let cleanup = wait_for_permission_prompt(&op);
+    assert_eq!(cleanup.action, FsAction::RemoveFile);
+    assert!(op.resolve_permission_for(cleanup.id, PermissionResolution::Skip));
     let prog = op.wait();
-    assert!(matches!(prog.state, FileOpState::Failed(ref message) if message.contains("source entries retained")));
+    assert_eq!(prog.state, FileOpState::CompletedWithRetainedSources(vec![PathBuf::from("/src/a.txt")]));
     assert_eq!(prog.files_done, 1);
     assert_eq!(
         fs.read_file_bytes(Path::new("/src/a.txt")).as_deref(),

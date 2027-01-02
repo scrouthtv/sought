@@ -238,10 +238,13 @@ fn local_entry(dir_entry: fs::DirEntry, fields: ListingFields, now: SystemTime) 
     };
     let file_type = dir_entry.file_type().ok().or_else(|| sym_meta.as_ref().map(fs::Metadata::file_type));
     let is_symlink = file_type.as_ref().is_some_and(fs::FileType::is_symlink);
-    let target_meta = if is_symlink {
-        fs::metadata(&entry_path).ok()
+    let (target_meta, missing_target) = if is_symlink {
+        match fs::metadata(&entry_path) {
+            Ok(metadata) => (Some(metadata), false),
+            Err(error) => (None, error.kind() == std::io::ErrorKind::NotFound),
+        }
     } else {
-        sym_meta.clone()
+        (sym_meta.clone(), false)
     };
     let is_dir = target_meta.as_ref().map_or_else(
         || file_type.as_ref().is_some_and(fs::FileType::is_dir),
@@ -308,7 +311,7 @@ fn local_entry(dir_entry: fs::DirEntry, fields: ListingFields, now: SystemTime) 
         mime_type: None,
         mode: target_meta.as_ref().and_then(extract_mode),
         readonly: target_meta.as_ref().is_some_and(|meta| meta.permissions().readonly()),
-        accessible: target_meta.as_ref().is_some_and(|meta| is_accessible_meta(meta, is_dir)),
+        accessible: missing_target || target_meta.as_ref().is_some_and(|meta| is_accessible_meta(meta, is_dir)),
     }
 }
 
@@ -363,6 +366,13 @@ impl crate::ScratchStore for LocalFs {
     }
 }
 
+fn local_permission_detail(action: FsAction, path: &Path, error: LookupError) -> LookupError {
+    if error.kind == crate::LookupErrorKind::PermissionDenied {
+        return LookupError::new(error.kind, crate::error::diagnose_permission_denied(action, path, None));
+    }
+    error
+}
+
 impl FileSystem for LocalFs {
     fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
         let mut entries = self.read_directory_unsorted(path)?;
@@ -393,7 +403,7 @@ impl FileSystem for LocalFs {
         context.check_cancelled()?;
         let entries = fs::read_dir(path).map_err(|error| {
             let error = LookupError::from_io(error);
-            LookupError::new(error.kind, format!("Cannot open '{}': {error}", path.display()))
+            local_permission_detail(FsAction::ReadDir, path, LookupError::new(error.kind, format!("Cannot open '{}': {error}", path.display())))
         })?;
         context.check_cancelled()?;
         Ok(Box::new(LocalDirectory {
@@ -493,7 +503,7 @@ impl FileSystem for LocalFs {
         context: &crate::RequestContext,
     ) -> Result<crate::WriteDestination, crate::LookupError> {
         context.charge(0, 1)?;
-        crate::local_staged_write::inspect(path)
+        crate::local_staged_write::inspect(path).map_err(|error| local_permission_detail(FsAction::Stat, path, error))
     }
 
     fn begin_staged_write(
@@ -502,7 +512,7 @@ impl FileSystem for LocalFs {
         context: &crate::RequestContext,
     ) -> Result<Box<dyn crate::StagedWrite>, crate::LookupError> {
         context.check_cancelled()?;
-        crate::local_staged_write::begin(path, context)
+        crate::local_staged_write::begin(path, context).map_err(|error| local_permission_detail(FsAction::CreateWrite, path, error))
     }
 
     fn try_rename_noreplace(&self, src: &Path, dest: &Path) -> Result<bool, crate::LookupError> {
@@ -700,14 +710,14 @@ impl FileSystem for LocalFs {
             .collect()
     }
 
-    fn move_source_stamp(&self, path: &Path) -> Result<Option<crate::MoveSourceStamp>, String> {
+    fn move_source_stamp(&self, path: &Path) -> Result<Option<crate::MoveSourceStamp>, FsError> {
         match local_move_stamp(path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            result => result.map_err(|error| format!("Cannot verify '{}': {error}", path.display())),
+            result => result.map_err(|error| FsError::from_io(FsAction::Stat, path, None, error)),
         }
     }
 
-    fn remove_copied_source(&self, path: &Path, expected: &crate::MoveSourceStamp) -> Result<(), String> {
+    fn remove_copied_source(&self, path: &Path, expected: &crate::MoveSourceStamp) -> Result<(), FsError> {
         let current = self.move_source_stamp(path)?;
         // Removing the copied children changes their parent directory's revision.
         // Match its identity here and let the empty-only removal check its contents.
@@ -715,10 +725,10 @@ impl FileSystem for LocalFs {
             stamp.identity == expected.identity && stamp.directory == expected.directory
                 && (expected.directory || stamp.revision == expected.revision)
         }) {
-            return Err(format!("Source changed: '{}'", path.display()));
+            return Err(format!("Source changed: '{}'", path.display()).into());
         }
         let result = if expected.directory { fs::remove_dir(path) } else { fs::remove_file(path) };
-        result.map_err(|error| format!("Cannot remove '{}': {error}", path.display()))
+        result.map_err(|error| FsError::from_io(if expected.directory { FsAction::RemoveDir } else { FsAction::RemoveFile }, path, None, error))
     }
 
     fn local_path(&self, path: &Path) -> Option<PathBuf> {
@@ -757,8 +767,10 @@ impl FileSystem for LocalFs {
                 fs::metadata(path).is_ok_and(|m| m.is_file());
             if is_regular_file {
                 let mut buf = [0u8; 512];
-                if let Some(sample) = File::open(path)
-                    .ok()
+                use std::os::unix::fs::OpenOptionsExt;
+                if let Some(sample) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK)
+                    .open(path).ok()
+                    .filter(|file| file.metadata().is_ok_and(|metadata| metadata.is_file()))
                     .and_then(|mut file| file.read(&mut buf).ok())
                     .filter(|&n| n > 0)
                     .map(|n| &buf[..n])
@@ -778,10 +790,13 @@ impl FileSystem for LocalFs {
         let sym_meta = fs::symlink_metadata(path)
             .map_err(|err| FsError::from_io(FsAction::Stat, path, None, err))?;
         let is_symlink = sym_meta.file_type().is_symlink();
-        let target_meta = if is_symlink {
-            fs::metadata(path).ok()
+        let (target_meta, missing_target) = if is_symlink {
+            match fs::metadata(path) {
+                Ok(metadata) => (Some(metadata), false),
+                Err(error) => (None, error.kind() == std::io::ErrorKind::NotFound),
+            }
         } else {
-            Some(sym_meta.clone())
+            (Some(sym_meta.clone()), false)
         };
         let is_dir = target_meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
         let kind = match (is_symlink, is_dir) {
@@ -821,7 +836,7 @@ impl FileSystem for LocalFs {
         let accessible = target_meta
             .as_ref()
             .map(|m| is_accessible_meta(m, kind.is_dir_like()))
-            .unwrap_or(false);
+            .unwrap_or(missing_target);
 
         Ok(FileEntry {
             name,

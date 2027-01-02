@@ -1074,24 +1074,24 @@ impl FileSystem for MockFs {
         self.read_directory_unsorted(path)
     }
 
-    fn move_source_stamp(&self, path: &Path) -> Result<Option<crate::MoveSourceStamp>, String> {
+    fn move_source_stamp(&self, path: &Path) -> Result<Option<crate::MoveSourceStamp>, FsError> {
         Ok(self.state.lock().unwrap().stamp(path))
     }
 
-    fn remove_copied_source(&self, path: &Path, expected: &crate::MoveSourceStamp) -> Result<(), String> {
+    fn remove_copied_source(&self, path: &Path, expected: &crate::MoveSourceStamp) -> Result<(), FsError> {
         let mut state = self.state.lock().unwrap();
         if !self.elevated && (state.denied_delete.contains(path)
             || path.parent().is_some_and(|parent| state.denied_write.contains(parent))) {
-            return Err(Self::denied(&state, FsAction::RemoveFile, path, None).to_string());
+            return Err(Self::denied(&state, FsAction::RemoveFile, path, None));
         }
         if state.stamp(path).as_ref() != Some(expected) {
-            return Err(format!("Source changed: '{}'", path.display()));
+            return Err(format!("Source changed: '{}'", path.display()).into());
         }
         if expected.directory {
             if state.dirs.iter().chain(state.files.keys()).any(|child| {
                 child != path && child.starts_with(path)
             }) {
-                return Err(format!("Source directory is no longer empty: '{}'", path.display()));
+                return Err(format!("Source directory is no longer empty: '{}'", path.display()).into());
             }
             state.dirs.remove(path);
         } else {

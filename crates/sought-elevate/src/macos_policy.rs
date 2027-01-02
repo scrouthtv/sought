@@ -30,11 +30,11 @@ pub fn team_id() -> Option<&'static str> {
     option_env!("SOUGHT_MACOS_TEAM_ID").filter(|s| !s.is_empty())
 }
 
-/// Validate that a Team ID is a 10-character ASCII alphanumeric Apple Developer Team ID.
+/// Validate that a Team ID is a 10-character uppercase ASCII alphanumeric Apple Developer Team ID.
 pub fn validate_team_id(team_id: &str) -> Result<(), String> {
-    if team_id.len() != 10 || !team_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    if team_id.len() != 10 || !team_id.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
         return Err(format!(
-            "Invalid macOS Team ID '{team_id}': expected 10 ASCII alphanumeric characters"
+            "Invalid macOS Team ID '{team_id}': expected 10 uppercase ASCII alphanumeric characters"
         ));
     }
     Ok(())

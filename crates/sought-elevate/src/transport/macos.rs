@@ -102,6 +102,7 @@ unsafe extern "C" {
         authorization: *mut AuthorizationRef,
     ) -> OSStatus;
 
+    fn AuthorizationRightGet(right_name: *const c_char, definition: *mut *const c_void) -> OSStatus;
     fn AuthorizationFree(authorization: AuthorizationRef, flags: AuthorizationFlags) -> OSStatus;
 }
 
@@ -383,6 +384,29 @@ fn spawn_and_connect_xpc(idle_timeout: Duration) -> Result<Box<dyn ByteStream>, 
         xpc_connection_resume(conn);
     }
 
+    // Reach the signed service before asking the user for credentials.
+    let probe = unsafe { xpc_dictionary_create(std::ptr::null(), std::ptr::null(), 0) };
+    if probe.is_null() {
+        unsafe { xpc_connection_cancel(conn); xpc_release(conn); }
+        return Err(ElevationError::IpcError("Could not allocate XPC readiness request".into()));
+    }
+    let _probe_guard = XpcGuard(probe);
+    let key = c"elevation_protocol";
+    unsafe { xpc_dictionary_set_uint64(probe, key.as_ptr(), 1) };
+    let ready = unsafe { xpc_connection_send_message_with_reply_sync(conn, probe) };
+    let _ready_guard = XpcGuard(ready);
+    if ready.is_null() || unsafe { xpc_get_type(ready) } != unsafe { &_xpc_type_dictionary as *const c_void }
+        || unsafe { xpc_dictionary_get_uint64(ready, key.as_ptr()) } != 1
+    {
+        unsafe { xpc_connection_cancel(conn); xpc_release(conn); }
+        return Err(ElevationError::AuthFailed("Signed XPC helper is unavailable or uses an incompatible protocol".into()));
+    }
+    let right = CString::new(AUTH_RIGHT_NAME).expect("static authorization right");
+    if unsafe { AuthorizationRightGet(right.as_ptr(), std::ptr::null_mut()) } != 0 {
+        unsafe { xpc_connection_cancel(conn); xpc_release(conn); }
+        return Err(ElevationError::AuthFailed("The dedicated macOS elevation right is not installed".into()));
+    }
+
     // Authorize dedicated right and serialize AuthorizationRef via AuthorizationMakeExternalForm.
     let (_authorization, ext_form) = match create_external_authorization_form() {
         Ok(f) => f,
@@ -456,6 +480,26 @@ fn spawn_and_connect_xpc(idle_timeout: Duration) -> Result<Box<dyn ByteStream>, 
     Ok(Box::new(stream))
 }
 
+const MAX_SESSIONS: usize = 16;
+static ACTIVE_SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct SessionPermit;
+
+impl SessionPermit {
+    fn acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        ACTIVE_SESSIONS.try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < MAX_SESSIONS).then_some(count + 1)
+        }).ok().map(|_| Self)
+    }
+}
+
+impl Drop for SessionPermit {
+    fn drop(&mut self) {
+        ACTIVE_SESSIONS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 extern "C" fn xpc_peer_message_handler(_block: *const c_void, event: XpcObject) {
     let event_type = unsafe { xpc_get_type(event) };
     if event_type != unsafe { &_xpc_type_dictionary as *const c_void } {
@@ -468,6 +512,23 @@ extern "C" fn xpc_peer_message_handler(_block: *const c_void, event: XpcObject) 
         return;
     }
     let _reply_guard = XpcGuard(reply);
+    let protocol = c"elevation_protocol";
+    if unsafe { xpc_dictionary_get_uint64(event, protocol.as_ptr()) } == 1 {
+        unsafe {
+            xpc_dictionary_set_uint64(reply, protocol.as_ptr(), 1);
+            xpc_connection_send_message(peer, reply);
+        }
+        return;
+    }
+    let right = CString::new(AUTH_RIGHT_NAME).expect("static authorization right");
+    if unsafe { AuthorizationRightGet(right.as_ptr(), std::ptr::null_mut()) } != 0 {
+        unsafe {
+            xpc_dictionary_set_string(reply, c"error".as_ptr(), c"The dedicated macOS elevation right is not installed".as_ptr());
+            xpc_connection_send_message(peer, reply);
+        }
+        return;
+    }
+
 
     let k_auth = CString::new("auth_external_form").unwrap();
     let k_idle = CString::new("idle_timeout_secs").unwrap();
@@ -503,17 +564,23 @@ extern "C" fn xpc_peer_message_handler(_block: *const c_void, event: XpcObject) 
                 unsafe { xpc_connection_send_message(peer, reply) };
                 return;
             }
-            unsafe { xpc_dictionary_set_fd(reply, k_fd.as_ptr(), client_end.as_raw_fd()) };
-            unsafe { xpc_connection_send_message(peer, reply) };
-            drop(client_end);
+            let Some(permit) = SessionPermit::acquire() else {
+                let error = c"Too many active elevation sessions";
+                unsafe {
+                    xpc_dictionary_set_string(reply, k_err.as_ptr(), error.as_ptr());
+                    xpc_connection_send_message(peer, reply);
+                }
+                return;
+            };
             let idle_timeout = crate::server::clamp_idle_timeout(idle_secs);
-            std::thread::spawn(move || {
-                crate::server::serve_connection(
-                    server_end,
-                    Arc::new(SafeElevatedFs),
-                    idle_timeout,
-                );
-            });
+            match std::thread::Builder::new().name("sought-elevated-session".into()).spawn(move || {
+                let _permit = permit;
+                crate::server::serve_connection(server_end, Arc::new(SafeElevatedFs), idle_timeout);
+            }) {
+                Ok(_) => unsafe { xpc_dictionary_set_fd(reply, k_fd.as_ptr(), client_end.as_raw_fd()) },
+                Err(_) => unsafe { xpc_dictionary_set_string(reply, k_err.as_ptr(), c"Unable to start elevation session".as_ptr()) },
+            }
+            unsafe { xpc_connection_send_message(peer, reply) };
         }
         Err(err) => {
             if let Ok(c_err) = CString::new(format!("socketpair failed: {err}")) {

@@ -322,7 +322,7 @@ fn stamp(
             return Ok((id, revision));
         }
         // Local and in-memory providers already expose a checked regular-file stamp.
-        if let Some(stamp) = fs.move_source_stamp(path).map_err(read_error)?
+        if let Some(stamp) = fs.move_source_stamp(path).map_err(|error| read_error(error.to_string()))?
             && !stamp.directory
         {
             let encode = |parts: Vec<u64>| parts.into_iter().flat_map(u64::to_le_bytes).collect();

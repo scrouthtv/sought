@@ -36,6 +36,7 @@ enum OpenHandle {
     Read(Box<dyn Read + Send>),
     ReadSeek(Box<dyn ReadSeek>),
     Write(Box<dyn Write + Send>),
+    Stage(Box<dyn sought_fs::StagedWrite>),
 }
 
 /// Parsed command-line options for the elevated helper process.
@@ -286,7 +287,7 @@ pub fn serve_connection<S: ByteStream>(
             &mut handles,
             &mut next_handle,
             if one_shot { Duration::ZERO } else { effective_timeout },
-            Instant::now(),
+            last_activity,
         );
 
         let payload = encode_response(&resp);
@@ -414,20 +415,49 @@ fn dispatch_request(
             }
             Err(e) => Response::Err(e),
         },
-        Request::WriteChunk { handle, data } => match handles.get_mut(&handle) {
-            Some(OpenHandle::Write(w)) => match w.write_all(&data) {
-                Ok(()) => Response::U64(data.len() as u64),
-                Err(e) => Response::Err(FsError::Other(e.to_string())),
-            },
-            _ => Response::Err(FsError::Other("Invalid write handle".into())),
+        Request::WriteChunk { handle, data } => {
+            let result = match handles.get_mut(&handle) {
+                Some(OpenHandle::Write(writer)) => writer.write_all(&data),
+                Some(OpenHandle::Stage(writer)) => writer.write_all(&data),
+                _ => return Response::Err(FsError::Other("Invalid write handle".into())),
+            };
+            result.map_or_else(|error| Response::Err(error.to_string().into()), |()| Response::U64(data.len() as u64))
+        }
+        Request::FlushHandle { handle } => {
+            let result = match handles.get_mut(&handle) {
+                Some(OpenHandle::Write(writer)) => writer.flush(),
+                Some(OpenHandle::Stage(writer)) => writer.flush(),
+                _ => return Response::Err(FsError::Other("Invalid write handle".into())),
+            };
+            result.map_or_else(|error| Response::Err(error.to_string().into()), |()| Response::Unit)
+        }
+        Request::InspectDestination { path } => fs.inspect_write_destination(&path, &Default::default())
+            .map_or_else(Response::LookupError, Response::Destination),
+        Request::BeginStage { path } => match fs.begin_staged_write(&path, &Default::default()) {
+            Ok(writer) => {
+                let id = *next_handle;
+                *next_handle = next_handle.wrapping_add(1);
+                handles.insert(id, OpenHandle::Stage(writer));
+                Response::Handle(id)
+            }
+            Err(error) => Response::LookupError(error),
         },
-        Request::FlushHandle { handle } => match handles.get_mut(&handle) {
-            Some(OpenHandle::Write(w)) => match w.flush() {
-                Ok(()) => Response::Unit,
-                Err(e) => Response::Err(FsError::Other(e.to_string())),
-            },
-            _ => Response::Err(FsError::Other("Invalid write handle".into())),
+        Request::StageMode { handle, mode } => match handles.get_mut(&handle) {
+            Some(OpenHandle::Stage(writer)) => writer.set_unix_mode(mode)
+                .map_or_else(Response::LookupError, |()| Response::Unit),
+            _ => Response::Err(FsError::Other("Invalid staged writer".into())),
         },
+        Request::CommitStage { handle, expected } => match handles.remove(&handle) {
+            Some(OpenHandle::Stage(writer)) => Response::Commit(writer.commit(&expected, &Default::default())),
+            _ => Response::Err(FsError::Other("Invalid staged writer".into())),
+        },
+        Request::AbortStage { handle } => match handles.remove(&handle) {
+            Some(OpenHandle::Stage(writer)) => writer.abort().map_or_else(Response::LookupError, |()| Response::Unit),
+            _ => Response::Err(FsError::Other("Invalid staged writer".into())),
+        },
+        Request::MoveStamp { path } => fs.move_source_stamp(&path).map_or_else(Response::Err, Response::MoveStamp),
+        Request::RemoveCopied { path, expected } => fs.remove_copied_source(&path, &expected)
+            .map_or_else(Response::Err, |()| Response::Unit),
         Request::CloseHandle { handle } => {
             handles.remove(&handle);
             Response::Unit

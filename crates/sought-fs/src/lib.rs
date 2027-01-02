@@ -315,13 +315,13 @@ pub trait FileSystem: Send + Sync {
     }
 
     /// Observe the identity and revision of a source. Unknown identities prevent cleanup.
-    fn move_source_stamp(&self, _path: &Path) -> Result<Option<MoveSourceStamp>, String> {
+    fn move_source_stamp(&self, _path: &Path) -> Result<Option<MoveSourceStamp>, FsError> {
         Ok(None)
     }
 
     /// Remove the same source if it still matches. Directories must be empty.
     /// Providers without a safe implementation refuse cleanup.
-    fn remove_copied_source(&self, _path: &Path, _expected: &MoveSourceStamp) -> Result<(), String> {
+    fn remove_copied_source(&self, _path: &Path, _expected: &MoveSourceStamp) -> Result<(), FsError> {
         Err("Checked move-source removal unsupported".into())
     }
 

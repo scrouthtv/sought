@@ -4680,6 +4680,7 @@ dependencies = [
 name = "sought-elevate"
 version = "0.1.0"
 dependencies = [
+ "errno",
  "libc",
  "sought-fs",
  "tempfile",
