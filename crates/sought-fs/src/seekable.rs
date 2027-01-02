@@ -66,6 +66,21 @@ enum Mode {
     Sequential(SequentialBacking),
 }
 
+struct PositionedSeek(Mutex<ByteSource>);
+
+impl ReadAt for PositionedSeek {
+    fn read_at(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        context: &RequestContext,
+    ) -> Result<usize, LookupError> {
+        let mut source = self.0.lock().unwrap();
+        source.seek_to(offset, context)?;
+        source.read(buf, context)
+    }
+}
+
 struct RangeBacking {
     source: Box<dyn ReadAt>,
     state: Mutex<RangeState>,
@@ -134,15 +149,12 @@ impl SeekableBacking {
         let exact_length = source.hints().length.exact();
         let access = Arc::new(source.access_check());
         let mode = if let Some(positioned) = source.read_at() {
-            if policy.ram_bytes < BLOCK {
-                return Err(limit("Range backing needs at least one cache block"));
-            }
-            Mode::Range(RangeBacking {
-                source: Box::new(positioned),
-                state: Mutex::default(),
-                ready: Condvar::new(),
-                capacity: policy.ram_bytes / BLOCK,
-            })
+            Mode::Range(RangeBacking::new(Box::new(positioned), policy.ram_bytes)?)
+        } else if source.efficient_seek() {
+            Mode::Range(RangeBacking::new(
+                Box::new(PositionedSeek(Mutex::new(source))),
+                policy.ram_bytes,
+            )?)
         } else {
             let usable = if scratch.is_some() {
                 policy.scratch_bytes.max(policy.ram_bytes as u64)
@@ -306,6 +318,18 @@ impl Backing {
 }
 
 impl RangeBacking {
+    fn new(source: Box<dyn ReadAt>, ram_bytes: usize) -> Result<Self, LookupError> {
+        if ram_bytes < BLOCK {
+            return Err(limit("Range backing needs at least one cache block"));
+        }
+        Ok(Self {
+            source,
+            state: Mutex::default(),
+            ready: Condvar::new(),
+            capacity: ram_bytes / BLOCK,
+        })
+    }
+
     fn block(
         &self,
         backing: &Backing,
@@ -853,6 +877,34 @@ mod tests {
         assert!(
             matches!(&sequence.state.lock().unwrap().retained, Retained::Memory(bytes) if bytes.is_empty())
         );
+    }
+
+    #[test]
+    fn explicitly_efficient_legacy_seek_needs_no_spool() {
+        let source = ByteSource::legacy_seekable(
+            Box::new(io::Cursor::new(vec![42; 4 * BLOCK])),
+            ByteSourceHints {
+                length: SizeHint::Exact(4 * BLOCK as u64),
+                ..Default::default()
+            },
+        )
+        .with_efficient_seek();
+        let backing = SeekableBacking::new(
+            source,
+            SeekPolicy {
+                ram_bytes: BLOCK,
+                scratch_bytes: 0,
+                ..Default::default()
+            },
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        let mut cursor = backing.cursor(Default::default());
+        cursor.seek(SeekFrom::End(-2)).unwrap();
+        let mut buf = [0; 2];
+        cursor.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, [42; 2]);
     }
 
     #[test]

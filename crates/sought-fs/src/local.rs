@@ -554,7 +554,9 @@ impl FileSystem for LocalFs {
         hints.length = local_size_hint(opened.len());
         hints.reopenability = crate::Reopenability::Reopenable;
         context.check_cancelled()?;
-        Ok(crate::ByteSource::legacy_seekable(Box::new(file), hints))
+        let ordinary_file = hints.length.exact().is_some();
+        let source = crate::ByteSource::legacy_seekable(Box::new(file), hints);
+        Ok(if ordinary_file { source.with_efficient_seek() } else { source })
     }
 
     fn canonicalize(&self, path: &Path) -> Option<PathBuf> {

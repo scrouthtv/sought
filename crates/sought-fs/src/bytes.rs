@@ -66,6 +66,7 @@ pub struct ByteSource {
     hints: ByteSourceHints,
     positional: Option<Arc<dyn ReadAt>>,
     access: Option<AccessCheck>,
+    efficient_seek: bool,
 }
 
 impl ByteSource {
@@ -87,6 +88,7 @@ impl ByteSource {
             hints,
             positional: None,
             access: None,
+            efficient_seek: false,
         }
     }
 
@@ -141,6 +143,15 @@ impl ByteSource {
             reader: Arc::clone(self.positional.as_ref()?),
             access: self.access.clone(),
         })
+    }
+
+    pub(crate) fn with_efficient_seek(mut self) -> Self {
+        self.efficient_seek = true;
+        self
+    }
+
+    pub(crate) fn efficient_seek(&self) -> bool {
+        self.efficient_seek
     }
 
     pub fn can_seek(&self) -> bool {
