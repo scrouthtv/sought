@@ -148,7 +148,7 @@ impl Sought {
     }
 
     fn handle_console_cd(&mut self, raw: String, arg: Option<String>) -> Task<Message> {
-        use super::navigation::{NavigationOutcome, ResolvedNavigation, resolve_saved};
+        use super::navigation::{NavigationOutcome, ResolvedNavigation, pop_saved_layer, resolve_saved};
         use sought_config::SavedLocation;
         use sought_fs::mounts::{MountError, MountErrorKind};
 
@@ -164,6 +164,7 @@ impl Sought {
 
         let mut mode = LoadMode::Navigate;
         let mut saved = None;
+        let mut selection = None;
         let history_steps = arg.as_deref().and_then(parse_cd_history_offset);
         if let Some(steps) = history_steps {
             let max_back = panel.history.index;
@@ -186,26 +187,39 @@ impl Sought {
             saved = previous;
         } else if let Some(mounted) = &panel.navigation.current {
             let mut location = mounted.saved.clone();
-            let SavedLocation::Mounted { path, .. } = &mut location else { unreachable!() };
             let Some(arg) = arg.as_deref() else {
                 self.console.set_output(ConsoleOutput::err(raw, "cd: home directory is not available"));
                 return Task::none();
             };
-            if arg == ".." && path.components.is_empty()
-                && let Some(task) = self.pop_mount(side)
-            {
-                return task;
-            }
             let separator = fs.path_separator();
-            if arg.starts_with(separator) {
+            if arg.starts_with(separator)
+                && let SavedLocation::Mounted { path, .. } = &mut location
+            {
                 path.components.clear();
             }
             for component in arg.split(separator) {
+                let SavedLocation::Mounted { path, layers, root } = &mut location else { unreachable!() };
                 match component {
                     "" | "." => (),
-                    ".." => { path.components.pop(); }
-                    name => path.components.push(name.as_bytes().to_vec()),
+                    ".." => {
+                        selection = None;
+                        if path.components.pop().is_none() {
+                            if !layers.is_empty() {
+                                selection = pop_saved_layer(&mut location);
+                            } else if matches!(root, sought_config::SavedRoot::Local { .. }) {
+                                self.console.set_output(ConsoleOutput::err(raw, "cd: path goes above the saved root"));
+                                return Task::none();
+                            }
+                        }
+                    }
+                    name => {
+                        selection = None;
+                        path.components.push(name.as_bytes().to_vec());
+                    }
                 }
+            }
+            if selection.is_some() {
+                mode = LoadMode::GoUp { select_name: None };
             }
             saved = Some(location);
         }
@@ -216,7 +230,7 @@ impl Sought {
         self.resolve_navigation(side, mode, Some(raw), move |context| {
             let invalid = |message| MountError::new(MountErrorKind::InvalidPath, message);
             let resolved = if let Some(saved) = saved {
-                resolve_saved(&registry, saved, local, None, context).map_err(|error| {
+                resolve_saved(&registry, saved, local, selection, context).map_err(|error| {
                     if let Some(steps) = history_steps {
                         invalid(format!("cd: history entry -{steps} is unavailable: {error}"))
                     } else { error }

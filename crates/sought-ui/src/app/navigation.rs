@@ -127,7 +127,7 @@ impl fmt::Debug for NavigationOutcome {
     }
 }
 
-type ReturnSelection = (Vec<u8>, Option<Vec<u8>>);
+pub(super) type ReturnSelection = (Vec<u8>, Option<Vec<u8>>);
 
 pub(super) fn resolve_saved(
     registry: &sought_fs::mounts::MountRegistry,
@@ -177,6 +177,18 @@ pub(super) fn resolve_saved(
         mounted,
         selection,
     })
+}
+
+pub(super) fn pop_saved_layer(saved: &mut SavedLocation) -> Option<ReturnSelection> {
+    let SavedLocation::Mounted { layers, path, .. } = saved else {
+        return None;
+    };
+    if !path.components.is_empty() {
+        return None;
+    }
+    let layer = layers.pop()?;
+    *path = layer.source;
+    Some((path.components.pop()?, layer.entry_id))
 }
 
 impl Sought {
@@ -315,6 +327,10 @@ impl Sought {
     pub(super) fn open_entry_layer(&mut self, path: PathBuf, explicit: bool) -> Task<Message> {
         let side = self.active;
         let tab = self.active_panel();
+        if explicit && tab.locked && self.config.file_browsing.prevent_locked_tab_navigation {
+            return self.open_dialog(Dialog::LockedTabNotice);
+        }
+
         if !self.mounts.has_providers() {
             if explicit {
                 self.active_panel_mut().error = Some("No archive provider is registered".into());
@@ -434,20 +450,12 @@ impl Sought {
 
     pub(super) fn pop_mount(&mut self, side: Side) -> Option<Task<Message>> {
         let mut saved = self.panel_tabs(side).active_tab().saved_location();
-        let SavedLocation::Mounted { layers, path, .. } = &mut saved else {
-            return None;
-        };
-        if !path.components.is_empty() {
-            return None;
-        }
-        let layer = layers.pop()?;
-        *path = layer.source;
-        let name = path.components.pop()?;
+        let selection = pop_saved_layer(&mut saved)?;
         Some(self.start_saved_with_selection(
             side,
             saved,
             LoadMode::GoUp { select_name: None },
-            Some((name, layer.entry_id)),
+            Some(selection),
         ))
     }
 }

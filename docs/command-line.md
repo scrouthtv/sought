@@ -90,3 +90,5 @@ Mounted tabs resolve relative `cd` using the provider's components and separator
 - A leading provider separator starts at the current namespace root.
 - A failed resolution leaves the panel on its current directory and reports the error in the command output.
 - External commands still require the selected provider to expose a usable native directory.
+
+Parent segments can leave an archive layer within a longer path. For example, from a folder one level below an archive root, `cd ../..` returns to the backing directory. If resolving the backing directory fails, the error appears in the console.

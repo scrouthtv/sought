@@ -257,9 +257,9 @@ impl Sought {
     fn navigate_panel_to(&mut self, side: Side, target: PathBuf, open_new_tab: bool) -> Task<Message> {
         if open_new_tab {
             let scroll_id = Self::scroll_id_for(side);
-            let saved = sought_config::SavedLocation::local(&target);
-            let _ = self.panel_tabs_mut(side).open_saved(saved, scroll_id);
-            return self.start_load_local_active(side, target, LoadMode::Navigate);
+            let tab_id = self.panel_tabs_mut(side).open_local_path(target.clone(), scroll_id);
+            let load = self.start_load_tab(side, tab_id, target, LoadMode::Navigate);
+            return Task::batch([load, self.persist_session()]);
         }
 
         self.start_load_local_active(side, target, LoadMode::Navigate)

@@ -413,7 +413,7 @@ impl PanelState {
         }
     }
 
-    /// Number of currently visible (filtered) entries in this panel.
+    /// Persist the current location, including unresolved or mounted layers.
     pub fn saved_location(&self) -> SavedLocation {
         self.navigation.current.as_ref().map(|location| location.saved.clone())
             .or_else(|| self.unavailable_location.clone())
@@ -430,6 +430,7 @@ impl PanelState {
         false
     }
 
+    /// Number of currently visible (filtered) entries in this panel.
     pub fn entry_count(&self) -> usize {
         self.visible_indices.len()
     }
@@ -1478,12 +1479,26 @@ impl TabGroup {
         } else {
             Arc::clone(&active.fs)
         };
-        let ignore_leading_dot = active.sort.ignore_leading_dot;
         let mounted = active.navigation.current.as_ref().and_then(|location| location.at(&path).ok());
+        self.insert_path_tab(path, scroll_id, fs, mounted)
+    }
+
+    pub(super) fn open_local_path(&mut self, path: PathBuf, scroll_id: &'static str) -> u64 {
+        self.insert_path_tab(path, scroll_id, self.local_fs(), None)
+    }
+
+    fn insert_path_tab(
+        &mut self,
+        path: PathBuf,
+        scroll_id: &'static str,
+        fs: Arc<dyn FileSystem>,
+        mounted: Option<super::navigation::MountedLocation>,
+    ) -> u64 {
+        let active = self.active_tab();
         let mut tab = PanelState::new_empty(fs, path, scroll_id);
         tab.navigation.current = mounted;
         tab.history = DirHistory::from_saved_location(None, tab.saved_location());
-        tab.sort.ignore_leading_dot = ignore_leading_dot;
+        tab.sort.ignore_leading_dot = active.sort.ignore_leading_dot;
         tab.row_height = active.row_height;
         let tab_id = tab.id;
         let insert_idx = self.active + 1;

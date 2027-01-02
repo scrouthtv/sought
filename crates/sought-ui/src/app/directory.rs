@@ -367,12 +367,12 @@ impl Sought {
         } else {
             RequestIntent::Interactive
         };
-        let keep_snapshot = navigation.is_some() || matches!(mode, LoadMode::Reload { .. })
+        let keep_snapshot = navigation.is_some() || (matches!(mode, LoadMode::Reload { .. })
             && (tab.has_listed_rows()
                 || matches!(
                     tab.listing_status,
                     ListingStatus::Complete | ListingStatus::Stale
-                ));
+                )));
         let mounted = match &navigation {
             Some(target) => target.mounted.clone(),
             None => tab.navigation.current.clone(),
