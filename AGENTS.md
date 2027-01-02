@@ -46,7 +46,11 @@ cargo run -r -p sought-ui --quiet
   - `docs/<topic>` — documentation, templates, or `AGENTS.md` updates
   - `ci/<topic>` — CI workflows and repo automation
   - `refactor/<topic>` — internal refactors with no behavior change
-- **Commit Messages**: Use imperative mood with a concise, capitalized subject line (e.g. `Fix menu bar single-click and hover switching (#9)`), referencing the relevant issue number (`(#12)` or `Fixes #12` in the PR description).
+- **Commit Messages**: Use imperative mood with a concise, capitalized subject line describing *what* changed (and *why* in the body when helpful), referencing the relevant issue number (`(#12)` or `Fixes #12` in the PR description).
+  - Write messages that make sense in `git log` without opening the PR: summarize the actual behavioral or structural change, not the trigger for the commit.
+  - **Good**: `Fix menu bar single-click and hover switching (#9)`, `Validate parent path before overwriting symlink target (#12)`
+  - **Bad**: `Address PR review`, `Address feedback`, `Fix review comments`, `Apply requested changes`
+  - When a commit addresses multiple distinct review items, list each change in the commit body or split them into separate commits.
 - **Focused Pull Requests**: Keep each PR strictly focused and on-topic. Do not bundle unrelated bugs, clippy warnings, or cleanups noticed along the way into the same PR — open a separate PR or file an issue instead.
 
 ---
