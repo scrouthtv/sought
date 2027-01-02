@@ -493,3 +493,55 @@ fn a_failed_container_open_keeps_the_old_tab_without_launching() {
     assert_eq!(h.app.active_panel().error.as_deref(), Some("Invalid archive fixture"));
     assert!(h.launcher.take_events().is_empty());
 }
+
+#[test]
+fn closing_the_origin_tab_disarms_a_resolved_mount() {
+    use iced::futures::{StreamExt, executor::block_on};
+    use sought_config::{NativePath, SavedLayer, SavedLocation, SavedPath, SavedRoot};
+
+    let mut h = archive_fixture(MemorySessionStore::new());
+    h.update(Message::TabNew(Side::Left));
+    let locator = SavedLocation::Mounted {
+        root: SavedRoot::Local { path: NativePath::from_path(std::path::Path::new("/left")) },
+        layers: vec![SavedLayer {
+            provider: "fixture-archive".into(),
+            transforms: vec![],
+            source: SavedPath { components: vec![b"outer.zip".to_vec()] },
+            entry_id: None,
+        }],
+        path: SavedPath::default(),
+    };
+    let task = h.app.update(Message::MountedBreadcrumbClicked(Side::Left, locator));
+    let mut stream = iced_runtime::task::into_stream(task).unwrap();
+    let result = block_on(async {
+        while let Some(action) = stream.next().await {
+            if let iced_runtime::Action::Output(message @ Message::NavigationResolved { .. }) = action {
+                return message;
+            }
+        }
+        panic!("mount resolution did not produce an outcome")
+    });
+    h.update(Message::TabClose(Side::Left, 1));
+    h.update(result);
+    assert_eq!(h.app.active_panel().cwd, PathBuf::from("/left"));
+    assert!(matches!(h.app.active_panel().saved_location(), SavedLocation::Local(_)));
+}
+
+#[test]
+fn an_ordinary_duplicate_keeps_its_mount_when_the_original_tab_leaves() {
+    let mut h = archive_fixture(MemorySessionStore::new());
+    enter_archive_fixture(&mut h, "outer.zip");
+    let mounted = h.app.active_panel().saved_location();
+    h.update(Message::TabNew(Side::Left));
+    assert_eq!(h.app.active_panel().saved_location(), mounted);
+    h.press_named(Named::Backspace);
+    assert_eq!(h.app.active_panel().cwd, PathBuf::from("/left"));
+    h.update(Message::TabSelected(Side::Left, 0));
+    assert_eq!(h.app.active_panel().saved_location(), mounted);
+    h.update(Message::SetPreventLockedTabNavigation(true));
+    h.update(Message::TabRightClicked(Side::Left, 0));
+    h.update(Message::TabContextToggleLock);
+    h.press_named(Named::Backspace);
+    assert_eq!(h.app.active_panel().saved_location(), mounted);
+    assert!(h.app.active_panel().locked);
+}

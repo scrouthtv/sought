@@ -85,3 +85,8 @@ Direct-typing behavior in an active panel is configured under `[file_browsing].d
 Command history is persisted under `command_history` in `session.toml` (deduplicated move-to-end, capped at 200 entries).
 
 Mounted tabs resolve relative `cd` using the provider's components and separator. `cd ..` at a layer root returns to the backing directory, and `cd -` and history offsets can cross mount boundaries. Directory checks and saved-location resolution run on a worker and apply to the originating tab and generation.
+
+- A relative mounted path starts at the active directory's saved components.
+- A leading provider separator starts at the current namespace root.
+- A failed resolution leaves the panel on its current directory and reports the error in the command output.
+- External commands still require the selected provider to expose a usable native directory.

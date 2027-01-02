@@ -168,3 +168,15 @@ A tab holds a live provider mount alongside its saved locator. Navigation resolv
 Enter opens containers whose registered provider opts in. **Open as archive** explicitly requests mounting from the context menu. A failed container open reports the provider error in the original tab. The tab's history preserves mounted layers even when two directories have the same provider path.
 
 The visible saved tabs resolve during startup. An inactive mounted tab resolves on activation. Reload retries an unavailable saved location. Restoration and ordinary navigation always use ordinary access.
+
+| Action | Mounted-tab behavior |
+| --- | --- |
+| Enter on a container | Probes the selected entry and opens the namespace if the provider opts in. |
+| Open as archive | Explicitly requests a mount, including files whose default action is to open locally. |
+| Backspace at a layer root | Resolves the parent location and selects the archive entry by its saved identity if it still exists. |
+| Click an earlier layer breadcrumb | Drops the layers after that boundary and opens the selected namespace root. |
+| Previous or next directory | Resolves the saved history slot, even when its visible path is shared by another mount. |
+| Duplicate tab | Shares the ordinary live mount and copies the locator and history. Navigation on either tab updates only that tab. |
+| Reload an unavailable location | Tries the same saved locator again and surfaces the provider's error if it remains unavailable. |
+
+A provider path is meaningful only in its namespace. Two archives can both expose a root named `/` and a file named `same.txt`. A history or breadcrumb target identifies the layer chain in addition to the provider path. Listing results are associated with the originating tab and generation, so resolving a location after its tab closes has no effect.
