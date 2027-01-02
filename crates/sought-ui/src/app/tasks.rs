@@ -156,11 +156,15 @@ impl Sought {
     pub(super) fn load_all_initial_tabs(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
         for side in [Side::Left, Side::Right] {
-            let tab_targets: Vec<(u64, PathBuf)> = self
-                .panel_tabs(side)
-                .tabs
-                .iter()
-                .map(|t| (t.id, t.cwd.clone()))
+            let group = self.panel_tabs(side);
+            let active = group.active_tab();
+            if active.has_unavailable_location() {
+                let mode = LoadMode::History { index: active.history.index };
+                tasks.push(self.start_saved_navigation(side, active.saved_location(), mode));
+            }
+            let tab_targets: Vec<(u64, PathBuf)> = self.panel_tabs(side).tabs.iter()
+                .filter(|tab| !tab.has_unavailable_location())
+                .map(|tab| (tab.id, tab.cwd.clone()))
                 .collect();
             for (tab_id, target) in tab_targets {
                 tasks.push(self.start_load_tab(side, tab_id, target, LoadMode::Navigate));
@@ -206,6 +210,13 @@ impl Sought {
     }
 
     pub(super) fn on_tab_activated(&mut self, side: Side) -> Task<Message> {
+        let tab = self.panel_tabs(side).active_tab();
+        if tab.has_unavailable_location() {
+            let mode = LoadMode::History { index: tab.history.index };
+            let task = self.start_saved_navigation(side, tab.saved_location(), mode);
+            self.sync_watches();
+            return task;
+        }
         let (tab_id, target, is_stale) = {
             let tab = self.panel_tabs(side).active_tab();
             (tab.id, tab.cwd.clone(), tab.stale)
@@ -248,6 +259,9 @@ impl Sought {
         target: PathBuf,
         mode: LoadMode,
     ) -> Task<Message> {
+        if self.panel_tabs(side).active_tab().navigation.current.is_some() {
+            return self.start_saved_navigation(side, sought_config::SavedLocation::local(&target), mode);
+        }
         let group = self.panel_tabs(side);
         let provider = group.active_tab().has_unavailable_location().then(|| group.local_fs());
         self.start_load_active_on(side, target, mode, provider)
@@ -563,35 +577,33 @@ impl Sought {
     }
 
     pub(super) fn history_back(&mut self, side: Side) -> Task<Message> {
-        let target = self.panel_tabs(side).active_tab().history.back_target();
-        if let Some((index, path)) = target {
-            self.start_load_local_active(side, path, LoadMode::History { index })
-        } else {
-            Task::none()
-        }
+        let index = self.panel_tabs(side).active_tab().history.saved_back();
+        index.map_or_else(Task::none, |index| self.history_jump(side, index))
     }
 
     pub(super) fn history_forward(&mut self, side: Side) -> Task<Message> {
-        let target = self.panel_tabs(side).active_tab().history.forward_target();
-        if let Some((index, path)) = target {
-            self.start_load_local_active(side, path, LoadMode::History { index })
-        } else {
-            Task::none()
-        }
+        let index = self.panel_tabs(side).active_tab().history.saved_forward();
+        index.map_or_else(Task::none, |index| self.history_jump(side, index))
     }
 
     pub(super) fn history_jump(&mut self, side: Side, index: usize) -> Task<Message> {
-        let target = self.panel_tabs(side).active_tab().history.entry_target(index);
-        if let Some(path) = target {
-            self.start_load_local_active(side, path, LoadMode::History { index })
-        } else {
-            Task::none()
-        }
+        let target = self.panel_tabs(side).active_tab().history.saved_entry(index).cloned();
+        target.map_or_else(Task::none, |target| self.start_saved_navigation(side, target, LoadMode::History { index }))
     }
 
     pub(super) fn go_up_active(&mut self) -> Task<Message> {
         let side = self.active;
+        if let Some(task) = self.pop_mount(side) {
+            return task;
+        }
         let panel = self.active_panel();
+        if let Some(location) = &panel.navigation.current {
+            let Ok((parent, name)) = location.live.mount.split_parent_and_name(&panel.cwd) else {
+                return Task::none();
+            };
+            let select_name = Some(name.to_string_lossy().into_owned());
+            return self.start_load_active(side, parent.to_owned(), LoadMode::GoUp { select_name });
+        }
         let Some(parent) = panel.cwd.parent().map(PathBuf::from) else {
             return Task::none();
         };
@@ -604,29 +616,16 @@ impl Sought {
 
     pub(super) fn enter_selected(&mut self) -> Task<Message> {
         let side = self.active;
-        let (entry, fs) = {
-            let panel = self.active_panel();
-            (panel.cursor_entry().cloned(), Arc::clone(&panel.fs))
-        };
-
-        let Some(entry) = entry else {
+        let Some(entry) = self.active_panel().cursor_entry().cloned() else {
             return Task::none();
         };
-
         if entry.kind == EntryKind::Parent {
             return self.go_up_active();
         } else if entry.kind.is_dir_like() {
             return self.start_load_active(side, entry.path, LoadMode::Navigate);
         }
 
-        if let Some(local_path) = fs.local_path(&entry.path) {
-            let launcher = Arc::clone(&self.launcher);
-            return spawn_blocking(move || Message::LaunchFinished(launcher.view_file(&local_path)));
-        }
-
-        self.active_panel_mut().error =
-            Some("Opening files on a non-local filesystem is not supported yet".into());
-        Task::none()
+        self.open_entry_layer(entry.path, false)
     }
 
     pub(super) fn handle_create_dir_finished(

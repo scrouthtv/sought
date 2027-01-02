@@ -148,17 +148,28 @@ impl Sought {
     }
 
     fn handle_console_cd(&mut self, raw: String, arg: Option<String>) -> Task<Message> {
+        use super::navigation::{NavigationOutcome, ResolvedNavigation, resolve_saved};
+        use sought_config::SavedLocation;
+        use sought_fs::mounts::{MountError, MountErrorKind};
+
         let side = self.active;
         let panel = self.active_panel();
+        let locked = panel.locked;
         let cwd = panel.cwd.clone();
+        let previous = panel.navigation.previous.clone();
         let prev_cwd = panel.prev_cwd.clone();
-        let fs = Arc::clone(&panel.fs);
+        let fs = panel.fs.clone();
+        let registry = self.mounts.clone();
+        let local = self.panel_tabs(side).local_fs();
 
-        if let Some(raw_arg) = arg.as_deref()
-            && let Some(steps) = parse_cd_history_offset(raw_arg)
-        {
-            let Some((index, target)) = panel.history.back_by(steps) else {
-                let max_back = panel.history.index;
+        let mut mode = LoadMode::Navigate;
+        let mut saved = None;
+        let history_steps = arg.as_deref().and_then(parse_cd_history_offset);
+        if let Some(steps) = history_steps {
+            let max_back = panel.history.index;
+            let Some((index, target)) = max_back.checked_sub(steps)
+                .and_then(|index| panel.history.saved_entry(index).cloned().map(|target| (index, target)))
+            else {
                 let msg = if max_back == 0 {
                     "cd: no earlier directory in history".to_string()
                 } else if steps <= max_back {
@@ -169,42 +180,57 @@ impl Sought {
                 self.console.set_output(ConsoleOutput::err(raw, msg));
                 return Task::none();
             };
-            if !panel.has_unavailable_location() && (!fs.exists(&target) || !fs.is_dir(&target)) {
-                self.console.set_output(ConsoleOutput::err(
-                    raw,
-                    format!("cd: directory not found: {}", target.display()),
-                ));
+            mode = LoadMode::History { index };
+            saved = Some(target);
+        } else if arg.as_deref() == Some("-") {
+            saved = previous;
+        } else if let Some(mounted) = &panel.navigation.current {
+            let mut location = mounted.saved.clone();
+            let SavedLocation::Mounted { path, .. } = &mut location else { unreachable!() };
+            let Some(arg) = arg.as_deref() else {
+                self.console.set_output(ConsoleOutput::err(raw, "cd: home directory is not available"));
                 return Task::none();
+            };
+            if arg == ".." && path.components.is_empty()
+                && let Some(task) = self.pop_mount(side)
+            {
+                return task;
             }
-            self.console.clear_output();
-            return self.start_load_local_active(side, target, LoadMode::History { index });
+            let separator = fs.path_separator();
+            if arg.starts_with(separator) {
+                path.components.clear();
+            }
+            for component in arg.split(separator) {
+                match component {
+                    "" | "." => (),
+                    ".." => { path.components.pop(); }
+                    name => path.components.push(name.as_bytes().to_vec()),
+                }
+            }
+            saved = Some(location);
+        }
+        if locked && self.config.file_browsing.prevent_locked_tab_navigation {
+            return self.open_dialog(super::Dialog::LockedTabNotice);
         }
 
-        let sep = fs.path_separator();
-        let home = if fs.local_path(&cwd).is_some() {
-            dirs::home_dir()
-        } else {
-            None
-        };
-
-        let target = match resolve_cd_target(arg.as_deref(), &cwd, prev_cwd.as_deref(), home.as_deref(), sep) {
-            Ok(p) => p,
-            Err(err) => {
-                self.console.set_output(ConsoleOutput::err(raw, err));
-                return Task::none();
+        self.resolve_navigation(side, mode, Some(raw), move |context| {
+            let invalid = |message| MountError::new(MountErrorKind::InvalidPath, message);
+            let resolved = if let Some(saved) = saved {
+                resolve_saved(&registry, saved, local, None, context).map_err(|error| {
+                    if let Some(steps) = history_steps {
+                        invalid(format!("cd: history entry -{steps} is unavailable: {error}"))
+                    } else { error }
+                })?
+            } else {
+                let home = fs.local_path(&cwd).and_then(|_| dirs::home_dir());
+                let path = resolve_cd_target(arg.as_deref(), &cwd, prev_cwd.as_deref(), home.as_deref(), fs.path_separator()).map_err(invalid)?;
+                ResolvedNavigation { fs, path, mounted: None, selection: None }
+            };
+            if !resolved.fs.is_dir(&resolved.path) {
+                return Err(invalid(format!("cd: directory not found: {}", resolved.path.display())));
             }
-        };
-
-        if !fs.exists(&target) || !fs.is_dir(&target) {
-            self.console.set_output(ConsoleOutput::err(
-                raw,
-                format!("cd: directory not found: {}", target.display()),
-            ));
-            return Task::none();
-        }
-
-        self.console.clear_output();
-        self.start_load_active(side, target, LoadMode::Navigate)
+            Ok(NavigationOutcome::Directory(resolved))
+        })
     }
 
     fn handle_console_external(&mut self, command: String) -> Task<Message> {

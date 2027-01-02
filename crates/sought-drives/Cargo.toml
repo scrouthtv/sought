@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 sought-fs = { path = "../sought-fs" }
+sought-config = { path = "../sought-config" }
 dirs = "6"
 
 [target.'cfg(target_os = "linux")'.dependencies]

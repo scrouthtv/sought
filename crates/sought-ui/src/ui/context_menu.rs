@@ -43,7 +43,15 @@ pub fn view_history_dropdown<'a>(
         let is_current = idx == history.index;
         let local_path = path.local_path();
         let label = local_path.as_ref().map_or_else(
-            || "Saved location unavailable".into(),
+            || match path {
+                sought_config::SavedLocation::Mounted { layers, path, .. } => {
+                    let mut names: Vec<_> = layers.iter().flat_map(|layer| layer.source.components.last())
+                        .map(|part| String::from_utf8_lossy(part)).collect();
+                    names.extend(path.components.iter().map(|part| String::from_utf8_lossy(part)));
+                    if names.is_empty() { "Mounted root".into() } else { names.join(" / ") }
+                }
+                _ => "Saved location unavailable".into(),
+            },
             |path| path.to_string_lossy().into_owned(),
         );
         let marker = if is_current { "●" } else { " " };
@@ -72,7 +80,7 @@ pub fn view_history_dropdown<'a>(
         .width(Length::Fill)
         .padding(Padding::from([5, 10]))
         .style(flat_button_style(palette))
-        .on_press_maybe(local_path.map(|_| Message::HistoryEntryClicked(side, idx)));
+        .on_press_maybe((local_path.is_some() || matches!(path, sought_config::SavedLocation::Mounted { .. })).then_some(Message::HistoryEntryClicked(side, idx)));
 
         items = items.push(container(item).width(Length::Fill).clip(true));
     }
@@ -347,6 +355,7 @@ pub fn view_context_menu<'a>(
     menu: &'a ContextMenuState,
     window_size: Size,
     palette: AppPalette,
+    can_mount: bool,
 ) -> Element<'a, Message> {
     let has_target = menu.target_entry.is_some();
     let is_dir = menu
@@ -450,6 +459,9 @@ pub fn view_context_menu<'a>(
             palette,
             Message::ContextPreview,
         ));
+    }
+    if has_target && !is_dir && can_mount {
+        menu_items = menu_items.push(context_item("Open as archive", palette, Message::OpenAsArchive));
     }
     menu_items = menu_items
         .push(open_with_btn)

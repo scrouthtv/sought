@@ -6,6 +6,7 @@ mod dnd;
 mod drives;
 mod keyboard;
 mod message;
+mod navigation;
 mod panel;
 mod pointer;
 mod preview;
@@ -796,6 +797,19 @@ impl Sought {
                 let save_task = self.persist_session();
                 Task::batch([scroll_task, save_task])
             }
+            Message::NavigationResolved { side, tab_id, generation, mode, outcome } => {
+                self.handle_navigation_resolved(side, tab_id, generation, mode, outcome)
+            }
+            Message::MountedBreadcrumbClicked(side, saved) => {
+                self.active = side;
+                self.dismiss_transient_ui();
+                self.start_saved_navigation(side, saved, LoadMode::Navigate)
+            }
+            Message::OpenAsArchive => {
+                let Some(menu) = self.menus.context.take() else { return Task::none() };
+                self.active = menu.side;
+                menu.target_entry.map_or_else(Task::none, |entry| self.open_entry_layer(entry.path, true))
+            }
             Message::BreadcrumbClicked(side, target) => {
                 self.active = side;
                 self.dismiss_transient_ui();
@@ -1389,6 +1403,9 @@ impl Sought {
             Message::ReloadActive => {
                 self.menus.open = None;
                 let side = self.active;
+                if self.active_panel().has_unavailable_location() {
+                    return self.start_saved_navigation(side, self.active_panel().saved_location(), LoadMode::History { index: self.active_panel().history.index });
+                }
                 let target = self.active_panel().cwd.clone();
                 self.start_load_active(
                     side,

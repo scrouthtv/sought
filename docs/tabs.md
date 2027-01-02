@@ -160,3 +160,11 @@ pub trait SessionStore: Send + Sync {
   - `crates/sought-ui/src/app/panel.rs`: `TabGroup` open/close/cycle, last-tab guard, index adjustment, and session export/restore (including out-of-bounds `active` clamping).
   - `crates/sought-ui/src/ui/panel.rs`: `tab_title` folder extraction, root paths, exact-length boundary, and Unicode-safe `...` truncation.
 - **Hermetic E2E tests**: Inject `MemorySessionStore` via `AppDeps` so tests never touch `~/.config/sought/session.toml`.
+
+### Mounted locations
+
+A tab holds a live provider mount alongside its saved locator. Navigation resolves the locator on a worker and replaces the tab only after its directory opens successfully. The breadcrumb line includes the host or provider root, the archive boundaries, and the current folder. At an archive root, Backspace or the parent row returns to the backing directory and selects the source entry when its identity still matches.
+
+Enter opens containers whose registered provider opts in. **Open as archive** explicitly requests mounting from the context menu. A failed container open reports the provider error in the original tab. The tab's history preserves mounted layers even when two directories have the same provider path.
+
+The visible saved tabs resolve during startup. An inactive mounted tab resolves on activation. Reload retries an unavailable saved location. Restoration and ordinary navigation always use ordinary access.

@@ -1,6 +1,7 @@
 use super::Sought;
 use super::message::{LoadMode, Message, Side};
 use super::panel::LoadedDirectory;
+use super::navigation::{MountedLocation, ResolvedNavigation};
 use super::tasks::worker_task;
 use iced::Task;
 use sought_fs::{
@@ -47,6 +48,7 @@ pub(super) struct DirectoryLoad {
     sequence: u64,
     handle: Option<iced::task::Handle>,
     invalidated: bool,
+    navigation: Option<ResolvedNavigation>,
 }
 
 impl DirectoryLoad {
@@ -62,6 +64,10 @@ impl DirectoryLoad {
         self.invalidated = true;
         self.input.context.cancel();
         self.handle.take();
+    }
+
+    pub(super) fn pending_navigation(&self) -> Option<ResolvedNavigation> {
+        self.navigation.clone()
     }
 
     pub(super) fn restart(&self) -> Option<(PathBuf, LoadMode, Arc<dyn FileSystem>)> {
@@ -97,6 +103,7 @@ struct DirectoryInput {
     context: RequestContext,
     lane: WorkerLane,
     keep_snapshot: bool,
+    mounted: Option<MountedLocation>,
     pages: Mutex<DirectoryPages>,
 }
 
@@ -121,6 +128,17 @@ impl DirectoryInput {
         }
         let mut pages = self.pages.lock().unwrap();
         let mut new_rows = Vec::new();
+        if read && pages.end.is_none() && let Some(mounted) = &self.mounted
+            && let Err(error) = mounted.live.mount.validate(&self.context)
+        {
+            use sought_fs::mounts::MountErrorKind;
+            let kind = match error.kind {
+                MountErrorKind::Lookup(kind) => kind,
+                MountErrorKind::AccessExpired => LookupErrorKind::PermissionDenied,
+                _ => LookupErrorKind::SourceChanged,
+            };
+            pages.end = Some(Err(LookupError::new(kind, error.to_string())));
+        }
         if read && pages.end.is_none() {
             if pages.cursor.is_none() {
                 match self
@@ -187,7 +205,11 @@ impl DirectoryInput {
         let listing = publish.then(|| {
             pages.rows.sort_by(|a, b| compare_entries(a, b, sort));
             pages.published_rows = pages.rows.len();
-            LoadedDirectory::new(pages.rows.clone())
+            let mut listing = LoadedDirectory::new(pages.rows.clone());
+            if self.mounted.as_ref().is_some_and(MountedLocation::is_layer_root) {
+                listing.add_parent_if_missing(&self.path);
+            }
+            listing
         });
         DirectoryUpdate {
             sequence,
@@ -290,6 +312,46 @@ impl Sought {
         mode: LoadMode,
         provider: Option<Arc<dyn FileSystem>>,
     ) -> Task<Message> {
+        let navigation = if matches!(mode, LoadMode::Reload { .. }) || provider.is_some() {
+            None
+        } else {
+            self.panel_tabs(side).find_tab(tab_id).and_then(|tab| {
+                let location = tab.navigation.current.as_ref()?;
+                Some(location.at(&target).map(|mounted| ResolvedNavigation {
+                    fs: tab.fs.clone(),
+                    path: target.clone(),
+                    mounted: Some(mounted),
+                    selection: None,
+                }))
+            })
+        };
+        match navigation {
+            Some(Ok(location)) => self.start_resolved_directory(side, tab_id, location, mode),
+            Some(Err(error)) => {
+                if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) {
+                    tab.error = Some(error.to_string());
+                }
+                Task::none()
+            }
+            None => self.start_directory_on(side, tab_id, target, mode, provider, None),
+        }
+    }
+
+    pub(super) fn start_resolved_directory(
+        &mut self, side: Side, tab_id: u64, location: ResolvedNavigation, mode: LoadMode,
+    ) -> Task<Message> {
+        self.start_directory_on(side, tab_id, location.path.clone(), mode, Some(location.fs.clone()), Some(location))
+    }
+
+    fn start_directory_on(
+        &mut self,
+        side: Side,
+        tab_id: u64,
+        target: PathBuf,
+        mode: LoadMode,
+        provider: Option<Arc<dyn FileSystem>>,
+        navigation: Option<ResolvedNavigation>,
+    ) -> Task<Message> {
         let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) else {
             return Task::none();
         };
@@ -305,23 +367,29 @@ impl Sought {
         } else {
             RequestIntent::Interactive
         };
-        let keep_snapshot = matches!(mode, LoadMode::Reload { .. })
+        let keep_snapshot = navigation.is_some() || matches!(mode, LoadMode::Reload { .. })
             && (tab.has_listed_rows()
                 || matches!(
                     tab.listing_status,
                     ListingStatus::Complete | ListingStatus::Stale
                 ));
+        let mounted = match &navigation {
+            Some(target) => target.mounted.clone(),
+            None => tab.navigation.current.clone(),
+        };
         tab.directory_load = Some(DirectoryLoad {
             mode,
             applied: false,
             sequence: 0,
             invalidated: false,
+            navigation,
             input: Arc::new(DirectoryInput {
                 fs,
                 path: target,
                 context: RequestContext::new(intent, ResourceLimits::default()),
                 lane,
                 keep_snapshot,
+                mounted,
                 pages: Mutex::default(),
             }),
             handle: None,
@@ -404,8 +472,8 @@ impl Sought {
             return Task::none();
         }
         let target = load.input.path.clone();
-        let authorized_source =
-            Arc::ptr_eq(&tab.fs, &load.input.fs) || tab.has_unavailable_location();
+        let same_provider = Arc::ptr_eq(&tab.fs, &load.input.fs);
+        let authorized_source = same_provider || load.navigation.is_some() || tab.has_unavailable_location();
         if !authorized_source {
             tab.loading = false;
             return Task::none();
@@ -427,7 +495,7 @@ impl Sought {
         let mut tasks = Vec::new();
         let mut session_dirty = false;
         let mut publish = false;
-        if inaccessible && target == tab.cwd {
+        if inaccessible && target == tab.cwd && same_provider {
             tab.clear_protected_listing();
             tab.listing_status = ListingStatus::Unavailable;
             publish = true;
@@ -445,8 +513,11 @@ impl Sought {
                 load.mode.clone()
             };
             let leaving_unavailable = tab.has_unavailable_location();
+            let navigation = load.navigation.take();
+            let switching_location = navigation.is_some();
+            let previous = tab.saved_location();
             session_dirty = !load.applied
-                && (leaving_unavailable
+                && (leaving_unavailable || switching_location
                     || match &mode {
                         LoadMode::Navigate | LoadMode::GoUp { .. } => tab.cwd != target,
                         LoadMode::History { index } => {
@@ -454,7 +525,11 @@ impl Sought {
                         }
                         LoadMode::Reload { .. } => false,
                     });
-            if leaving_unavailable {
+            let exact_selection = navigation.as_ref().and_then(|location| location.selection.clone());
+            if let Some(navigation) = navigation {
+                tab.fs = navigation.fs;
+                tab.navigation.current = navigation.mounted;
+            } else if leaving_unavailable {
                 tab.fs = Arc::clone(&load.input.fs);
             }
             let anchor = tab.scroll_anchor();
@@ -472,7 +547,11 @@ impl Sought {
                 _ => None,
             };
             tab.apply_loaded(target.clone(), entries, mode, case_mode, complete);
-            let selected = pending_selection.is_some_and(|name| tab.select_by_name(name));
+            if previous != tab.saved_location() && !leaving_unavailable {
+                tab.navigation.previous = Some(previous);
+            }
+            let selected = exact_selection.as_deref().is_some_and(|path| tab.select_by_path(path))
+                || pending_selection.is_some_and(|name| tab.select_by_name(name));
             if selected && let LoadMode::GoUp { select_name } = &mut load.mode {
                 *select_name = None;
             }
@@ -497,7 +576,7 @@ impl Sought {
 
         tab.loading = !finished;
         if let Some(error) = failure {
-            if target == tab.cwd && !inaccessible {
+            if target == tab.cwd && same_provider && !inaccessible {
                 tab.listing_status = if tab.has_unavailable_location() {
                     ListingStatus::Unavailable
                 } else if load.input.keep_snapshot
@@ -515,6 +594,7 @@ impl Sought {
             tasks.push(self.request_directory_page(side, tab_id, generation, true));
         }
         if session_dirty {
+            self.pointer.last_click = None;
             tasks.push(self.persist_session());
         }
         if active && publish {

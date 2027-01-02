@@ -222,6 +222,15 @@ impl Sought {
             return self.navigate_panel_to(side, target, open_new_tab);
         }
 
+        if let Some(DriveTarget::Remote { root, .. }) = drive.target {
+            let saved = sought_config::SavedLocation::Mounted { root, layers: Vec::new(), path: Default::default() };
+            if open_new_tab {
+                let scroll_id = Self::scroll_id_for(side);
+                self.panel_tabs_mut(side).open_saved(saved.clone(), scroll_id);
+            }
+            return self.start_saved_navigation(side, saved, LoadMode::Navigate);
+        }
+
         if !drive.state.is_mounted() && !self.drives.is_busy(&id) {
             self.drives.busy.insert(id.clone());
             let manager = Arc::clone(&self.drives.manager);
@@ -248,10 +257,9 @@ impl Sought {
     fn navigate_panel_to(&mut self, side: Side, target: PathBuf, open_new_tab: bool) -> Task<Message> {
         if open_new_tab {
             let scroll_id = Self::scroll_id_for(side);
-            let tab_id = self.panel_tabs_mut(side).open_path(target.clone(), scroll_id);
-            let load = self.start_load_tab(side, tab_id, target, LoadMode::Navigate);
-            let save = self.persist_session();
-            return Task::batch([load, save]);
+            let saved = sought_config::SavedLocation::local(&target);
+            let _ = self.panel_tabs_mut(side).open_saved(saved, scroll_id);
+            return self.start_load_local_active(side, target, LoadMode::Navigate);
         }
 
         self.start_load_local_active(side, target, LoadMode::Navigate)

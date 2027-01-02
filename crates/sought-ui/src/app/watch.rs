@@ -497,7 +497,7 @@ impl Sought {
                         if key.matches(load.fs(), load.path())
                             && let Some((target, mode, provider)) = load.restart()
                         {
-                            requests.push((tab.id, target, mode, Some(provider)));
+                            requests.push((tab.id, target, mode, Some(provider), load.pending_navigation()));
                         }
                         continue;
                     }
@@ -511,11 +511,16 @@ impl Sought {
                                 preserve_error: true,
                             },
                             None,
+                            None,
                         ));
                     }
                 }
-                for (tab_id, target, mode, provider) in requests {
-                    tasks.push(self.start_load_tab_on(side, tab_id, target, mode, provider));
+                for (tab_id, target, mode, provider, navigation) in requests {
+                    tasks.push(if let Some(navigation) = navigation {
+                        self.start_resolved_directory(side, tab_id, navigation, mode)
+                    } else {
+                        self.start_load_tab_on(side, tab_id, target, mode, provider)
+                    });
                 }
             }
         }

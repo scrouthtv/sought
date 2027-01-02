@@ -83,3 +83,5 @@ execution_mode = "inline"   # "inline" | "external_terminal"
 Direct-typing behavior in an active panel is configured under `[file_browsing].direct_typing_action` (`"none"` | `"command_prompt"` | `"quick_search_filter"`).
 
 Command history is persisted under `command_history` in `session.toml` (deduplicated move-to-end, capped at 200 entries).
+
+Mounted tabs resolve relative `cd` using the provider's components and separator. `cd ..` at a layer root returns to the backing directory, and `cd -` and history offsets can cross mount boundaries. Directory checks and saved-location resolution run on a worker and apply to the originating tab and generation.

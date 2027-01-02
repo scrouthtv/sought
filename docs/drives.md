@@ -75,3 +75,5 @@ hidden_mounts = []
 - `show_ignored`: override OS `HintIgnore` flags to display hidden/system volumes.
 - `click_behavior`: `"root"` (always go to mountpoint root) or `"last_visited"` (restore last visited directory on that drive; clicking the already-active drive returns to its root).
 - `hidden_mounts`: list of mountpoints, drive IDs, or device paths to hide from the drive bar.
+
+Remote drive targets carry a typed provider root. Clicking one resolves it through the mount registry, using the current tab or a new tab according to the click action. OS drive mounting continues to return native mount paths.

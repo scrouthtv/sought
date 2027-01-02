@@ -322,7 +322,20 @@ pub fn view_panel<'a>(
         BreadcrumbSeparator::OsSpecific => panel.fs.path_separator(),
     };
     let mut crumb_row = row![].spacing(1).align_y(Vertical::Center);
+    if let Some(location) = &panel.navigation.current {
+        for (label, target) in location.breadcrumbs() {
+            crumb_row = crumb_row.push(
+                button(text(label).size(FONT_SIZE).wrapping(text::Wrapping::None))
+                    .padding(Padding::from([2, 4]))
+                    .style(flat_button_style(palette))
+                    .on_press(Message::MountedBreadcrumbClicked(side, target)),
+            ).push(text(sep).size(FONT_SIZE - 1.0).color(to_color(palette.muted_fg)));
+        }
+    }
     for (idx, (label, target)) in crumbs.iter().enumerate() {
+        if panel.navigation.current.as_ref().is_some_and(|location| location.live.mount.root().path == *target) {
+            continue;
+        }
         if idx > 1 {
             crumb_row = crumb_row.push(
                 text(sep)
