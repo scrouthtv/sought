@@ -10,6 +10,7 @@ use crate::viewers::text::is_unsafe_display_char;
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::{container, text};
 use iced::{Element, Length, Task};
+use sought_config::PreviewViewerState;
 use sought_fs::{format_size, FileEntry, FileSystem};
 use sought_theme::AppPalette;
 use std::collections::{HashMap, HashSet};
@@ -551,6 +552,28 @@ impl PreviewInstance for HtmlInstance {
         self.doc_view.cursor.clear_selection();
     }
 
+    fn save_state(&self) -> Option<PreviewViewerState> {
+        self.doc_view.save_state(self.doc().is_some())
+    }
+
+    fn restore_state(
+        &mut self,
+        ctx: &PreviewContext,
+        state: PreviewViewerState,
+    ) -> Task<PreviewEvent> {
+        let doc = match &self.state {
+            HtmlState::Ready { doc, .. } => Some(doc),
+            _ => None,
+        };
+        match doc {
+            Some(d) => self.doc_view.apply_saved_state(d, ctx.generation, state),
+            None => {
+                self.doc_view.pending_restore = Some(state);
+                Task::none()
+            }
+        }
+    }
+
     fn update(&mut self, ctx: &PreviewContext, event: PreviewEvent) -> Task<PreviewEvent> {
         match event {
             PreviewEvent::DocumentProgress {
@@ -659,12 +682,19 @@ impl PreviewInstance for HtmlInstance {
                     .and_then(|m| m.lock().ok().and_then(|mut g| g.take()))
                 {
                     self.doc_view.cursor.reset();
+                    let restore_task = self
+                        .doc_view
+                        .pending_restore
+                        .take()
+                        .map(|st| self.doc_view.apply_saved_state(&parsed.doc, generation, st))
+                        .unwrap_or_else(Task::none);
                     self.state = HtmlState::Ready {
                         doc: parsed.doc,
                         title: parsed.title,
                         #[cfg(feature = "image")]
                         local_images: parsed.local_images,
                     };
+                    return restore_task;
                 }
                 Task::none()
             }
@@ -712,7 +742,7 @@ impl PreviewInstance for HtmlInstance {
     fn view(
         &self,
         palette: AppPalette,
-        font: &sought_config::FontSpec,
+        fonts: crate::PreviewFonts<'_>,
     ) -> Element<'_, PreviewEvent> {
         match &self.state {
             HtmlState::Loading => centered_message("Loading HTML...", palette),
@@ -749,7 +779,7 @@ impl PreviewInstance for HtmlInstance {
             } => self.doc_view.view_doc(
                 doc,
                 palette,
-                font,
+                fonts,
                 #[cfg(feature = "image")]
                 Some(local_images),
             ),

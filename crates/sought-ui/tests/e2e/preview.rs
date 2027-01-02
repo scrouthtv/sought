@@ -435,6 +435,76 @@ fn html_preview_defaults_renders_and_switches_to_code() {
     assert!(h.app.preview.windows.is_empty());
 }
 
+#[cfg(feature = "preview-markdown")]
+#[test]
+fn preview_mode_switch_options_and_session_persistence() {
+    use iced::keyboard::Modifiers;
+    use sought_preview::{PreviewEvent, PreviewMessage};
+
+    let mut h = TestHarness::new_with_fixture();
+    h.update(Message::SetPreviewPersistSessions(
+        sought_config::PreviewSessionPersistence::UntilClose,
+    ));
+    assert_eq!(
+        h.app.config().preview.persist_sessions,
+        sought_config::PreviewSessionPersistence::UntilClose
+    );
+
+    let md_bytes = b"# Title\n\nSecond line with text.\n\nThird line.\n";
+    let path = "/home/alex/projects/sought/persist.md";
+    h.fs.add_file(path, md_bytes.to_vec());
+    h.press_char_with_mods("r", primary_mod());
+
+    let idx = h.cursor_index_of(Side::Left, "persist.md");
+    h.update(Message::RowClicked(Side::Left, idx));
+    h.press_named(Named::F3);
+    let win_id = *h.app.preview.windows.keys().next().expect("preview open");
+    h.update(Message::PreviewWindow(
+        win_id,
+        PreviewMessage::Event(PreviewEvent::DocumentLoaded {
+            generation: 2,
+            bytes: md_bytes.to_vec(),
+        }),
+    ));
+    h.assert_window_renders(win_id, Size::new(720.0, 480.0));
+
+    // Select heading in Markdown mode, then switch to Code mode (key `2`).
+    h.press_named_with_mods(Named::End, Modifiers::SHIFT);
+    h.press_char("2");
+    assert_eq!(
+        h.app.preview.windows.get(&win_id).unwrap().active_module_label(),
+        Some("Code")
+    );
+    // Toggle Code word wrap with `W` and verify config reflects code_word_wrap independently.
+    h.press_char("w");
+    assert!(h.app.config().preview.code_word_wrap);
+    assert!(!h.app.config().preview.text_word_wrap);
+
+    // Close previewer — session snapshot should be recorded with active_mode = "Code"
+    // and saved Markdown selection state.
+    h.press_char("q");
+    assert!(h.app.preview.windows.is_empty());
+    let saved = h
+        .app
+        .preview
+        .lookup_session(std::path::Path::new(path))
+        .expect("saved preview session");
+    assert_eq!(saved.active_mode, "Code");
+    let md_state = saved.modes.get("Markdown").expect("saved Markdown mode state");
+    assert_eq!(md_state.cursor_line, Some(0));
+    assert!(md_state.cursor_col.unwrap_or(0) > 0);
+    assert!(md_state.anchor_line.is_some());
+
+    // Reopen previewer — should restore active_mode = "Code" immediately.
+    h.press_named(Named::F3);
+    let win_id2 = *h.app.preview.windows.keys().next().expect("preview reopened");
+    assert_eq!(
+        h.app.preview.windows.get(&win_id2).unwrap().active_module_label(),
+        Some("Code")
+    );
+    h.press_char("q");
+}
+
 #[test]
 fn hex_ascii_selection_copy_inspector_toast_and_jump_input_escape() {
     use sought_clipboard::{ClipboardContent, ClipboardData, ClipboardDataKind};

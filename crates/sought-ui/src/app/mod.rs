@@ -164,13 +164,24 @@ impl Sought {
             .as_ref()
             .map(|s| s.command_history.clone())
             .unwrap_or_default();
+        let preview_sessions = if config.preview.persist_sessions.persist_to_disk() {
+            saved_session
+                .as_ref()
+                .map(|s| s.preview_sessions.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         let mut appearance = Appearance::new(deps.palette, deps.icons);
         appearance.apply_color_config(&config.color);
 
+        let mut preview = PreviewState::new(deps.gestures);
+        preview.sessions = preview_sessions;
+
         let mut app = Self {
             windows: WindowState::new(main_window, deps.window_size),
-            preview: PreviewState::new(deps.gestures),
+            preview,
             dnd: DndState::new(deps.dnd),
             clipboard: ClipboardState::new(deps.clipboard),
             drives: DriveState::new(deps.drive_manager),
@@ -1349,6 +1360,39 @@ impl Sought {
             Message::SetQuickViewFollowHover(enabled) => {
                 self.config.preview.quick_view_follow_hover = enabled;
                 self.persist_config()
+            }
+            Message::SetPreviewTextWordWrap(enabled) => {
+                self.config.preview.text_word_wrap = enabled;
+                self.preview.propagate_config(&self.config.preview);
+                self.persist_config()
+            }
+            Message::SetPreviewCodeWordWrap(enabled) => {
+                self.config.preview.code_word_wrap = enabled;
+                self.preview.propagate_config(&self.config.preview);
+                self.persist_config()
+            }
+            Message::SetPreviewHexSigned(enabled) => {
+                self.config.preview.hex_inspector_signed = enabled;
+                self.preview.propagate_config(&self.config.preview);
+                self.persist_config()
+            }
+            Message::SetPreviewHexBigEndian(enabled) => {
+                self.config.preview.hex_inspector_big_endian = enabled;
+                self.preview.propagate_config(&self.config.preview);
+                self.persist_config()
+            }
+            Message::SetPreviewPersistSessions(mode) => {
+                self.windows.options.open_dropdown_count = 0;
+                self.config.preview.persist_sessions = mode;
+                if !mode.keep_in_memory() {
+                    self.preview.sessions.clear();
+                    return Task::batch([self.persist_config(), self.persist_session()]);
+                }
+                if mode.persist_to_disk() {
+                    return Task::batch([self.persist_config(), self.persist_session()]);
+                }
+                // Switching Permanently -> UntilClose clears on-disk copy while keeping RAM sessions.
+                Task::batch([self.persist_config(), self.persist_session()])
             }
             Message::ToggleQuickView => self.toggle_quick_view(),
             Message::QuickViewFocused => {

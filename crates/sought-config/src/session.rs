@@ -1,6 +1,7 @@
 use crate::SavedLocation;
 use serde::{Deserialize, Serialize};
 use sought_fs::{FileSystem, LocalFs, SortKey, SortOrder, SortSpec};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -107,6 +108,41 @@ pub struct PanelSession {
     pub sort: Vec<TabSortSession>,
 }
 
+/// Maximum number of per-file previewer sessions retained in `session.toml`.
+pub const MAX_PREVIEW_SESSIONS: usize = 100;
+
+/// Serializable per-viewer scroll, cursor, selection, and view state.
+///
+/// Scroll offsets and zoom use integer units (`px` / parts-per-million / permille)
+/// so [`SessionState`] keeps deriving `Eq` cleanly across TOML round-trips.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PreviewViewerState {
+    pub scroll_x_px: i32,
+    pub scroll_y_px: i32,
+    pub scroll_rel_ppm: u32,
+    pub byte_offset: Option<u64>,
+    pub cursor_line: Option<usize>,
+    pub cursor_col: Option<usize>,
+    pub anchor_line: Option<usize>,
+    pub anchor_col: Option<usize>,
+    pub hex_cursor: Option<usize>,
+    pub hex_anchor: Option<usize>,
+    pub hex_ascii_column: Option<bool>,
+    pub pdf_page: Option<usize>,
+    pub zoom_permille: Option<u32>,
+}
+
+/// Persisted previewer session for a single file (active viewer mode + per-mode state).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PreviewFileSession {
+    pub path: String,
+    pub active_mode: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub modes: BTreeMap<String, PreviewViewerState>,
+}
+
 /// Persisted session state across both browsing panels.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -115,6 +151,8 @@ pub struct SessionState {
     pub right: PanelSession,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command_history: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preview_sessions: Vec<PreviewFileSession>,
 }
 
 /// Abstract session persistence backend (allows mock stores in unit tests).
@@ -281,6 +319,7 @@ mod tests {
                 sort: Vec::new(),
             },
             command_history: vec!["cd ..".into(), "touch test.txt".into()],
+            preview_sessions: Vec::new(),
         };
 
         let raw = toml::to_string_pretty(&session).expect("serialize session");
@@ -349,6 +388,7 @@ mod tests {
                 sort: Vec::new(),
             },
             command_history: vec!["pwd".into(), "wc -l budget-2026.csv".into()],
+            preview_sessions: Vec::new(),
         };
         store.save(&session).expect("save session");
 
@@ -387,6 +427,7 @@ mod tests {
                 sort: Vec::new(),
             },
             command_history: Vec::new(),
+            preview_sessions: Vec::new(),
         };
         store.save(&first).expect("save first session");
 
@@ -424,6 +465,21 @@ mod tests {
                 sort: Vec::new(),
             },
             command_history: vec!["wget example.com".into()],
+            preview_sessions: vec![PreviewFileSession {
+                path: "/home/user/notes.md".to_string(),
+                active_mode: "Code".to_string(),
+                modes: BTreeMap::from([(
+                    "Markdown".to_string(),
+                    PreviewViewerState {
+                        scroll_y_px: 120,
+                        cursor_line: Some(3),
+                        cursor_col: Some(5),
+                        anchor_line: Some(3),
+                        anchor_col: Some(1),
+                        ..Default::default()
+                    },
+                )]),
+            }],
         };
         store.save(&second).expect("overwrite session");
 

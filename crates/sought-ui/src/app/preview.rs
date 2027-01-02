@@ -4,6 +4,7 @@ use super::tasks::spawn_blocking;
 use super::Sought;
 use crate::gestures::GesturePlatform;
 use iced::{window, Size, Task};
+use sought_config::{PreviewFileSession, MAX_PREVIEW_SESSIONS};
 use sought_preview::{
     default_registry, PreviewAction, PreviewMessage, PreviewRegistry, Previewer,
 };
@@ -29,6 +30,7 @@ pub struct PreviewState {
     pub gestures: Arc<dyn GesturePlatform>,
     pub windows: HashMap<window::Id, Previewer>,
     pub quick_view: Option<QuickViewState>,
+    pub sessions: Vec<PreviewFileSession>,
     last_quick_view_sync: Option<Instant>,
     quick_view_due: Option<Instant>,
 }
@@ -40,8 +42,31 @@ impl PreviewState {
             gestures,
             windows: HashMap::new(),
             quick_view: None,
+            sessions: Vec::new(),
             last_quick_view_sync: None,
             quick_view_due: None,
+        }
+    }
+
+    pub fn lookup_session(&self, path: &std::path::Path) -> Option<PreviewFileSession> {
+        let key = path.to_string_lossy();
+        self.sessions.iter().find(|s| s.path == key).cloned()
+    }
+
+    pub fn record_session(&mut self, session: PreviewFileSession) {
+        self.sessions.retain(|s| s.path != session.path);
+        self.sessions.insert(0, session);
+        if self.sessions.len() > MAX_PREVIEW_SESSIONS {
+            self.sessions.truncate(MAX_PREVIEW_SESSIONS);
+        }
+    }
+
+    pub fn propagate_config(&mut self, config: &sought_config::PreviewConfig) {
+        for previewer in self.windows.values_mut() {
+            previewer.set_config(config.clone());
+        }
+        if let Some(qv) = &mut self.quick_view {
+            qv.previewer.set_config(config.clone());
         }
     }
 
@@ -106,11 +131,17 @@ impl Sought {
         if entry.kind.is_dir_like() {
             return Task::none();
         }
-        let (previewer, load_task) = Previewer::open(
+        let saved = if self.config.preview.persist_sessions.keep_in_memory() {
+            self.preview.lookup_session(&entry.path)
+        } else {
+            None
+        };
+        let (previewer, load_task) = Previewer::open_with_session(
             Arc::clone(&self.preview.registry),
             fs,
             entry,
             self.config.preview.clone(),
+            saved,
         );
         let settings = window::Settings {
             size: Size::new(PREVIEW_WINDOW_WIDTH, PREVIEW_WINDOW_HEIGHT),
@@ -153,30 +184,55 @@ impl Sought {
     /// Close a standalone `F3` preview window and cancel its in-flight reads.
     pub(super) fn close_preview_window(&mut self, id: window::Id) -> Task<Message> {
         if let Some(previewer) = self.preview.windows.remove(&id) {
+            let persist_task = if self.config.preview.persist_sessions.keep_in_memory()
+                && let Some(snap) = previewer.snapshot_session()
+            {
+                self.preview.record_session(snap);
+                if self.config.preview.persist_sessions.persist_to_disk() {
+                    self.persist_session()
+                } else {
+                    Task::none()
+                }
+            } else {
+                Task::none()
+            };
             previewer.cancel();
             self.preview.gestures.detach_window(id);
             if self.windows.focused == Some(id) {
                 self.windows.focused = Some(self.windows.main);
             }
-            return window::close(id);
+            return Task::batch([persist_task, window::close(id)]);
         }
         Task::none()
     }
 
     /// Close inline Quick View, cancel any in-flight loads, and clear debounce state.
-    pub(super) fn close_quick_view(&mut self) {
+    pub(super) fn close_quick_view(&mut self) -> Task<Message> {
         self.preview.quick_view_due = None;
         self.preview.last_quick_view_sync = None;
         if let Some(qv) = self.preview.quick_view.take() {
+            let persist_task = if self.config.preview.persist_sessions.keep_in_memory()
+                && let Some(snap) = qv.previewer.snapshot_session()
+            {
+                self.preview.record_session(snap);
+                if self.config.preview.persist_sessions.persist_to_disk() {
+                    self.persist_session()
+                } else {
+                    Task::none()
+                }
+            } else {
+                Task::none()
+            };
             qv.previewer.cancel();
+            return persist_task;
         }
+        Task::none()
     }
 
     /// Toggle inline Quick View (`Ctrl+Q`) in the opposite panel.
     pub(super) fn toggle_quick_view(&mut self) -> Task<Message> {
         if self.preview.quick_view.is_some() {
-            self.close_quick_view();
-            return Task::none();
+            return self.close_quick_view();
         }
         self.preview.quick_view_due = None;
         self.preview.last_quick_view_sync = None;
@@ -187,11 +243,17 @@ impl Sought {
         let Some(entry) = entry else {
             return Task::none();
         };
-        let (previewer, load_task) = Previewer::open(
+        let saved = if self.config.preview.persist_sessions.keep_in_memory() {
+            self.preview.lookup_session(&entry.path)
+        } else {
+            None
+        };
+        let (previewer, load_task) = Previewer::open_with_session(
             Arc::clone(&self.preview.registry),
             fs,
             entry,
             self.config.preview.clone(),
+            saved,
         );
         self.preview.quick_view = Some(QuickViewState {
             previewer,
@@ -220,29 +282,49 @@ impl Sought {
             return Task::none();
         };
         let config = self.config.preview.clone();
+        let saved = if self.config.preview.persist_sessions.keep_in_memory() {
+            self.preview.lookup_session(&entry.path)
+        } else {
+            None
+        };
         let rapid = self
             .preview
             .last_quick_view_sync
             .is_some_and(|prev| now.saturating_duration_since(prev) < QUICK_VIEW_RAPID_THRESHOLD);
+        let mut outgoing_session = None;
+        let mut load_task = Task::none();
         if let Some(qv) = &mut self.preview.quick_view {
+            if self.config.preview.persist_sessions.keep_in_memory()
+                && qv.previewer.entry().path != entry.path
+            {
+                outgoing_session = qv.previewer.snapshot_session();
+            }
             if rapid {
-                let pending = qv.previewer.set_entry_deferred(fs, entry, config);
+                let pending = qv
+                    .previewer
+                    .set_entry_deferred_with_session(fs, entry, config, saved);
                 if pending {
                     self.preview.quick_view_due = Some(now + QUICK_VIEW_DEBOUNCE_DELAY);
                 } else if !qv.previewer.has_pending_load() {
                     self.preview.quick_view_due = None;
                 }
                 self.preview.last_quick_view_sync = Some(now);
-                return Task::none();
+            } else {
+                self.preview.quick_view_due = None;
+                self.preview.last_quick_view_sync = Some(now);
+                load_task = qv
+                    .previewer
+                    .set_entry_with_session(fs, entry, config, saved)
+                    .map(Message::QuickView);
             }
-            self.preview.quick_view_due = None;
-            self.preview.last_quick_view_sync = Some(now);
-            return qv
-                .previewer
-                .set_entry(fs, entry, config)
-                .map(Message::QuickView);
         }
-        Task::none()
+        if let Some(snap) = outgoing_session {
+            self.preview.record_session(snap);
+            if self.config.preview.persist_sessions.persist_to_disk() {
+                return Task::batch([self.persist_session(), load_task]);
+            }
+        }
+        load_task
     }
 
     /// Start any debounced Quick View load whose quiet period has elapsed at `now`.
@@ -260,41 +342,94 @@ impl Sought {
         Task::none()
     }
 
+    pub(super) fn apply_dirty_preview_config(
+        &mut self,
+        dirty: Option<sought_config::PreviewConfig>,
+    ) -> Task<Message> {
+        let Some(cfg) = dirty else {
+            return Task::none();
+        };
+        self.config.preview = cfg.clone();
+        self.preview.propagate_config(&cfg);
+        self.persist_config()
+    }
+
     pub(super) fn handle_preview_window_message(
         &mut self,
         id: window::Id,
         msg: PreviewMessage,
     ) -> Task<Message> {
-        let Some(previewer) = self.preview.windows.get_mut(&id) else {
-            return Task::none();
+        let mode_switched = matches!(msg, PreviewMessage::SelectModule(_));
+        let (action, dirty_cfg, session_snap) = {
+            let Some(previewer) = self.preview.windows.get_mut(&id) else {
+                return Task::none();
+            };
+            let action = previewer.update(msg);
+            let dirty = previewer.take_dirty_config();
+            let snap = if mode_switched && self.config.preview.persist_sessions.keep_in_memory() {
+                previewer.snapshot_session()
+            } else {
+                None
+            };
+            (action, dirty, snap)
         };
-        let action = previewer.update(msg);
-        match action {
+        let cfg_task = self.apply_dirty_preview_config(dirty_cfg);
+        let sess_task = if let Some(s) = session_snap {
+            self.preview.record_session(s);
+            if self.config.preview.persist_sessions.persist_to_disk() {
+                self.persist_session()
+            } else {
+                Task::none()
+            }
+        } else {
+            Task::none()
+        };
+        let action_task = match action {
             PreviewAction::None => Task::none(),
             PreviewAction::Task(t) => t.map(move |m| Message::PreviewWindow(id, m)),
             PreviewAction::Close => self.close_preview_window(id),
             PreviewAction::OpenUrl(url) => self.open_preview_url(url),
             PreviewAction::CopyText(text) => self.copy_preview_text(text),
             PreviewAction::CopyImagePng(png) => self.copy_preview_image_png(png),
-        }
+        };
+        Task::batch([cfg_task, sess_task, action_task])
     }
 
     pub(super) fn handle_quick_view_message(&mut self, msg: PreviewMessage) -> Task<Message> {
-        let Some(qv) = &mut self.preview.quick_view else {
-            return Task::none();
+        let mode_switched = matches!(msg, PreviewMessage::SelectModule(_));
+        let (action, dirty_cfg, session_snap) = {
+            let Some(qv) = &mut self.preview.quick_view else {
+                return Task::none();
+            };
+            let action = qv.previewer.update(msg);
+            let dirty = qv.previewer.take_dirty_config();
+            let snap = if mode_switched && self.config.preview.persist_sessions.keep_in_memory() {
+                qv.previewer.snapshot_session()
+            } else {
+                None
+            };
+            (action, dirty, snap)
         };
-        let action = qv.previewer.update(msg);
-        self.handle_quick_view_action(action)
+        let cfg_task = self.apply_dirty_preview_config(dirty_cfg);
+        let sess_task = if let Some(s) = session_snap {
+            self.preview.record_session(s);
+            if self.config.preview.persist_sessions.persist_to_disk() {
+                self.persist_session()
+            } else {
+                Task::none()
+            }
+        } else {
+            Task::none()
+        };
+        let action_task = self.handle_quick_view_action(action);
+        Task::batch([cfg_task, sess_task, action_task])
     }
 
     pub(super) fn handle_quick_view_action(&mut self, action: PreviewAction) -> Task<Message> {
         match action {
             PreviewAction::None => Task::none(),
             PreviewAction::Task(t) => t.map(Message::QuickView),
-            PreviewAction::Close => {
-                self.close_quick_view();
-                Task::none()
-            }
+            PreviewAction::Close => self.close_quick_view(),
             PreviewAction::OpenUrl(url) => self.open_preview_url(url),
             PreviewAction::CopyText(text) => self.copy_preview_text(text),
             PreviewAction::CopyImagePng(png) => self.copy_preview_image_png(png),

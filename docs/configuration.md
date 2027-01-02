@@ -90,6 +90,14 @@ size = 13
 [fonts.previewer]
 size = 13
 # family = "JetBrains Mono"
+
+[fonts.previewer_code]
+size = 13
+# family = "Fira Code"
+
+[fonts.previewer_prose]
+size = 13
+# family = "Inter"
 ```
 
 #### `[drives]`
@@ -125,11 +133,13 @@ All `[color]` settings can be changed live under **Configuration → Options →
 
 #### `[fonts]`
 
-Independent typeface and size settings for three UI areas, configured under **Configuration → Options → Appearance**:
+Independent typeface and size settings for five UI areas, configured under **Configuration → Options → Appearance**:
 
 - `[fonts.file_list]` — file panel rows (row height and icon size scale automatically with font size)
-- `[fonts.toolbar]` — menu bar, icon bar, and toolbar tooltips
-- `[fonts.previewer]` — preview header and text/code/hex viewer contents (line height scales automatically with font size)
+- `[fonts.toolbar]` — menu bar, icon bar, toolbar tooltips, and previewer header chrome (filename, size, MIME, mode tabs)
+- `[fonts.previewer]` — monospace font for Text and Hex (binary) preview modes (line height scales automatically with font size)
+- `[fonts.previewer_code]` — code font for Code mode and inline code / code blocks in Markdown & HTML
+- `[fonts.previewer_prose]` — proportional font for Markdown & HTML prose, headings, lists, tables, and image fallback labels
 
 Each subtable accepts:
 
@@ -174,6 +184,20 @@ Fixed-width columns in logical pixels; values changed through the Options slider
 
 #### `[file_operations]`
 Currently reserved (no options yet).
+
+#### `[preview]`
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `max_auto_load_mb` | `u32` | `50` | Maximum file size (in MiB, clamped to `1..=512`) auto-loaded by full-document viewers (Image, PDF, Markdown, HTML). |
+| `chunk_size_kb` | `u32` | `256` | Chunk size (in KiB, clamped to `16..=4096`) read per streaming step by Text and Hex viewers. |
+| `quick_view_tab_behavior` | `"swap_side"` \| `"focus_preview"` | `"swap_side"` | Action performed when pressing `Tab` while inline Quick View is active. |
+| `quick_view_follow_hover` | `bool` | `true` | Update inline Quick View when hovering over entries (with single-click cursor-follows-mouse). |
+| `text_word_wrap` | `bool` | `false` | Enable soft word wrap by default in the Text previewer (synced live when toggling `Wrap` / `W`). |
+| `code_word_wrap` | `bool` | `false` | Enable soft word wrap by default in the Code previewer (synced live when toggling `Wrap` / `W`). |
+| `hex_inspector_signed` | `bool` | `true` | Default Signed (`true`) vs. Unsigned (`false`) mode in the Hex Data Inspector (synced live when toggled). |
+| `hex_inspector_big_endian` | `bool` | `false` | Default Big-endian (`true`) vs. Little-endian (`false`) mode in the Hex Data Inspector (synced live when toggled). |
+| `persist_sessions` | `"never"` \| `"until_close"` \| `"permanently"` | `"never"` | Controls lifetime of per-file previewer state (selected mode, scroll position, cursor, and selection): `"never"` discards on previewer close, `"until_close"` keeps in memory until `sought` exits, and `"permanently"` persists under `preview_sessions` in `session.toml` (LRU-capped at 100 files). |
 
 ---
 

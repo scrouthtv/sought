@@ -250,6 +250,7 @@ fn capture_main_screen(palette: AppPalette, output_path: &Path) {
             sort: Vec::new(),
         },
         command_history: Vec::new(),
+        preview_sessions: Vec::new(),
     };
 
     let (mut app, init_task) = Sought::with_deps(AppDeps {
@@ -378,6 +379,7 @@ fn capture_quick_view_code(palette: AppPalette, output_path: &Path) {
             sort: Vec::new(),
         },
         command_history: Vec::new(),
+        preview_sessions: Vec::new(),
     };
 
     let (mut app, init_task) = Sought::with_deps(AppDeps {

@@ -36,6 +36,29 @@ pub(crate) fn run_preview_worker(
     })
 }
 
+/// Scroll a viewer's `scrollable` both immediately and once more after the next layout pass
+/// (~30 ms on a worker thread) so restored scroll offsets survive `Loading → Ready` transitions
+/// and newly opened `F3` windows where Iced has not yet mounted the `scrollable` widget.
+pub(crate) fn deferred_scroll_to(
+    scroll_id: &str,
+    generation: u64,
+    x: f32,
+    y: f32,
+) -> Task<PreviewEvent> {
+    let immediate = iced::widget::operation::scroll_to(
+        iced::widget::Id::from(scroll_id.to_string()),
+        iced::widget::operation::AbsoluteOffset { x, y },
+    );
+    let delayed = run_on_worker(
+        move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            PreviewEvent::ApplyScroll { generation, x, y }
+        },
+        move |_| PreviewEvent::ApplyScroll { generation, x, y },
+    );
+    Task::batch([immediate, delayed])
+}
+
 /// Read an initial chunk for Text or Hex viewers on the shared worker pool.
 pub fn read_chunk_task(
     ctx: &PreviewContext,

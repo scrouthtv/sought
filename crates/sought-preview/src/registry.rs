@@ -1,13 +1,26 @@
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::scrollable;
 use iced::{Element, Task};
-use sought_config::{FontSpec, PreviewConfig};
+use sought_config::{FontSpec, PreviewConfig, PreviewViewerState};
 use sought_fs::{FileEntry, FileSystem};
 use sought_theme::AppPalette;
 use std::any::Any;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+
+/// Font specifications supplied to the previewer and its viewers.
+#[derive(Debug, Clone, Copy)]
+pub struct PreviewFonts<'a> {
+    /// UI font for previewer header chrome (filename, size, MIME, mode tabs).
+    pub toolbar: &'a FontSpec,
+    /// Monospace font for Text and Hex (binary) preview modes.
+    pub mono: &'a FontSpec,
+    /// Code font for Code mode and inline code / code blocks in Markdown & HTML.
+    pub code: &'a FontSpec,
+    /// Proportional font for Markdown & HTML prose, headings, lists, tables, and image fallbacks.
+    pub prose: &'a FontSpec,
+}
 
 /// Which column is active for cursor/selection/copy inside the Hex viewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -132,6 +145,8 @@ pub enum PreviewEvent {
         generation: u64,
         payload: Arc<dyn Any + Send + Sync>,
     },
+    /// Deferred scroll restore applied after the newly mounted `scrollable` has been laid out.
+    ApplyScroll { generation: u64, x: f32, y: f32 },
     /// Link clicked in Markdown viewer.
     OpenUrl(String),
     /// Request switching to another matching module by index (e.g. from oversized prompt).
@@ -147,6 +162,7 @@ pub struct PreviewContext {
     pub path: PathBuf,
     pub mime: Option<String>,
     pub size_bytes: Option<u64>,
+    pub modified: Option<std::time::SystemTime>,
     pub config: PreviewConfig,
     pub generation: u64,
     pub cancel: Arc<AtomicBool>,
@@ -176,7 +192,7 @@ pub trait PreviewInstance {
     /// Sync current host keyboard modifiers (so Ctrl+Wheel zoom works reliably).
     fn set_modifiers(&mut self, _modifiers: Modifiers) {}
     /// Render the viewer body.
-    fn view(&self, palette: AppPalette, font: &FontSpec) -> Element<'_, PreviewEvent>;
+    fn view(&self, palette: AppPalette, fonts: PreviewFonts<'_>) -> Element<'_, PreviewEvent>;
     /// Optional status summary shown in the previewer footer.
     fn status_text(&self) -> String {
         String::new()
@@ -199,6 +215,26 @@ pub trait PreviewInstance {
     }
     /// Advance transient notification timers to `now`.
     fn tick_transient_feedback(&mut self, _now: std::time::Instant) {}
+    /// Capture current scroll position, cursor, selection, or viewer-specific position
+    /// so it can be preserved across mode switches and optional session persistence.
+    fn save_state(&self) -> Option<PreviewViewerState> {
+        None
+    }
+    /// Restore previously saved viewer state (scroll position, cursor, selection, etc.).
+    fn restore_state(
+        &mut self,
+        _ctx: &PreviewContext,
+        _state: PreviewViewerState,
+    ) -> Task<PreviewEvent> {
+        Task::none()
+    }
+    /// Apply updated persistent preview configuration to a live viewer instance.
+    fn apply_config(&mut self, _config: &PreviewConfig) {}
+    /// Write any user-changed persistent viewer option back into `config`.
+    /// Returns `true` if `config` was modified.
+    fn export_config(&self, _config: &mut PreviewConfig) -> bool {
+        false
+    }
 }
 
 /// Options controlling a headless [`PreviewModule::search_text`] call.

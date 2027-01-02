@@ -271,12 +271,14 @@ pub fn view_options_window<'a>(state: OptionsViewState<'a>) -> Element<'a, Messa
                     let dec_size = size_val.saturating_sub(1).max(MIN_FONT_SIZE);
                     let inc_size = size_val.saturating_add(1).min(MAX_FONT_SIZE);
                     let placeholder = match area {
-                        FontArea::Previewer => "Default monospace",
-                        FontArea::FileList | FontArea::Toolbar => "Default UI font",
+                        FontArea::Previewer | FontArea::PreviewerCode => "Default monospace",
+                        FontArea::FileList | FontArea::Toolbar | FontArea::PreviewerProse => {
+                            "Default UI font"
+                        }
                     };
 
                     let mut r = row![
-                        text(format!("{}:", area.label())).size(13).width(80),
+                        text(format!("{}:", area.label())).size(13).width(155),
                         text_input(placeholder, family_val)
                             .on_input(move |v| Message::SetFontFamily(area, v))
                             .size(13)
@@ -541,6 +543,39 @@ pub fn view_options_window<'a>(state: OptionsViewState<'a>) -> Element<'a, Messa
                 checkbox(config.preview.quick_view_follow_hover)
                     .label("Quick View follows mouse hover")
                     .on_toggle(Message::SetQuickViewFollowHover)
+                    .size(16)
+                    .text_size(13),
+                row![
+                    text("Remember previewer sessions:")
+                        .size(13)
+                        .color(to_color(palette.window_fg)),
+                    options_pick_list(
+                        sought_config::PreviewSessionPersistence::ALL,
+                        config.preview.persist_sessions,
+                        Message::SetPreviewPersistSessions,
+                        palette,
+                    ),
+                ]
+                .spacing(10)
+                .align_y(Vertical::Center),
+                checkbox(config.preview.text_word_wrap)
+                    .label("Word wrap in Text previewer")
+                    .on_toggle(Message::SetPreviewTextWordWrap)
+                    .size(16)
+                    .text_size(13),
+                checkbox(config.preview.code_word_wrap)
+                    .label("Word wrap in Code previewer")
+                    .on_toggle(Message::SetPreviewCodeWordWrap)
+                    .size(16)
+                    .text_size(13),
+                checkbox(config.preview.hex_inspector_signed)
+                    .label("Hex Data Inspector: Signed integers")
+                    .on_toggle(Message::SetPreviewHexSigned)
+                    .size(16)
+                    .text_size(13),
+                checkbox(config.preview.hex_inspector_big_endian)
+                    .label("Hex Data Inspector: Big-endian byte order")
+                    .on_toggle(Message::SetPreviewHexBigEndian)
                     .size(16)
                     .text_size(13),
                 row![

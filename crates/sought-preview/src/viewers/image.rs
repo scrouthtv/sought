@@ -1048,7 +1048,7 @@ impl PreviewInstance for ImageInstance {
         (false, Task::none())
     }
 
-    fn view(&self, palette: AppPalette, _font: &sought_config::FontSpec) -> Element<'_, PreviewEvent> {
+    fn view(&self, palette: AppPalette, _fonts: crate::PreviewFonts<'_>) -> Element<'_, PreviewEvent> {
         match &self.state {
             ImageState::Loading => centered_message("Loading image...", palette),
             ImageState::Progress { loaded, total } => {
@@ -1278,6 +1278,7 @@ mod tests {
             path: PathBuf::from("/photo.png"),
             mime: Some("image/png".to_string()),
             size_bytes: Some(128),
+            modified: None,
             config: sought_config::PreviewConfig::default(),
             generation: 1,
             cancel: Arc::new(AtomicBool::new(false)),

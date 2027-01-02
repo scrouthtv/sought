@@ -1,5 +1,6 @@
 use crate::registry::{
-    is_likely_binary, PreviewContext, PreviewEvent, PreviewInstance, PreviewModule, PreviewRegistry,
+    is_likely_binary, PreviewContext, PreviewEvent, PreviewFonts, PreviewInstance, PreviewModule,
+    PreviewRegistry,
 };
 use crate::stream::sniff_binary_sample;
 use crate::styles::{divider_style, panel_frame_style, tab_button_style, to_color, toolbar_style};
@@ -8,9 +9,10 @@ use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::{button, column, container, row, text, Space};
 use iced::{Background, Border, Element, Length, Padding, Task};
-use sought_config::{FontSpec, PreviewConfig};
+use sought_config::{PreviewConfig, PreviewFileSession, PreviewViewerState};
 use sought_fs::{format_size, FileEntry, FileSystem};
 use sought_theme::AppPalette;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -63,8 +65,12 @@ pub struct Previewer {
     active_idx: usize,
     instance: Option<Box<dyn PreviewInstance>>,
     generation_counter: u64,
+    base_scroll_id: String,
     pending_load: bool,
     copied_feedback: Option<(String, Instant)>,
+    mode_states: BTreeMap<String, PreviewViewerState>,
+    preferred_mode: Option<String>,
+    dirty_config: bool,
 }
 
 impl Previewer {
@@ -76,6 +82,18 @@ impl Previewer {
         entry: FileEntry,
         config: PreviewConfig,
     ) -> (Self, Task<PreviewMessage>) {
+        Self::open_with_session(registry, fs, entry, config, None)
+    }
+
+    /// Create a new [`Previewer`] targeting `entry` on `fs`, optionally seeding saved
+    /// per-mode states and preferred viewer mode from `session`.
+    pub fn open_with_session(
+        registry: Arc<PreviewRegistry>,
+        fs: Arc<dyn FileSystem>,
+        entry: FileEntry,
+        config: PreviewConfig,
+        session: Option<PreviewFileSession>,
+    ) -> (Self, Task<PreviewMessage>) {
         let scroll_num = NEXT_SCROLL_ID.fetch_add(1, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         let matching_modules = if entry.kind.is_dir_like() {
@@ -83,15 +101,24 @@ impl Previewer {
         } else {
             registry.matching_for(entry.mime_type.as_deref(), &entry)
         };
+        let (mode_states, preferred_mode) = match session {
+            Some(s) => (
+                s.modes,
+                (!s.active_mode.is_empty()).then_some(s.active_mode),
+            ),
+            None => (BTreeMap::new(), None),
+        };
+        let base_scroll_id = format!("sought-preview-scroll-{scroll_num}");
         let ctx = PreviewContext {
             fs,
             path: entry.path.clone(),
             mime: entry.mime_type.clone(),
             size_bytes: entry.size_bytes,
+            modified: entry.modified,
             config,
             generation: 1,
             cancel,
-            scroll_id: format!("sought-preview-scroll-{scroll_num}"),
+            scroll_id: base_scroll_id.clone(),
         };
         let mut previewer = Self {
             registry,
@@ -101,8 +128,12 @@ impl Previewer {
             active_idx: 0,
             instance: None,
             generation_counter: 1,
+            base_scroll_id,
             pending_load: false,
             copied_feedback: None,
+            mode_states,
+            preferred_mode,
+            dirty_config: false,
         };
         let task = previewer.start_initial_load();
         (previewer, task)
@@ -116,7 +147,18 @@ impl Previewer {
         entry: FileEntry,
         config: PreviewConfig,
     ) -> Task<PreviewMessage> {
-        if !self.set_entry_deferred(fs, entry, config) {
+        self.set_entry_with_session(fs, entry, config, None)
+    }
+
+    /// Replace the previewed entry immediately with an optional saved session.
+    pub fn set_entry_with_session(
+        &mut self,
+        fs: Arc<dyn FileSystem>,
+        entry: FileEntry,
+        config: PreviewConfig,
+        session: Option<PreviewFileSession>,
+    ) -> Task<PreviewMessage> {
+        if !self.set_entry_deferred_with_session(fs, entry, config, session) {
             return Task::none();
         }
         self.start_pending_load()
@@ -133,6 +175,17 @@ impl Previewer {
         fs: Arc<dyn FileSystem>,
         entry: FileEntry,
         config: PreviewConfig,
+    ) -> bool {
+        self.set_entry_deferred_with_session(fs, entry, config, None)
+    }
+
+    /// Deferred variant of [`Self::set_entry_with_session`].
+    pub fn set_entry_deferred_with_session(
+        &mut self,
+        fs: Arc<dyn FileSystem>,
+        entry: FileEntry,
+        config: PreviewConfig,
+        session: Option<PreviewFileSession>,
     ) -> bool {
         let same_path = Arc::ptr_eq(&self.ctx.fs, &fs) && self.entry.path == entry.path;
         if same_path && self.entry.mime_type == entry.mime_type {
@@ -157,18 +210,27 @@ impl Previewer {
             self.entry = entry;
             self.ctx.mime = self.entry.mime_type.clone();
             self.ctx.size_bytes = self.entry.size_bytes;
+            self.ctx.modified = self.entry.modified;
             self.ctx.config = config;
             return false;
         }
         self.cancel();
         self.generation_counter += 1;
         let cancel = Arc::new(AtomicBool::new(false));
+        let (mode_states, preferred_mode) = match session {
+            Some(s) => (
+                s.modes,
+                (!s.active_mode.is_empty()).then_some(s.active_mode),
+            ),
+            None => (BTreeMap::new(), None),
+        };
         self.matching_modules = new_matching;
         self.ctx = PreviewContext {
             fs,
             path: entry.path.clone(),
             mime: entry.mime_type.clone(),
             size_bytes: entry.size_bytes,
+            modified: entry.modified,
             config,
             generation: self.generation_counter,
             cancel,
@@ -178,6 +240,9 @@ impl Previewer {
         self.active_idx = 0;
         self.instance = None;
         self.copied_feedback = None;
+        self.mode_states = mode_states;
+        self.preferred_mode = preferred_mode;
+        self.dirty_config = false;
         self.pending_load = !self.entry.kind.is_dir_like() && !self.matching_modules.is_empty();
         self.pending_load
     }
@@ -308,9 +373,72 @@ impl Previewer {
         self.matching_modules.get(self.active_idx).map(|m| m.label())
     }
 
+    /// Snapshot the current file's active mode and all saved per-mode states for persistence.
+    pub fn snapshot_session(&self) -> Option<PreviewFileSession> {
+        if self.entry.kind.is_dir_like() || self.matching_modules.is_empty() {
+            return None;
+        }
+        let active_mode = self.active_module_label()?.to_string();
+        let mut modes = self.mode_states.clone();
+        if let Some(instance) = &self.instance
+            && let Some(state) = instance.save_state()
+        {
+            modes.insert(active_mode.clone(), state);
+        }
+        Some(PreviewFileSession {
+            path: self.entry.path.to_string_lossy().into_owned(),
+            active_mode,
+            modes,
+        })
+    }
+
+    /// Apply an updated [`PreviewConfig`] to this previewer and its active viewer instance.
+    pub fn set_config(&mut self, config: PreviewConfig) {
+        self.ctx.config = config;
+        if let Some(instance) = &mut self.instance {
+            instance.apply_config(&self.ctx.config);
+        }
+    }
+
+    /// Return the updated [`PreviewConfig`] if a viewer option was toggled since the last check.
+    pub fn take_dirty_config(&mut self) -> Option<PreviewConfig> {
+        if self.dirty_config {
+            self.dirty_config = false;
+            Some(self.ctx.config.clone())
+        } else {
+            None
+        }
+    }
+
+    fn sync_dirty_config(&mut self) {
+        if let Some(instance) = &self.instance
+            && instance.export_config(&mut self.ctx.config)
+        {
+            self.dirty_config = true;
+        }
+    }
+
+    fn save_active_mode_state(&mut self) {
+        if let (Some(label), Some(instance)) =
+            (self.active_module_label(), self.instance.as_ref())
+            && let Some(state) = instance.save_state()
+        {
+            self.mode_states.insert(label.to_string(), state);
+        }
+    }
+
     fn start_initial_load(&mut self) -> Task<PreviewMessage> {
         if self.entry.kind.is_dir_like() || self.matching_modules.is_empty() {
             return Task::none();
+        }
+        // Prefer a saved session mode when it still matches this file.
+        if let Some(preferred) = self.preferred_mode.take()
+            && let Some(idx) = self
+                .matching_modules
+                .iter()
+                .position(|m| m.label() == preferred)
+        {
+            return self.activate_module(idx);
         }
         // If a specialized viewer (priority > 10) matched, start it immediately without sniffing.
         if self.matching_modules[0].priority() > 10 {
@@ -345,16 +473,25 @@ impl Previewer {
         let Some(module) = self.matching_modules.get(idx).cloned() else {
             return Task::none();
         };
+        self.save_active_mode_state();
         self.pending_load = false;
         self.ctx.cancel.store(true, Ordering::Release);
         self.generation_counter += 1;
         self.ctx.generation = self.generation_counter;
         self.ctx.cancel = Arc::new(AtomicBool::new(false));
+        self.ctx.scroll_id = format!("{}-{}", self.base_scroll_id, module.label());
         self.active_idx = idx;
         let mut instance = module.create();
-        let task = instance.start(&self.ctx).map(PreviewMessage::Event);
+        let start_task = instance.start(&self.ctx).map(PreviewMessage::Event);
+        let restore_task = if let Some(saved) = self.mode_states.get(module.label()).cloned() {
+            instance
+                .restore_state(&self.ctx, saved)
+                .map(PreviewMessage::Event)
+        } else {
+            Task::none()
+        };
         self.instance = Some(instance);
-        task
+        Task::batch([start_task, restore_task])
     }
 
     /// Process a [`PreviewMessage`] and return any host [`PreviewAction`].
@@ -412,9 +549,22 @@ impl Previewer {
                 }
                 PreviewAction::None
             }
+            PreviewMessage::Event(PreviewEvent::ApplyScroll { generation, x, y }) => {
+                if generation == self.ctx.generation {
+                    let task = iced::widget::operation::scroll_to(
+                        iced::widget::Id::from(self.ctx.scroll_id.clone()),
+                        iced::widget::operation::AbsoluteOffset { x, y },
+                    )
+                    .map(PreviewMessage::Event);
+                    PreviewAction::Task(task)
+                } else {
+                    PreviewAction::None
+                }
+            }
             PreviewMessage::Event(ev) => {
                 if let Some(instance) = &mut self.instance {
                     let task = instance.update(&self.ctx, ev).map(PreviewMessage::Event);
+                    self.sync_dirty_config();
                     PreviewAction::Task(task)
                 } else {
                     PreviewAction::None
@@ -428,6 +578,7 @@ impl Previewer {
         if let Some(instance) = &mut self.instance {
             let (handled, task) = instance.handle_key(&self.ctx, &key, modifiers);
             if handled {
+                self.sync_dirty_config();
                 return PreviewAction::Task(task.map(PreviewMessage::Event));
             }
         }
@@ -468,10 +619,10 @@ impl Previewer {
         &self,
         palette: AppPalette,
         mode: PreviewHostMode,
-        font: &FontSpec,
+        fonts: PreviewFonts<'_>,
     ) -> Element<'_, PreviewMessage> {
-        let font_size = font.clamped_size() as f32;
-        let ui_font = crate::resolve_optional_font(font);
+        let font_size = fonts.toolbar.clamped_size() as f32;
+        let ui_font = crate::resolve_optional_font(fonts.toolbar);
         let mut header_name = text(self.entry.display_file_name())
             .size(font_size)
             .color(to_color(palette.window_fg));
@@ -565,7 +716,7 @@ impl Previewer {
             .center_y(Length::Fill)
             .into()
         } else if let Some(instance) = &self.instance {
-            instance.view(palette, font).map(PreviewMessage::Event)
+            instance.view(palette, fonts).map(PreviewMessage::Event)
         } else {
             container(
                 text("Loading preview...")

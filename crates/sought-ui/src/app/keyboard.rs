@@ -35,9 +35,16 @@ impl Sought {
 
         // Route keys to a focused standalone F3 preview window first.
         if let Some(focused_id) = self.windows.focused
-            && let Some(previewer) = self.preview.windows.get_mut(&focused_id)
+            && self.preview.windows.contains_key(&focused_id)
         {
-            return match previewer.handle_key(key, modifiers) {
+            let (action, dirty_cfg) = {
+                let previewer = self.preview.windows.get_mut(&focused_id).unwrap();
+                let action = previewer.handle_key(key, modifiers);
+                let dirty = previewer.take_dirty_config();
+                (action, dirty)
+            };
+            let cfg_task = self.apply_dirty_preview_config(dirty_cfg);
+            let action_task = match action {
                 PreviewAction::None => Task::none(),
                 PreviewAction::Task(t) => t.map(move |m| Message::PreviewWindow(focused_id, m)),
                 PreviewAction::Close => self.close_preview_window(focused_id),
@@ -45,6 +52,7 @@ impl Sought {
                 PreviewAction::CopyText(text) => self.copy_preview_text(text),
                 PreviewAction::CopyImagePng(png) => self.copy_preview_image_png(png),
             };
+            return Task::batch([cfg_task, action_task]);
         }
 
         // Ignore main-window shortcuts while a modal dialog, progress window, or non-modal
@@ -70,9 +78,16 @@ impl Sought {
             {
                 return self.toggle_quick_view();
             }
-            if let Some(qv) = &mut self.preview.quick_view {
-                let action = qv.previewer.handle_key(key, modifiers);
-                return self.handle_quick_view_action(action);
+            if self.preview.quick_view.is_some() {
+                let (action, dirty_cfg) = {
+                    let qv = self.preview.quick_view.as_mut().unwrap();
+                    let action = qv.previewer.handle_key(key, modifiers);
+                    let dirty = qv.previewer.take_dirty_config();
+                    (action, dirty)
+                };
+                let cfg_task = self.apply_dirty_preview_config(dirty_cfg);
+                let action_task = self.handle_quick_view_action(action);
+                return Task::batch([cfg_task, action_task]);
             }
         }
 

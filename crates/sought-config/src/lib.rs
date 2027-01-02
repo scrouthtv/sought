@@ -2,8 +2,9 @@ mod saved_location;
 pub use saved_location::{NativePath, SavedLayer, SavedLocation, SavedPath, SavedRoot, UnavailableLocation};
 pub mod session;
 pub use session::{
-    MemorySessionStore, NullSessionStore, PanelSession, SessionState, SessionStore,
-    TabHistorySession, TabSortKey, TabSortOrder, TabSortSession, TomlSessionStore,
+    MemorySessionStore, NullSessionStore, PanelSession, PreviewFileSession, PreviewViewerState,
+    SessionState, SessionStore, TabHistorySession, TabSortKey, TabSortOrder, TabSortSession,
+    TomlSessionStore, MAX_PREVIEW_SESSIONS,
 };
 
 use serde::{Deserialize, Serialize};
@@ -257,8 +258,12 @@ pub const MAX_FONT_SIZE: u16 = 32;
 pub const DEFAULT_FILE_LIST_FONT_SIZE: u16 = 13;
 /// Default font size for the toolbar / menu bar area.
 pub const DEFAULT_TOOLBAR_FONT_SIZE: u16 = 13;
-/// Default font size for the previewer area.
+/// Default font size for the previewer area (Text / Hex monospace).
 pub const DEFAULT_PREVIEWER_FONT_SIZE: u16 = 13;
+/// Default font size for the previewer code area (Code mode & Markdown/HTML code blocks).
+pub const DEFAULT_PREVIEWER_CODE_FONT_SIZE: u16 = 13;
+/// Default font size for the previewer prose area (Markdown / HTML prose & headings).
+pub const DEFAULT_PREVIEWER_PROSE_FONT_SIZE: u16 = 13;
 
 /// Selectable UI area for independent font configuration under `[fonts]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -266,18 +271,28 @@ pub enum FontArea {
     FileList,
     Toolbar,
     Previewer,
+    PreviewerCode,
+    PreviewerProse,
 }
 
 impl FontArea {
     /// All configurable font areas in display order.
-    pub const ALL: &'static [Self] = &[Self::FileList, Self::Toolbar, Self::Previewer];
+    pub const ALL: &'static [Self] = &[
+        Self::FileList,
+        Self::Toolbar,
+        Self::Previewer,
+        Self::PreviewerCode,
+        Self::PreviewerProse,
+    ];
 
     /// Human-readable label shown in Options → Appearance.
     pub fn label(self) -> &'static str {
         match self {
             Self::FileList => "File List",
             Self::Toolbar => "Toolbar",
-            Self::Previewer => "Previewer",
+            Self::Previewer => "Previewer (Text / Hex)",
+            Self::PreviewerCode => "Previewer (Code)",
+            Self::PreviewerProse => "Markdown / HTML",
         }
     }
 
@@ -287,6 +302,8 @@ impl FontArea {
             Self::FileList => DEFAULT_FILE_LIST_FONT_SIZE,
             Self::Toolbar => DEFAULT_TOOLBAR_FONT_SIZE,
             Self::Previewer => DEFAULT_PREVIEWER_FONT_SIZE,
+            Self::PreviewerCode => DEFAULT_PREVIEWER_CODE_FONT_SIZE,
+            Self::PreviewerProse => DEFAULT_PREVIEWER_PROSE_FONT_SIZE,
         }
     }
 }
@@ -346,6 +363,8 @@ pub struct FontsConfig {
     pub file_list: FontSpec,
     pub toolbar: FontSpec,
     pub previewer: FontSpec,
+    pub previewer_code: FontSpec,
+    pub previewer_prose: FontSpec,
 }
 
 impl Default for FontsConfig {
@@ -354,6 +373,8 @@ impl Default for FontsConfig {
             file_list: FontSpec::with_size(DEFAULT_FILE_LIST_FONT_SIZE),
             toolbar: FontSpec::with_size(DEFAULT_TOOLBAR_FONT_SIZE),
             previewer: FontSpec::with_size(DEFAULT_PREVIEWER_FONT_SIZE),
+            previewer_code: FontSpec::with_size(DEFAULT_PREVIEWER_CODE_FONT_SIZE),
+            previewer_prose: FontSpec::with_size(DEFAULT_PREVIEWER_PROSE_FONT_SIZE),
         }
     }
 }
@@ -365,6 +386,8 @@ impl FontsConfig {
             FontArea::FileList => &self.file_list,
             FontArea::Toolbar => &self.toolbar,
             FontArea::Previewer => &self.previewer,
+            FontArea::PreviewerCode => &self.previewer_code,
+            FontArea::PreviewerProse => &self.previewer_prose,
         }
     }
 
@@ -374,6 +397,8 @@ impl FontsConfig {
             FontArea::FileList => &mut self.file_list,
             FontArea::Toolbar => &mut self.toolbar,
             FontArea::Previewer => &mut self.previewer,
+            FontArea::PreviewerCode => &mut self.previewer_code,
+            FontArea::PreviewerProse => &mut self.previewer_prose,
         }
     }
 
@@ -417,6 +442,44 @@ pub const MIN_CHUNK_SIZE_KB: u32 = 16;
 /// Maximum allowed streaming chunk size (in KiB) for Text and Hex previewers.
 pub const MAX_CHUNK_SIZE_KB: u32 = 4096;
 
+/// Lifetime of saved per-file previewer sessions (active mode, scroll position, cursor, selection).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewSessionPersistence {
+    /// Do not save or restore previewer state across previewer restarts.
+    #[default]
+    Never,
+    /// Keep previewer state in memory while `sought` is running; discard when `sought` exits.
+    UntilClose,
+    /// Persist previewer state in `session.toml` across `sought` restarts.
+    Permanently,
+}
+
+impl PreviewSessionPersistence {
+    /// All selectable modes in display order.
+    pub const ALL: &'static [Self] = &[Self::Never, Self::UntilClose, Self::Permanently];
+
+    /// Whether previewer sessions should be kept in memory across previewer restarts.
+    pub fn keep_in_memory(self) -> bool {
+        matches!(self, Self::UntilClose | Self::Permanently)
+    }
+
+    /// Whether previewer sessions should be persisted to `session.toml` across app restarts.
+    pub fn persist_to_disk(self) -> bool {
+        matches!(self, Self::Permanently)
+    }
+}
+
+impl fmt::Display for PreviewSessionPersistence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Never => f.write_str("Never"),
+            Self::UntilClose => f.write_str("Until sought is closed"),
+            Self::Permanently => f.write_str("Permanently"),
+        }
+    }
+}
+
 /// `[preview]` configuration section.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -430,6 +493,16 @@ pub struct PreviewConfig {
     pub quick_view_tab_behavior: QuickViewTabBehavior,
     /// Update inline Quick View when hovering over entries (with single-click cursor-follows-mouse).
     pub quick_view_follow_hover: bool,
+    /// Soft word wrap in the Text previewer (`W` / Wrap button).
+    pub text_word_wrap: bool,
+    /// Soft word wrap in the Code previewer (`W` / Wrap button).
+    pub code_word_wrap: bool,
+    /// Signed (`true`) vs. unsigned (`false`) interpretation in Hex Data Inspector.
+    pub hex_inspector_signed: bool,
+    /// Big-endian (`true`) vs. little-endian (`false`) interpretation in Hex Data Inspector.
+    pub hex_inspector_big_endian: bool,
+    /// How long to retain per-file previewer sessions (`never`, `until_close`, or `permanently`).
+    pub persist_sessions: PreviewSessionPersistence,
 }
 
 impl Default for PreviewConfig {
@@ -439,6 +512,11 @@ impl Default for PreviewConfig {
             chunk_size_kb: 256,
             quick_view_tab_behavior: QuickViewTabBehavior::SwapSide,
             quick_view_follow_hover: true,
+            text_word_wrap: false,
+            code_word_wrap: false,
+            hex_inspector_signed: true,
+            hex_inspector_big_endian: false,
+            persist_sessions: PreviewSessionPersistence::Never,
         }
     }
 }
@@ -1075,10 +1153,22 @@ fn collect_unknown_keys(root: &toml::Table) -> Vec<String> {
                 check_section_keys(
                     "fonts",
                     value,
-                    &["file_list", "toolbar", "previewer"],
+                    &[
+                        "file_list",
+                        "toolbar",
+                        "previewer",
+                        "previewer_code",
+                        "previewer_prose",
+                    ],
                     &mut warnings,
                 );
-                for sub in ["file_list", "toolbar", "previewer"] {
+                for sub in [
+                    "file_list",
+                    "toolbar",
+                    "previewer",
+                    "previewer_code",
+                    "previewer_prose",
+                ] {
                     if let Some(sub_val) = value.as_table().and_then(|t| t.get(sub)) {
                         check_section_keys(
                             &format!("fonts.{sub}"),
@@ -1098,6 +1188,11 @@ fn collect_unknown_keys(root: &toml::Table) -> Vec<String> {
                         "chunk_size_kb",
                         "quick_view_tab_behavior",
                         "quick_view_follow_hover",
+                        "text_word_wrap",
+                        "code_word_wrap",
+                        "hex_inspector_signed",
+                        "hex_inspector_big_endian",
+                        "persist_sessions",
                     ],
                     &mut warnings,
                 );
@@ -1550,6 +1645,14 @@ size = 11
 [fonts.previewer]
 family = "JetBrains Mono"
 size = 16
+
+[fonts.previewer_code]
+family = "Fira Code"
+size = 14
+
+[fonts.previewer_prose]
+family = "Noto Serif"
+size = 17
 "#;
         let parsed = parse_config_toml(toml).expect("valid fonts toml");
         assert!(
@@ -1566,6 +1669,16 @@ size = 16
             Some("JetBrains Mono")
         );
         assert_eq!(parsed.config.fonts.previewer.clamped_size(), 16);
+        assert_eq!(
+            parsed.config.fonts.previewer_code.trimmed_family(),
+            Some("Fira Code")
+        );
+        assert_eq!(parsed.config.fonts.previewer_code.clamped_size(), 14);
+        assert_eq!(
+            parsed.config.fonts.previewer_prose.trimmed_family(),
+            Some("Noto Serif")
+        );
+        assert_eq!(parsed.config.fonts.previewer_prose.clamped_size(), 17);
 
         let serialized = toml::to_string_pretty(&parsed.config).expect("serialize");
         let reparsed = parse_config_toml(&serialized).expect("reparse");
@@ -1577,7 +1690,7 @@ size = 16
         assert_eq!(FontSpec::with_size(99).clamped_size(), MAX_FONT_SIZE);
 
         let unknown = parse_config_toml(
-            "[fonts]\nextra = 1\n[fonts.file_list]\nbogus = true\n",
+            "[fonts]\nextra = 1\n[fonts.file_list]\nbogus = true\n[fonts.previewer_code]\nbad = 2\n[fonts.previewer_prose]\nfoo = 3\n",
         )
         .expect("valid toml");
         assert!(unknown.warnings.iter().any(|w| w.contains("fonts.extra")));
@@ -1585,5 +1698,69 @@ size = 16
             .warnings
             .iter()
             .any(|w| w.contains("fonts.file_list.bogus")));
+        assert!(unknown
+            .warnings
+            .iter()
+            .any(|w| w.contains("fonts.previewer_code.bad")));
+        assert!(unknown
+            .warnings
+            .iter()
+            .any(|w| w.contains("fonts.previewer_prose.foo")));
+    }
+
+    #[test]
+    fn preview_options_round_trip_without_warnings() {
+        let raw = r#"
+[preview]
+max_auto_load_mb = 64
+chunk_size_kb = 512
+quick_view_tab_behavior = "focus_preview"
+quick_view_follow_hover = false
+text_word_wrap = true
+code_word_wrap = true
+hex_inspector_signed = false
+hex_inspector_big_endian = true
+persist_sessions = "permanently"
+"#;
+        let parsed = parse_config_toml(raw).expect("valid preview config");
+        assert!(
+            parsed.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            parsed.warnings
+        );
+        assert!(parsed.config.preview.text_word_wrap);
+        assert!(parsed.config.preview.code_word_wrap);
+        assert!(!parsed.config.preview.hex_inspector_signed);
+        assert!(parsed.config.preview.hex_inspector_big_endian);
+        assert_eq!(
+            parsed.config.preview.persist_sessions,
+            PreviewSessionPersistence::Permanently
+        );
+
+        let serialized = toml::to_string_pretty(&parsed.config).expect("serialize");
+        let reparsed = parse_config_toml(&serialized).expect("reparse");
+        assert!(reparsed.warnings.is_empty());
+        assert_eq!(reparsed.config.preview, parsed.config.preview);
+
+        // Omitting new keys falls back to defaults (persist_sessions defaults to Never).
+        let defaults = parse_config_toml("[preview]\n").expect("defaults");
+        assert!(!defaults.config.preview.text_word_wrap);
+        assert!(!defaults.config.preview.code_word_wrap);
+        assert!(defaults.config.preview.hex_inspector_signed);
+        assert!(!defaults.config.preview.hex_inspector_big_endian);
+        assert_eq!(
+            defaults.config.preview.persist_sessions,
+            PreviewSessionPersistence::Never
+        );
+
+        let until_close = parse_config_toml("[preview]\npersist_sessions = \"until_close\"\n")
+            .expect("until_close");
+        assert!(until_close.warnings.is_empty());
+        assert_eq!(
+            until_close.config.preview.persist_sessions,
+            PreviewSessionPersistence::UntilClose
+        );
+        assert!(until_close.config.preview.persist_sessions.keep_in_memory());
+        assert!(!until_close.config.preview.persist_sessions.persist_to_disk());
     }
 }

@@ -102,7 +102,22 @@ max_auto_load_mb = 50
 chunk_size_kb = 256
 quick_view_tab_behavior = "swap_side" # or "focus_preview"
 quick_view_follow_hover = true
+text_word_wrap = false
+code_word_wrap = false
+hex_inspector_signed = true
+hex_inspector_big_endian = false
+persist_sessions = "never" # or "until_close" / "permanently"
 ```
+
+- **Mode-switch state preservation**: switching between viewers for the same file (e.g. Markdown ↔ Code ↔ Text ↔ Hex) saves and restores each mode's scroll position, cursor, and selection using per-module scroll IDs and deferred post-layout scroll restoration.
+- **Font configuration (`[fonts]`)**: configured under **Configuration → Options → Appearance** with zero hardcoded family names:
+  - `[fonts.toolbar]` — previewer header chrome (filename, size, MIME, mode tabs)
+  - `[fonts.previewer]` — monospace font for **Text** and **Hex** (default: `Font::MONOSPACE`)
+  - `[fonts.previewer_code]` — code font for **Code** mode and inline code / code blocks in **Markdown** & **HTML** (default: `Font::MONOSPACE`)
+  - `[fonts.previewer_prose]` — proportional font for **Markdown** & **HTML** prose, headings, lists, tables, and image fallbacks (default: `Font::DEFAULT`)
+- **Persistent viewer options**: toggling `Wrap` (`W`) in Text or Code and `Signed`/`Unsigned` or `LE`/`BE` in Hex persists immediately to `config.toml` and propagates across open previewers.
+- **Session persistence**: `persist_sessions` supports `"never"` (default), `"until_close"` (kept in memory until `sought` exits), and `"permanently"` (stored in `session.toml`, LRU-capped at 100 files, across `sought` restarts).
+- **Code syntax cache**: `Code` stores compact 12-byte `u32` byte-range spans referencing sanitized display lines (zero per-token heap `String` allocations) and caches completed documents in an in-memory **24 MiB** LRU cache (**8 MiB** max per entry, keyed by path, size, and modification time).
 
 ---
 

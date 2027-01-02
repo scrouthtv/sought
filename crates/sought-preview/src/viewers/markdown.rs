@@ -11,6 +11,7 @@ use iced::keyboard::{Key, Modifiers};
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::widget::{column, container, markdown, scrollable, text, Id, Space};
 use iced::{Element, Font, Length, Padding, Task};
+use sought_config::PreviewViewerState;
 use sought_fs::{format_size, FileEntry};
 use sought_theme::AppPalette;
 use std::cell::{Cell, RefCell};
@@ -261,6 +262,8 @@ fn visible_item_range(
 
 pub(crate) struct SelectableMarkdownViewer<'b> {
     pub(crate) palette: AppPalette,
+    pub(crate) prose_font: Font,
+    pub(crate) code_font: Font,
     pub(crate) cursor: &'b TextCursorState,
     pub(crate) block_lens: &'b [usize],
     pub(crate) next_idx: Cell<usize>,
@@ -365,6 +368,7 @@ impl<'a> markdown::Viewer<'a, PreviewEvent> for SelectableMarkdownViewer<'a> {
         };
         container(
             text(label)
+                .font(self.prose_font)
                 .size(settings.text_size.0 * 0.9)
                 .color(to_color(self.palette.muted_fg)),
         )
@@ -387,7 +391,7 @@ impl<'a> markdown::Viewer<'a, PreviewEvent> for SelectableMarkdownViewer<'a> {
             markdown::HeadingLevel::H4 => base * 1.15,
             _ => base * 1.05,
         };
-        self.render_block(md_text, settings, size, Font::DEFAULT, true)
+        self.render_block(md_text, settings, size, self.prose_font, true)
     }
 
     fn paragraph(
@@ -395,7 +399,13 @@ impl<'a> markdown::Viewer<'a, PreviewEvent> for SelectableMarkdownViewer<'a> {
         settings: markdown::Settings,
         md_text: &markdown::Text,
     ) -> Element<'a, PreviewEvent> {
-        self.render_block(md_text, settings, settings.text_size.0, Font::DEFAULT, false)
+        self.render_block(
+            md_text,
+            settings,
+            settings.text_size.0,
+            self.prose_font,
+            false,
+        )
     }
 
     fn code_block(
@@ -411,7 +421,7 @@ impl<'a> markdown::Viewer<'a, PreviewEvent> for SelectableMarkdownViewer<'a> {
                 line,
                 settings,
                 settings.text_size.0 * 0.92,
-                Font::MONOSPACE,
+                self.code_font,
                 false,
             ));
         }
@@ -445,6 +455,7 @@ pub(crate) struct MarkdownDocView {
     pub(crate) viewport_height: f32,
     pub(crate) content_height: f32,
     pub(crate) cursor: TextCursorState,
+    pub(crate) pending_restore: Option<PreviewViewerState>,
 }
 
 impl MarkdownDocView {
@@ -454,6 +465,53 @@ impl MarkdownDocView {
         self.scroll_rel_y = 0.0;
         self.content_height = 0.0;
         self.cursor.reset();
+        self.pending_restore = None;
+    }
+
+    pub(crate) fn save_state(&self, has_doc: bool) -> Option<PreviewViewerState> {
+        if !has_doc {
+            return None;
+        }
+        let (anchor_line, anchor_col) = self
+            .cursor
+            .anchor
+            .map(|a| (Some(a.line), Some(a.col)))
+            .unwrap_or((None, None));
+        Some(PreviewViewerState {
+            scroll_y_px: self.scroll_y.round() as i32,
+            scroll_rel_ppm: (self.scroll_rel_y.clamp(0.0, 1.0) * 1_000_000.0).round() as u32,
+            cursor_line: Some(self.cursor.cursor.line),
+            cursor_col: Some(self.cursor.cursor.col),
+            anchor_line,
+            anchor_col,
+            ..Default::default()
+        })
+    }
+
+    pub(crate) fn apply_saved_state(
+        &mut self,
+        doc: &ParsedMarkdownDoc,
+        generation: u64,
+        state: PreviewViewerState,
+    ) -> Task<PreviewEvent> {
+        let count = doc.blocks.len();
+        let lens = &doc.block_lens;
+        let len_at = |i: usize| lens.get(i).copied().unwrap_or(0);
+        if let Some(line) = state.cursor_line {
+            let col = state.cursor_col.unwrap_or(0);
+            self.cursor.cursor = self.cursor.clamp_pos(TextPos { line, col }, count, len_at);
+        }
+        if let (Some(al), Some(ac)) = (state.anchor_line, state.anchor_col) {
+            let anchor = self
+                .cursor
+                .clamp_pos(TextPos { line: al, col: ac }, count, len_at);
+            self.cursor.anchor = (anchor != self.cursor.cursor).then_some(anchor);
+        } else {
+            self.cursor.anchor = None;
+        }
+        self.scroll_y = state.scroll_y_px.max(0) as f32;
+        self.scroll_rel_y = (state.scroll_rel_ppm as f32 / 1_000_000.0).clamp(0.0, 1.0);
+        crate::stream::deferred_scroll_to(&self.scroll_id, generation, 0.0, self.scroll_y)
     }
 
     pub(crate) fn handle_cursor_event(
@@ -771,22 +829,36 @@ impl MarkdownDocView {
         (false, Task::none())
     }
 
-    pub(crate) fn view_doc<'a>(
-        &'a self,
-        doc: &'a ParsedMarkdownDoc,
+    pub(crate) fn markdown_style_for_fonts(
         palette: AppPalette,
-        font: &sought_config::FontSpec,
-        #[cfg(feature = "image")] local_images: Option<
-            &'a std::collections::HashMap<String, LocalImageHandle>,
-        >,
-    ) -> Element<'a, PreviewEvent> {
+        fonts: crate::PreviewFonts<'_>,
+    ) -> (markdown::Style, Font, Font, f32) {
         let md_theme = if palette.is_dark {
             iced::Theme::Dark
         } else {
             iced::Theme::Light
         };
-        let style = markdown::Style::from_palette(md_theme.palette());
-        let text_size = (font.clamped_size() as f32).max(10.0);
+        let prose_font = crate::resolve_font(fonts.prose, Font::DEFAULT);
+        let code_font = crate::resolve_font(fonts.code, Font::MONOSPACE);
+        let text_size = (fonts.prose.clamped_size() as f32).max(10.0);
+        let mut style = markdown::Style::from_palette(md_theme.palette());
+        style.font = prose_font;
+        style.inline_code_font = code_font;
+        style.code_block_font = code_font;
+        (style, prose_font, code_font, text_size)
+    }
+
+    pub(crate) fn view_doc<'a>(
+        &'a self,
+        doc: &'a ParsedMarkdownDoc,
+        palette: AppPalette,
+        fonts: crate::PreviewFonts<'_>,
+        #[cfg(feature = "image")] local_images: Option<
+            &'a std::collections::HashMap<String, LocalImageHandle>,
+        >,
+    ) -> Element<'a, PreviewEvent> {
+        let (style, prose_font, code_font, text_size) =
+            Self::markdown_style_for_fonts(palette, fonts);
         let settings = markdown::Settings::with_text_size(text_size, style);
 
         let vp_h = if self.viewport_height > 0.0 {
@@ -800,6 +872,8 @@ impl MarkdownDocView {
 
         let viewer = SelectableMarkdownViewer {
             palette,
+            prose_font,
+            code_font,
             cursor: &self.cursor,
             block_lens: &doc.block_lens,
             next_idx: Cell::new(start_block),
@@ -901,6 +975,28 @@ impl PreviewInstance for MarkdownInstance {
         self.doc_view.cursor.clear_selection();
     }
 
+    fn save_state(&self) -> Option<PreviewViewerState> {
+        self.doc_view.save_state(self.doc().is_some())
+    }
+
+    fn restore_state(
+        &mut self,
+        ctx: &PreviewContext,
+        state: PreviewViewerState,
+    ) -> Task<PreviewEvent> {
+        let doc = match &self.state {
+            MarkdownState::Ready(d) => Some(d),
+            _ => None,
+        };
+        match doc {
+            Some(d) => self.doc_view.apply_saved_state(d, ctx.generation, state),
+            None => {
+                self.doc_view.pending_restore = Some(state);
+                Task::none()
+            }
+        }
+    }
+
     fn update(&mut self, ctx: &PreviewContext, event: PreviewEvent) -> Task<PreviewEvent> {
         match event {
             PreviewEvent::DocumentProgress {
@@ -953,7 +1049,14 @@ impl PreviewInstance for MarkdownInstance {
                     .and_then(|p| p.0.lock().ok().and_then(|mut g| g.take()))
                 {
                     self.doc_view.cursor.reset();
+                    let restore_task = self
+                        .doc_view
+                        .pending_restore
+                        .take()
+                        .map(|st| self.doc_view.apply_saved_state(&parsed, generation, st))
+                        .unwrap_or_else(Task::none);
                     self.state = MarkdownState::Ready(parsed);
+                    return restore_task;
                 }
                 Task::none()
             }
@@ -1001,7 +1104,7 @@ impl PreviewInstance for MarkdownInstance {
     fn view(
         &self,
         palette: AppPalette,
-        font: &sought_config::FontSpec,
+        fonts: crate::PreviewFonts<'_>,
     ) -> Element<'_, PreviewEvent> {
         match &self.state {
             MarkdownState::Loading => centered_message("Loading markdown...", palette),
@@ -1033,7 +1136,7 @@ impl PreviewInstance for MarkdownInstance {
             MarkdownState::Ready(doc) => self.doc_view.view_doc(
                 doc,
                 palette,
-                font,
+                fonts,
                 #[cfg(feature = "image")]
                 None,
             ),
@@ -1065,6 +1168,7 @@ mod tests {
             path: std::path::PathBuf::from("/README.md"),
             mime: Some("text/markdown".to_string()),
             size_bytes: Some(64),
+            modified: None,
             config: sought_config::PreviewConfig::default(),
             generation: 1,
             cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1132,5 +1236,62 @@ mod tests {
         assert_eq!(bl, 500);
         assert!(bt > 0.0);
         assert_eq!(bb, 0.0);
+    }
+
+    #[test]
+    fn markdown_style_uses_prose_and_code_fonts() {
+        let palette = AppPalette::default_dark();
+        let toolbar = sought_config::FontSpec {
+            family: Some("Toolbar Font".into()),
+            size: 11,
+        };
+        let mono = sought_config::FontSpec {
+            family: Some("Mono Font".into()),
+            size: 12,
+        };
+        let code = sought_config::FontSpec {
+            family: Some("Code Font".into()),
+            size: 14,
+        };
+        let prose = sought_config::FontSpec {
+            family: Some("Prose Font".into()),
+            size: 17,
+        };
+        let (style, prose_font, code_font, text_size) = MarkdownDocView::markdown_style_for_fonts(
+            palette,
+            crate::PreviewFonts {
+                toolbar: &toolbar,
+                mono: &mono,
+                code: &code,
+                prose: &prose,
+            },
+        );
+        assert_eq!(style.font, prose_font);
+        assert_eq!(
+            prose_font.family,
+            iced::font::Family::Name("Prose Font")
+        );
+        assert_eq!(style.inline_code_font, code_font);
+        assert_eq!(style.code_block_font, code_font);
+        assert_eq!(code_font.family, iced::font::Family::Name("Code Font"));
+        assert_eq!(text_size, 17.0);
+
+        // Unset families fall back to Font::DEFAULT / Font::MONOSPACE.
+        let default_spec = sought_config::FontSpec::with_size(13);
+        let (def_style, def_prose, def_code, def_size) = MarkdownDocView::markdown_style_for_fonts(
+            palette,
+            crate::PreviewFonts {
+                toolbar: &default_spec,
+                mono: &default_spec,
+                code: &default_spec,
+                prose: &default_spec,
+            },
+        );
+        assert_eq!(def_prose, Font::DEFAULT);
+        assert_eq!(def_code, Font::MONOSPACE);
+        assert_eq!(def_style.font, Font::DEFAULT);
+        assert_eq!(def_style.inline_code_font, Font::MONOSPACE);
+        assert_eq!(def_style.code_block_font, Font::MONOSPACE);
+        assert_eq!(def_size, 13.0);
     }
 }

@@ -25,6 +25,7 @@ use iced::widget::{column, container, row, scrollable, text, Id, Space};
 use iced::{
     Background, Border, Element, Event, Font, Length, Padding, Point, Rectangle, Shadow, Size, Task,
 };
+use sought_config::{PreviewConfig, PreviewViewerState};
 use sought_fs::{format_size, FileEntry};
 use sought_theme::{AppPalette, Rgb, SyntaxPalette};
 use std::cell::RefCell;
@@ -56,6 +57,106 @@ const CONTENT_H_PADDING: f32 = 20.0;
 const INITIAL_LEX_LINES: usize = 800;
 /// Lines highlighted per background batch on `WorkerLane::SlowIo`.
 const LEX_BATCH_LINES: usize = 1500;
+/// Total RAM budget for the in-memory LRU syntax-highlighting cache.
+const CODE_HIGHLIGHT_CACHE_TOTAL_BYTES: usize = 24 * 1024 * 1024;
+/// Maximum single-file size admitted to the in-memory syntax-highlighting cache.
+const CODE_HIGHLIGHT_CACHE_MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CodeCacheKey {
+    path: std::path::PathBuf,
+    size_bytes: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl CodeCacheKey {
+    fn from_ctx(ctx: &PreviewContext) -> Option<Self> {
+        let size_bytes = ctx.size_bytes?;
+        Some(Self {
+            path: ctx.path.clone(),
+            size_bytes,
+            modified: ctx.modified,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct CachedCodeDoc {
+    syntax_name: String,
+    bytes_loaded: u64,
+    total_size: Option<u64>,
+    eof: bool,
+    plain_lines: Arc<Vec<String>>,
+    line_char_lens: Arc<Vec<usize>>,
+    max_line_chars: usize,
+    lines: Arc<Vec<Vec<HighlightedSpan>>>,
+    approx_bytes: usize,
+    last_used: u64,
+}
+
+fn estimate_code_doc_bytes(
+    plain_lines: &[String],
+    line_char_lens: &[usize],
+    lines: &[Vec<HighlightedSpan>],
+) -> usize {
+    let text_bytes: usize = plain_lines
+        .iter()
+        .map(|s| std::mem::size_of::<String>() + s.capacity())
+        .sum();
+    let lens_bytes = std::mem::size_of_val(line_char_lens);
+    let spans_bytes: usize = lines
+        .iter()
+        .map(|v| std::mem::size_of::<Vec<HighlightedSpan>>() + v.capacity() * std::mem::size_of::<HighlightedSpan>())
+        .sum();
+    text_bytes + lens_bytes + spans_bytes
+}
+
+#[derive(Default)]
+struct CodeHighlightCache {
+    entries: HashMap<CodeCacheKey, CachedCodeDoc>,
+    total_bytes: usize,
+    clock: u64,
+}
+
+impl CodeHighlightCache {
+    fn get(&mut self, key: &CodeCacheKey) -> Option<CachedCodeDoc> {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = tick;
+        Some(entry.clone())
+    }
+
+    fn insert(&mut self, key: CodeCacheKey, mut doc: CachedCodeDoc) {
+        if doc.approx_bytes > CODE_HIGHLIGHT_CACHE_MAX_ENTRY_BYTES {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
+        }
+        while self.total_bytes + doc.approx_bytes > CODE_HIGHLIGHT_CACHE_TOTAL_BYTES
+            && let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            if let Some(evicted) = self.entries.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.approx_bytes);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        doc.last_used = self.clock;
+        self.total_bytes += doc.approx_bytes;
+        self.entries.insert(key, doc);
+    }
+}
+
+static CODE_HIGHLIGHT_CACHE: OnceLock<Mutex<CodeHighlightCache>> = OnceLock::new();
+
+fn code_highlight_cache() -> &'static Mutex<CodeHighlightCache> {
+    CODE_HIGHLIGHT_CACHE.get_or_init(|| Mutex::new(CodeHighlightCache::default()))
+}
 
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 static SYNTAX_WARMUP_STARTED: AtomicBool = AtomicBool::new(false);
@@ -469,12 +570,31 @@ fn scope_matchers() -> &'static ScopeMatchers {
 }
 
 /// A single styled text run within a highlighted line.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A compact syntax-highlighted span referencing a byte range within the sanitized display line
+/// (`plain_lines[line_idx]`), eliminating per-token heap `String` allocations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HighlightedSpan {
-    pub text: String,
+    /// Start byte offset within the sanitized display line.
+    pub start: u32,
+    /// Exclusive end byte offset within the sanitized display line.
+    pub end: u32,
     pub role: SyntaxRole,
     pub bold: bool,
     pub italic: bool,
+}
+
+impl HighlightedSpan {
+    /// Safely slice this span's text out of `line`, returning `""` if out of bounds or not on
+    /// valid UTF-8 char boundaries.
+    #[inline]
+    pub fn slice<'a>(&self, line: &'a str) -> &'a str {
+        let s = (self.start as usize).min(line.len());
+        let e = (self.end as usize).min(line.len());
+        if s >= e {
+            return "";
+        }
+        line.get(s..e).unwrap_or("")
+    }
 }
 
 /// Map a TextMate scope stack to a semantic [`SyntaxRole`] plus font emphasis with zero heap
@@ -625,12 +745,18 @@ impl LexerState {
     /// Highlight an already-sanitized single display line (≤ `MAX_DISPLAY_LINE_CHARS`).
     fn highlight_sanitized_line(&mut self, sanitized: &str, char_count: usize) -> Vec<HighlightedSpan> {
         if char_count >= MAX_DISPLAY_LINE_CHARS {
-            return vec![HighlightedSpan {
-                text: sanitized.to_string(),
-                role: SyntaxRole::Plain,
-                bold: false,
-                italic: false,
-            }];
+            let end = u32::try_from(sanitized.len()).unwrap_or(u32::MAX);
+            return if end == 0 {
+                Vec::new()
+            } else {
+                vec![HighlightedSpan {
+                    start: 0,
+                    end,
+                    role: SyntaxRole::Plain,
+                    bold: false,
+                    italic: false,
+                }]
+            };
         }
         let ss = syntax_set();
         self.scratch_line.clear();
@@ -647,9 +773,12 @@ impl LexerState {
         let mut spans: Vec<HighlightedSpan> = Vec::new();
         let mut cursor = 0usize;
         for (byte_idx, op) in ops {
-            let clamped = byte_idx.min(max_len);
+            let mut clamped = byte_idx.min(max_len);
+            while clamped > cursor && !line_ref.is_char_boundary(clamped) {
+                clamped -= 1;
+            }
             if clamped > cursor {
-                push_span(&mut spans, &line_ref[cursor..clamped], &self.scopes);
+                push_span(&mut spans, cursor, clamped, &self.scopes);
                 cursor = clamped;
             }
             if matches!(
@@ -660,7 +789,7 @@ impl LexerState {
             }
         }
         if cursor < max_len {
-            push_span(&mut spans, &line_ref[cursor..max_len], &self.scopes);
+            push_span(&mut spans, cursor, max_len, &self.scopes);
         }
         spans
     }
@@ -695,11 +824,12 @@ impl LexerState {
                 cur.push(ch);
                 count += 1;
                 if count >= MAX_DISPLAY_LINE_CHARS {
-                    let text_chunk = std::mem::take(&mut cur);
-                    let plain = text_chunk.clone();
+                    let plain = std::mem::take(&mut cur);
+                    let end = u32::try_from(plain.len()).unwrap_or(u32::MAX);
                     out.push((
                         vec![HighlightedSpan {
-                            text: text_chunk,
+                            start: 0,
+                            end,
                             role: SyntaxRole::Plain,
                             bold: false,
                             italic: false,
@@ -711,15 +841,16 @@ impl LexerState {
                 }
             }
             if !cur.is_empty() {
-                let plain = cur.clone();
+                let end = u32::try_from(cur.len()).unwrap_or(u32::MAX);
                 out.push((
                     vec![HighlightedSpan {
-                        text: cur,
+                        start: 0,
+                        end,
                         role: SyntaxRole::Plain,
                         bold: false,
                         italic: false,
                     }],
-                    plain,
+                    cur,
                     count,
                 ));
             }
@@ -740,10 +871,12 @@ impl LexerState {
         let mut cursor = 0usize;
 
         for (byte_idx, op) in ops {
-            let clamped = byte_idx.min(max_len);
+            let mut clamped = byte_idx.min(max_len);
+            while clamped > cursor && !sanitized.is_char_boundary(clamped) {
+                clamped -= 1;
+            }
             if clamped > cursor {
-                let slice = &sanitized[cursor..clamped];
-                push_span(&mut spans, slice, &self.scopes);
+                push_span(&mut spans, cursor, clamped, &self.scopes);
                 cursor = clamped;
             }
             if matches!(
@@ -754,7 +887,7 @@ impl LexerState {
             }
         }
         if cursor < max_len {
-            push_span(&mut spans, &sanitized[cursor..max_len], &self.scopes);
+            push_span(&mut spans, cursor, max_len, &self.scopes);
         }
 
         vec![(spans, sanitized.clone(), char_count)]
@@ -830,21 +963,29 @@ impl LexerState {
     }
 }
 
-fn push_span(spans: &mut Vec<HighlightedSpan>, text: &str, scopes: &ScopeStack) {
-    if text.is_empty() {
+fn push_span(spans: &mut Vec<HighlightedSpan>, start: usize, end: usize, scopes: &ScopeStack) {
+    if start >= end {
         return;
     }
+    let Ok(start_u32) = u32::try_from(start) else {
+        return;
+    };
+    let Ok(end_u32) = u32::try_from(end) else {
+        return;
+    };
     let (role, bold, italic) = classify_scope(scopes);
     if let Some(last) = spans.last_mut()
+        && last.end == start_u32
         && last.role == role
         && last.bold == bold
         && last.italic == italic
     {
-        last.text.push_str(text);
+        last.end = end_u32;
         return;
     }
     spans.push(HighlightedSpan {
-        text: text.to_string(),
+        start: start_u32,
+        end: end_u32,
         role,
         bold,
         italic,
@@ -1128,7 +1269,7 @@ struct CodeInstance {
     loading: bool,
     error: Option<String>,
     syntax_name: String,
-    lines: Vec<Vec<HighlightedSpan>>,
+    lines: Arc<Vec<Vec<HighlightedSpan>>>,
     plain_lines: Arc<Vec<String>>,
     line_char_lens: Arc<Vec<usize>>,
     max_line_chars: usize,
@@ -1144,13 +1285,70 @@ struct CodeInstance {
     word_wrap: bool,
     scroll_id: String,
     cursor: TextCursorState,
+    pending_restore: Option<PreviewViewerState>,
+    cache_hit: bool,
 }
 
 impl CodeInstance {
+    fn apply_saved_state(&mut self, generation: u64, state: PreviewViewerState) -> Task<PreviewEvent> {
+        let count = self.plain_lines.len();
+        let lens = &self.line_char_lens;
+        let len_at = |i: usize| lens.get(i).copied().unwrap_or(0);
+        if let Some(line) = state.cursor_line {
+            let col = state.cursor_col.unwrap_or(0);
+            self.cursor.cursor = self.cursor.clamp_pos(TextPos { line, col }, count, len_at);
+        }
+        if let (Some(al), Some(ac)) = (state.anchor_line, state.anchor_col) {
+            let anchor = self
+                .cursor
+                .clamp_pos(TextPos { line: al, col: ac }, count, len_at);
+            self.cursor.anchor = (anchor != self.cursor.cursor).then_some(anchor);
+        } else {
+            self.cursor.anchor = None;
+        }
+        self.scroll_x = if self.word_wrap {
+            0.0
+        } else {
+            state.scroll_x_px.max(0) as f32
+        };
+        self.scroll_y = state.scroll_y_px.max(0) as f32;
+        crate::stream::deferred_scroll_to(&self.scroll_id, generation, self.scroll_x, self.scroll_y)
+    }
+
+    fn store_in_cache(&self, ctx: &PreviewContext) {
+        if self.cache_hit || self.lines.len() < self.plain_lines.len() {
+            return;
+        }
+        let Some(key) = CodeCacheKey::from_ctx(ctx) else {
+            return;
+        };
+        let approx_bytes =
+            estimate_code_doc_bytes(&self.plain_lines, &self.line_char_lens, &self.lines);
+        if approx_bytes > CODE_HIGHLIGHT_CACHE_MAX_ENTRY_BYTES {
+            return;
+        }
+        let doc = CachedCodeDoc {
+            syntax_name: self.syntax_name.clone(),
+            bytes_loaded: self.bytes_loaded,
+            total_size: self.total_size,
+            eof: self.eof,
+            plain_lines: Arc::clone(&self.plain_lines),
+            line_char_lens: Arc::clone(&self.line_char_lens),
+            max_line_chars: self.max_line_chars,
+            lines: Arc::clone(&self.lines),
+            approx_bytes,
+            last_used: 0,
+        };
+        if let Ok(mut cache) = code_highlight_cache().lock() {
+            cache.insert(key, doc);
+        }
+    }
+
     fn schedule_next_lex_batch(&mut self, ctx: &PreviewContext) -> Task<PreviewEvent> {
         let start = self.lines.len();
         if start >= self.plain_lines.len() {
             self.lexer = None;
+            self.store_in_cache(ctx);
             return Task::none();
         }
         let Some(lexer) = self.lexer.take() else {
@@ -1263,19 +1461,86 @@ impl CodeInstance {
 impl PreviewInstance for CodeInstance {
     fn start(&mut self, ctx: &PreviewContext) -> Task<PreviewEvent> {
         self.scroll_id = ctx.scroll_id.clone();
+        self.word_wrap = ctx.config.code_word_wrap;
         self.error = None;
+        self.content_height = 0.0;
+        self.cursor.reset();
+        self.lexer = None;
+        self.pending_restore = None;
+        self.cache_hit = false;
+
+        if let Some(key) = CodeCacheKey::from_ctx(ctx)
+            && let Ok(mut cache) = code_highlight_cache().lock()
+            && let Some(cached) = cache.get(&key)
+        {
+            self.bytes_loaded = cached.bytes_loaded;
+            self.total_size = cached.total_size;
+            self.eof = cached.eof;
+            self.loading = false;
+            self.syntax_name = cached.syntax_name;
+            self.plain_lines = cached.plain_lines;
+            self.line_char_lens = cached.line_char_lens;
+            self.max_line_chars = cached.max_line_chars;
+            self.lines = cached.lines;
+            self.cache_hit = true;
+            return Task::none();
+        }
+
         self.bytes_loaded = 0;
         self.eof = false;
         self.loading = true;
-        self.content_height = 0.0;
-        self.lines.clear();
+        self.lines = Arc::new(Vec::new());
         self.plain_lines = Arc::new(Vec::new());
         self.line_char_lens = Arc::new(Vec::new());
         self.max_line_chars = 0;
-        self.cursor.reset();
-        self.lexer = None;
         self.syntax_name.clear();
         load_code_initial_task(ctx)
+    }
+
+    fn save_state(&self) -> Option<PreviewViewerState> {
+        if self.plain_lines.is_empty() && !self.cache_hit {
+            return None;
+        }
+        let (anchor_line, anchor_col) = self
+            .cursor
+            .anchor
+            .map(|a| (Some(a.line), Some(a.col)))
+            .unwrap_or((None, None));
+        Some(PreviewViewerState {
+            scroll_x_px: self.scroll_x.round() as i32,
+            scroll_y_px: self.scroll_y.round() as i32,
+            cursor_line: Some(self.cursor.cursor.line),
+            cursor_col: Some(self.cursor.cursor.col),
+            anchor_line,
+            anchor_col,
+            ..Default::default()
+        })
+    }
+
+    fn restore_state(
+        &mut self,
+        ctx: &PreviewContext,
+        state: PreviewViewerState,
+    ) -> Task<PreviewEvent> {
+        if !self.plain_lines.is_empty() {
+            self.apply_saved_state(ctx.generation, state)
+        } else {
+            self.pending_restore = Some(state);
+            Task::none()
+        }
+    }
+
+    fn apply_config(&mut self, config: &PreviewConfig) {
+        self.word_wrap = config.code_word_wrap;
+    }
+
+    fn export_config(&self, config: &mut PreviewConfig) -> bool {
+        if config.code_word_wrap != self.word_wrap {
+            config.code_word_wrap = self.word_wrap;
+            true
+        } else {
+            false
+        }
     }
 
     fn set_modifiers(&mut self, modifiers: Modifiers) {
@@ -1317,12 +1582,18 @@ impl PreviewInstance for CodeInstance {
                             self.eof = eof;
                             self.syntax_name = syntax_name;
                             self.max_line_chars = char_lens.iter().copied().max().unwrap_or(0);
-                            self.lines = lines;
+                            self.lines = Arc::new(lines);
                             self.plain_lines = plain_lines;
                             self.line_char_lens = char_lens;
                             self.cursor.reset();
                             self.lexer = lexer;
-                            return self.schedule_next_lex_batch(ctx);
+                            let restore_task = self
+                                .pending_restore
+                                .take()
+                                .map(|st| self.apply_saved_state(generation, st))
+                                .unwrap_or_else(Task::none);
+                            let lex_task = self.schedule_next_lex_batch(ctx);
+                            return Task::batch([restore_task, lex_task]);
                         }
                         CodeChunkPayload::LexBatch {
                             start_line,
@@ -1330,7 +1601,7 @@ impl PreviewInstance for CodeInstance {
                             lexer,
                         } => {
                             if start_line == self.lines.len() {
-                                self.lines.extend(lines);
+                                Arc::make_mut(&mut self.lines).extend(lines);
                             }
                             self.lexer = lexer;
                             return self.schedule_next_lex_batch(ctx);
@@ -1646,7 +1917,8 @@ impl PreviewInstance for CodeInstance {
         (false, Task::none())
     }
 
-    fn view(&self, palette: AppPalette, font_spec: &sought_config::FontSpec) -> Element<'_, PreviewEvent> {
+    fn view(&self, palette: AppPalette, fonts: crate::PreviewFonts<'_>) -> Element<'_, PreviewEvent> {
+        let font_spec = fonts.code;
         let base_font = crate::resolve_font(font_spec, Font::MONOSPACE);
         let font_size = font_spec.clamped_size() as f32;
         let gutter_size = (font_size - 1.0).max(8.0);
@@ -1717,10 +1989,15 @@ impl PreviewInstance for CodeInstance {
                 .align_x(Horizontal::Right)
                 .padding(Padding::from([0, 8]));
 
+                let plain = &self.plain_lines[idx];
                 let runs: Vec<StyledRun> = if let Some(line_spans) = self.lines.get(idx) {
                     line_spans
                         .iter()
-                        .map(|s| {
+                        .filter_map(|s| {
+                            let text = s.slice(plain);
+                            if text.is_empty() {
+                                return None;
+                            }
                             let mut font = base_font;
                             if s.bold {
                                 font.weight = iced::font::Weight::Bold;
@@ -1728,18 +2005,18 @@ impl PreviewInstance for CodeInstance {
                             if s.italic {
                                 font.style = iced::font::Style::Italic;
                             }
-                            StyledRun {
-                                text: s.text.clone(),
+                            Some(StyledRun {
+                                text: text.to_string(),
                                 font,
                                 size: font_size,
                                 color: to_color(s.role.color(syntax_palette)),
                                 link: None,
-                            }
+                            })
                         })
                         .collect()
                 } else {
                     vec![StyledRun {
-                        text: self.plain_lines[idx].clone(),
+                        text: plain.clone(),
                         font: base_font,
                         size: font_size,
                         color: to_color(palette.view_fg),
@@ -1946,7 +2223,7 @@ impl CodeLineCache {
                         font.style = iced::font::Style::Italic;
                     }
                     StyledRun {
-                        text: s.text.clone(),
+                        text: s.slice(plain).to_string(),
                         font,
                         size: font_size,
                         color: to_color(s.role.color(syntax_palette)),
@@ -2460,12 +2737,15 @@ mod tests {
     #[test]
     fn lexer_sanitizes_control_and_bidi_chars_and_wraps_long_lines() {
         let syntax = detect_syntax(Path::new("/a/lib.rs"), "rs", None).unwrap();
+        let payload = "let s = \"a\x1Eb\rc\u{2029}d — 🚀\";\t\n";
         let mut lexer = LexerState::new(syntax);
-
-        let payload = "let s = \"a\x1Eb\rc\u{2029}d\";\t\n";
-        let lines = lexer.push_bytes(payload.as_bytes(), true);
-        assert_eq!(lines.len(), 1);
-        let joined: String = lines[0].iter().map(|s| s.text.as_str()).collect();
+        let out = lexer
+            .push_bytes_cancellable(payload.as_bytes(), true, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        let (spans, plain, _) = &out[0];
+        let joined: String = spans.iter().map(|s| s.slice(plain)).collect();
+        assert_eq!(&joined, plain);
         assert!(!joined.chars().any(is_unsafe_display_char));
         assert!(joined.ends_with("    "));
 
@@ -2483,20 +2763,67 @@ mod tests {
         let mut lexer = LexerState::new(syntax);
 
         let md = "# Title\n\nSome **bold** and *italic* and `code` and [link](https://example.com)\n> quote\n- item\n";
-        let lines = lexer.push_bytes(md.as_bytes(), true);
+        let out = lexer
+            .push_bytes_cancellable(md.as_bytes(), true, &AtomicBool::new(false))
+            .unwrap();
 
-        assert!(lines[0]
+        assert!(out[0].0
             .iter()
             .any(|s| s.role == SyntaxRole::Keyword && s.bold));
-        assert!(lines[2].iter().any(|s| s.bold && s.text.contains("bold")));
-        assert!(lines[2].iter().any(|s| s.italic && s.text.contains("italic")));
-        assert!(lines[2]
+        let line2_plain = &out[2].1;
+        assert!(out[2].0.iter().any(|s| s.bold && s.slice(line2_plain).contains("bold")));
+        assert!(out[2].0.iter().any(|s| s.italic && s.slice(line2_plain).contains("italic")));
+        assert!(out[2].0
             .iter()
-            .any(|s| s.role == SyntaxRole::String && s.text.contains("code")));
-        assert!(lines[2]
+            .any(|s| s.role == SyntaxRole::String && s.slice(line2_plain).contains("code")));
+        assert!(out[2].0
             .iter()
-            .any(|s| s.role == SyntaxRole::Function && s.text.contains("https://example.com")));
-        assert!(lines[3].iter().any(|s| s.role == SyntaxRole::Comment));
-        assert!(lines[4].iter().any(|s| s.role == SyntaxRole::Operator));
+            .any(|s| s.role == SyntaxRole::Function && s.slice(line2_plain).contains("https://example.com")));
+        assert!(out[3].0.iter().any(|s| s.role == SyntaxRole::Comment));
+        assert!(out[4].0.iter().any(|s| s.role == SyntaxRole::Operator));
+    }
+
+    #[test]
+    fn code_highlight_cache_hits_and_evicts() {
+        let mut cache = CodeHighlightCache::default();
+        let key1 = CodeCacheKey {
+            path: std::path::PathBuf::from("/a.rs"),
+            size_bytes: 10,
+            modified: None,
+        };
+        let key2 = CodeCacheKey {
+            path: std::path::PathBuf::from("/a.rs"),
+            size_bytes: 11,
+            modified: None,
+        };
+        let doc = CachedCodeDoc {
+            syntax_name: "Rust".to_string(),
+            bytes_loaded: 10,
+            total_size: Some(10),
+            eof: true,
+            plain_lines: Arc::new(vec!["fn main(){}".to_string()]),
+            line_char_lens: Arc::new(vec![11]),
+            max_line_chars: 11,
+            lines: Arc::new(vec![vec![HighlightedSpan {
+                start: 0,
+                end: 2,
+                role: SyntaxRole::Keyword,
+                bold: false,
+                italic: false,
+            }]]),
+            approx_bytes: 128,
+            last_used: 0,
+        };
+        cache.insert(key1.clone(), doc.clone());
+        assert!(cache.get(&key1).is_some());
+        assert!(cache.get(&key2).is_none()); // invalidated when size changes
+
+        // Oversized entries exceeding per-entry cap are not cached.
+        let huge = CachedCodeDoc {
+            approx_bytes: CODE_HIGHLIGHT_CACHE_MAX_ENTRY_BYTES + 1,
+            ..doc
+        };
+        cache.insert(key2.clone(), huge);
+        assert!(cache.get(&key2).is_none());
     }
 }

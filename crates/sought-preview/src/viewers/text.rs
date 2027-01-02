@@ -26,6 +26,7 @@ use iced::widget::{button, column, container, row, scrollable, text, Id, Space};
 use iced::{
     Background, Border, Element, Event, Font, Length, Padding, Point, Rectangle, Shadow, Size, Task,
 };
+use sought_config::{PreviewConfig, PreviewViewerState};
 use sought_fs::format_size;
 use sought_theme::AppPalette;
 use std::cell::RefCell;
@@ -723,6 +724,7 @@ struct TextInstance {
     word_wrap: bool,
     scroll_id: String,
     cursor: TextCursorState,
+    pending_restore: Option<PreviewViewerState>,
 }
 
 impl TextInstance {
@@ -1969,11 +1971,56 @@ impl<'a> From<VirtualTextViewport<'a>> for Element<'a, PreviewEvent> {
 impl PreviewInstance for TextInstance {
     fn start(&mut self, ctx: &PreviewContext) -> Task<PreviewEvent> {
         self.scroll_id = ctx.scroll_id.clone();
+        self.word_wrap = ctx.config.text_word_wrap;
         self.error = None;
         self.eof = false;
         self.content_height = 0.0;
+        self.pending_restore = None;
         self.reset_content();
         self.start_chunk(ctx, 0)
+    }
+
+    fn save_state(&self) -> Option<PreviewViewerState> {
+        if self.displayed_line_count() == 0 && self.window_base_offset == 0 {
+            return None;
+        }
+        let (anchor_line, anchor_col) = self
+            .cursor
+            .anchor
+            .map(|a| (Some(a.line), Some(a.col)))
+            .unwrap_or((None, None));
+        Some(PreviewViewerState {
+            scroll_x_px: self.scroll_x.round() as i32,
+            scroll_y_px: self.scroll_y.round() as i32,
+            byte_offset: (self.window_base_offset > 0).then_some(self.window_base_offset),
+            cursor_line: Some(self.cursor.cursor.line),
+            cursor_col: Some(self.cursor.cursor.col),
+            anchor_line,
+            anchor_col,
+            ..Default::default()
+        })
+    }
+
+    fn restore_state(
+        &mut self,
+        _ctx: &PreviewContext,
+        state: PreviewViewerState,
+    ) -> Task<PreviewEvent> {
+        self.pending_restore = Some(state);
+        Task::none()
+    }
+
+    fn apply_config(&mut self, config: &PreviewConfig) {
+        self.word_wrap = config.text_word_wrap;
+    }
+
+    fn export_config(&self, config: &mut PreviewConfig) -> bool {
+        if config.text_word_wrap != self.word_wrap {
+            config.text_word_wrap = self.word_wrap;
+            true
+        } else {
+            false
+        }
     }
 
     fn set_modifiers(&mut self, modifiers: Modifiers) {
@@ -2021,6 +2068,44 @@ impl PreviewInstance for TextInstance {
                 self.total_size = total_size;
                 self.eof = eof;
                 self.append_bytes(&bytes, eof);
+                if let Some(st) = self.pending_restore.take() {
+                    let count = self.displayed_line_count();
+                    let lens = &self.line_char_lens;
+                    let partial_len = self.partial_line_chars;
+                    let has_partial = !self.partial_line.is_empty();
+                    let len_at = |i: usize| {
+                        if let Some(&l) = lens.get(i) {
+                            l
+                        } else if has_partial && i == lens.len() {
+                            partial_len
+                        } else {
+                            0
+                        }
+                    };
+                    if let Some(line) = st.cursor_line {
+                        let col = st.cursor_col.unwrap_or(0);
+                        self.cursor.cursor =
+                            self.cursor.clamp_pos(TextPos { line, col }, count, len_at);
+                    }
+                    if let (Some(al), Some(ac)) = (st.anchor_line, st.anchor_col) {
+                        let anchor = self
+                            .cursor
+                            .clamp_pos(TextPos { line: al, col: ac }, count, len_at);
+                        self.cursor.anchor = (anchor != self.cursor.cursor).then_some(anchor);
+                    }
+                    self.scroll_x = if self.word_wrap {
+                        0.0
+                    } else {
+                        st.scroll_x_px.max(0) as f32
+                    };
+                    self.scroll_y = st.scroll_y_px.max(0) as f32;
+                    return crate::stream::deferred_scroll_to(
+                        &self.scroll_id,
+                        generation,
+                        self.scroll_x,
+                        self.scroll_y,
+                    );
+                }
                 Task::none()
             }
             PreviewEvent::LoadError {
@@ -2462,7 +2547,8 @@ impl PreviewInstance for TextInstance {
         (false, Task::none())
     }
 
-    fn view(&self, palette: AppPalette, font_spec: &sought_config::FontSpec) -> Element<'_, PreviewEvent> {
+    fn view(&self, palette: AppPalette, fonts: crate::PreviewFonts<'_>) -> Element<'_, PreviewEvent> {
+        let font_spec = fonts.mono;
         let font = crate::resolve_font(font_spec, Font::MONOSPACE);
         let font_size = font_spec.clamped_size() as f32;
         let line_h = crate::line_height_for_font_size(font_spec.clamped_size());
@@ -2744,6 +2830,7 @@ mod tests {
             path: std::path::PathBuf::from("/long.txt"),
             mime: Some("text/plain".to_string()),
             size_bytes: Some(100),
+            modified: None,
             config: sought_config::PreviewConfig::default(),
             generation: 1,
             cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),

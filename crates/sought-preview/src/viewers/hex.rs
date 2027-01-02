@@ -19,6 +19,7 @@ use iced::widget::{
 use iced::{
     Background, Border, Element, Event, Font, Length, Padding, Point, Rectangle, Shadow, Size, Task,
 };
+use sought_config::{PreviewConfig, PreviewViewerState};
 use sought_fs::format_size;
 use sought_theme::AppPalette;
 use std::cell::{Cell, RefCell};
@@ -416,6 +417,7 @@ struct HexInstance {
     inspector_signed: bool,
     inspector_big_endian: bool,
     copied_feedback: Option<(String, Instant)>,
+    pending_restore: Option<PreviewViewerState>,
 }
 
 impl Default for HexInstance {
@@ -448,6 +450,7 @@ impl Default for HexInstance {
             inspector_signed: true,
             inspector_big_endian: false,
             copied_feedback: None,
+            pending_restore: None,
         }
     }
 }
@@ -1371,8 +1374,52 @@ impl PreviewInstance for HexInstance {
         self.pending_virtual_ratio = None;
         self.dragging = false;
         self.copied_feedback = None;
+        self.pending_restore = None;
+        self.inspector_signed = ctx.config.hex_inspector_signed;
+        self.inspector_big_endian = ctx.config.hex_inspector_big_endian;
         let chunk_bytes = (ctx.config.clamped_chunk_size_kb() as usize * 1024).min(HEX_WINDOW_BYTES);
         read_chunk_task(ctx, 0, chunk_bytes)
+    }
+
+    fn save_state(&self) -> Option<PreviewViewerState> {
+        if self.bytes.is_empty() && self.base_offset == 0 {
+            return None;
+        }
+        Some(PreviewViewerState {
+            scroll_y_px: self.scroll_y.round() as i32,
+            byte_offset: (self.base_offset > 0).then_some(self.base_offset),
+            hex_cursor: Some(self.cursor),
+            hex_anchor: self.anchor,
+            hex_ascii_column: Some(self.active_column == HexColumn::Ascii),
+            ..Default::default()
+        })
+    }
+
+    fn restore_state(
+        &mut self,
+        _ctx: &PreviewContext,
+        state: PreviewViewerState,
+    ) -> Task<PreviewEvent> {
+        self.pending_restore = Some(state);
+        Task::none()
+    }
+
+    fn apply_config(&mut self, config: &PreviewConfig) {
+        self.inspector_signed = config.hex_inspector_signed;
+        self.inspector_big_endian = config.hex_inspector_big_endian;
+    }
+
+    fn export_config(&self, config: &mut PreviewConfig) -> bool {
+        let mut changed = false;
+        if config.hex_inspector_signed != self.inspector_signed {
+            config.hex_inspector_signed = self.inspector_signed;
+            changed = true;
+        }
+        if config.hex_inspector_big_endian != self.inspector_big_endian {
+            config.hex_inspector_big_endian = self.inspector_big_endian;
+            changed = true;
+        }
+        changed
     }
 
     fn set_modifiers(&mut self, modifiers: Modifiers) {
@@ -1492,6 +1539,27 @@ impl PreviewInstance for HexInstance {
                     self.anchor = None;
                     let target = self.pending_cursor_offset.take().unwrap_or(0);
                     self.cursor = target.min(self.bytes.len().saturating_sub(1));
+                }
+                if let Some(st) = self.pending_restore.take() {
+                    let max_idx = self.bytes.len().saturating_sub(1);
+                    if let Some(c) = st.hex_cursor {
+                        self.cursor = c.min(max_idx);
+                    }
+                    self.anchor = st.hex_anchor.map(|a| a.min(max_idx));
+                    if let Some(ascii) = st.hex_ascii_column {
+                        self.active_column = if ascii {
+                            HexColumn::Ascii
+                        } else {
+                            HexColumn::Hex
+                        };
+                    }
+                    self.scroll_y = st.scroll_y_px.max(0) as f32;
+                    tasks.push(crate::stream::deferred_scroll_to(
+                        &self.scroll_id,
+                        generation,
+                        0.0,
+                        self.scroll_y,
+                    ));
                 }
                 let fill = self.maybe_autofill_viewport(ctx);
                 if tasks.is_empty() {
@@ -1912,7 +1980,8 @@ impl PreviewInstance for HexInstance {
         (false, Task::none())
     }
 
-    fn view(&self, palette: AppPalette, font_spec: &sought_config::FontSpec) -> Element<'_, PreviewEvent> {
+    fn view(&self, palette: AppPalette, fonts: crate::PreviewFonts<'_>) -> Element<'_, PreviewEvent> {
+        let font_spec = fonts.mono;
         let font = crate::resolve_font(font_spec, Font::MONOSPACE);
         let font_size = font_spec.clamped_size() as f32;
         let row_h = crate::line_height_for_font_size(font_spec.clamped_size());
@@ -2072,6 +2141,7 @@ mod tests {
             path: std::path::PathBuf::from("/sample.bin"),
             mime: Some("application/octet-stream".to_string()),
             size_bytes: Some(32),
+            modified: None,
             config: sought_config::PreviewConfig::default(),
             generation: 1,
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),

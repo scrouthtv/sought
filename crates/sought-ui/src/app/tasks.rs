@@ -555,10 +555,33 @@ impl Sought {
     }
 
     pub(super) fn persist_session(&self) -> Task<Message> {
+        let mut preview_sessions = if self.config.preview.persist_sessions.persist_to_disk() {
+            self.preview.sessions.clone()
+        } else {
+            Vec::new()
+        };
+        if self.config.preview.persist_sessions.persist_to_disk() {
+            for previewer in self.preview.windows.values() {
+                if let Some(snap) = previewer.snapshot_session() {
+                    preview_sessions.retain(|s| s.path != snap.path);
+                    preview_sessions.insert(0, snap);
+                }
+            }
+            if let Some(qv) = &self.preview.quick_view
+                && let Some(snap) = qv.previewer.snapshot_session()
+            {
+                preview_sessions.retain(|s| s.path != snap.path);
+                preview_sessions.insert(0, snap);
+            }
+            if preview_sessions.len() > sought_config::MAX_PREVIEW_SESSIONS {
+                preview_sessions.truncate(sought_config::MAX_PREVIEW_SESSIONS);
+            }
+        }
         let session = SessionState {
             left: self.left.to_session(),
             right: self.right.to_session(),
             command_history: self.console.history.clone(),
+            preview_sessions,
         };
         self.session_writer.enqueue(
             move |store| Message::SessionSaved(store.save(&session)),
