@@ -302,7 +302,18 @@ impl StagedWrite for LocalStagedWrite {
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => CommitOutcome::Conflict,
             Err(error) => {
-                let error = publication_error(error);
+                let mut error = publication_error(error);
+                if error.kind == LookupErrorKind::PermissionDenied {
+                    let action = if matches!(expected, ExpectedDestination::Replace(_)) {
+                        crate::FsAction::Overwrite
+                    } else {
+                        crate::FsAction::CreateWrite
+                    };
+                    error = LookupError::new(
+                        error.kind,
+                        crate::error::diagnose_permission_denied(action, destination, None),
+                    );
+                }
                 if error.kind == LookupErrorKind::Offline {
                     CommitOutcome::Unknown(error)
                 } else {

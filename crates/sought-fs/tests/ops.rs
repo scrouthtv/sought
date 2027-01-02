@@ -1234,4 +1234,5 @@ fn copy_folder_with_unreadable_child_dir_skip_copies_readable_files() {
         Some(b"hello".as_slice())
     );
     assert!(!fs.exists(Path::new("/dst/src/secret/hidden.txt")));
+    assert!(!fs.exists(Path::new("/dst/src/secret")));
 }

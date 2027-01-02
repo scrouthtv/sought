@@ -293,7 +293,7 @@ pub fn serve_connection<S: ByteStream>(
         };
 
         let is_shutdown = matches!(req, Request::Shutdown);
-        let is_probe = matches!(req, Request::Ping);
+        let is_probe = matches!(req, Request::Ping | Request::CloseHandle { .. });
 
         let resp = dispatch_request(
             req,

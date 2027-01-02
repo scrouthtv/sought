@@ -202,14 +202,16 @@ pub fn view_icon_bar<'a>(
         };
         let badge = container(
             row![
-                text(label)
-                    .size(item_size)
-                    .color(to_color(palette.warning_fg)),
-                button(
+                apply_font(
+                    text(label)
+                        .size(item_size)
+                        .color(to_color(palette.warning_fg)),
+                ),
+                button(apply_font(
                     text("Drop")
                         .size(item_size)
                         .color(to_color(palette.warning_fg)),
-                )
+                ))
                 .padding(Padding::from([2, 8]))
                 .style(dialog_button_style(palette))
                 .on_press(Message::DropElevatedPrivileges),

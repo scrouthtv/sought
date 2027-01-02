@@ -115,20 +115,22 @@ mod linux_runner {
         .collect();
 
         let child_fd_dir = format!("/proc/{child_pid}/fd");
-        if let Ok(entries) = std::fs::read_dir(&child_fd_dir) {
-            for entry in entries.flatten() {
-                if let Ok(child_target) = std::fs::read_link(entry.path()) {
-                    for (fd, parent_target) in &parent_targets {
-                        assert_ne!(
-                            &child_target,
-                            parent_target,
-                            "Parent IPC FD {fd} ({parent_target:?}) leaked into child process at {:?}",
-                            entry.path()
-                        );
-                    }
+        let entries = std::fs::read_dir(&child_fd_dir).expect("read child /proc/<pid>/fd");
+        let mut inspected = 0usize;
+        for entry in entries.flatten() {
+            if let Ok(child_target) = std::fs::read_link(entry.path()) {
+                inspected += 1;
+                for (fd, parent_target) in &parent_targets {
+                    assert_ne!(
+                        &child_target,
+                        parent_target,
+                        "Parent IPC FD {fd} ({parent_target:?}) leaked into child process at {:?}",
+                        entry.path()
+                    );
                 }
             }
         }
+        assert!(inspected > 0, "expected to inspect at least one child fd in {child_fd_dir}");
 
         let probe_file = tmp.path().join("probe.txt");
         std::fs::write(&probe_file, b"ok").unwrap();

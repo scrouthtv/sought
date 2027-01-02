@@ -702,7 +702,13 @@ impl Sought {
         }
         match result {
             Ok(()) => {
-                if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) {
+                let still_in_parent = self
+                    .panel_tabs(side)
+                    .find_tab(tab_id)
+                    .is_some_and(|t| target.parent() == Some(t.cwd.as_path()));
+                if still_in_parent
+                    && let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id)
+                {
                     tab.error = None;
                 }
                 let tab = self.panel_tabs(side).find_tab(tab_id);
@@ -713,7 +719,9 @@ impl Sought {
                 } else {
                     Task::none()
                 };
-                let reload_task = if let Some(cwd) = tab.map(|t| t.cwd.clone()) {
+                let reload_task = if still_in_parent
+                    && let Some(cwd) = tab.map(|t| t.cwd.clone())
+                {
                     self.start_load_tab(
                         side,
                         tab_id,

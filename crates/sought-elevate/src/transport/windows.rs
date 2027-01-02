@@ -94,7 +94,7 @@ fn trusted_sid(sid: PSID, installer: PSID) -> bool {
 }
 
 /// Check the installed executable and the directories that control its pathname.
-pub(crate) fn verify_admin_protected_binary(path: &Path) -> Result<(), String> {
+pub fn verify_admin_protected_binary(path: &Path) -> Result<(), String> {
     verify_protected_path(path, Some(false), false)
 }
 

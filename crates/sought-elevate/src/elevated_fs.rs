@@ -45,11 +45,16 @@ impl Read for RemoteReader {
             handle: self.handle,
             max_bytes,
         }) {
-            Ok(Response::Bytes(data)) => {
-                let n = data.len().min(buf.len());
+            Ok(Response::Bytes(data)) if data.len() <= buf.len() => {
+                let n = data.len();
                 buf[..n].copy_from_slice(&data[..n]);
                 Ok(n)
             }
+            Ok(Response::Bytes(data)) => Err(io::Error::other(format!(
+                "Elevated read returned {} bytes for a {}-byte buffer",
+                data.len(),
+                buf.len()
+            ))),
             Ok(Response::Err(err)) => Err(io::Error::other(err.to_string())),
             Ok(other) => Err(io::Error::other(format!("Unexpected read response: {other:?}"))),
             Err(err) => Err(io::Error::other(err.to_string())),

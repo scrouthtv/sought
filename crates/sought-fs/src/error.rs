@@ -83,6 +83,11 @@ impl FsError {
     }
 
     /// Convert a [`std::io::Error`] into a structured [`FsError`] with context-aware diagnostics.
+    ///
+    /// Note: When `err` is a permission error, this inspects the host OS filesystem via
+    /// `std::fs::symlink_metadata` to produce actionable owner/mode diagnostics. Only call
+    /// this from local-OS backends (`LocalFs` / elevated local helpers); non-local or mock
+    /// providers must construct [`FsError::PermissionDenied`] without touching the host disk.
     pub fn from_io(
         action: FsAction,
         path: &Path,

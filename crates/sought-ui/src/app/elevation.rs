@@ -287,8 +287,14 @@ impl Sought {
     ) -> Task<Message> {
         let Some(pending) = self.elevation.in_flight.remove(&request_id) else {
             // The authorization worker can finish after Skip, Cancel or Drop.
-            // Refresh the manager instead of applying the stale operation result.
-            return if status.active { self.handle_elevation_status_tick() } else { Task::none() };
+            // Invalidate any in-flight status tick that may have observed an older
+            // inactive state, then refresh the manager instead of applying the stale result.
+            if status.active {
+                self.elevation.status_epoch = self.elevation.status_epoch.wrapping_add(1);
+                self.elevation.status_refresh_in_flight = false;
+                return self.handle_elevation_status_tick();
+            }
+            return Task::none();
         };
         self.elevation.apply_status(status);
 
@@ -299,7 +305,17 @@ impl Sought {
                 return Task::none();
             }
             Err(err) => {
-                self.active_panel_mut().error = Some(err.to_string());
+                let err_text = err.to_string();
+                self.active_panel_mut().error = Some(err_text.clone());
+                if let PendingElevation::SetPermissions { window, ref path, .. } = pending
+                    && self
+                        .windows
+                        .properties
+                        .as_ref()
+                        .is_some_and(|(w, entry)| *w == window && entry.path == *path)
+                {
+                    self.elevation.properties_meta.status_message = Some(err_text);
+                }
                 if let Some((op_id, prompt_id, item_path)) = pending.active_op_binding()
                     && let Some(active) = &mut self.active_op
                     && active.op.id() == op_id
@@ -312,7 +328,6 @@ impl Sought {
                     active.preserve_auth_error = true;
                     active.op.resolve_permission_for(prompt_id, PermissionResolution::Cancel);
                     active.progress.permission_prompt = None;
-                    return self.reopen_progress_window_after_prompt();
                 }
                 return Task::none();
             }

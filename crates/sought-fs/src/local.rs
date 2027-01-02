@@ -943,14 +943,10 @@ impl FileSystem for LocalFs {
             .map(|m| format_relative_date(m, SystemTime::now()))
             .unwrap_or_default();
         let attr_text = format_attr(&sym_meta);
-        let mode = target_meta
-            .as_ref()
-            .or(Some(&sym_meta))
-            .and_then(extract_mode);
+        let mode = target_meta.as_ref().and_then(extract_mode);
         let readonly = target_meta
             .as_ref()
-            .map(|m| m.permissions().readonly())
-            .unwrap_or_else(|| sym_meta.permissions().readonly());
+            .is_some_and(|m| m.permissions().readonly());
         let accessible = target_meta
             .as_ref()
             .map(|m| is_accessible_meta(m, kind.is_dir_like()))

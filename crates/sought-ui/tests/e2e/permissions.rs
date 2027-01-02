@@ -162,7 +162,6 @@ type AuthResult = Result<Arc<dyn FileSystem>, sought_elevate::ElevationError>;
 struct ControllableElevationManager {
     elevated_fs: Arc<dyn FileSystem>,
     started_tx: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
-    gates: std::sync::Mutex<std::collections::VecDeque<std::sync::mpsc::Sender<AuthResult>>>,
     release_rx: std::sync::Mutex<std::collections::VecDeque<std::sync::mpsc::Receiver<AuthResult>>>,
     active: std::sync::Mutex<bool>,
 }
@@ -175,7 +174,6 @@ impl ControllableElevationManager {
         let mgr = Arc::new(Self {
             elevated_fs,
             started_tx: std::sync::Mutex::new(started_tx),
-            gates: std::sync::Mutex::new(std::collections::VecDeque::new()),
             release_rx: std::sync::Mutex::new(std::collections::VecDeque::new()),
             active: std::sync::Mutex::new(false),
         });
@@ -186,7 +184,6 @@ impl ControllableElevationManager {
         &self,
     ) -> std::sync::mpsc::Sender<Result<Arc<dyn FileSystem>, sought_elevate::ElevationError>> {
         let (tx, rx) = std::sync::mpsc::channel();
-        self.gates.lock().unwrap().push_back(tx.clone());
         self.release_rx.lock().unwrap().push_back(rx);
         tx
     }
@@ -822,6 +819,44 @@ fn properties_window_handles_captured_escape_while_octal_input_focused() {
 
 #[test]
 fn one_shot_browse_dir_listing_survives_status_refresh_completion() {
+    struct OneShotStatusManager {
+        elevated_fs: Arc<dyn FileSystem>,
+        status: std::sync::Mutex<sought_elevate::ElevationStatus>,
+        refreshes: std::sync::Mutex<std::collections::VecDeque<sought_elevate::ElevationStatus>>,
+    }
+
+    impl sought_elevate::ElevationManager for OneShotStatusManager {
+        fn ensure_elevated_fs(
+            &self,
+            _idle_timeout: std::time::Duration,
+        ) -> Result<Arc<dyn FileSystem>, sought_elevate::ElevationError> {
+            *self.status.lock().unwrap() = sought_elevate::ElevationStatus {
+                active: true,
+                idle_remaining: None,
+            };
+            Ok(Arc::clone(&self.elevated_fs))
+        }
+
+        fn active_elevated_fs(&self) -> Option<Arc<dyn FileSystem>> {
+            None
+        }
+
+        fn status(&self) -> sought_elevate::ElevationStatus {
+            *self.status.lock().unwrap()
+        }
+
+        fn refresh_status(&self) -> sought_elevate::ElevationStatus {
+            if let Some(next) = self.refreshes.lock().unwrap().pop_front() {
+                *self.status.lock().unwrap() = next;
+            }
+            self.status()
+        }
+
+        fn drop_privileges(&self) {
+            *self.status.lock().unwrap() = sought_elevate::ElevationStatus::default();
+        }
+    }
+
     let fs = Arc::new(build_fixture_fs().with_local_paths(true));
     fs.add_dir("/root");
     fs.add_file("/root/secret.txt", b"top-secret".as_slice());
@@ -832,6 +867,16 @@ fn one_shot_browse_dir_listing_survives_status_refresh_completion() {
     let config_store = MemoryConfigStore::default();
     sought_config::ConfigStore::save(&config_store, &cfg).unwrap();
 
+    let elevated_fs: Arc<dyn FileSystem> = fs.bypass_permissions_clone();
+    let mgr = Arc::new(OneShotStatusManager {
+        elevated_fs,
+        status: std::sync::Mutex::new(sought_elevate::ElevationStatus::default()),
+        refreshes: std::sync::Mutex::new(std::collections::VecDeque::from([
+            sought_elevate::ElevationStatus { active: true, idle_remaining: None },
+            sought_elevate::ElevationStatus { active: false, idle_remaining: None },
+        ])),
+    });
+
     let mut h = TestHarness::with_fs_and_stores(
         Arc::clone(&fs),
         PathBuf::from("/"),
@@ -839,26 +884,24 @@ fn one_shot_browse_dir_listing_survives_status_refresh_completion() {
         config_store,
         MemorySessionStore::default(),
     );
+    h.app.elevation.manager = mgr;
 
     // Navigate into /root -> permission denied -> Dialog::ElevationConfirm
     h.update(Message::BreadcrumbClicked(Side::Left, PathBuf::from("/root")));
     assert!(matches!(h.app.dialog(), Some((_, Dialog::ElevationConfirm { .. }))));
 
-    // Confirm elevation (one-shot mode) -> /root loads
+    // Confirm elevation (one-shot mode) -> /root loads and status is active (idle_remaining=None)
     h.update(Message::DialogConfirm);
     assert_eq!(h.app.active_panel().cwd, PathBuf::from("/root"));
     assert!(h.active_entry_names().iter().any(|name| name == "secret.txt"));
+    assert!(h.app.elevation.is_active());
 
-    // Simulate SystemElevationManager one-shot lifecycle: active=true (idle_remaining=None)
-    // followed by natural one-shot completion active=false (idle_remaining=None).
-    h.update(Message::ElevationStatusRefreshed(
-        0,
-        sought_elevate::ElevationStatus { active: true, idle_remaining: None },
-    ));
-    h.update(Message::ElevationStatusRefreshed(
-        0,
-        sought_elevate::ElevationStatus { active: false, idle_remaining: None },
-    ));
+    // Drive real ElevationStatusTick refreshes through the matching status_epoch:
+    // active=true (idle_remaining=None) -> natural one-shot completion active=false.
+    h.update(Message::ElevationStatusTick);
+    assert!(h.app.elevation.is_active());
+    h.update(Message::ElevationStatusTick);
+    assert!(!h.app.elevation.is_active());
 
     // Listing must remain intact after one-shot completion.
     assert_eq!(h.app.active_panel().cwd, PathBuf::from("/root"));

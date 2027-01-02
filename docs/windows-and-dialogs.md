@@ -73,10 +73,10 @@ All keyboard shortcuts are handled in `Sought::handle_key` (`crates/sought-ui/sr
 - **`Enter`** (`modifiers.is_empty()`):
   - Confirms active `Dialog` (both via `text_input::on_submit(Message::DialogConfirm)` and via `handle_key` so non-input dialogs like `Delete` also confirm on Enter).
   - Activates the currently selected option in the **File conflict** dialog (**Overwrite** is pre-selected; `Tab` / `Shift+Tab` cycles through all six options).
-  - Closes `About` and `Properties`.
+  - Closes `About` (and Command Help); applies permissions in `Properties`.
 - **Modal gating & focused-window routing**: `Sought` tracks `focused_window: Option<window::Id>` via `window::Event::Focused` / `Unfocused` (and keeps it synced on open/close).
   - While a modal dialog (`self.dialog.is_some()`), progress window (`self.active_op.is_some()`), or a focused non-modal secondary window (`About`, `Properties`, `Options`) is active, main-window navigation and action shortcuts are ignored.
-  - Non-modal `Enter` / `Escape` only close `About`, `Properties`, or `Options` when that window actually has focus — pressing `Enter` or `Escape` in the main window acts on the main window.
+  - Non-modal `Escape` only closes `About`, `Properties`, or `Options` when that window actually has focus (`Enter` closes `About`, applies in `Properties`, and is a no-op in `Options`) — pressing `Enter` or `Escape` in the main window acts on the main window.
   - While `self.console.focused` is active, main-window shortcuts (including `Ctrl+R`) are suppressed; left-clicks in the main window (captured or uncaptured) check `operation::is_focused` so clicking empty chrome never leaves `console.focused` stuck.
 
 ---

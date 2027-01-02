@@ -136,10 +136,49 @@ impl IpcClient {
     }
 
     pub fn close_handle(&self, handle: u64) {
-        // Keep drops nonblocking on the UI. Before any subsequent request, the
-        // server releases previously dropped handles under the same stream lock.
+        // Keep drops nonblocking on the UI. Before any subsequent request (or on
+        // background status refresh), the server releases previously dropped
+        // handles under the same stream lock.
         if let Ok(mut pending) = self.pending_closes.lock() {
             pending.push(handle);
+        }
+    }
+
+    /// Best-effort flush of deferred `CloseHandle` requests when the stream is idle.
+    pub fn flush_pending_closes(&self) {
+        let Ok(mut pending) = self.pending_closes.lock() else {
+            return;
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let closes = std::mem::take(&mut *pending);
+        drop(pending);
+
+        let Ok(mut guard) = self.stream.try_lock() else {
+            if let Ok(mut pending) = self.pending_closes.lock() {
+                pending.extend(closes);
+            }
+            return;
+        };
+        if !self.alive.lock().map(|alive| *alive).unwrap_or(false) {
+            guard.take();
+            return;
+        }
+        let Some(stream) = guard.as_mut() else {
+            return;
+        };
+        for handle in closes {
+            if exchange(stream, &Request::CloseHandle { handle }).is_err() {
+                if let Ok(mut alive) = self.alive.lock() {
+                    *alive = false;
+                }
+                if let Some(abort) = self.abort.as_ref() {
+                    abort();
+                }
+                guard.take();
+                break;
+            }
         }
     }
 

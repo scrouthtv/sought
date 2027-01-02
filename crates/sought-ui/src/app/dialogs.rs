@@ -471,7 +471,7 @@ impl Sought {
         self.elevation.properties_fs = Some(base_fs);
         let owner_path = entry.path.clone();
         let sniff_task = if !entry.kind.is_dir_like() && entry.mime_type.is_none() {
-            let fs = Arc::clone(&self.panel_tabs(side).active_tab().fs);
+            let fs = Arc::clone(&owner_fs);
             let path = entry.path.clone();
             let raw_name = entry.display_file_name();
             let is_exec = entry.flags.executable;
@@ -590,10 +590,18 @@ impl Sought {
         clear_cut_on_complete: bool,
     ) -> Task<Message> {
         self.console.clear_output();
-        let initial_progress = op.progress();
+        let mut initial_progress = op.progress();
+        // Let the first PollActiveOp tick handle conflict transitions (which also resolve
+        // conflict preview icons), while sizing an immediate permission prompt directly.
+        initial_progress.conflict = None;
+        let size = if initial_progress.permission_prompt.is_some() {
+            Size::new(620.0, 260.0)
+        } else {
+            Size::new(440.0, 160.0)
+        };
 
         let (id, open_task) = window::open(window::Settings {
-            size: Size::new(440.0, 160.0),
+            size,
             resizable: false,
             position: window::Position::Centered,
             ..base_window_settings()
@@ -922,7 +930,7 @@ impl Sought {
                 active.op.cancel();
             }
         }
-        self.reopen_progress_window_after_prompt()
+        Task::none()
     }
 
     pub(super) fn cancel_active_op(&mut self) -> Task<Message> {

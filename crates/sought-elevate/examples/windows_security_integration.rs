@@ -181,8 +181,34 @@ mod windows_runner {
         assert!(!fs.exists(&renamed_dir));
     }
 
+    fn verify_admin_protected_binary_enforces_windows_acls() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user_exe = tmp.path().join("user-helper.exe");
+        std::fs::write(&user_exe, b"not-protected").expect("write user exe");
+
+        assert!(
+            sought_elevate::transport::windows::verify_admin_protected_binary(&user_exe).is_err(),
+            "user-writable temp binary must be rejected"
+        );
+        assert!(
+            sought_elevate::transport::windows::verify_admin_protected_binary(Path::new("relative\\helper.exe")).is_err(),
+            "relative binary path must be rejected"
+        );
+        assert!(
+            sought_elevate::transport::windows::verify_admin_protected_binary(Path::new(r"\\server\share\helper.exe")).is_err(),
+            "UNC binary path must be rejected"
+        );
+        if let Some(sysroot) = std::env::var_os("SystemRoot") {
+            let cmd = std::path::PathBuf::from(sysroot).join("System32").join("cmd.exe");
+            if cmd.is_file() {
+                sought_elevate::transport::windows::verify_admin_protected_binary(&cmd)
+                    .expect("System32\\cmd.exe should pass admin-protected binary verification");
+            }
+        }
+    }
+
     pub fn run() {
-        let checks: [(&str, fn()); 3] = [
+        let checks: [(&str, fn()); 4] = [
             (
                 "safe_elevated_fs_rejects_unsafe_windows_paths",
                 safe_elevated_fs_rejects_unsafe_windows_paths,
@@ -194,6 +220,10 @@ mod windows_runner {
             (
                 "safe_elevated_fs_handle_bound_operations_roundtrip",
                 safe_elevated_fs_handle_bound_operations_roundtrip,
+            ),
+            (
+                "verify_admin_protected_binary_enforces_windows_acls",
+                verify_admin_protected_binary_enforces_windows_acls,
             ),
         ];
 

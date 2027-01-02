@@ -186,19 +186,24 @@ pub(crate) fn resolve_helper_invocation() -> Result<(PathBuf, Vec<&'static str>)
     };
 
     #[cfg(all(target_os = "linux", not(debug_assertions)))]
+    let mut candidate_err: Option<String> = None;
+
+    #[cfg(all(target_os = "linux", not(debug_assertions)))]
     for candidate in ["/usr/libexec/sought-helper", "/usr/lib/sought/sought-helper"] {
         let p = PathBuf::from(candidate);
-        if p.is_file() {
-            if !cfg!(debug_assertions) {
-                verify_admin_protected_binary(&p).map_err(ElevationError::AuthFailed)?;
+        if p.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            match verify_admin_protected_binary(&p) {
+                Ok(()) => return Ok((p, Vec::new())),
+                Err(err) => {
+                    candidate_err.get_or_insert(err);
+                }
             }
-            return Ok((p, Vec::new()));
         }
     }
 
     if let Some(dir) = exe.parent() {
         let sibling = dir.join(bin_name);
-        if sibling.is_file() {
+        if sibling.symlink_metadata().is_ok_and(|m| m.is_file()) {
             if !cfg!(debug_assertions) {
                 verify_admin_protected_binary(&sibling).map_err(ElevationError::AuthFailed)?;
             }
@@ -206,8 +211,12 @@ pub(crate) fn resolve_helper_invocation() -> Result<(PathBuf, Vec<&'static str>)
         }
     }
 
-    if !cfg!(debug_assertions) {
-        verify_admin_protected_binary(&exe).map_err(ElevationError::AuthFailed)?;
+    if !cfg!(debug_assertions)
+        && let Err(err) = verify_admin_protected_binary(&exe)
+    {
+        #[cfg(all(target_os = "linux", not(debug_assertions)))]
+        let err = candidate_err.unwrap_or(err);
+        return Err(ElevationError::AuthFailed(err));
     }
 
     Ok((exe, vec!["--elevated-helper"]))
@@ -265,9 +274,16 @@ impl ElevationManager for SystemElevationManager {
         }
         let _authorization = self.authorization.lock()
             .map_err(|_| ElevationError::IpcError("Elevation authorization is unavailable".into()))?;
-        let warm = self.warm_session(start_generation)?;
-        if !idle_timeout.is_zero() && let Some(fs) = warm {
-            return Ok(fs);
+        if !idle_timeout.is_zero() {
+            if let Some(fs) = self.warm_session(start_generation)? {
+                return Ok(fs);
+            }
+        } else {
+            let session = self.session.lock()
+                .map_err(|_| ElevationError::IpcError("Elevation state is unavailable".into()))?;
+            if session.generation != start_generation {
+                return Err(ElevationError::Cancelled);
+            }
         }
 
         let stream = transport::spawn_and_connect(idle_timeout)?;
@@ -301,10 +317,23 @@ impl ElevationManager for SystemElevationManager {
     }
 
     fn refresh_status(&self) -> ElevationStatus {
-        let existing = match self.session.lock() {
-            Ok(session) => session.active.as_ref().map(|(client, _)| Arc::clone(client)),
+        let (existing, one_shots) = match self.session.lock() {
+            Ok(session) => (
+                session.active.as_ref().map(|(client, _)| Arc::clone(client)),
+                session
+                    .one_shots
+                    .iter()
+                    .filter_map(|client| client.upgrade())
+                    .collect::<Vec<_>>(),
+            ),
             Err(_) => return ElevationStatus::default(),
         };
+        if let Some(client) = existing.as_ref() {
+            client.flush_pending_closes();
+        }
+        for client in &one_shots {
+            client.flush_pending_closes();
+        }
         let idle_remaining = existing.as_ref().and_then(|client| client.idle_remaining());
         let Ok(mut session) = self.session.lock() else {
             return ElevationStatus::default();

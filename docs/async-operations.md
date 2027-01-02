@@ -60,8 +60,7 @@ Config and session writers each keep a single pending snapshot. While a save is 
 | Elevation status refresh / drop | 1 s timer while elevated, or toolbar **Drop** button | `spawn_blocking` calling `refresh_status` / `drop_privileges` | `ElevationStatusRefreshed` | Coalesced by `status_refresh_in_flight`; revokes tab read roots on deactivation |
 | Conflict dialog icons | File conflict prompt in `app/dialogs.rs` | `spawn_blocking` + `IconResolver` | `ConflictIconsReady` | Merged into `IconSet` via `apply_resolved` |
 | Create folder / file | `F7`, `Shift+F4`, context menu → `New` | `spawn_blocking` calling `fs.create_dir` / `fs.create_file` | `CreateDirFinished` / `CreateFileFinished` | Reloads target tab and selects created entry; prompts for elevation on `PermissionDenied` |
-| Rename | `Shift+F6` / `Dialog::Rename` | `spawn_blocking` calling `fs.try_rename` | `RenameFinished` | Reloads panel and selects renamed entry |
-| Copy / Move | `F5`, `F6`, `Shift+F5`, drag-and-drop | `sought-fs::ops` background thread + `PollActiveOp` | `PollActiveOp` | `Arc<AtomicBool>` cancel + interactive conflict channel |
+| Copy / Move / Rename / Delete | `F5`, `F6`, `Shift+F5`, `Shift+F6`, `Delete`, drag-and-drop | `sought-fs::ops` background thread + `PollActiveOp` | `PollActiveOp` | `Arc<AtomicBool>` cancel + interactive conflict & permission_prompt channels |
 | Config persistence | Options changes, column resize end | `persist_config` (`CoalescedWriter` on the persistence lane) | `ConfigSaved` | One pending configuration snapshot |
 | Session persistence | Navigation, tab open/close/switch | `persist_session` (`CoalescedWriter` on the persistence lane) | `SessionSaved` | One pending session snapshot |
 | External launcher | `Enter` (file), `F4`, `F9`, `Open with...` | `spawn_blocking` calling `Launcher::*` | `LaunchFinished` | Guarded by `fs.local_path(&path)` |

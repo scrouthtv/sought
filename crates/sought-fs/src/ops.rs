@@ -505,7 +505,7 @@ fn spawn_op_with_runner(
             cancelled: &c,
             conflict_sync: &cs,
             permission_sync: &ps,
-            elevation: [None, None, None],
+            elevation: [None, None],
             request: RequestContext::new(RequestIntent::Transfer, Default::default())
                 .with_cancellation(Arc::clone(&c)),
         };
@@ -542,7 +542,7 @@ struct OpContext<'a> {
     conflict_sync: &'a Arc<(Mutex<ConflictSlot>, Condvar)>,
     request: RequestContext,
     permission_sync: &'a Arc<(Mutex<PermissionSlot>, Condvar)>,
-    elevation: [Option<Arc<dyn FileSystem>>; 3],
+    elevation: [Option<Arc<dyn FileSystem>>; 2],
 }
 
 impl OpContext<'_> {
@@ -725,7 +725,7 @@ impl From<FsError> for TransferError {
 }
 
 #[derive(Clone, Copy)]
-enum Endpoint { Source = 0, Destination = 1, Rename = 2 }
+enum Endpoint { Source = 0, Destination = 1 }
 
 fn run_authorized<T>(
     ctx: &mut OpContext<'_>,
@@ -988,7 +988,7 @@ fn run_operation(
         {
             ctx.progress.lock().unwrap().current_item = name.to_string_lossy().into_owned();
             let rename = if dst_fs.local_path(&dest).as_deref() == Some(dest.as_path()) {
-                run_authorized(ctx, src_fs.as_ref(), Endpoint::Rename, &src, |provider| {
+                run_authorized(ctx, src_fs.as_ref(), Endpoint::Source, &src, |provider| {
                     let result = provider.try_rename_noreplace(&src, &dest);
                     if let Err(error) = &result && error.kind == LookupErrorKind::PermissionDenied {
                         return Err(FsError::permission_denied(FsAction::Rename, &src, Some(dest.clone()), &error.detail, "Permission denied"));
@@ -1205,6 +1205,22 @@ fn copy_dir_recursive(
         *skipped_any = true;
         return Ok(());
     }
+    let Some(entries) = run_authorized(ctx, src_fs, Endpoint::Source, src, |provider| {
+        if cleanup.is_some() {
+            provider.list_move_source(src)
+        } else {
+            provider.read_directory_unsorted(src)
+        }
+    }).map_err(|error| match error {
+        TransferError::Failed(detail) if cleanup.is_some() => {
+            format!("Cannot fully enumerate '{}'. Source retained: {detail}", src.display()).into()
+        }
+        other => other,
+    })? else {
+        *skipped_any = true;
+        return Ok(());
+    };
+
     match planned {
         PlannedTarget::CreateDirectory => {
             if run_authorized(ctx, dst_fs, Endpoint::Destination, dest, |provider| provider.create_dir(dest))?.is_none() {
@@ -1224,22 +1240,6 @@ fn copy_dir_recursive(
         }
         PlannedTarget::File(_) => unreachable!("directory operation requires a directory plan"),
     }
-
-    let Some(entries) = run_authorized(ctx, src_fs, Endpoint::Source, src, |provider| {
-        if cleanup.is_some() {
-            provider.list_move_source(src)
-        } else {
-            provider.read_directory_unsorted(src)
-        }
-    }).map_err(|error| match error {
-        TransferError::Failed(detail) if cleanup.is_some() => {
-            format!("Cannot fully enumerate '{}'. Source retained: {detail}", src.display()).into()
-        }
-        other => other,
-    })? else {
-        *skipped_any = true;
-        return Ok(());
-    };
     for entry in entries {
         if ctx.cancelled.load(Ordering::SeqCst) {
             return Ok(());
@@ -1387,13 +1387,17 @@ fn copy_single_file(
                 }
             }
             if !ctx.cancelled.load(Ordering::SeqCst) {
-                if let Some(mode) = mode {
-                    writer.set_unix_mode(mode & 0o777).map_err(|error| {
-                        format!(
-                            "Setting staged permissions for '{}' failed: {error}",
-                            target.display()
-                        )
-                    })?;
+                if let Some(mode) = mode
+                    && let Err(error) = writer.set_unix_mode(mode & 0o777)
+                    && !matches!(
+                        error.kind,
+                        LookupErrorKind::PermissionDenied | LookupErrorKind::Unsupported
+                    )
+                {
+                    return Err(format!(
+                        "Setting staged permissions for '{}' failed: {error}",
+                        target.display()
+                    ));
                 }
                 writer
                     .flush()

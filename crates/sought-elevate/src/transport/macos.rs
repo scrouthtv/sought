@@ -420,6 +420,15 @@ fn spawn_and_connect_xpc(idle_timeout: Duration) -> Result<Box<dyn ByteStream>, 
     };
 
     let msg = unsafe { xpc_dictionary_create(std::ptr::null(), std::ptr::null(), 0) };
+    if msg.is_null() {
+        unsafe {
+            xpc_connection_cancel(conn);
+            xpc_release(conn);
+        }
+        return Err(ElevationError::IpcError(
+            "Failed to allocate XPC request dictionary".into(),
+        ));
+    }
     let _msg_guard = XpcGuard(msg);
     let k_auth = CString::new("auth_external_form").unwrap();
     let k_idle = CString::new("idle_timeout_secs").unwrap();
@@ -440,7 +449,7 @@ fn spawn_and_connect_xpc(idle_timeout: Duration) -> Result<Box<dyn ByteStream>, 
     }
 
     if reply.is_null() {
-        return Err(ElevationError::Unavailable(
+        return Err(ElevationError::IpcError(
             "XPC helper returned null reply".into(),
         ));
     }
@@ -798,6 +807,10 @@ mod dev_osascript {
         end run"#;
 
         let mut osascript = Command::new("/usr/bin/osascript");
+        osascript
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
         osascript.arg("-e").arg(script).arg("--").arg(&helper_str);
         for arg in extra_args {
             validate_safe_arg(arg, "extra_arg")?;

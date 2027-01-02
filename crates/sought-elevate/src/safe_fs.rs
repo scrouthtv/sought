@@ -251,7 +251,7 @@ mod unix_impl {
         };
         let stat = |file: &OwnedFd| fstat_fd(file.as_raw_fd())
             .map_err(|error| FsError::from_io(action, path, None, error));
-        let read_flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let read_flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY;
         #[cfg(target_os = "linux")]
         let (file, before) = {
             // O_PATH pins the node for type checking without invoking a device's open handler.
@@ -305,10 +305,14 @@ mod unix_impl {
             let bytes = st.st_size.max(0) as u64;
             (Some(bytes), format_size(bytes))
         };
+        let nanos = st.st_mtime_nsec.clamp(0, 999_999_999) as u32;
+        #[allow(clippy::useless_conversion)]
         let modified = if st.st_mtime >= 0 {
-            Some(UNIX_EPOCH + Duration::from_secs(st.st_mtime as u64))
+            UNIX_EPOCH.checked_add(Duration::new(u64::from(st.st_mtime.unsigned_abs()), nanos))
         } else {
-            None
+            UNIX_EPOCH
+                .checked_sub(Duration::from_secs(u64::from(st.st_mtime.unsigned_abs())))
+                .and_then(|base| base.checked_add(Duration::from_nanos(u64::from(nanos))))
         };
         let date_text = modified
             .map(|m| format_relative_date(m, now))
@@ -882,6 +886,7 @@ impl sought_fs::StagedWrite for ProtectedStage {
         context: &sought_fs::RequestContext,
     ) -> sought_fs::CommitOutcome {
         if let Err(error) = trusted_destination(&self.path) {
+            let _ = self.writer.abort();
             return sought_fs::CommitOutcome::Failed(error);
         }
         self.writer.commit(expected, context)
@@ -1250,19 +1255,21 @@ mod windows_impl {
 
     fn open_attr_handle(path: &Path) -> Result<(OwnedHandle, String, Vec<String>), FsError> {
         let (drive_root, parts) = parse_local_drive_path(path, FsAction::Stat)?;
-        let h = if parts.is_empty() {
-            open_root_handle(&drive_root, FsAction::Stat)?
-        } else {
-            let (parent, leaf_w) = open_parent_and_leaf(path, FsAction::Stat)?;
-            nt_create_relative(
-                &parent,
-                &leaf_w,
-                FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                SHARE_ALL,
-                FILE_OPEN,
-                FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
-            )
-            .map_err(|e| FsError::from_io(FsAction::Stat, path, None, e))?
+        let h = match parts.split_last() {
+            None => open_root_handle(&drive_root, FsAction::Stat)?,
+            Some((leaf, parents)) => {
+                let parent = walk_dir_handles(&drive_root, parents, FsAction::Stat)?;
+                let leaf_w = to_wide(leaf);
+                nt_create_relative(
+                    &parent,
+                    &leaf_w,
+                    FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    SHARE_ALL,
+                    FILE_OPEN,
+                    FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                )
+                .map_err(|e| FsError::from_io(FsAction::Stat, path, None, e))?
+            }
         };
         Ok((h, drive_root, parts))
     }
@@ -1501,7 +1508,7 @@ mod windows_impl {
             } else {
                 FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT
             };
-            let access = if child_is_dir && !child_is_reparse {
+            let access = if child_is_dir {
                 FILE_LIST_DIRECTORY | DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE
             } else {
                 DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE
