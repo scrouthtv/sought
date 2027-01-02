@@ -8,6 +8,7 @@ humansize = "2.1"
 timeago = "0.4"
 mime_guess = "2"
 notify = "9"
+tempfile = "3"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]

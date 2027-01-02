@@ -1,3 +1,5 @@
+mod seekable;
+pub use seekable::{BackingCursor, MemoryScratch, ScratchFile, ScratchStore, SeekPolicy, SeekableBacking};
 mod local_staged_write;
 mod staged_write;
 pub use staged_write::{CommitOutcome, ExpectedDestination, StagedWrite, WriteDestination};

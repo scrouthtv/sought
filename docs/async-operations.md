@@ -157,3 +157,24 @@ Use the task helpers for bounded one-shot and streaming work. Dedicated threads 
 - **Exact modifier matching**: Always match the full `Modifiers` value in `Sought::handle_key` (never only `modifiers.control()`).
 - **No `std::fs` outside `LocalFs`**: Route all filesystem access, MIME sniffing, separators, and breadcrumbs through `FileSystem` so UI code stays non-blocking on future remote backends and E2E tests stay hermetic.
 - **No `window::resize` on fixed-size windows**: On Wayland/KWin, open a new window at the target size, store the new `window::Id` first, then close the old window.
+
+### Seekable backing for stream consumers
+
+A parser can request an independent `Read + Seek` cursor or a checked nested slice from `SeekableBacking`. A known end is a logical offset. For an unknown end, an end-relative seek reads forward to EOF under the shared work and retention limits. Slices enforce their declared bounds even when the parent length is unknown.
+
+Positional sources share aligned 64 KiB cache blocks per opened source. Regular local files also use their existing efficient seek handle, with each cache fill owning the seek and read together. Legacy seek handles without an efficiency guarantee use the sequential adapter. Nearby probes share a block and simultaneous requests for the same block wait for one fetch. An uncached jump fetches only the addressed block. Forward reads can grow the fetch to four nearby blocks, subject to the resident cache and request quotas. Cache eviction uses recent access and leaves the provider free to fetch a different extent while another is pending. A mount-backed session validates backing revisions around fetches and checks access before returning cached bytes. Callers supplying their own positional adapters must bind them to a revision or install a source access check.
+
+Sequential sources advance one reader and retain a high-water prefix. Retention is selected before reading. The retained prefix spills from RAM to an injected private scratch object when necessary, and is never evicted during forward progress. Small prefix and rolling tail windows stay in RAM after spill. Local scratch is anonymous where supported and is deleted when its handle closes. Exhaustion produces a typed limit error. The parser can choose forward mode before requesting seekable backing if retention will be insufficient.
+
+The backing context owns shared cancellation and charged work. It reserves a block's requested bytes before fetching and charges one work unit per underlying read. Each cursor carries independent cancellation. A failed revision check, access loss, or backing invalidation releases retained data and prevents old cursors from returning it. Known-length streams finish at their declared length. At the retention or byte limit, an unknown-length stream can make a single EOF probe, charged as an operation. Scratch reads and writes serialize with prefix updates. No scratch pathname is exposed to parsers or cached in the session.
+
+| Backing event | What a parser observes |
+| --- | --- |
+| The source declares an exact length equal to the byte quota | Reads can reach the declared end. Seeking from the end needs no extra byte or fetch. |
+| An unknown-length stream reaches its byte or retention quota | One EOF probe determines whether the stream fits. If that probe finds more data, the backing fails with `LimitExceeded`. |
+| A range read-ahead request exceeds the byte quota | The backing releases the speculative reservations and retries the requested block. Previously cached ranges remain usable. |
+| A short range fetch reaches EOF | The cache retains the bytes actually fetched, including a partial final block. Later speculative blocks take no cache slots. |
+| The source fails its revision check | The backing clears retained data. All shared cursors fail, including cursors that would otherwise read a cached range. |
+| One parser cancels its cursor | That cursor stops reading or waiting. Other cursors can continue using the shared backing. |
+
+The backing context tracks the byte budget across callers. A range fill reserves its requested span before I/O, and each underlying read counts as one operation. Handle lifetime is separate from the budget. A mount-backed parser can share its backing between cursors for the same opened revision, and the final close releases any scratch object. A new mount revision or access scope requires a new backing.
