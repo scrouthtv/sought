@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     CloseHandle, LocalFree, SetHandleInformation, ERROR_CANCELLED, ERROR_IO_PENDING,
-    ERROR_PIPE_CONNECTED, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    ERROR_PIPE_CONNECTED, GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
@@ -91,18 +91,22 @@ fn trusted_sid(sid: PSID, installer: PSID) -> bool {
 
 /// Check the installed executable and the directories that control its pathname.
 pub(crate) fn verify_admin_protected_binary(path: &Path) -> Result<(), String> {
-    verify_protected_path(path, Some(false))
+    verify_protected_path(path, Some(false), false)
 }
 
 pub(crate) fn verify_protected_directory(path: &Path) -> Result<(), String> {
-    verify_protected_path(path, Some(true))
+    verify_protected_path(path, Some(true), false)
 }
 
 pub(crate) fn verify_protected_entry(path: &Path) -> Result<(), String> {
-    verify_protected_path(path, None)
+    verify_protected_path(path, None, false)
 }
 
-fn verify_protected_path(path: &Path, leaf_directory: Option<bool>) -> Result<(), String> {
+pub(crate) fn verify_private_stage_parent(path: &Path) -> Result<(), String> {
+    verify_protected_path(path, Some(true), true)
+}
+
+fn verify_protected_path(path: &Path, leaf_directory: Option<bool>, private_stage_parent: bool) -> Result<(), String> {
     use std::path::{Component, Prefix};
     if !matches!(
         path.components().next(),
@@ -167,14 +171,21 @@ fn verify_protected_path(path: &Path, leaf_directory: Option<bool>) -> Result<()
                 return Err(format!("Read ACL entry of '{}': {}", part.display(), io::Error::last_os_error()));
             }
             let header = unsafe { &*raw.cast::<ACE_HEADER>() };
-            // Inherit-only entries do not grant rights to the checked component.
-            if header.AceFlags & 0x08 != 0 {
+            // The stage inherits its parent's ACL on Windows. Include inheritable
+            // rights even when the ACE does not apply to the parent itself.
+            let inherited_by_stage = private_stage_parent && part == path && header.AceFlags & 0x03 != 0;
+            if !inherited_by_stage && header.AceFlags & 0x08 != 0 {
                 continue;
             }
             let unsafe_access = match header.AceType {
                 0 if usize::from(header.AceSize) >= std::mem::size_of::<ACCESS_ALLOWED_ACE>() => {
                     let ace = unsafe { &*raw.cast::<ACCESS_ALLOWED_ACE>() };
-                    ace.Mask & mutation != 0
+                    let dangerous_rights = if inherited_by_stage {
+                        mutation | FILE_APPEND_DATA | windows_sys::Win32::Storage::FileSystem::FILE_READ_DATA | GENERIC_READ
+                    } else {
+                        mutation
+                    };
+                    ace.Mask & dangerous_rights != 0
                         && !trusted_sid(std::ptr::addr_of!(ace.SidStart).cast_mut().cast(), installer.0)
                 }
                 1 | 6 | 10 | 12 => false, // Access-denied ACE variants grant no access.

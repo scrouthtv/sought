@@ -724,6 +724,66 @@ fn trusted_move_source(path: &std::path::Path) -> Result<(), sought_fs::LookupEr
     trusted_path(path, false)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn verify_macos_acl(path: &std::path::Path) -> Result<(), String> {
+    use std::{ffi::{CString, c_char, c_int, c_void}, os::unix::ffi::OsStrExt};
+
+    unsafe extern "C" {
+        fn acl_get_link_np(path: *const c_char, acl_type: c_int) -> *mut c_void;
+        fn acl_get_entry(acl: *mut c_void, selector: c_int, entry: *mut *mut c_void) -> c_int;
+        fn acl_get_tag_type(entry: *mut c_void, tag: *mut c_int) -> c_int;
+        fn acl_free(acl: *mut c_void) -> c_int;
+    }
+    const ACL_TYPE_EXTENDED: c_int = 0x100;
+    const ACL_FIRST_ENTRY: c_int = 0;
+    const ACL_NEXT_ENTRY: c_int = -1;
+    const ACL_EXTENDED_DENY: c_int = 2;
+
+    struct Acl(*mut c_void);
+    impl Drop for Acl {
+        fn drop(&mut self) {
+            unsafe { acl_free(self.0) };
+        }
+    }
+
+    let encoded = CString::new(path.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
+    let acl = unsafe { acl_get_link_np(encoded.as_ptr(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let error = std::io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ENOENT) { Ok(()) } else { Err(error.to_string()) };
+    }
+    let acl = Acl(acl);
+    let mut selector = ACL_FIRST_ENTRY;
+    loop {
+        let mut entry = std::ptr::null_mut();
+        if unsafe { acl_get_entry(acl.0, selector, &mut entry) } != 0 {
+            let error = std::io::Error::last_os_error();
+            return if error.raw_os_error() == Some(libc::EINVAL) { Ok(()) } else { Err(error.to_string()) };
+        }
+        let mut tag = 0;
+        if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 || tag != ACL_EXTENDED_DENY {
+            return Err(format!("Extended ACL on '{}' is outside the protected staging policy", path.display()));
+        }
+        selector = ACL_NEXT_ENTRY;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_data_volume() -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let mut device = None;
+    for component in ["/System", "/System/Volumes", "/System/Volumes/Data"] {
+        let path = std::path::Path::new(component);
+        let info = std::fs::symlink_metadata(path).ok()?;
+        if !info.is_dir() || info.uid() != 0 || info.mode() & 0o022 != 0 {
+            return None;
+        }
+        verify_macos_acl(path).ok()?;
+        device = Some(info.dev());
+    }
+    device
+}
+
 fn trusted_path(path: &std::path::Path, may_be_missing: bool) -> Result<(), sought_fs::LookupError> {
     use sought_fs::{LookupError, LookupErrorKind};
     let verify = || -> Result<(), String> {
@@ -741,17 +801,27 @@ fn trusted_path(path: &std::path::Path, may_be_missing: bool) -> Result<(), soug
             }
             let parents: Vec<_> = parent.ancestors().collect();
             let mut device = None;
+            #[cfg(target_os = "macos")]
+            let data_device = macos_data_volume();
+            #[cfg(not(target_os = "macos"))]
+            let data_device = None;
             for component in parents.into_iter().rev() {
                 let info = std::fs::symlink_metadata(component).map_err(|error| error.to_string())?;
                 let sticky_parent = component == parent && info.mode() & 0o1000 != 0;
                 if !info.is_dir() || info.uid() != 0 || (info.mode() & 0o022 != 0 && !sticky_parent)
-                    || device.is_some_and(|previous| previous != info.dev()) {
+                    || device.is_some_and(|previous| previous != info.dev() && data_device != Some(info.dev())) {
                     return Err(format!("Directory '{}' is not administrator-protected", component.display()));
                 }
+                #[cfg(target_os = "macos")]
+                verify_macos_acl(component)?;
                 device = Some(info.dev());
             }
             match std::fs::symlink_metadata(path) {
-                Ok(info) if (info.is_file() || info.is_dir()) && info.uid() == 0 && info.mode() & 0o022 == 0 && device == Some(info.dev()) => Ok(()),
+                Ok(info) if (info.is_file() || info.is_dir()) && info.uid() == 0 && info.mode() & 0o022 == 0 && device == Some(info.dev()) => {
+                    #[cfg(target_os = "macos")]
+                    verify_macos_acl(path)?;
+                    Ok(())
+                },
                 Ok(_) => Err("The existing entry is not administrator-protected".into()),
                 Err(error) if may_be_missing && error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(error) => Err(error.to_string()),
@@ -764,7 +834,11 @@ fn trusted_path(path: &std::path::Path, may_be_missing: bool) -> Result<(), soug
             if !physical_root.as_os_str().to_string_lossy().eq_ignore_ascii_case(&format!(r"\\?\{drive}")) {
                 return Err("Administrator-protected staging requires an unsubstituted local volume".into());
             }
-            crate::transport::windows::verify_protected_directory(parent)?;
+            if may_be_missing {
+                crate::transport::windows::verify_private_stage_parent(parent)?;
+            } else {
+                crate::transport::windows::verify_protected_directory(parent)?;
+            }
             match std::fs::symlink_metadata(path) {
                 Ok(_) => crate::transport::windows::verify_protected_entry(path),
                 Err(error) if may_be_missing && error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -797,7 +871,7 @@ impl std::io::Write for ProtectedStage {
 
 impl sought_fs::StagedWrite for ProtectedStage {
     fn set_unix_mode(&mut self, mode: u32) -> Result<(), sought_fs::LookupError> {
-        self.writer.set_unix_mode(mode & 0o777)
+        self.writer.set_unix_mode(mode & 0o755)
     }
 
     fn commit(

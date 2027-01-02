@@ -105,6 +105,9 @@ pub fn verify_admin_protected_binary(path: &std::path::Path) -> Result<(), Strin
             ));
         }
 
+        #[cfg(target_os = "macos")]
+        crate::safe_fs::verify_macos_acl(path)?;
+
         // Verify every ancestor directory up to `/` is also root-owned, non-symlink,
         // and not group- or world-writable.
         let mut cur = path.parent();
@@ -136,6 +139,8 @@ pub fn verify_admin_protected_binary(path: &std::path::Path) -> Result<(), Strin
                     dmeta.permissions().mode() & 0o7777
                 ));
             }
+            #[cfg(target_os = "macos")]
+            crate::safe_fs::verify_macos_acl(dir)?;
             cur = dir.parent().filter(|p| *p != dir);
         }
         Ok(())
