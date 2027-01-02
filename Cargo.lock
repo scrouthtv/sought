@@ -4683,6 +4683,7 @@ dependencies = [
  "mime_guess",
  "notify",
  "regex",
+ "rustix 1.1.7",
  "timeago",
  "unix_mode",
  "windows-sys 0.59.0",

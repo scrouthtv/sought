@@ -1,3 +1,6 @@
+mod local_staged_write;
+mod staged_write;
+pub use staged_write::{CommitOutcome, ExpectedDestination, StagedWrite, WriteDestination};
 mod bytes;
 pub use bytes::{ByteReader, ByteSource, ByteSourceHints, ReadAt, Reopenability};
 mod move_source;
@@ -26,7 +29,7 @@ pub use metadata::{
     RequestIntent, Residency, ResourceLimits, Revision, SizeHint, SpecialKind, WorkProgress,
 };
 pub use mime::{detect_mime_from_bytes, icon_candidates_for_mime};
-pub use mock::{MockFs, MockMeta};
+pub use mock::{MockFs, MockMeta, MockWriteFault, MockWritePhase};
 pub use ops::{
     auto_rename_path, start_copy, start_copy_interactive, start_copy_to, start_copy_to_interactive,
     start_move, start_move_interactive, start_move_to, start_move_to_interactive,
@@ -213,6 +216,38 @@ pub trait FileSystem: Send + Sync {
     fn create_write(&self, _path: &Path) -> Result<Box<dyn Write + Send>, String> {
         Err("Filesystem mutation unsupported".into())
     }
+    /// Inspect a destination without following the final path component through a symlink.
+    fn inspect_write_destination(
+        &self,
+        path: &Path,
+        context: &RequestContext,
+    ) -> Result<WriteDestination, LookupError> {
+        Ok(self
+            .lookup_metadata(path, context)?
+            .map_or(WriteDestination::Absent, Into::into))
+    }
+
+    /// Begin an unpublished write to this exact destination. Providers with scoped access
+    /// must keep the same authorization throughout staging and publication.
+    fn begin_staged_write(
+        &self,
+        _path: &Path,
+        _context: &RequestContext,
+    ) -> Result<Box<dyn StagedWrite>, LookupError> {
+        Err(staged_write::unsupported())
+    }
+
+    /// Source Unix permission bits, when the provider can supply them.
+    fn get_mode(&self, _path: &Path) -> Option<u32> {
+        None
+    }
+
+    /// Optional native move with an atomic no-clobber guarantee. A provider returning
+    /// `Ok(false)` confirms that it did not move the item and streaming may proceed.
+    fn try_rename_noreplace(&self, _src: &Path, _dest: &Path) -> Result<bool, LookupError> {
+        Ok(false)
+    }
+
     /// Delete a single file or symlink at `path`.
     fn remove_file(&self, _path: &Path) -> Result<(), String> {
         Err("Filesystem mutation unsupported".into())
@@ -222,15 +257,15 @@ pub trait FileSystem: Send + Sync {
         Err("Filesystem mutation unsupported".into())
     }
 
-    /// Optional intra-FS fast move (e.g. `std::fs::rename`), used when `Arc::ptr_eq(&src_fs, &dst_fs)`.
-    /// Returns `Ok(true)` if handled, `Ok(false)` to fall back to streaming copy + delete.
+    /// Optional native rename for callers that allow the provider to replace the target.
+    /// Returns `Ok(true)` if handled and `Ok(false)` if native rename is unavailable.
     fn try_rename(&self, _src: &Path, _dest: &Path) -> Result<bool, String> {
         Ok(false)
     }
 
-    /// Optional intra-FS fast file copy (e.g. `std::fs::copy`), used when
-    /// `Arc::ptr_eq(&src_fs, &dst_fs)`.
-    /// Returns `Ok(Some(bytes_copied))` if handled, or `Ok(None)` to fall back to streaming copy.
+    /// Optional direct native file copy. Callers must account for the provider's replacement
+    /// semantics. Use `StagedWrite::try_copy_from` for unpublished data.
+    /// Returns `Ok(Some(bytes_copied))` if handled or `Ok(None)` when unavailable.
     fn try_copy_file(&self, _src: &Path, _dest: &Path) -> Result<Option<u64>, String> {
         Ok(None)
     }

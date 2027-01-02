@@ -585,7 +585,10 @@ impl Sought {
             self.active_op = None;
             let preserve_notice = matches!(
                 prog.state,
-                FileOpState::Failed(_) | FileOpState::CompletedWithRetainedSources(_)
+                FileOpState::Failed(_)
+                    | FileOpState::CompletedWithRetainedSources(_)
+                    | FileOpState::PublicationUnknown { .. }
+                    | FileOpState::CancelledWithPublishedItems { .. }
             );
             let mut clear_task = Task::none();
             let select_after = match prog.state {
@@ -610,8 +613,32 @@ impl Sought {
                     ));
                     None
                 }
+                FileOpState::PublicationUnknown {
+                    destination,
+                    detail,
+                } => {
+                    self.active_panel_mut().error = Some(format!(
+                        "Could not confirm publication of '{}'. Check the destination before retrying. {detail}",
+                        destination.display()
+                    ));
+                    None
+                }
                 FileOpState::Failed(err) => {
                     self.active_panel_mut().error = Some(err);
+                    None
+                }
+                FileOpState::CancelledWithPublishedItems { retained_sources } => {
+                    let mut notice =
+                        format!("Cancelled after publishing {} item(s).", prog.files_done);
+                    if !retained_sources.is_empty() {
+                        let paths = retained_sources
+                            .iter()
+                            .map(|source| format!("'{}'", source.display()))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        notice.push_str(&format!(" Move sources retained in {paths}."));
+                    }
+                    self.active_panel_mut().error = Some(notice);
                     None
                 }
                 FileOpState::Cancelled | FileOpState::Running => None,

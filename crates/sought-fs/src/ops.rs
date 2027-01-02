@@ -1,4 +1,7 @@
-use crate::{split_name_ext, EntryKind, FileEntry, FileSystem};
+use crate::{
+    CommitOutcome, EntryKind, ExpectedDestination, FileEntry, FileSystem, LookupErrorKind,
+    RequestContext, RequestIntent, WriteDestination, split_name_ext,
+};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,7 +25,14 @@ pub enum FileOpState {
     Completed,
     CompletedWithRetainedSources(Vec<PathBuf>),
     Cancelled,
+    CancelledWithPublishedItems {
+        retained_sources: Vec<PathBuf>,
+    },
     Failed(String),
+    PublicationUnknown {
+        destination: PathBuf,
+        detail: String,
+    },
 }
 
 /// User choice when a copy/move destination path already exists.
@@ -281,7 +291,7 @@ pub fn start_copy_to_interactive(
 
 /// Start a non-blocking move of `sources` from `src_fs` into `dest_dir` on `dst_fs`.
 ///
-/// Uses [`FileSystem::try_rename`] when `Arc::ptr_eq(&src_fs, &dst_fs)`, falling back to
+/// Uses [`FileSystem::try_rename_noreplace`] when `Arc::ptr_eq(&src_fs, &dst_fs)`, falling back to
 /// chunked streaming copy + source removal on cross-device or inter-FS moves.
 pub fn start_move(
     src_fs: Arc<dyn FileSystem>,
@@ -401,12 +411,14 @@ fn spawn_op(
             bytes_done: &bd,
             cancelled: &c,
             conflict_sync: &cs,
+            request: RequestContext::new(RequestIntent::Transfer, Default::default())
+                .with_cancellation(Arc::clone(&c)),
         };
         let result = run_operation(src_fs, dst_fs, sources, target, &mut ctx);
         let mut guard = p.lock().unwrap();
         guard.bytes_done = bd.load(Ordering::Relaxed);
         guard.conflict = None;
-        guard.state = ctx.finish(result);
+        guard.state = ctx.finish(result, guard.files_done);
     });
 
     FileOperation {
@@ -430,15 +442,33 @@ struct OpContext<'a> {
     bytes_done: &'a AtomicU64,
     cancelled: &'a AtomicBool,
     conflict_sync: &'a Arc<(Mutex<ConflictSlot>, Condvar)>,
+    request: RequestContext,
 }
 
 impl OpContext<'_> {
-    fn finish(mut self, result: Result<(), String>) -> FileOpState {
-        if self.cancelled.load(Ordering::SeqCst) {
-            return FileOpState::Cancelled;
+    fn finish(mut self, result: Result<(), TransferError>, files_done: usize) -> FileOpState {
+        match result {
+            Err(TransferError::PublicationUnknown {
+                destination,
+                detail,
+            }) => {
+                return FileOpState::PublicationUnknown {
+                    destination,
+                    detail,
+                };
+            }
+            Err(TransferError::Failed(error)) => self.move_cleanup_failures.push(error),
+            Err(TransferError::Cancelled) => self.cancelled.store(true, Ordering::SeqCst),
+            Ok(()) => {}
         }
-        if let Err(error) = result {
-            self.move_cleanup_failures.push(error);
+        if self.cancelled.load(Ordering::SeqCst) && self.move_cleanup_failures.is_empty() {
+            return if files_done == 0 {
+                FileOpState::Cancelled
+            } else {
+                FileOpState::CancelledWithPublishedItems {
+                    retained_sources: self.skipped_move_sources,
+                }
+            };
         }
         if !self.move_cleanup_failures.is_empty() {
             if !self.skipped_move_sources.is_empty() {
@@ -519,12 +549,95 @@ impl OpContext<'_> {
     }
 }
 
-fn remove_existing(dst_fs: &dyn FileSystem, path: &Path) -> Result<(), String> {
-    if dst_fs.is_dir(path) {
-        dst_fs.remove_dir_all(path)
-    } else {
-        dst_fs.remove_file(path)
+enum TransferError {
+    Cancelled,
+    Failed(String),
+    PublicationUnknown {
+        destination: PathBuf,
+        detail: String,
+    },
+}
+
+impl From<String> for TransferError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
     }
+}
+
+enum PlannedTarget {
+    File(ExpectedDestination),
+    CreateDirectory,
+    MergeDirectory,
+}
+
+fn new_target(is_directory: bool) -> PlannedTarget {
+    if is_directory {
+        PlannedTarget::CreateDirectory
+    } else {
+        PlannedTarget::File(ExpectedDestination::Absent)
+    }
+}
+
+fn inspect_target(
+    fs: &dyn FileSystem,
+    path: &Path,
+    ctx: &OpContext<'_>,
+) -> Result<WriteDestination, TransferError> {
+    fs.inspect_write_destination(path, &ctx.request)
+        .map_err(|error| {
+            if error.kind == LookupErrorKind::Cancelled {
+                TransferError::Cancelled
+            } else {
+                format!("Cannot inspect '{}': {error}", path.display()).into()
+            }
+        })
+}
+
+fn plan_target(
+    src_fs: &dyn FileSystem,
+    dst_fs: &dyn FileSystem,
+    src: &Path,
+    dest: PathBuf,
+    src_is_directory: bool,
+    destination: WriteDestination,
+    ctx: &mut OpContext<'_>,
+) -> Result<Option<(PathBuf, PlannedTarget)>, String> {
+    let target = match destination {
+        WriteDestination::Absent => new_target(src_is_directory),
+        WriteDestination::Directory if ctx.interactive && src_is_directory => {
+            PlannedTarget::MergeDirectory
+        }
+        destination => match ctx.resolve_conflict(src_fs, dst_fs, src, &dest)? {
+            ConflictResolution::Cancel
+            | ConflictResolution::Skip
+            | ConflictResolution::SkipAll
+            | ConflictResolution::OverwriteOlder => return Ok(None),
+            ConflictResolution::AutoRename => {
+                return Ok(Some((
+                    auto_rename_path(dst_fs, &dest, src_is_directory),
+                    new_target(src_is_directory),
+                )));
+            }
+            ConflictResolution::Overwrite | ConflictResolution::OverwriteAll => match destination {
+                WriteDestination::File(Some(revision)) if !src_is_directory => {
+                    PlannedTarget::File(ExpectedDestination::Replace(revision))
+                }
+                WriteDestination::File(None) if !src_is_directory => {
+                    return Err(format!(
+                        "Cannot verify the destination before replacing '{}'",
+                        dest.display()
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "Cannot safely overwrite '{}' with a different entry type",
+                        dest.display()
+                    ));
+                }
+            },
+        },
+    };
+    Ok(Some((dest, target)))
 }
 
 fn run_operation(
@@ -533,32 +646,20 @@ fn run_operation(
     sources: Vec<PathBuf>,
     target: OpTarget,
     ctx: &mut OpContext<'_>,
-) -> Result<(), String> {
-    match &target {
-        OpTarget::IntoDir(dest_dir) => {
-            if !dst_fs.is_dir(dest_dir) {
-                return Err(format!(
-                    "Destination is not a directory: '{}'",
-                    dest_dir.display()
-                ));
-            }
-        }
-        OpTarget::ExactPath(dest_path) => {
-            if let Some(parent) = dest_path.parent()
-                && !parent.as_os_str().is_empty()
-                && !dst_fs.is_dir(parent)
-            {
-                return Err(format!(
-                    "Destination directory does not exist: '{}'",
-                    parent.display()
-                ));
-            }
-        }
+) -> Result<(), TransferError> {
+    let target_parent = match &target {
+        OpTarget::IntoDir(dest_dir) => Some(dest_dir.as_path()),
+        OpTarget::ExactPath(dest_path) => dest_path.parent().filter(|p| !p.as_os_str().is_empty()),
+    };
+    if let Some(parent) = target_parent
+        && !dst_fs.is_dir(parent)
+    {
+        return Err(format!("Destination is not a directory: '{}'", parent.display()).into());
     }
 
     let kind = ctx.kind;
-    let intra_fs = Arc::ptr_eq(&src_fs, &dst_fs);
-    let mut streaming_sources: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
+    let intra_fs = ctx.intra_fs;
+    let mut streaming_sources = Vec::new();
 
     for src in sources {
         if ctx.cancelled.load(Ordering::SeqCst) {
@@ -567,17 +668,16 @@ fn run_operation(
         let name = src
             .file_name()
             .ok_or_else(|| format!("Invalid source path: '{}'", src.display()))?;
-        let mut dest = match &target {
+        let dest = match &target {
             OpTarget::IntoDir(dest_dir) => dest_dir.join(name),
             OpTarget::ExactPath(dest_path) => dest_path.clone(),
         };
         let src_is_dir = src_fs.is_dir(&src);
         let source_is_link = kind == FileOpKind::Move && is_symlink(src_fs.stat_entry(&src)?.kind);
-        let mut overwrite_existing = false;
 
         let descendant_check_target = match &target {
             OpTarget::IntoDir(dest_dir) => dest_dir.as_path(),
-            OpTarget::ExactPath(_) => dest.as_path(),
+            OpTarget::ExactPath(dest_path) => dest_path.as_path(),
         };
         if intra_fs
             && src_is_dir
@@ -590,79 +690,76 @@ fn run_operation(
                     FileOpKind::Move => "move",
                 },
                 src.display()
-            ));
+            )
+            .into());
         }
 
-        if dst_fs.exists(&dest) {
-            // Same-directory clipboard copy auto-renames (including folders) instead of
-            // prompting or merging into itself.
-            if kind == FileOpKind::Copy
-                && ctx.auto_rename_same_dir
-                && intra_fs
-                && let OpTarget::IntoDir(dest_dir) = &target
-                && is_same_parent(src_fs.as_ref(), &src, dest_dir)
-            {
-                dest = auto_rename_path(dst_fs.as_ref(), &dest, src_is_dir);
-            } else {
-                let dst_is_dir = dst_fs.is_dir(&dest);
-                // If both are directories in interactive mode, merge recursively so each file conflict is handled.
-                if ctx.interactive && src_is_dir && dst_is_dir {
-                    if source_is_link {
-                        ctx.skipped_move_sources.push(src);
-                    } else {
-                        streaming_sources.push((src, dest, true));
-                    }
-                    continue;
-                }
-                match ctx.resolve_conflict(src_fs.as_ref(), dst_fs.as_ref(), &src, &dest)? {
-                    ConflictResolution::Cancel => return Ok(()),
-                    ConflictResolution::Skip
-                    | ConflictResolution::SkipAll
-                    | ConflictResolution::OverwriteOlder => {
-                        if kind == FileOpKind::Move {
-                            ctx.skipped_move_sources.push(src);
-                        }
-                        continue;
-                    }
-                    ConflictResolution::AutoRename => {
-                        dest = auto_rename_path(dst_fs.as_ref(), &dest, src_is_dir);
-                    }
-                    ConflictResolution::Overwrite | ConflictResolution::OverwriteAll => {
-                        overwrite_existing = true;
-                    }
-                }
+        let destination = inspect_target(dst_fs.as_ref(), &dest, ctx)?;
+        let planned = if destination != WriteDestination::Absent
+            && kind == FileOpKind::Copy
+            && ctx.auto_rename_same_dir
+            && intra_fs
+            && let OpTarget::IntoDir(dest_dir) = &target
+            && is_same_parent(src_fs.as_ref(), &src, dest_dir)
+        {
+            Some((
+                auto_rename_path(dst_fs.as_ref(), &dest, src_is_dir),
+                new_target(src_is_dir),
+            ))
+        } else {
+            plan_target(
+                src_fs.as_ref(),
+                dst_fs.as_ref(),
+                &src,
+                dest,
+                src_is_dir,
+                destination,
+                ctx,
+            )?
+        };
+        let Some((dest, planned)) = planned else {
+            if kind == FileOpKind::Move && !ctx.cancelled.load(Ordering::SeqCst) {
+                ctx.skipped_move_sources.push(src);
             }
-        }
+            continue;
+        };
 
         if intra_fs && same_path(src_fs.as_ref(), &src, &dest) {
-            return Err(format!(
-                "Source and destination are the same: '{}'",
-                src.display()
-            ));
+            return Err(format!("Source and destination are the same: '{}'", src.display()).into());
         }
-
-        // Intra-FS fast move via rename.
-        if kind == FileOpKind::Move && intra_fs {
-            // The streaming fallback skips links. Leave the old destination
-            // in place unless the native rename itself can replace it.
-            if overwrite_existing && !source_is_link && dst_fs.exists(&dest) {
-                remove_existing(dst_fs.as_ref(), &dest)?;
-            }
-            {
-                let mut guard = ctx.progress.lock().unwrap();
-                guard.current_item = name.to_string_lossy().into_owned();
-            }
-            if src_fs.try_rename(&src, &dest)? {
-                let mut guard = ctx.progress.lock().unwrap();
-                guard.files_done += 1;
-                continue;
+        if ctx.cancelled.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if kind == FileOpKind::Move
+            && intra_fs
+            && matches!(
+                planned,
+                PlannedTarget::CreateDirectory | PlannedTarget::File(ExpectedDestination::Absent)
+            )
+        {
+            ctx.progress.lock().unwrap().current_item = name.to_string_lossy().into_owned();
+            match src_fs.try_rename_noreplace(&src, &dest) {
+                Ok(true) => {
+                    ctx.progress.lock().unwrap().files_done += 1;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) if error.kind == LookupErrorKind::Offline => {
+                    return Err(TransferError::PublicationUnknown {
+                        destination: dest,
+                        detail: error.to_string(),
+                    });
+                }
+                Err(error) => {
+                    return Err(format!("Cannot move to '{}': {error}", dest.display()).into());
+                }
             }
         }
 
         if source_is_link {
             ctx.skipped_move_sources.push(src);
         } else {
-            streaming_sources.push((src, dest, overwrite_existing));
+            streaming_sources.push((src, dest, planned));
         }
     }
 
@@ -691,44 +788,59 @@ fn run_operation(
         guard.bytes_total = bytes_total;
     }
 
-    for (src, dest, already_resolved_overwrite) in streaming_sources {
+    for (src, dest, planned) in streaming_sources {
         if ctx.cancelled.load(Ordering::SeqCst) {
             return Ok(());
         }
         let mut cleanup = MoveCleanup::default();
         let moving = kind == FileOpKind::Move;
         let mut skipped = false;
-        if src_fs.is_dir(&src) {
-            copy_dir_recursive(
+        let files_done_before = ctx.progress.lock().unwrap().files_done;
+        let transfer = match planned {
+            PlannedTarget::File(expected) => {
+                if moving {
+                    cleanup.observe(src_fs.as_ref(), &src)?;
+                }
+                copy_single_file(
+                    src_fs.as_ref(),
+                    dst_fs.as_ref(),
+                    &src,
+                    &dest,
+                    &expected,
+                    ctx,
+                )
+            }
+            directory => copy_dir_recursive(
                 src_fs.as_ref(),
                 dst_fs.as_ref(),
                 &src,
-                &dest,
+                (&dest, directory),
                 ctx,
                 &mut skipped,
                 moving.then_some(&mut cleanup),
-            )?;
-        } else {
-            if moving {
-                cleanup.observe(src_fs.as_ref(), &src)?;
-            }
-            copy_single_file(
-                src_fs.as_ref(),
-                dst_fs.as_ref(),
-                &src,
-                &dest,
-                already_resolved_overwrite,
-                ctx,
-                &mut skipped,
-            )?;
+            ),
+        };
+        let cancelled = matches!(transfer, Err(TransferError::Cancelled))
+            || ctx.cancelled.load(Ordering::SeqCst);
+        if cancelled && moving && ctx.progress.lock().unwrap().files_done > files_done_before {
+            ctx.skipped_move_sources.push(src.clone());
         }
-        if moving && !ctx.cancelled.load(Ordering::SeqCst) {
+        transfer?;
+        if cancelled {
+            return Ok(());
+        }
+        if moving {
             if skipped {
                 ctx.skipped_move_sources.push(src);
-            } else if let Err(error) = cleanup.remove(src_fs.as_ref(), ctx.cancelled) {
-                ctx.move_cleanup_failures.push(format!(
-                    "Copied with source entries retained in '{}': {error}", src.display()
-                ));
+            } else {
+                match cleanup.remove(src_fs.as_ref(), ctx.cancelled) {
+                    Ok(true) => {}
+                    Ok(false) => ctx.skipped_move_sources.push(src),
+                    Err(error) => ctx.move_cleanup_failures.push(format!(
+                        "Copied with source entries retained in '{}': {error}",
+                        src.display()
+                    )),
+                }
             }
         }
     }
@@ -774,10 +886,10 @@ impl MoveCleanup {
         Ok(())
     }
 
-    fn remove(self, fs: &dyn FileSystem, cancelled: &AtomicBool) -> Result<(), String> {
+    fn remove(self, fs: &dyn FileSystem, cancelled: &AtomicBool) -> Result<bool, String> {
         for (path, expected) in &self.entries {
             if cancelled.load(Ordering::SeqCst) {
-                return Ok(());
+                return Ok(false);
             }
             if expected.is_none() || fs.move_source_stamp(path)? != *expected {
                 return Err(format!("Source changed or could not be verified: '{}'", path.display()));
@@ -786,12 +898,12 @@ impl MoveCleanup {
         // Observations are recorded before descending, so reverse order is bottom-up.
         for (path, expected) in self.entries.into_iter().rev() {
             if cancelled.load(Ordering::SeqCst) {
-                return Ok(());
+                return Ok(false);
             }
             let expected = expected.expect("source stamp verified before cleanup");
             fs.remove_copied_source(&path, &expected)?;
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -803,37 +915,23 @@ fn copy_dir_recursive(
     src_fs: &dyn FileSystem,
     dst_fs: &dyn FileSystem,
     src: &Path,
-    dest: &Path,
+    target: (&Path, PlannedTarget),
     ctx: &mut OpContext<'_>,
     skipped_any: &mut bool,
     mut cleanup: Option<&mut MoveCleanup>,
-) -> Result<(), String> {
+) -> Result<(), TransferError> {
+    let (dest, planned) = target;
     if let Some(plan) = cleanup.as_deref_mut() {
         plan.observe(src_fs, src)?;
     }
-    let mut target_dir = dest.to_path_buf();
-    if dst_fs.exists(&target_dir) {
-        if !dst_fs.is_dir(&target_dir) {
-            match ctx.resolve_conflict(src_fs, dst_fs, src, &target_dir)? {
-                ConflictResolution::Cancel => return Ok(()),
-                ConflictResolution::Skip
-                | ConflictResolution::SkipAll
-                | ConflictResolution::OverwriteOlder => {
-                    *skipped_any = true;
-                    return Ok(());
-                }
-                ConflictResolution::AutoRename => {
-                    target_dir = auto_rename_path(dst_fs, &target_dir, true);
-                    dst_fs.create_dir(&target_dir)?;
-                }
-                ConflictResolution::Overwrite | ConflictResolution::OverwriteAll => {
-                    remove_existing(dst_fs, &target_dir)?;
-                    dst_fs.create_dir(&target_dir)?;
-                }
+    match planned {
+        PlannedTarget::CreateDirectory => dst_fs.create_dir(dest)?,
+        PlannedTarget::MergeDirectory => {
+            if inspect_target(dst_fs, dest, ctx)? != WriteDestination::Directory {
+                return Err(format!("Destination changed: '{}'", dest.display()).into());
             }
         }
-    } else {
-        dst_fs.create_dir(&target_dir)?;
+        PlannedTarget::File(_) => unreachable!("directory operation requires a directory plan"),
     }
 
     let entries = if cleanup.is_some() {
@@ -851,29 +949,40 @@ fn copy_dir_recursive(
             continue;
         }
         if cleanup.is_some() && is_symlink(entry.kind) {
-            // Streaming copy dereferences links. Leave them undisturbed until the
-            // destination can explicitly preserve their link semantics for a move.
             *skipped_any = true;
             continue;
         }
-        let child_dest = target_dir.join(entry.display_file_name());
-        if entry.kind.is_dir_like() {
-            copy_dir_recursive(
-                src_fs, dst_fs, &entry.path, &child_dest, ctx, skipped_any, cleanup.as_deref_mut(),
-            )?;
-        } else {
-            if let Some(plan) = cleanup.as_deref_mut() {
-                plan.observe(src_fs, &entry.path)?;
+        let child_dest = dest.join(entry.display_file_name());
+        let destination = inspect_target(dst_fs, &child_dest, ctx)?;
+        let Some((child_dest, plan)) = plan_target(
+            src_fs,
+            dst_fs,
+            &entry.path,
+            child_dest,
+            entry.kind.is_dir_like(),
+            destination,
+            ctx,
+        )?
+        else {
+            *skipped_any = true;
+            continue;
+        };
+        match plan {
+            PlannedTarget::File(expected) => {
+                if let Some(plan) = cleanup.as_deref_mut() {
+                    plan.observe(src_fs, &entry.path)?;
+                }
+                copy_single_file(src_fs, dst_fs, &entry.path, &child_dest, &expected, ctx)?;
             }
-            copy_single_file(
+            directory => copy_dir_recursive(
                 src_fs,
                 dst_fs,
                 &entry.path,
-                &child_dest,
-                false,
+                (&child_dest, directory),
                 ctx,
                 skipped_any,
-            )?;
+                cleanup.as_deref_mut(),
+            )?,
         }
     }
 
@@ -884,87 +993,109 @@ fn copy_single_file(
     src_fs: &dyn FileSystem,
     dst_fs: &dyn FileSystem,
     src: &Path,
-    dest: &Path,
-    already_resolved_overwrite: bool,
+    target: &Path,
+    expected: &ExpectedDestination,
     ctx: &mut OpContext<'_>,
-    skipped: &mut bool,
-) -> Result<(), String> {
-    let mut target = dest.to_path_buf();
-    if dst_fs.exists(&target) {
-        if already_resolved_overwrite {
-            remove_existing(dst_fs, &target)?;
-        } else {
-            match ctx.resolve_conflict(src_fs, dst_fs, src, &target)? {
-                ConflictResolution::Cancel => return Ok(()),
-                ConflictResolution::Skip
-                | ConflictResolution::SkipAll
-                | ConflictResolution::OverwriteOlder => {
-                    *skipped = true;
-                    return Ok(());
-                }
-                ConflictResolution::AutoRename => {
-                    target = auto_rename_path(dst_fs, &target, false);
-                }
-                ConflictResolution::Overwrite | ConflictResolution::OverwriteAll => {
-                    remove_existing(dst_fs, &target)?;
-                }
-            }
-        }
-    }
-
-    {
-        let mut guard = ctx.progress.lock().unwrap();
-        guard.current_item = src
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-    }
-
-    // Intra-FS fast copy (e.g. copy_file_range / reflink) for files small enough
-    // that skipping mid-file cancellation checkpoints is acceptable.
-    if ctx.intra_fs
-        && !ctx.cancelled.load(Ordering::SeqCst)
-        && src_fs
-            .file_size(src)
-            .is_ok_and(|size| size <= FAST_COPY_MAX_BYTES)
-        && let Some(bytes_copied) = src_fs.try_copy_file(src, &target)?
-    {
-        ctx.bytes_done.fetch_add(bytes_copied, Ordering::Relaxed);
-        let mut guard = ctx.progress.lock().unwrap();
-        guard.files_done += 1;
+) -> Result<(), TransferError> {
+    if ctx.cancelled.load(Ordering::SeqCst) {
         return Ok(());
     }
+    ctx.progress.lock().unwrap().current_item = src
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
 
-    let mut reader = src_fs.open_read(src)?;
-    let mut writer = dst_fs.create_write(&target)?;
-    let mut buf = vec![0u8; CHUNK_SIZE];
-
-    loop {
-        if ctx.cancelled.load(Ordering::SeqCst) {
-            drop(writer);
-            let _ = dst_fs.remove_file(&target);
+    let mut writer = match dst_fs.begin_staged_write(target, &ctx.request) {
+        Ok(writer) => writer,
+        Err(error) if error.kind == LookupErrorKind::Cancelled => {
+            ctx.cancelled.store(true, Ordering::SeqCst);
             return Ok(());
         }
-        let n = reader
-            .read(&mut buf)
-            .map_err(|err| format!("Read failed for '{}': {err}", src.display()))?;
-        if n == 0 {
-            break;
+        Err(error) => return Err(format!("Cannot stage '{}': {error}", target.display()).into()),
+    };
+    let mut staged_bytes = 0;
+    let staged = (|| -> Result<(), String> {
+        let mut record = |count| {
+            staged_bytes += count;
+            ctx.bytes_done.fetch_add(count, Ordering::Relaxed);
+        };
+        let native_copy = if ctx.intra_fs
+            && !ctx.cancelled.load(Ordering::SeqCst)
+            && src_fs
+                .file_size(src)
+                .is_ok_and(|size| size <= FAST_COPY_MAX_BYTES)
+        {
+            writer.try_copy_from(src).map_err(|error| {
+                format!("Copy to stage for '{}' failed: {error}", target.display())
+            })?
+        } else {
+            None
+        };
+        if let Some(count) = native_copy {
+            record(count);
+        } else {
+            let mut reader = src_fs.open_read(src)?;
+            let mut buf = vec![0u8; CHUNK_SIZE];
+            while !ctx.cancelled.load(Ordering::SeqCst) {
+                let read = match reader.read(&mut buf) {
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    result => result,
+                };
+                let n =
+                    read.map_err(|error| format!("Read failed for '{}': {error}", src.display()))?;
+                if n == 0 {
+                    break;
+                }
+                writer
+                    .write_all(&buf[..n])
+                    .map_err(|error| format!("Write failed for '{}': {error}", target.display()))?;
+                record(n as u64);
+            }
         }
-        writer
-            .write_all(&buf[..n])
-            .map_err(|err| format!("Write failed for '{}': {err}", target.display()))?;
-
-        ctx.bytes_done.fetch_add(n as u64, Ordering::Relaxed);
+        if !ctx.cancelled.load(Ordering::SeqCst) {
+            if let Some(mode) = src_fs.get_mode(src) {
+                writer.set_unix_mode(mode).map_err(|error| {
+                    format!(
+                        "Setting staged permissions for '{}' failed: {error}",
+                        target.display()
+                    )
+                })?;
+            }
+            writer
+                .flush()
+                .map_err(|error| format!("Flush failed for '{}': {error}", target.display()))?;
+        }
+        Ok(())
+    })();
+    if staged.is_err() || ctx.cancelled.load(Ordering::SeqCst) {
+        ctx.bytes_done.fetch_sub(staged_bytes, Ordering::Relaxed);
+        let cleanup = writer
+            .abort()
+            .map_err(|error| format!("Staging cleanup failed for '{}': {error}", target.display()));
+        return match (staged, cleanup) {
+            (Err(error), Err(cleanup)) => Err(format!("{error}\n{cleanup}").into()),
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error.into()),
+            (Ok(()), Ok(())) => Ok(()),
+        };
     }
 
-    writer
-        .flush()
-        .map_err(|err| format!("Flush failed for '{}': {err}", target.display()))?;
-
-    let mut guard = ctx.progress.lock().unwrap();
-    guard.files_done += 1;
-    Ok(())
+    let failure = match writer.commit(expected, &ctx.request) {
+        CommitOutcome::Committed { .. } => {
+            ctx.progress.lock().unwrap().files_done += 1;
+            return Ok(());
+        }
+        CommitOutcome::Aborted => TransferError::Cancelled,
+        CommitOutcome::Conflict => format!("Destination changed: '{}'", target.display()).into(),
+        CommitOutcome::Failed(error) => {
+            format!("Could not publish '{}': {error}", target.display()).into()
+        }
+        CommitOutcome::Unknown(error) => TransferError::PublicationUnknown {
+            destination: target.to_path_buf(),
+            detail: error.to_string(),
+        },
+    };
+    ctx.bytes_done.fetch_sub(staged_bytes, Ordering::Relaxed);
+    Err(failure)
 }
 
 #[cfg(test)]
@@ -973,6 +1104,317 @@ mod tests {
     use crate::MockFs;
     use crate::LocalFs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn rejected_or_incomplete_writes_preserve_the_old_destination() {
+        use crate::{LookupError, MockWriteFault, MockWritePhase};
+
+        for (phase, fault, message) in [
+            (
+                MockWritePhase::Begin,
+                MockWriteFault::Fail(LookupError::new(
+                    LookupErrorKind::PermissionDenied,
+                    "scope expired",
+                )),
+                "scope expired",
+            ),
+            (
+                MockWritePhase::Write,
+                MockWriteFault::ShortWrite(0),
+                "Write failed",
+            ),
+            (
+                MockWritePhase::Commit,
+                MockWriteFault::Fail(LookupError::new(LookupErrorKind::Other, "finish failed")),
+                "finish failed",
+            ),
+        ] {
+            let fs = Arc::new(MockFs::new(true).with_staged_write_hook(move |_, current| {
+                (current == phase).then(|| fault.clone())
+            }));
+            fs.add_file("/src/file", b"incoming");
+            fs.add_file("/dst/file", b"old");
+            let op = start_move_interactive(
+                fs.clone(),
+                fs.clone(),
+                vec!["/src/file".into()],
+                "/dst".into(),
+            );
+            wait_for_conflict(&op);
+            op.resolve_conflict(ConflictResolution::Overwrite);
+            let progress = op.wait();
+            assert!(
+                matches!(progress.state, FileOpState::Failed(error) if error.contains(message))
+            );
+            assert_eq!(progress.files_done, 0);
+            assert_eq!(progress.bytes_done, 0);
+            assert_eq!(
+                fs.read_file_bytes(Path::new("/src/file")).unwrap(),
+                b"incoming"
+            );
+            assert_eq!(fs.read_file_bytes(Path::new("/dst/file")).unwrap(), b"old");
+            assert_eq!(
+                fs.rename_calls(),
+                0,
+                "overwrite must bypass ordinary rename"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_writes_finish_before_a_move_removes_its_source() {
+        use crate::{MockWriteFault, MockWritePhase};
+
+        let fs = Arc::new(MockFs::new(false).with_staged_write_hook(|_, phase| {
+            (phase == MockWritePhase::Write).then_some(MockWriteFault::ShortWrite(2))
+        }));
+        fs.add_file("/src/file", b"incoming");
+        fs.add_file("/dst/file", b"old");
+        let op = start_move_interactive(
+            fs.clone(),
+            fs.clone(),
+            vec!["/src/file".into()],
+            "/dst".into(),
+        );
+        wait_for_conflict(&op);
+        op.resolve_conflict(ConflictResolution::Overwrite);
+        assert_eq!(op.wait().state, FileOpState::Completed);
+        assert!(!fs.exists(Path::new("/src/file")));
+        assert_eq!(
+            fs.read_file_bytes(Path::new("/dst/file")).unwrap(),
+            b"incoming"
+        );
+    }
+
+    #[test]
+    fn overwriting_the_displayed_revision_cannot_clobber_a_changed_destination() {
+        let fs = Arc::new(MockFs::new(true));
+        fs.add_file("/src/file", b"incoming");
+        fs.add_file("/dst/file", b"old");
+        let op = start_move_interactive(
+            fs.clone(),
+            fs.clone(),
+            vec!["/src/file".into()],
+            "/dst".into(),
+        );
+        wait_for_conflict(&op);
+        fs.add_file("/dst/file", b"changed while the dialog was open");
+        op.resolve_conflict(ConflictResolution::Overwrite);
+        assert!(
+            matches!(op.wait().state, FileOpState::Failed(error) if error.contains("Destination changed"))
+        );
+        assert_eq!(
+            fs.read_file_bytes(Path::new("/dst/file")).unwrap(),
+            b"changed while the dialog was open"
+        );
+        assert_eq!(
+            fs.read_file_bytes(Path::new("/src/file")).unwrap(),
+            b"incoming"
+        );
+    }
+
+    #[test]
+    fn competing_create_wins_over_staged_publication() {
+        use crate::MockWritePhase;
+
+        let destination = MockFs::new(false);
+        destination.add_dir("/dst");
+        let fs = Arc::new(
+            destination
+                .clone()
+                .with_staged_write_hook(move |path, phase| {
+                    if phase == MockWritePhase::Commit {
+                        destination.add_file(path, b"competing create");
+                    }
+                    None
+                }),
+        );
+        fs.add_file("/src/file", b"incoming");
+        let result = start_move(
+            fs.clone(),
+            fs.clone(),
+            vec!["/src/file".into()],
+            "/dst".into(),
+        )
+        .wait();
+        assert!(
+            matches!(result.state, FileOpState::Failed(error) if error.contains("Destination changed"))
+        );
+        assert_eq!(
+            fs.read_file_bytes(Path::new("/dst/file")).unwrap(),
+            b"competing create"
+        );
+        assert!(fs.exists(Path::new("/src/file")));
+    }
+
+    #[test]
+    fn cancellation_during_transfer_discards_the_stage() {
+        use crate::MockWritePhase;
+        use std::sync::mpsc::sync_channel;
+
+        let (writing, started) = sync_channel(0);
+        let (resume, paused) = sync_channel(0);
+        let paused = Mutex::new(paused);
+        let fs = Arc::new(MockFs::new(false).with_staged_write_hook(move |_, phase| {
+            if phase == MockWritePhase::Write {
+                writing.send(()).unwrap();
+                paused.lock().unwrap().recv().unwrap();
+            }
+            None
+        }));
+        fs.add_file("/src/file", b"incoming");
+        fs.add_file("/dst/file", b"old");
+        let op = start_move_interactive(
+            fs.clone(),
+            fs.clone(),
+            vec!["/src/file".into()],
+            "/dst".into(),
+        );
+        wait_for_conflict(&op);
+        op.resolve_conflict(ConflictResolution::Overwrite);
+        started
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        op.cancel();
+        resume.send(()).unwrap();
+        let progress = op.wait();
+        assert_eq!(progress.state, FileOpState::Cancelled);
+        assert_eq!(progress.files_done, 0);
+        assert_eq!(progress.bytes_done, 0);
+        assert_eq!(fs.read_file_bytes(Path::new("/dst/file")).unwrap(), b"old");
+        assert!(fs.exists(Path::new("/src/file")));
+    }
+
+    #[test]
+    fn cancellation_after_publication_reports_the_committed_item_and_retains_move_source() {
+        use std::sync::mpsc::sync_channel;
+
+        let fs = Arc::new(MockFs::new(false));
+        fs.add_file("/src/file", b"incoming");
+        fs.add_file("/dst/file", b"old");
+        let (published, observed) = sync_channel(0);
+        let (resume, paused) = sync_channel(0);
+        let paused = Mutex::new(paused);
+        let _watch = fs
+            .watch_directory(
+                Path::new("/dst"),
+                Box::new(move |_| {
+                    published.send(()).unwrap();
+                    paused.lock().unwrap().recv().unwrap();
+                }),
+            )
+            .unwrap();
+        let op = start_move_interactive(
+            fs.clone(),
+            fs.clone(),
+            vec!["/src/file".into()],
+            "/dst".into(),
+        );
+        wait_for_conflict(&op);
+        op.resolve_conflict(ConflictResolution::Overwrite);
+        observed
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        op.cancel();
+        resume.send(()).unwrap();
+        let progress = op.wait();
+        assert_eq!(
+            progress.state,
+            FileOpState::CancelledWithPublishedItems {
+                retained_sources: vec!["/src/file".into()],
+            }
+        );
+        assert_eq!(progress.files_done, 1);
+        assert_eq!(progress.bytes_done, 8);
+        assert_eq!(
+            fs.read_file_bytes(Path::new("/dst/file")).unwrap(),
+            b"incoming"
+        );
+        assert!(fs.exists(Path::new("/src/file")));
+    }
+
+    #[test]
+    fn read_failure_after_partial_data_keeps_an_existing_destination() {
+        struct BrokenRead(bool);
+
+        impl Read for BrokenRead {
+            fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::replace(&mut self.0, true) {
+                    return Err(std::io::Error::other("source interrupted"));
+                }
+                data[0] = 42;
+                Ok(1)
+            }
+        }
+
+        struct BrokenSource(MockFs);
+
+        impl FileSystem for BrokenSource {
+            fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
+                self.0.read_directory(path)
+            }
+            fn exists(&self, path: &Path) -> bool {
+                self.0.exists(path)
+            }
+            fn is_dir(&self, path: &Path) -> bool {
+                self.0.is_dir(path)
+            }
+            fn file_size(&self, path: &Path) -> Result<u64, String> {
+                self.0.file_size(path)
+            }
+            fn open_read(&self, _path: &Path) -> Result<Box<dyn Read + Send>, String> {
+                Ok(Box::new(BrokenRead(false)))
+            }
+            fn stat_entry(&self, path: &Path) -> Result<FileEntry, String> {
+                self.0.stat_entry(path)
+            }
+        }
+
+        let source = MockFs::new(false);
+        source.add_file("/src/file", b"incoming");
+        let destination = Arc::new(MockFs::new(false));
+        destination.add_file("/dst/file", b"old");
+        let op = start_copy_interactive(
+            Arc::new(BrokenSource(source)),
+            destination.clone(),
+            vec!["/src/file".into()],
+            "/dst".into(),
+        );
+        wait_for_conflict(&op);
+        op.resolve_conflict(ConflictResolution::Overwrite);
+        let progress = op.wait();
+        assert!(
+            matches!(progress.state, FileOpState::Failed(error) if error.contains("source interrupted"))
+        );
+        assert_eq!(progress.bytes_done, 0);
+        assert_eq!(
+            destination.read_file_bytes(Path::new("/dst/file")).unwrap(),
+            b"old"
+        );
+    }
+
+    #[test]
+    fn directory_overwrite_requires_a_safe_type_match() {
+        let fs = Arc::new(MockFs::new(true));
+        fs.add_file("/src/item", b"incoming");
+        fs.add_file("/dst/item/keep", b"keep");
+        let op = start_move_interactive(
+            fs.clone(),
+            fs.clone(),
+            vec!["/src/item".into()],
+            "/dst".into(),
+        );
+        wait_for_conflict(&op);
+        op.resolve_conflict(ConflictResolution::Overwrite);
+        assert!(
+            matches!(op.wait().state, FileOpState::Failed(error) if error.contains("different entry type"))
+        );
+        assert_eq!(
+            fs.read_file_bytes(Path::new("/dst/item/keep")).unwrap(),
+            b"keep"
+        );
+        assert!(fs.exists(Path::new("/src/item")));
+    }
 
     #[test]
     fn incomplete_move_listing_keeps_the_entire_source_tree() {
