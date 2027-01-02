@@ -264,6 +264,7 @@ pub(crate) struct SelectableMarkdownViewer<'b> {
     pub(crate) cursor: &'b TextCursorState,
     pub(crate) block_lens: &'b [usize],
     pub(crate) next_idx: Cell<usize>,
+    pub(crate) in_table: Cell<bool>,
     #[cfg(feature = "image")]
     pub(crate) local_images: Option<&'b std::collections::HashMap<String, LocalImageHandle>>,
 }
@@ -304,7 +305,7 @@ impl<'b> SelectableMarkdownViewer<'b> {
         let cursor_col = is_current.then_some(self.cursor.cursor.col);
         let sel_range = self.cursor.selection_char_range_for_line(idx, line_len);
         let line_h = (default_size * 1.45).max(18.0);
-        SelectableSpansWidget::new(
+        let mut widget = SelectableSpansWidget::new(
             idx,
             runs,
             default_font,
@@ -317,8 +318,11 @@ impl<'b> SelectableMarkdownViewer<'b> {
             is_current,
             self.cursor.dragging,
             self.cursor.modifiers,
-        )
-        .into()
+        );
+        if self.in_table.get() {
+            widget = widget.shrink_width(true).vertical_band_drag(false);
+        }
+        widget.into()
     }
 }
 
@@ -416,6 +420,18 @@ impl<'a> markdown::Viewer<'a, PreviewEvent> for SelectableMarkdownViewer<'a> {
             .padding(Padding::from([8, 12]))
             .style(iced::widget::container::rounded_box)
             .into()
+    }
+
+    fn table(
+        &self,
+        settings: markdown::Settings,
+        columns: &'a [markdown::Column],
+        rows: &'a [markdown::Row],
+    ) -> Element<'a, PreviewEvent> {
+        let prev = self.in_table.replace(true);
+        let el = markdown::table(self, settings, columns, rows);
+        self.in_table.set(prev);
+        el
     }
 }
 
@@ -787,6 +803,7 @@ impl MarkdownDocView {
             cursor: &self.cursor,
             block_lens: &doc.block_lens,
             next_idx: Cell::new(start_block),
+            in_table: Cell::new(false),
             #[cfg(feature = "image")]
             local_images,
         };

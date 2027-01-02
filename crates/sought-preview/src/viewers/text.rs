@@ -1,6 +1,6 @@
 use crate::block_cache::BLOCK_SIZE;
 use crate::cursor::{
-    byte_idx_to_char_idx, char_idx_to_byte_idx, primary_modifier, TextCursorState, TextPos,
+    byte_idx_to_char_idx, compute_plain_overlays, primary_modifier, TextCursorState, TextPos,
     Utf8ChunkDecoder,
 };
 use crate::registry::{
@@ -1250,77 +1250,19 @@ impl TextLineState {
             return;
         }
         self.overlay_key = Some(key);
-        self.sel_rects.clear();
-        self.caret_offset = None;
-
-        if let Some((sel_start, sel_end)) = widget.sel_range {
-            if widget.content.is_empty() {
-                self.sel_rects.push(Rectangle::new(
-                    Point::ORIGIN,
-                    Size::new(6.0, widget.line_height),
-                ));
-            } else if sel_start < sel_end {
-                let sb = char_idx_to_byte_idx(widget.content, sel_start);
-                let eb = char_idx_to_byte_idx(widget.content, sel_end);
-                let spans = [
-                    adv_text::Span::new(&widget.content[..sb]),
-                    adv_text::Span::new(&widget.content[sb..eb]),
-                    adv_text::Span::new(&widget.content[eb..]),
-                ];
-                let p = <iced::Renderer as adv_text::Renderer>::Paragraph::with_spans::<()>(
-                    AdvText {
-                        content: &spans,
-                        bounds: laid_out_size,
-                        size: widget.font_size.into(),
-                        line_height: adv_text::LineHeight::Absolute(widget.line_height.into()),
-                        font: widget.font,
-                        align_x: adv_text::Alignment::Default,
-                        align_y: Vertical::Top,
-                        shaping: adv_text::Shaping::Auto,
-                        wrapping: widget.wrapping,
-                    },
-                );
-                self.sel_rects.extend(p.span_bounds(1));
-            }
-        }
-
-        if let Some(col) = widget.cursor_col {
-            let offset = if widget.content.is_empty() {
-                Point::ORIGIN
-            } else {
-                let byte_idx = char_idx_to_byte_idx(widget.content, col);
-                let raw = self.paragraph.raw();
-                if let Some(pt) = raw.grapheme_position(0, byte_idx) {
-                    pt
-                } else {
-                    let spans = [
-                        adv_text::Span::new(&widget.content[..byte_idx]),
-                        adv_text::Span::new(&widget.content[byte_idx..]),
-                    ];
-                    let p = <iced::Renderer as adv_text::Renderer>::Paragraph::with_spans::<()>(
-                        AdvText {
-                            content: &spans,
-                            bounds: laid_out_size,
-                            size: widget.font_size.into(),
-                            line_height: adv_text::LineHeight::Absolute(widget.line_height.into()),
-                            font: widget.font,
-                            align_x: adv_text::Alignment::Default,
-                            align_y: Vertical::Top,
-                            shaping: adv_text::Shaping::Auto,
-                            wrapping: widget.wrapping,
-                        },
-                    );
-                    if let Some(last) = p.span_bounds(0).last() {
-                        Point::new(last.x + last.width, last.y)
-                    } else if let Some(first) = p.span_bounds(1).first() {
-                        Point::new(first.x, first.y)
-                    } else {
-                        Point::new(self.min_text_width, 0.0)
-                    }
-                }
-            };
-            self.caret_offset = Some(offset);
-        }
+        compute_plain_overlays(
+            widget.content,
+            widget.font,
+            widget.font_size,
+            widget.line_height,
+            widget.wrapping,
+            laid_out_size,
+            widget.sel_range,
+            widget.cursor_col,
+            self.min_text_width,
+            &mut self.sel_rects,
+            &mut self.caret_offset,
+        );
     }
 }
 
@@ -1387,7 +1329,7 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for TextLineWidget<'_> {
         };
         let height = min.height.max(self.line_height);
         let laid_out = Size::new(width, height);
-        state.ensure_overlays(self, laid_out);
+        state.ensure_overlays(self, bounds);
         layout::Node::new(laid_out)
     }
 
@@ -1410,9 +1352,12 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for TextLineWidget<'_> {
             if self.content.is_empty() {
                 return 0;
             }
-            let local = Point::new(pos.x - bounds.x, pos.y - bounds.y);
+            let mut local = Point::new(pos.x - bounds.x, pos.y - bounds.y);
             if local.x <= 0.0 && (unwrapped || local.y <= self.line_height) {
                 return 0;
+            }
+            if !unwrapped && local.x < 0.0 {
+                local.x = 0.0;
             }
             if unwrapped && local.x >= text_width {
                 return self.char_len;
@@ -1420,7 +1365,7 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for TextLineWidget<'_> {
             match raw.hit_test(local) {
                 Some(hit) => byte_idx_to_char_idx(self.content, hit.cursor()),
                 None => {
-                    if local.y < 0.0 || local.x <= 0.0 {
+                    if local.y < 0.0 || (unwrapped && local.x <= 0.0) {
                         0
                     } else {
                         self.char_len
@@ -1472,7 +1417,11 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for TextLineWidget<'_> {
                     && position.y < bounds.y + bounds.height
                 {
                     let col = if position.x <= bounds.x {
-                        0
+                        if unwrapped {
+                            0
+                        } else {
+                            hit_col(state.paragraph.raw(), Point::new(bounds.x, position.y))
+                        }
                     } else if unwrapped && position.x >= bounds.x + text_width {
                         self.char_len
                     } else {
@@ -1696,75 +1645,20 @@ fn ensure_cached_line_overlays(
         return;
     }
     entry.overlay_key = Some(key);
-    entry.sel_rects.clear();
-    entry.caret_offset = None;
-
     let bounds = Size::new(f32::INFINITY, line_height);
-    if let Some((sel_start, sel_end)) = sel_range {
-        if content.is_empty() {
-            entry.sel_rects.push(Rectangle::new(
-                Point::ORIGIN,
-                Size::new(6.0, line_height),
-            ));
-        } else if sel_start < sel_end {
-            let sb = char_idx_to_byte_idx(content, sel_start);
-            let eb = char_idx_to_byte_idx(content, sel_end);
-            let spans = [
-                adv_text::Span::new(&content[..sb]),
-                adv_text::Span::new(&content[sb..eb]),
-                adv_text::Span::new(&content[eb..]),
-            ];
-            let p = <iced::Renderer as adv_text::Renderer>::Paragraph::with_spans::<()>(AdvText {
-                content: &spans,
-                bounds,
-                size: font_size.into(),
-                line_height: adv_text::LineHeight::Absolute(line_height.into()),
-                font,
-                align_x: adv_text::Alignment::Default,
-                align_y: Vertical::Top,
-                shaping: adv_text::Shaping::Auto,
-                wrapping: text::Wrapping::None,
-            });
-            entry.sel_rects.extend(p.span_bounds(1));
-        }
-    }
-
-    if let Some(col) = cursor_col {
-        let offset = if content.is_empty() {
-            Point::ORIGIN
-        } else {
-            let byte_idx = char_idx_to_byte_idx(content, col);
-            let raw = entry.paragraph.raw();
-            if let Some(pt) = raw.grapheme_position(0, byte_idx) {
-                pt
-            } else {
-                let spans = [
-                    adv_text::Span::new(&content[..byte_idx]),
-                    adv_text::Span::new(&content[byte_idx..]),
-                ];
-                let p =
-                    <iced::Renderer as adv_text::Renderer>::Paragraph::with_spans::<()>(AdvText {
-                        content: &spans,
-                        bounds,
-                        size: font_size.into(),
-                        line_height: adv_text::LineHeight::Absolute(line_height.into()),
-                        font,
-                        align_x: adv_text::Alignment::Default,
-                        align_y: Vertical::Top,
-                        shaping: adv_text::Shaping::Auto,
-                        wrapping: text::Wrapping::None,
-                    });
-                if let Some(last) = p.span_bounds(0).last() {
-                    Point::new(last.x + last.width, last.y)
-                } else if let Some(first) = p.span_bounds(1).first() {
-                    Point::new(first.x, first.y)
-                } else {
-                    Point::new(entry.min_text_width, 0.0)
-                }
-            }
-        };
-        entry.caret_offset = Some(offset);
-    }
+    compute_plain_overlays(
+        content,
+        font,
+        font_size,
+        line_height,
+        text::Wrapping::None,
+        bounds,
+        sel_range,
+        cursor_col,
+        entry.min_text_width,
+        &mut entry.sel_rects,
+        &mut entry.caret_offset,
+    );
 }
 
 /// Single-widget virtualized plain-text viewport for unwrapped mode.

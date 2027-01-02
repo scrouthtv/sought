@@ -597,8 +597,234 @@ struct OverlayCacheKey {
     runs_hash: u64,
     sel_range: Option<(usize, usize)>,
     cursor_col: Option<usize>,
-    bounds_w_bits: u32,
-    bounds_h_bits: u32,
+    para_w_bits: u32,
+    para_h_bits: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_plain_overlays(
+    plain_text: &str,
+    font: Font,
+    font_size: f32,
+    line_height: f32,
+    wrapping: text::Wrapping,
+    para_bounds: Size,
+    sel_range: Option<(usize, usize)>,
+    cursor_col: Option<usize>,
+    fallback_end_x: f32,
+    sel_rects: &mut Vec<Rectangle>,
+    caret_offset: &mut Option<Point>,
+) {
+    let run = StyledRun {
+        text: plain_text.to_string(),
+        font,
+        size: font_size,
+        color: Color::WHITE,
+        link: None,
+    };
+    compute_styled_overlays(
+        std::slice::from_ref(&run),
+        plain_text,
+        font,
+        font_size,
+        Color::WHITE,
+        line_height,
+        wrapping,
+        para_bounds,
+        sel_range,
+        cursor_col,
+        fallback_end_x,
+        sel_rects,
+        caret_offset,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_styled_overlays(
+    runs: &[StyledRun],
+    plain_text: &str,
+    default_font: Font,
+    default_size: f32,
+    default_color: Color,
+    line_height: f32,
+    wrapping: text::Wrapping,
+    para_bounds: Size,
+    sel_range: Option<(usize, usize)>,
+    cursor_col: Option<usize>,
+    fallback_end_x: f32,
+    sel_rects: &mut Vec<Rectangle>,
+    caret_offset: &mut Option<Point>,
+) {
+    sel_rects.clear();
+    *caret_offset = None;
+
+    if plain_text.is_empty() {
+        if sel_range.is_some() {
+            sel_rects.push(Rectangle::new(Point::ORIGIN, Size::new(6.0, line_height)));
+        }
+        if cursor_col.is_some() {
+            *caret_offset = Some(Point::ORIGIN);
+        }
+        return;
+    }
+
+    let sel_bytes = sel_range.and_then(|(s, e)| {
+        if s < e {
+            let sb = char_idx_to_byte_idx(plain_text, s);
+            let eb = char_idx_to_byte_idx(plain_text, e);
+            (sb < eb).then_some((sb, eb))
+        } else {
+            None
+        }
+    });
+    let caret_byte = cursor_col.map(|col| char_idx_to_byte_idx(plain_text, col));
+
+    if sel_bytes.is_none() && caret_byte.is_none() {
+        return;
+    }
+
+    let mut cuts = Vec::with_capacity(3);
+    if let Some((sb, eb)) = sel_bytes {
+        cuts.push(sb);
+        cuts.push(eb);
+    }
+    if let Some(cb) = caret_byte {
+        cuts.push(cb);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let mut pieces: Vec<(usize, usize, adv_text::Span<'_, (), Font>)> =
+        Vec::with_capacity(runs.len() + cuts.len());
+    let mut byte_offset = 0usize;
+    for r in runs {
+        let r_start = byte_offset;
+        let r_end = byte_offset + r.text.len();
+        byte_offset = r_end;
+        if r.text.is_empty() {
+            continue;
+        }
+        let mut local_start = r_start;
+        for &cut in &cuts {
+            if cut > local_start && cut < r_end {
+                let slice = &r.text[(local_start - r_start)..(cut - r_start)];
+                pieces.push((
+                    local_start,
+                    cut,
+                    adv_text::Span::new(slice)
+                        .font(r.font)
+                        .size(r.size)
+                        .color(r.color),
+                ));
+                local_start = cut;
+            }
+        }
+        if local_start < r_end {
+            let slice = &r.text[(local_start - r_start)..];
+            pieces.push((
+                local_start,
+                r_end,
+                adv_text::Span::new(slice)
+                    .font(r.font)
+                    .size(r.size)
+                    .color(r.color),
+            ));
+        }
+    }
+
+    if pieces.is_empty() {
+        if cursor_col.is_some() {
+            *caret_offset = Some(Point::ORIGIN);
+        }
+        let _ = default_color;
+        return;
+    }
+
+    let spans: Vec<adv_text::Span<'_, (), Font>> =
+        pieces.iter().map(|(_, _, sp)| sp.clone()).collect();
+    let p = <iced::Renderer as adv_text::Renderer>::Paragraph::with_spans::<()>(AdvText {
+        content: &spans,
+        bounds: para_bounds,
+        size: default_size.into(),
+        line_height: adv_text::LineHeight::Absolute(line_height.into()),
+        font: default_font,
+        align_x: adv_text::Alignment::Default,
+        align_y: Vertical::Top,
+        shaping: adv_text::Shaping::Auto,
+        wrapping,
+    });
+
+    if let Some((sb, eb)) = sel_bytes {
+        for (i, &(ps, pe, _)) in pieces.iter().enumerate() {
+            if ps >= sb && pe <= eb {
+                for rect in p.span_bounds(i) {
+                    if let Some(last) = sel_rects.last_mut()
+                        && (last.y - rect.y).abs() < 0.5
+                        && rect.x <= last.x + last.width + 1.5
+                        && rect.x + rect.width >= last.x - 1.5
+                    {
+                        let right = (last.x + last.width).max(rect.x + rect.width);
+                        let left = last.x.min(rect.x);
+                        last.x = left;
+                        last.width = right - left;
+                        last.height = last.height.max(rect.height);
+                    } else {
+                        sel_rects.push(rect);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(cb) = caret_byte {
+        let first_after = |cb: usize| -> Option<Point> {
+            for (i, &(ps, _, _)) in pieces.iter().enumerate() {
+                if ps >= cb
+                    && let Some(first) = p.span_bounds(i).first()
+                {
+                    return Some(Point::new(first.x, first.y));
+                }
+            }
+            None
+        };
+        let last_before = |cb: usize| -> Option<Rectangle> {
+            for (i, &(_, pe, _)) in pieces.iter().enumerate().rev() {
+                if pe <= cb
+                    && let Some(last) = p.span_bounds(i).last().copied()
+                {
+                    return Some(last);
+                }
+            }
+            None
+        };
+
+        let offset = if cb == 0 {
+            first_after(0).unwrap_or(Point::ORIGIN)
+        } else if cb >= plain_text.len() {
+            if let Some(last) = last_before(plain_text.len()) {
+                if plain_text.ends_with('\n') {
+                    Point::new(0.0, last.y + line_height)
+                } else {
+                    Point::new(last.x + last.width, last.y)
+                }
+            } else {
+                Point::new(fallback_end_x, 0.0)
+            }
+        } else if plain_text[cb..].starts_with('\n') {
+            if let Some(last) = last_before(cb) {
+                Point::new(last.x + last.width, last.y)
+            } else {
+                first_after(cb).unwrap_or(Point::new(fallback_end_x, 0.0))
+            }
+        } else if let Some(pt) = first_after(cb) {
+            pt
+        } else if let Some(last) = last_before(cb) {
+            Point::new(last.x + last.width, last.y)
+        } else {
+            Point::new(fallback_end_x, 0.0)
+        };
+        *caret_offset = Some(offset);
+    }
 }
 
 /// Reusable read-only selectable multi-span text widget backed by `iced::advanced::text::Paragraph`.
@@ -620,6 +846,8 @@ pub(crate) struct SelectableSpansWidget {
     pub(crate) line_height: f32,
     pub(crate) wrapping: text::Wrapping,
     pub(crate) min_width: f32,
+    pub(crate) shrink_width: bool,
+    pub(crate) vertical_band_drag: bool,
     pub(crate) palette: AppPalette,
     pub(crate) cursor_col: Option<usize>,
     pub(crate) sel_range: Option<(usize, usize)>,
@@ -658,6 +886,8 @@ impl SelectableSpansWidget {
             line_height,
             wrapping,
             min_width: 1.0,
+            shrink_width: false,
+            vertical_band_drag: true,
             palette,
             cursor_col,
             sel_range,
@@ -670,6 +900,18 @@ impl SelectableSpansWidget {
     #[allow(dead_code)]
     pub(crate) fn min_width(mut self, min_width: f32) -> Self {
         self.min_width = min_width.max(1.0);
+        self
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn shrink_width(mut self, shrink_width: bool) -> Self {
+        self.shrink_width = shrink_width;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn vertical_band_drag(mut self, vertical_band_drag: bool) -> Self {
+        self.vertical_band_drag = vertical_band_drag;
         self
     }
 
@@ -709,90 +951,33 @@ struct SelectableSpansState {
 }
 
 impl SelectableSpansState {
-    fn ensure_overlays(&mut self, widget: &SelectableSpansWidget, laid_out_size: Size) {
+    fn ensure_overlays(&mut self, widget: &SelectableSpansWidget, para_bounds: Size) {
         let key = OverlayCacheKey {
             runs_hash: widget.runs_hash,
             sel_range: widget.sel_range,
             cursor_col: widget.cursor_col,
-            bounds_w_bits: laid_out_size.width.to_bits(),
-            bounds_h_bits: laid_out_size.height.to_bits(),
+            para_w_bits: para_bounds.width.to_bits(),
+            para_h_bits: para_bounds.height.to_bits(),
         };
         if self.overlay_key == Some(key) {
             return;
         }
         self.overlay_key = Some(key);
-        self.sel_rects.clear();
-        self.caret_offset = None;
-
-        // Compute selection highlight rectangles once per state/layout change.
-        if let Some((sel_start, sel_end)) = widget.sel_range {
-            if widget.plain_text.is_empty() {
-                self.sel_rects.push(Rectangle::new(
-                    Point::ORIGIN,
-                    Size::new(6.0, widget.line_height),
-                ));
-            } else if sel_start < sel_end {
-                let sb = char_idx_to_byte_idx(&widget.plain_text, sel_start);
-                let eb = char_idx_to_byte_idx(&widget.plain_text, sel_end);
-                let spans = [
-                    adv_text::Span::new(&widget.plain_text[..sb]),
-                    adv_text::Span::new(&widget.plain_text[sb..eb]),
-                    adv_text::Span::new(&widget.plain_text[eb..]),
-                ];
-                let p = <iced::Renderer as adv_text::Renderer>::Paragraph::with_spans::<()>(
-                    AdvText {
-                        content: &spans,
-                        bounds: laid_out_size,
-                        size: widget.default_size.into(),
-                        line_height: adv_text::LineHeight::Absolute(widget.line_height.into()),
-                        font: widget.default_font,
-                        align_x: adv_text::Alignment::Default,
-                        align_y: Vertical::Top,
-                        shaping: adv_text::Shaping::Auto,
-                        wrapping: widget.wrapping,
-                    },
-                );
-                self.sel_rects.extend(p.span_bounds(1));
-            }
-        }
-
-        // Compute caret offset once per state/layout change.
-        if let Some(col) = widget.cursor_col {
-            let offset = if widget.plain_text.is_empty() {
-                Point::ORIGIN
-            } else {
-                let byte_idx = char_idx_to_byte_idx(&widget.plain_text, col);
-                if let Some(pt) = self.paragraph.grapheme_position(0, byte_idx) {
-                    pt
-                } else {
-                    let spans = [
-                        adv_text::Span::new(&widget.plain_text[..byte_idx]),
-                        adv_text::Span::new(&widget.plain_text[byte_idx..]),
-                    ];
-                    let p = <iced::Renderer as adv_text::Renderer>::Paragraph::with_spans::<()>(
-                        AdvText {
-                            content: &spans,
-                            bounds: laid_out_size,
-                            size: widget.default_size.into(),
-                            line_height: adv_text::LineHeight::Absolute(widget.line_height.into()),
-                            font: widget.default_font,
-                            align_x: adv_text::Alignment::Default,
-                            align_y: Vertical::Top,
-                            shaping: adv_text::Shaping::Auto,
-                            wrapping: widget.wrapping,
-                        },
-                    );
-                    if let Some(last) = p.span_bounds(0).last() {
-                        Point::new(last.x + last.width, last.y)
-                    } else if let Some(first) = p.span_bounds(1).first() {
-                        Point::new(first.x, first.y)
-                    } else {
-                        Point::new(self.min_bounds.width, 0.0)
-                    }
-                }
-            };
-            self.caret_offset = Some(offset);
-        }
+        compute_styled_overlays(
+            &widget.runs,
+            &widget.plain_text,
+            widget.default_font,
+            widget.default_size,
+            to_color(widget.palette.view_fg),
+            widget.line_height,
+            widget.wrapping,
+            para_bounds,
+            widget.sel_range,
+            widget.cursor_col,
+            self.min_bounds.width,
+            &mut self.sel_rects,
+            &mut self.caret_offset,
+        );
     }
 }
 
@@ -807,7 +992,7 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for SelectableSpansWidget
 
     fn size(&self) -> Size<Length> {
         Size::new(
-            if matches!(self.wrapping, text::Wrapping::None) {
+            if matches!(self.wrapping, text::Wrapping::None) || self.shrink_width {
                 Length::Shrink
             } else {
                 Length::Fill
@@ -838,17 +1023,17 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for SelectableSpansWidget
             layout_width_bits: layout_width.to_bits(),
         };
 
+        let para_bounds = if unwrapped {
+            Size::new(f32::INFINITY, self.line_height)
+        } else {
+            Size::new(limits.max().width, f32::INFINITY)
+        };
         if state.para_key != Some(key) {
-            let bounds = if unwrapped {
-                Size::new(f32::INFINITY, self.line_height)
-            } else {
-                Size::new(limits.max().width, f32::INFINITY)
-            };
             let spans = self.build_adv_spans();
             state.paragraph = <iced::Renderer as adv_text::Renderer>::Paragraph::with_spans(
                 AdvText {
                     content: spans.as_slice(),
-                    bounds,
+                    bounds: para_bounds,
                     size: self.default_size.into(),
                     line_height: adv_text::LineHeight::Absolute(self.line_height.into()),
                     font: self.default_font,
@@ -863,14 +1048,14 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for SelectableSpansWidget
             state.overlay_key = None;
         }
 
-        let width = if unwrapped {
+        let width = if unwrapped || self.shrink_width || !limits.max().width.is_finite() {
             state.min_bounds.width.max(self.min_width).max(1.0)
         } else {
             limits.max().width
         };
         let height = state.min_bounds.height.max(self.line_height);
         let laid_out_size = Size::new(width, height);
-        state.ensure_overlays(self, laid_out_size);
+        state.ensure_overlays(self, para_bounds);
         layout::Node::new(laid_out_size)
     }
 
@@ -894,9 +1079,12 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for SelectableSpansWidget
                 if self.plain_text.is_empty() {
                     return 0;
                 }
-                let local = Point::new(pos.x - bounds.x, pos.y - bounds.y);
+                let mut local = Point::new(pos.x - bounds.x, pos.y - bounds.y);
                 if local.x <= 0.0 && (unwrapped || local.y <= self.line_height) {
                     return 0;
+                }
+                if !unwrapped && local.x < 0.0 {
+                    local.x = 0.0;
                 }
                 if unwrapped && local.x >= text_width {
                     return self.plain_char_len;
@@ -904,7 +1092,7 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for SelectableSpansWidget
                 match paragraph.hit_test(local) {
                     Some(hit) => byte_idx_to_char_idx(&self.plain_text, hit.cursor()),
                     None => {
-                        if local.y < 0.0 || local.x <= 0.0 {
+                        if local.y < 0.0 || (unwrapped && local.x <= 0.0) {
                             0
                         } else {
                             self.plain_char_len
@@ -971,12 +1159,20 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for SelectableSpansWidget
                 }
                 // Match on vertical band during drag so dragging to the right of shorter lines
                 // (or over the line-number gutter) continues updating selection smoothly.
-                if self.dragging
+                // In table cells (`!vertical_band_drag`), also require the cursor to be within
+                // the cell's horizontal bounds so sibling columns do not hijack the drag.
+                let in_band = self.dragging
                     && position.y >= bounds.y
                     && position.y < bounds.y + bounds.height
-                {
+                    && (self.vertical_band_drag
+                        || (position.x >= bounds.x && position.x <= bounds.x + bounds.width));
+                if in_band {
                     let col = if position.x <= bounds.x {
-                        0
+                        if unwrapped {
+                            0
+                        } else {
+                            hit_col(&state.paragraph, Point::new(bounds.x, position.y))
+                        }
                     } else if unwrapped && position.x >= bounds.x + text_width {
                         self.plain_char_len
                     } else {
@@ -1157,5 +1353,174 @@ mod tests {
         }
         dec.decode(&[], true, &mut out);
         assert_eq!(out, src);
+    }
+
+    #[test]
+    fn styled_overlays_match_caret_across_bold_code_utf8_and_wrap() {
+        let bold = Font {
+            weight: iced::font::Weight::Bold,
+            ..Font::DEFAULT
+        };
+        let runs = vec![
+            StyledRun {
+                text: "Bullet — ".to_string(),
+                font: Font::DEFAULT,
+                size: 14.0,
+                color: Color::WHITE,
+                link: None,
+            },
+            StyledRun {
+                text: "Bold heading".to_string(),
+                font: bold,
+                size: 14.0,
+                color: Color::WHITE,
+                link: None,
+            },
+            StyledRun {
+                text: " and ".to_string(),
+                font: Font::DEFAULT,
+                size: 14.0,
+                color: Color::WHITE,
+                link: None,
+            },
+            StyledRun {
+                text: "inline_code_identifier()".to_string(),
+                font: Font::MONOSPACE,
+                size: 14.0,
+                color: Color::WHITE,
+                link: None,
+            },
+            StyledRun {
+                text: " → trailing wrapped text for multi-line check.".to_string(),
+                font: Font::DEFAULT,
+                size: 14.0,
+                color: Color::WHITE,
+                link: None,
+            },
+        ];
+        let plain = build_plain_text(&runs);
+        let char_len = plain.chars().count();
+        let line_h = 20.3;
+
+        // 1. Unwrapped mixed bold + monospace + multi-byte UTF-8:
+        //    caret at sel_end must match the right edge of the last selection rect.
+        let sel_start = 4;
+        let sel_end = plain.chars().count() - 5;
+        let mut sel_rects = Vec::new();
+        let mut caret = None;
+        compute_styled_overlays(
+            &runs,
+            &plain,
+            Font::DEFAULT,
+            14.0,
+            Color::WHITE,
+            line_h,
+            text::Wrapping::None,
+            Size::new(f32::INFINITY, line_h),
+            Some((sel_start, sel_end)),
+            Some(sel_end),
+            0.0,
+            &mut sel_rects,
+            &mut caret,
+        );
+        let last_sel = sel_rects.last().expect("selection rects");
+        let caret_pt = caret.expect("caret offset");
+        assert!(
+            (caret_pt.x - (last_sel.x + last_sel.width)).abs() <= 1.5,
+            "caret x ({}) should match selection end ({})",
+            caret_pt.x,
+            last_sel.x + last_sel.width
+        );
+        assert!(
+            (caret_pt.y - last_sel.y).abs() <= 1.5,
+            "caret y ({}) should match selection y ({})",
+            caret_pt.y,
+            last_sel.y
+        );
+
+        // 2. Wrapped narrow layout: caret near the end must land on a wrapped line (y > 0)
+        //    and sel_rects must span multiple visual lines.
+        let wrap_bounds = Size::new(160.0, f32::INFINITY);
+        compute_styled_overlays(
+            &runs,
+            &plain,
+            Font::DEFAULT,
+            14.0,
+            Color::WHITE,
+            line_h,
+            text::Wrapping::WordOrGlyph,
+            wrap_bounds,
+            Some((2, char_len - 2)),
+            Some(char_len - 2),
+            160.0,
+            &mut sel_rects,
+            &mut caret,
+        );
+        assert!(
+            sel_rects.len() >= 2,
+            "expected wrapped selection across >=2 visual lines, got {}",
+            sel_rects.len()
+        );
+        let wrapped_last = sel_rects.last().expect("wrapped last rect");
+        let wrapped_caret = caret.expect("wrapped caret");
+        assert!(
+            wrapped_caret.y >= line_h * 0.5,
+            "expected wrapped caret on line >= 1, got y={}",
+            wrapped_caret.y
+        );
+        assert!(
+            (wrapped_caret.x - (wrapped_last.x + wrapped_last.width)).abs() <= 1.5
+                && (wrapped_caret.y - wrapped_last.y).abs() <= 1.5,
+            "wrapped caret ({wrapped_caret:?}) should match selection end ({wrapped_last:?})"
+        );
+    }
+
+    #[test]
+    fn plain_overlays_utf8_and_table_widget_flags() {
+        let content = "αβγ — arrow → end";
+        let len = content.chars().count();
+        let line_h = 20.0;
+        let mut sel_rects = Vec::new();
+        let mut caret = None;
+        compute_plain_overlays(
+            content,
+            Font::MONOSPACE,
+            13.0,
+            line_h,
+            text::Wrapping::None,
+            Size::new(f32::INFINITY, line_h),
+            Some((0, len - 2)),
+            Some(len - 2),
+            0.0,
+            &mut sel_rects,
+            &mut caret,
+        );
+        let last = sel_rects.last().expect("sel rect");
+        let pt = caret.expect("caret");
+        assert!(
+            (pt.x - (last.x + last.width)).abs() <= 1.5,
+            "UTF-8 plain caret x ({}) should match sel end ({})",
+            pt.x,
+            last.x + last.width
+        );
+
+        let w = SelectableSpansWidget::new(
+            0,
+            Vec::new(),
+            Font::DEFAULT,
+            14.0,
+            line_h,
+            text::Wrapping::WordOrGlyph,
+            AppPalette::default_dark(),
+            None,
+            None,
+            false,
+            false,
+            Modifiers::empty(),
+        )
+        .shrink_width(true)
+        .vertical_band_drag(false);
+        assert_eq!(w.size().width, Length::Shrink);
+        assert!(!w.vertical_band_drag);
     }
 }

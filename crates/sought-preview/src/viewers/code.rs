@@ -1,6 +1,6 @@
 use crate::cursor::{
-    byte_idx_to_char_idx, char_idx_to_byte_idx, primary_modifier, SelectableSpansWidget, StyledRun,
-    TextCursorState, TextPos, Utf8ChunkDecoder,
+    byte_idx_to_char_idx, compute_styled_overlays, primary_modifier, SelectableSpansWidget,
+    StyledRun, TextCursorState, TextPos, Utf8ChunkDecoder,
 };
 use crate::registry::{
     PreviewContext, PreviewEvent, PreviewInstance, PreviewModule, SearchOutcome, SearchQuery,
@@ -1882,6 +1882,7 @@ type CodeLineOverlayKey = (Option<(usize, usize)>, Option<usize>);
 struct CachedCodeLine {
     code_paragraph: <iced::Renderer as adv_text::Renderer>::Paragraph,
     gutter_paragraph: adv_text::paragraph::Plain<<iced::Renderer as adv_text::Renderer>::Paragraph>,
+    styled_runs: Vec<StyledRun>,
     min_code_width: f32,
     gutter_width: f32,
     gutter_height: f32,
@@ -1933,7 +1934,7 @@ impl CodeLineCache {
             return self.entries.get_mut(&key).expect("just verified key");
         }
 
-        let adv_spans: Vec<adv_text::Span<'_, (), Font>> = match spans {
+        let styled_runs: Vec<StyledRun> = match spans {
             Some(line_spans) if !line_spans.is_empty() => line_spans
                 .iter()
                 .map(|s| {
@@ -1944,24 +1945,39 @@ impl CodeLineCache {
                     if s.italic {
                         font.style = iced::font::Style::Italic;
                     }
-                    adv_text::Span::new(s.text.as_str())
-                        .font(font)
-                        .size(font_size)
-                        .color(to_color(s.role.color(syntax_palette)))
+                    StyledRun {
+                        text: s.text.clone(),
+                        font,
+                        size: font_size,
+                        color: to_color(s.role.color(syntax_palette)),
+                        link: None,
+                    }
                 })
                 .collect(),
-            None if !plain.is_empty() => vec![
-                adv_text::Span::new(plain)
-                    .font(base_font)
-                    .size(font_size)
-                    .color(to_color(palette.view_fg)),
-            ],
-            _ => vec![
-                adv_text::Span::new(" ")
-                    .font(base_font)
-                    .size(font_size)
-                    .color(to_color(palette.view_fg)),
-            ],
+            None if !plain.is_empty() => vec![StyledRun {
+                text: plain.to_string(),
+                font: base_font,
+                size: font_size,
+                color: to_color(palette.view_fg),
+                link: None,
+            }],
+            _ => Vec::new(),
+        };
+        let adv_spans: Vec<adv_text::Span<'_, (), Font>> = if styled_runs.is_empty() {
+            vec![adv_text::Span::new(" ")
+                .font(base_font)
+                .size(font_size)
+                .color(to_color(palette.view_fg))]
+        } else {
+            styled_runs
+                .iter()
+                .map(|r| {
+                    adv_text::Span::new(r.text.as_str())
+                        .font(r.font)
+                        .size(r.size)
+                        .color(r.color)
+                })
+                .collect()
         };
         let shaping = if plain.is_ascii() {
             adv_text::Shaping::Basic
@@ -2010,6 +2026,7 @@ impl CodeLineCache {
             CachedCodeLine {
                 code_paragraph,
                 gutter_paragraph,
+                styled_runs,
                 min_code_width,
                 gutter_width: gutter_bounds.width,
                 gutter_height: gutter_bounds.height,
@@ -2037,74 +2054,22 @@ fn ensure_cached_code_overlays(
         return;
     }
     entry.overlay_key = Some(key);
-    entry.sel_rects.clear();
-    entry.caret_offset = None;
-
     let bounds = Size::new(f32::INFINITY, line_height);
-    if let Some((sel_start, sel_end)) = sel_range {
-        if plain.is_empty() {
-            entry.sel_rects.push(Rectangle::new(
-                Point::ORIGIN,
-                Size::new(6.0, line_height),
-            ));
-        } else if sel_start < sel_end {
-            let sb = char_idx_to_byte_idx(plain, sel_start);
-            let eb = char_idx_to_byte_idx(plain, sel_end);
-            let spans = [
-                adv_text::Span::new(&plain[..sb]),
-                adv_text::Span::new(&plain[sb..eb]),
-                adv_text::Span::new(&plain[eb..]),
-            ];
-            let p = <iced::Renderer as adv_text::Renderer>::Paragraph::with_spans::<()>(AdvText {
-                content: &spans,
-                bounds,
-                size: font_size.into(),
-                line_height: adv_text::LineHeight::Absolute(line_height.into()),
-                font: base_font,
-                align_x: adv_text::Alignment::Default,
-                align_y: Vertical::Top,
-                shaping: adv_text::Shaping::Auto,
-                wrapping: text::Wrapping::None,
-            });
-            entry.sel_rects.extend(p.span_bounds(1));
-        }
-    }
-
-    if let Some(col) = cursor_col {
-        let offset = if plain.is_empty() {
-            Point::ORIGIN
-        } else {
-            let byte_idx = char_idx_to_byte_idx(plain, col);
-            if let Some(pt) = entry.code_paragraph.grapheme_position(0, byte_idx) {
-                pt
-            } else {
-                let spans = [
-                    adv_text::Span::new(&plain[..byte_idx]),
-                    adv_text::Span::new(&plain[byte_idx..]),
-                ];
-                let p =
-                    <iced::Renderer as adv_text::Renderer>::Paragraph::with_spans::<()>(AdvText {
-                        content: &spans,
-                        bounds,
-                        size: font_size.into(),
-                        line_height: adv_text::LineHeight::Absolute(line_height.into()),
-                        font: base_font,
-                        align_x: adv_text::Alignment::Default,
-                        align_y: Vertical::Top,
-                        shaping: adv_text::Shaping::Auto,
-                        wrapping: text::Wrapping::None,
-                    });
-                if let Some(last) = p.span_bounds(0).last() {
-                    Point::new(last.x + last.width, last.y)
-                } else if let Some(first) = p.span_bounds(1).first() {
-                    Point::new(first.x, first.y)
-                } else {
-                    Point::new(entry.min_code_width, 0.0)
-                }
-            }
-        };
-        entry.caret_offset = Some(offset);
-    }
+    compute_styled_overlays(
+        &entry.styled_runs,
+        plain,
+        base_font,
+        font_size,
+        iced::Color::WHITE,
+        line_height,
+        text::Wrapping::None,
+        bounds,
+        sel_range,
+        cursor_col,
+        entry.min_code_width,
+        &mut entry.sel_rects,
+        &mut entry.caret_offset,
+    );
 }
 
 /// Single-widget virtualized syntax-highlighted code viewport for unwrapped mode.

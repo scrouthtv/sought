@@ -379,8 +379,16 @@ fn markdown_preview_cursor_selection_and_escape_render() {
     use sought_preview::{PreviewEvent, PreviewMessage};
 
     let mut h = TestHarness::new_with_fixture();
-    let md_bytes =
-        b"# Title\n\nParagraph with [link](https://example.com) and text.\n\n- One\n- Two\n";
+    let md_bytes = b"# Title with **bold** heading\n\n\
+Paragraph with [link](https://example.com), `inline_code()`, and an em-dash \xe2\x80\x94 wrapped across lines when the viewport is narrow enough.\n\n\
+- **First bullet** with `code` \xe2\x86\x92 details\n\
+- Second bullet with plain text\n\n\
+1. First numbered item\n\
+2. Second numbered item\n\n\
+> Quoted text with **emphasis**.\n\n\
+| Col A | Col B |\n\
+| --- | --- |\n\
+| Left cell | Right cell |\n";
     h.fs.add_file("/home/alex/projects/sought/notes.md", md_bytes.to_vec());
     h.press_char_with_mods("r", primary_mod());
 
