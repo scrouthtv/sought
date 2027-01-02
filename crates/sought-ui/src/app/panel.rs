@@ -302,6 +302,7 @@ pub struct PanelState {
     pub(crate) generation: u64,
     pub(super) icon_work: PanelIconWork,
     pub(super) elevated_read_roots: Vec<PathBuf>,
+    pub(super) protected_listing: bool,
     pub(super) stale: bool,
     pub listing_status: ListingStatus,
     pub(super) listing_revision: u64,
@@ -351,6 +352,7 @@ impl PanelState {
             generation: 0,
             icon_work: PanelIconWork::default(),
             elevated_read_roots: Vec::new(),
+            protected_listing: false,
             stale: false,
             listing_status: ListingStatus::Incomplete,
             listing_revision: 0,
@@ -367,7 +369,7 @@ impl PanelState {
     }
 
     fn duplicate_from(other: &Self, scroll_id: &'static str) -> Self {
-        let protected = other.has_elevated_read_for(&other.cwd);
+        let protected = other.protected_listing;
         let mut duplicate = Self {
             id: next_tab_id(),
             fs: Arc::clone(&other.fs),
@@ -398,6 +400,7 @@ impl PanelState {
                 ..PanelIconWork::default()
             },
             elevated_read_roots: Vec::new(),
+            protected_listing: false,
             stale: false,
             listing_status: if other.listing_status == ListingStatus::Partial {
                 ListingStatus::Incomplete
@@ -539,6 +542,7 @@ impl PanelState {
     }
 
     pub(super) fn clear_protected_listing(&mut self) {
+        self.protected_listing = false;
         self.generation = self.generation.wrapping_add(1);
         self.listing_revision = self.listing_revision.wrapping_add(1);
         self.cancel_background_mime();
@@ -1382,11 +1386,12 @@ impl PanelState {
     }
 
     pub fn has_elevated_read_for(&self, path: &Path) -> bool {
-        self.elevated_read_roots.iter().any(|root| path.starts_with(root))
+        !path.components().any(|part| part == std::path::Component::ParentDir)
+            && self.elevated_read_roots.iter().any(|root| path.starts_with(root))
     }
 
     pub(super) fn clear_elevated_read_roots(&mut self) {
-        let protected = self.has_elevated_read_for(&self.cwd);
+        let protected = self.protected_listing;
         if self.directory_load.as_ref().is_some_and(|load| load.is_elevated()) {
             self.cancel_directory_load();
         }

@@ -117,6 +117,19 @@ impl IpcClient {
         }
     }
 
+    pub fn is_usable_cached(&self) -> bool {
+        if !self.alive.lock().map(|alive| *alive).unwrap_or(false) {
+            return false;
+        }
+        match self.stream.try_lock() {
+            Ok(stream) => stream.is_some()
+                && (self.idle_timeout.is_zero() || self.last_activity.lock()
+                    .is_ok_and(|last| last.elapsed() < self.idle_timeout)),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+            Err(std::sync::TryLockError::Poisoned(_)) => false,
+        }
+    }
+
     pub fn is_alive(&self) -> bool {
         let alive = self.alive.lock().map(|g| *g).unwrap_or(false);
         if !alive {

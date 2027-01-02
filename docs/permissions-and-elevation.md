@@ -75,12 +75,12 @@ All elevation state lives in `ElevationState` (`crates/sought-ui/src/app/elevati
 ### Mid-Operation Permission Prompt (Copy, Move & Delete)
 - Copy (`start_copy_interactive`), move (`start_move_interactive`), and delete (`start_delete_interactive`) defer pre-scan permission denials to the transfer phase and pause on a `Condvar` when any item fails with `PermissionDenied`, reopening the `active_op` window at `620 × 260` (**Permission denied**):
   - **Elevate this item** (`PermissionResolution::ElevateSingle`): elevates only the failing item.
-  - **Elevate entire operation** (`PermissionResolution::ElevateAllForOp`): reuses authorization for subsequent permission denials on the same source or destination endpoint. Other endpoints require their own approval.
+  - **Elevate entire operation** (`PermissionResolution::ElevateAllForOp`): reuses authorization for subsequent denials in the same scope. Source reads, destination writes, and native renames have separate approval scopes.
   - **Skip** (`PermissionResolution::Skip`): leaves the item untouched (and preserves destinations on staged overwrites) and continues.
   - **Cancel** (`PermissionResolution::Cancel`): aborts the operation cleanly.
 - **Stale-completion binding**: In-flight authorization requests bind `(request_id, op_id, prompt_id, item_path)` and deliver results via `FileOperation::resolve_permission_for(prompt_id, ...)`. Cancelling, skipping, or finishing an operation invalidates pending/in-flight elevation requests so a late auth completion can never resolve a different prompt or operation.
 
-A transfer opens the source before preparing its destination stage. Production helpers currently support privileged reads, creates, deletes, and permission changes. A protected transfer destination also requires a helper-backed staged-write transaction. Transfers requiring that transaction fail before publication, preserving any existing target. A move whose source cannot be checked and removed retains the source and reports the cleanup failure.
+Same-filesystem Move and Rename can retry a denied native move through the helper. The helper uses a no-replacement operation, so a newly arrived destination is preserved. A streaming transfer opens the source before preparing its destination stage. Production helpers currently support privileged reads, creates, deletes, and permission changes. A protected transfer destination also requires a helper-backed staged-write transaction. Transfers requiring that transaction fail before publication, preserving any existing target. A move whose source cannot be checked and removed retains the source and reports the cleanup failure.
 
 ### Tab-Scoped Read Grants & Toolbar Session Indicator
 - Confirming elevation to enter an unreadable directory records that path in `PanelState::elevated_read_roots` for **that tab only**. Subsequent navigation into child directories and `F3` previews within that subtree reuse the active elevated session without re-prompting.
@@ -110,3 +110,5 @@ show_inaccessible_indicator = true
 ### Native installation verification
 
 Verify the release helper on a clean Windows install under the actual installer directory, including UAC approval, cancellation, and session expiry. On macOS, sign both binaries with the release Team ID, install and approve the bundled daemon through `SMAppService`, and verify the configured authorization right and mutual XPC signing checks. Exercise approval, cancellation, and an expired session from the installed app.
+
+Release macOS packaging is responsible for registering the daemon with `SMAppService` and provisioning `org.sought.helper.fs` as a nonshared administrator right. The app connects to the registered service. Its XPC authorization reference is freed with rights destruction after the handshake. Linux packaged Polkit requests use `auth_admin`, while the app manages the lifetime of the resulting session.

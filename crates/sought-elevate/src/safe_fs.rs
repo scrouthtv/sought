@@ -33,7 +33,7 @@ mod unix_impl {
     use std::io::{self, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    use std::path::{Component, Path, PathBuf};
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     #[allow(clippy::unnecessary_cast)]
@@ -70,16 +70,13 @@ mod unix_impl {
             )));
         }
         let mut normals = Vec::new();
-        for comp in path.components() {
-            match comp {
-                Component::RootDir => {}
-                Component::Normal(seg) => normals.push(seg),
-                Component::ParentDir | Component::CurDir | Component::Prefix(_) => {
-                    return Err(FsError::Other(format!(
-                        "Refusing non-canonical path component in '{}'",
-                        path.display()
-                    )));
-                }
+        for segment in path.as_os_str().as_bytes().split(|byte| *byte == b'/') {
+            match segment {
+                b"" => {}
+                b"." | b".." => return Err(FsError::Other(format!(
+                    "Refusing non-canonical path component in '{}'", path.display()
+                ))),
+                segment => normals.push(OsStr::from_bytes(segment)),
             }
         }
         Ok(normals)
@@ -164,6 +161,12 @@ mod unix_impl {
         compute_mode: impl FnOnce(&libc::stat) -> Result<u32, FsError>,
     ) -> Result<(), FsError> {
         let (parent_fd, leaf) = open_parent_and_leaf(path, FsAction::SetPermissions)?;
+        let kind = fstatat_nofollow(parent_fd.as_raw_fd(), &leaf)
+            .map_err(|error| FsError::from_io(FsAction::SetPermissions, path, None, error))?
+            .st_mode & libc::S_IFMT;
+        if !matches!(kind, libc::S_IFREG | libc::S_IFDIR) {
+            return Err(FsError::Other(format!("Unsupported node for elevated access: '{}'", path.display())));
+        }
         let fd = unsafe {
             libc::openat(
                 parent_fd.as_raw_fd(),
@@ -231,6 +234,12 @@ mod unix_impl {
 
     fn open_regular_read_nofollow(path: &Path) -> Result<File, FsError> {
         let (parent_fd, leaf) = open_parent_and_leaf(path, FsAction::OpenRead)?;
+        let kind = fstatat_nofollow(parent_fd.as_raw_fd(), &leaf)
+            .map_err(|error| FsError::from_io(FsAction::OpenRead, path, None, error))?
+            .st_mode & libc::S_IFMT;
+        if kind != libc::S_IFREG {
+            return Err(FsError::Other(format!("Unsupported node for elevated access: '{}'", path.display())));
+        }
         // O_NOFOLLOW rejects leaf symlinks atomically; O_NONBLOCK prevents blocking on FIFOs/devices.
         let raw_fd = unsafe {
             libc::openat(
@@ -564,6 +573,28 @@ mod unix_impl {
             Ok(())
         }
 
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        fn try_rename_noreplace(&self, src: &Path, dest: &Path) -> Result<bool, sought_fs::LookupError> {
+            let (src_parent, src_leaf) = open_parent_and_leaf(src, FsAction::Rename)?;
+            let (dst_parent, dst_leaf) = open_parent_and_leaf(dest, FsAction::Rename)?;
+            #[cfg(target_os = "linux")]
+            let result = unsafe {
+                libc::renameat2(src_parent.as_raw_fd(), src_leaf.as_ptr(), dst_parent.as_raw_fd(), dst_leaf.as_ptr(), libc::RENAME_NOREPLACE)
+            };
+            #[cfg(target_os = "macos")]
+            let result = unsafe {
+                libc::renameatx_np(src_parent.as_raw_fd(), src_leaf.as_ptr(), dst_parent.as_raw_fd(), dst_leaf.as_ptr(), libc::RENAME_EXCL)
+            };
+            if result == 0 {
+                return Ok(true);
+            }
+            let error = io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::EXDEV | libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL) => Ok(false),
+                _ => Err(FsError::from_io(FsAction::Rename, src, Some(dest), error).into()),
+            }
+        }
+
         fn try_rename(&self, src: &Path, dest: &Path) -> Result<bool, FsError> {
             let (src_parent, src_leaf) = open_parent_and_leaf(src, FsAction::Rename)?;
             let (dst_parent, dst_leaf) = open_parent_and_leaf(dest, FsAction::Rename)?;
@@ -677,7 +708,7 @@ pub(crate) fn parse_local_drive_path(
         if seg.is_empty() {
             continue;
         }
-        if seg == "." || seg == ".." || seg.contains('/') || seg.contains('\0') {
+        if seg == "." || seg == ".." || seg.contains('/') || seg.contains(':') || seg.contains('\0') {
             return Err(sought_fs::FsError::Other(format!(
                 "Refusing non-canonical path component in '{}'",
                 path.display()
@@ -1199,7 +1230,10 @@ mod windows_impl {
     /// Recursively remove directory contents using only handle-relative `NtCreateFile` and
     /// `GetFileInformationByHandleEx`. Reparse points (symlinks/junctions) are deleted directly
     /// by handle and NEVER traversed.
-    fn remove_dir_contents_by_handle(dir_handle: &OwnedHandle, path_for_err: &Path) -> Result<(), FsError> {
+    fn remove_dir_contents_by_handle(dir_handle: &OwnedHandle, path_for_err: &Path, depth: usize) -> Result<(), FsError> {
+        if depth >= 128 {
+            return Err(FsError::Other(format!("Elevated directory removal depth exceeded at '{}'", path_for_err.display())));
+        }
         let items = list_dir_by_handle(dir_handle, path_for_err, FsAction::RemoveDir)?;
         for item in items {
             let child_path = path_for_err.join(&item.name);
@@ -1232,7 +1266,7 @@ mod windows_impl {
             let actual_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
 
             if actual_dir && !actual_reparse {
-                remove_dir_contents_by_handle(&child_handle, &child_path)?;
+                remove_dir_contents_by_handle(&child_handle, &child_path, depth + 1)?;
                 delete_by_handle(&child_handle, &child_path, FsAction::RemoveDir)?;
             } else {
                 let action = if actual_dir {
@@ -1244,6 +1278,65 @@ mod windows_impl {
             }
         }
         Ok(())
+    }
+
+    fn rename_by_handle(src: &Path, dest: &Path, replace: bool) -> Result<bool, FsError> {
+        let (src_parent, src_leaf_w) = open_parent_and_leaf(src, FsAction::Rename)?;
+        let (dst_parent, dst_leaf_w) = open_parent_and_leaf(dest, FsAction::Rename)?;
+        let src_handle = nt_create_relative(
+            &src_parent,
+            &src_leaf_w,
+            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+        )
+        .map_err(|e| FsError::from_io(FsAction::Rename, src, Some(dest), e))?;
+
+        let name_bytes = dst_leaf_w
+            .len()
+            .checked_mul(2)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| FsError::Other("Destination filename too long".into()))?;
+        let header_size = std::mem::offset_of!(RenameInfoLayout, file_name);
+        let total_bytes = (header_size + name_bytes as usize).max(std::mem::size_of::<RenameInfoLayout>());
+        let words = total_bytes.div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; words];
+        let raw_ptr = buf.as_mut_ptr().cast::<u8>();
+        unsafe {
+            let header = raw_ptr.cast::<RenameInfoLayout>();
+            (*header).replace_if_exists = u8::from(replace);
+            (*header).root_directory = dst_parent.raw();
+            (*header).file_name_length = name_bytes;
+            std::ptr::copy_nonoverlapping(
+                dst_leaf_w.as_ptr(),
+                raw_ptr.add(header_size).cast::<u16>(),
+                dst_leaf_w.len(),
+            );
+        }
+        // Use `NtSetInformationFile(FileRenameInformation)` because Win32
+        // `SetFileInformationByHandle(FileRenameInfo)` rejects non-null `RootDirectory`.
+        let mut io_status = IoStatusBlock {
+            status: IoStatusBlockStatus { status: 0 },
+            information: 0,
+        };
+        let status = unsafe {
+            NtSetInformationFile(
+                src_handle.raw(),
+                &mut io_status,
+                buf.as_ptr().cast(),
+                total_bytes as u32,
+                FILE_RENAME_INFORMATION,
+            )
+        };
+        if status >= 0 {
+            return Ok(true);
+        }
+        let err = ntstatus_to_io_error(status);
+        if err.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE as i32) {
+            return Ok(false);
+        }
+        Err(FsError::from_io(FsAction::Rename, src, Some(dest), err))
     }
 
     impl FileSystem for super::SafeElevatedFs {
@@ -1388,67 +1481,16 @@ mod windows_impl {
             )
             .map_err(|e| FsError::from_io(FsAction::RemoveDir, path, None, e))?;
             check_handle_not_reparse(&dir_handle, path, FsAction::RemoveDir)?;
-            remove_dir_contents_by_handle(&dir_handle, path)?;
+            remove_dir_contents_by_handle(&dir_handle, path, 0)?;
             delete_by_handle(&dir_handle, path, FsAction::RemoveDir)
         }
 
         fn try_rename(&self, src: &Path, dest: &Path) -> Result<bool, FsError> {
-            let (src_parent, src_leaf_w) = open_parent_and_leaf(src, FsAction::Rename)?;
-            let (dst_parent, dst_leaf_w) = open_parent_and_leaf(dest, FsAction::Rename)?;
-            let src_handle = nt_create_relative(
-                &src_parent,
-                &src_leaf_w,
-                DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                SHARE_ALL,
-                FILE_OPEN,
-                FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
-            )
-            .map_err(|e| FsError::from_io(FsAction::Rename, src, Some(dest), e))?;
+            rename_by_handle(src, dest, true)
+        }
 
-            let name_bytes = dst_leaf_w
-                .len()
-                .checked_mul(2)
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| FsError::Other("Destination filename too long".into()))?;
-            let header_size = std::mem::offset_of!(RenameInfoLayout, file_name);
-            let total_bytes = (header_size + name_bytes as usize).max(std::mem::size_of::<RenameInfoLayout>());
-            let words = total_bytes.div_ceil(std::mem::size_of::<u64>());
-            let mut buf = vec![0u64; words];
-            let raw_ptr = buf.as_mut_ptr().cast::<u8>();
-            unsafe {
-                let header = raw_ptr.cast::<RenameInfoLayout>();
-                (*header).replace_if_exists = 1;
-                (*header).root_directory = dst_parent.raw();
-                (*header).file_name_length = name_bytes;
-                std::ptr::copy_nonoverlapping(
-                    dst_leaf_w.as_ptr(),
-                    raw_ptr.add(header_size).cast::<u16>(),
-                    dst_leaf_w.len(),
-                );
-            }
-            // Use `NtSetInformationFile(FileRenameInformation)` because Win32
-            // `SetFileInformationByHandle(FileRenameInfo)` rejects non-null `RootDirectory`.
-            let mut io_status = IoStatusBlock {
-                status: IoStatusBlockStatus { status: 0 },
-                information: 0,
-            };
-            let status = unsafe {
-                NtSetInformationFile(
-                    src_handle.raw(),
-                    &mut io_status,
-                    buf.as_ptr().cast(),
-                    total_bytes as u32,
-                    FILE_RENAME_INFORMATION,
-                )
-            };
-            if status >= 0 {
-                return Ok(true);
-            }
-            let err = ntstatus_to_io_error(status);
-            if err.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE as i32) {
-                return Ok(false);
-            }
-            Err(FsError::from_io(FsAction::Rename, src, Some(dest), err))
+        fn try_rename_noreplace(&self, src: &Path, dest: &Path) -> Result<bool, sought_fs::LookupError> {
+            rename_by_handle(src, dest, false).map_err(Into::into)
         }
 
         fn set_readonly(&self, path: &Path, readonly: bool) -> Result<(), FsError> {

@@ -30,6 +30,7 @@ use std::ffi::{c_char, c_int, c_void, CString};
 use super::set_cloexec;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
+#[cfg(debug_assertions)]
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,6 +50,7 @@ const ERR_AUTHORIZATION_CANCELED: OSStatus = -60006;
 const K_AUTHORIZATION_FLAG_DEFAULTS: AuthorizationFlags = 0;
 const K_AUTHORIZATION_FLAG_INTERACTION_ALLOWED: AuthorizationFlags = 1 << 0;
 const K_AUTHORIZATION_FLAG_EXTEND_RIGHTS: AuthorizationFlags = 1 << 1;
+const K_AUTHORIZATION_FLAG_DESTROY_RIGHTS: AuthorizationFlags = 1 << 3;
 const K_AUTHORIZATION_FLAG_PRE_AUTHORIZE: AuthorizationFlags = 1 << 4;
 
 const XPC_CONNECTION_MACH_SERVICE_LISTENER: u64 = 1 << 0;
@@ -161,12 +163,12 @@ unsafe extern "C" {
     static _xpc_type_error: c_void;
 }
 
-struct AuthRefGuard(AuthorizationRef);
+struct AuthRefGuard(AuthorizationRef, AuthorizationFlags);
 impl Drop for AuthRefGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
             unsafe {
-                AuthorizationFree(self.0, K_AUTHORIZATION_FLAG_DEFAULTS);
+                AuthorizationFree(self.0, self.1);
             }
         }
     }
@@ -221,7 +223,7 @@ fn create_external_authorization_form() -> Result<(AuthRefGuard, [u8; AUTHORIZAT
             "AuthorizationCreate failed (OSStatus {status})"
         )));
     }
-    let guard = AuthRefGuard(auth_ref);
+    let guard = AuthRefGuard(auth_ref, K_AUTHORIZATION_FLAG_DESTROY_RIGHTS);
 
     let flags = K_AUTHORIZATION_FLAG_INTERACTION_ALLOWED
         | K_AUTHORIZATION_FLAG_EXTEND_RIGHTS
@@ -274,7 +276,7 @@ fn verify_external_authorization_form(
             "AuthorizationCreateFromExternalForm failed (OSStatus {create_status})"
         ));
     }
-    let _guard = AuthRefGuard(auth_ref);
+    let _guard = AuthRefGuard(auth_ref, K_AUTHORIZATION_FLAG_DEFAULTS);
 
     let copy_status = copy_helper_rights(auth_ref, K_AUTHORIZATION_FLAG_EXTEND_RIGHTS);
     if copy_status != ERR_AUTHORIZATION_SUCCESS {
@@ -765,8 +767,6 @@ pub fn connect_as_helper(endpoint: &str, parent_pid: u32) -> Result<Box<dyn Byte
 }
 
 pub fn spawn_and_connect(
-    helper_bin: &Path,
-    extra_args: &[&str],
     idle_timeout: Duration,
 ) -> Result<Box<dyn ByteStream>, ElevationError> {
     match spawn_and_connect_xpc(idle_timeout) {
@@ -775,10 +775,10 @@ pub fn spawn_and_connect(
             if should_fallback_to_dev_osascript(&xpc_err, cfg!(debug_assertions)) {
                 #[cfg(debug_assertions)]
                 {
-                    return dev_osascript::spawn_and_connect(helper_bin, extra_args, idle_timeout);
+                    let (helper_bin, extra_args) = crate::resolve_helper_invocation()?;
+                    return dev_osascript::spawn_and_connect(&helper_bin, &extra_args, idle_timeout);
                 }
             }
-            let _ = (helper_bin, extra_args);
             Err(xpc_err)
         }
     }

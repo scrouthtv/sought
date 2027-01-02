@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 /// Upper bound on server-side idle session lifetime so a caller cannot request an infinite session.
 pub const MAX_IDLE_TIMEOUT_SECS: u64 = 3600;
 /// Maximum time a one-shot helper will wait without any activity before terminating.
-const ONE_SHOT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+const ONE_SHOT_STALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// Maximum polling slice for `set_read_timeout` so parent-death and expiry checks stay responsive.
 const IDLE_POLL_SLICE: Duration = Duration::from_secs(1);
 
@@ -346,6 +346,10 @@ fn dispatch_request(
         Request::RemoveDirAll { path } => match fs.remove_dir_all(&path) {
             Ok(()) => Response::Unit,
             Err(e) => Response::Err(e),
+        },
+        Request::RenameNoReplace { src, dest } => match fs.try_rename_noreplace(&src, &dest) {
+            Ok(value) => Response::Bool(value),
+            Err(error) => Response::Err(FsError::from_lookup(sought_fs::FsAction::Rename, &src, error)),
         },
         Request::TryRename { src, dest } => match fs.try_rename(&src, &dest) {
             Ok(b) => Response::Bool(b),

@@ -136,10 +136,10 @@ pub(crate) fn verify_admin_protected_binary(path: &Path) -> Result<(), String> {
         }
         // Directory creation rights alone cannot alter an existing protected child.
         // Delete-child, attribute changes and ACL/ownership changes can affect the path.
-        let mut mutation = DELETE | FILE_DELETE_CHILD | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA
+        let mut mutation = DELETE | FILE_DELETE_CHILD | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA
             | WRITE_DAC | WRITE_OWNER | 0x1000_0000 | 0x4000_0000; // GENERIC_ALL | GENERIC_WRITE
         if part == path {
-            mutation |= FILE_WRITE_DATA | FILE_APPEND_DATA;
+            mutation |= FILE_APPEND_DATA;
         }
         for index in 0..unsafe { (*dacl).AceCount } {
             let mut raw = std::ptr::null_mut();
@@ -226,12 +226,12 @@ impl OwnedHandle {
     }
 }
 
-fn cancel_overlapped(handle: HANDLE, overlapped: &OVERLAPPED) {
+fn cancel_overlapped(handle: HANDLE, overlapped: &OVERLAPPED) -> Option<usize> {
     let mut dummy: u32 = 0;
     // SAFETY: waits for cancellation completion before `overlapped` leaves the stack.
     unsafe {
         CancelIoEx(handle, overlapped);
-        GetOverlappedResult(handle, overlapped, &mut dummy, 1);
+        (GetOverlappedResult(handle, overlapped, &mut dummy, 1) != 0).then_some(dummy as usize)
     }
 }
 
@@ -338,7 +338,9 @@ impl Read for WindowsPipeStream {
 
         // Either the peer process exited or the read timeout elapsed: cancel overlapped I/O
         // and wait for cancellation completion before `overlapped` leaves the stack.
-        cancel_overlapped(self.pipe.raw(), &overlapped);
+        if let Some(count) = cancel_overlapped(self.pipe.raw(), &overlapped) {
+            return Ok(count);
+        }
         if wait == WAIT_OBJECT_0 + 1 {
             Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -605,12 +607,12 @@ pub fn spawn_and_connect(
                         )));
                     }
                 } else if wait == WAIT_OBJECT_0 + 1 {
-                    cancel_overlapped(pipe.raw(), &overlapped);
+                    let _ = cancel_overlapped(pipe.raw(), &overlapped);
                     return Err(ElevationError::AuthFailed(
                         "Elevated helper exited before connecting to named pipe".into(),
                     ));
                 } else {
-                    cancel_overlapped(pipe.raw(), &overlapped);
+                    let _ = cancel_overlapped(pipe.raw(), &overlapped);
                     return Err(ElevationError::AuthFailed(
                         "Timed out waiting for elevated helper to connect".into(),
                     ));

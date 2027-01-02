@@ -117,25 +117,20 @@ fn increment_name_stem(stem: &str) -> String {
 
 /// Compute the next non-existing destination path using ` (1)`, ` (2)`, ... suffix numbering.
 pub fn auto_rename_path(dst_fs: &dyn FileSystem, dest: &Path, is_dir: bool) -> PathBuf {
-    let parent = dest.parent().unwrap_or_else(|| Path::new(""));
-    let raw_name = dest
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let (mut stem, ext) = split_name_ext(&raw_name, is_dir);
+    auto_rename_candidates(dest, is_dir)
+        .find(|candidate| !dst_fs.exists(candidate))
+        .expect("auto-rename candidate iterator is unbounded")
+}
 
-    loop {
+fn auto_rename_candidates(dest: &Path, is_dir: bool) -> impl Iterator<Item = PathBuf> + '_ {
+    let parent = dest.parent().unwrap_or_else(|| Path::new(""));
+    let raw_name = dest.file_name().unwrap_or_default().to_string_lossy();
+    let (mut stem, ext) = split_name_ext(&raw_name, is_dir);
+    std::iter::from_fn(move || {
         stem = increment_name_stem(&stem);
-        let new_name = if ext.is_empty() {
-            stem.clone()
-        } else {
-            format!("{stem}.{ext}")
-        };
-        let candidate = parent.join(new_name);
-        if !dst_fs.exists(&candidate) {
-            return candidate;
-        }
-    }
+        let name = if ext.is_empty() { stem.clone() } else { format!("{stem}.{ext}") };
+        Some(parent.join(name))
+    })
 }
 
 /// Point-in-time progress snapshot reported by [`FileOperation::progress`].
@@ -508,7 +503,7 @@ fn spawn_op_with_runner(
             cancelled: &c,
             conflict_sync: &cs,
             permission_sync: &ps,
-            elevation: [None, None],
+            elevation: [None, None, None],
             request: RequestContext::new(RequestIntent::Transfer, Default::default())
                 .with_cancellation(Arc::clone(&c)),
         };
@@ -545,7 +540,7 @@ struct OpContext<'a> {
     conflict_sync: &'a Arc<(Mutex<ConflictSlot>, Condvar)>,
     request: RequestContext,
     permission_sync: &'a Arc<(Mutex<PermissionSlot>, Condvar)>,
-    elevation: [Option<Arc<dyn FileSystem>>; 2],
+    elevation: [Option<Arc<dyn FileSystem>>; 3],
 }
 
 impl OpContext<'_> {
@@ -645,17 +640,21 @@ impl OpContext<'_> {
         dst_fs: &dyn FileSystem,
         src: &Path,
         dest: &Path,
-    ) -> Result<ConflictResolution, String> {
+    ) -> Result<ConflictResolution, TransferError> {
         if !self.interactive {
-            return Err(format!("Destination already exists: '{}'", dest.display()));
+            return Err(format!("Destination already exists: '{}'", dest.display()).into());
         }
 
         if let Some(policy) = self.policy {
             return Ok(policy);
         }
 
-        let src_entry = src_fs.stat_entry(src)?;
-        let dst_entry = dst_fs.stat_entry(dest)?;
+        let Some(src_entry) = run_authorized(self, src_fs, Endpoint::Source, src, |provider| provider.stat_entry(src))? else {
+            return Ok(ConflictResolution::Skip);
+        };
+        let Some(dst_entry) = run_authorized(self, dst_fs, Endpoint::Destination, dest, |provider| provider.stat_entry(dest))? else {
+            return Ok(ConflictResolution::Skip);
+        };
         let src_modified = src_entry.modified;
         let dst_modified = dst_entry.modified;
         let conflict = FileConflict {
@@ -724,7 +723,7 @@ impl From<FsError> for TransferError {
 }
 
 #[derive(Clone, Copy)]
-enum Endpoint { Source = 0, Destination = 1 }
+enum Endpoint { Source = 0, Destination = 1, Rename = 2 }
 
 fn run_authorized<T>(
     ctx: &mut OpContext<'_>,
@@ -823,7 +822,7 @@ fn plan_target(
     src_is_directory: bool,
     destination: WriteDestination,
     ctx: &mut OpContext<'_>,
-) -> Result<Option<(PathBuf, PlannedTarget)>, String> {
+) -> Result<Option<(PathBuf, PlannedTarget)>, TransferError> {
     let target = match destination {
         WriteDestination::Absent => new_target(src_is_directory),
         WriteDestination::Directory if ctx.interactive && src_is_directory => {
@@ -835,10 +834,14 @@ fn plan_target(
             | ConflictResolution::SkipAll
             | ConflictResolution::OverwriteOlder => return Ok(None),
             ConflictResolution::AutoRename => {
-                return Ok(Some((
-                    auto_rename_path(dst_fs, &dest, src_is_directory),
-                    new_target(src_is_directory),
-                )));
+                for candidate in auto_rename_candidates(&dest, src_is_directory) {
+                    match inspect_target(dst_fs, &candidate, ctx)? {
+                        Some(WriteDestination::Absent) => return Ok(Some((candidate, new_target(src_is_directory)))),
+                        Some(_) => continue,
+                        None => return Ok(None),
+                    }
+                }
+                unreachable!("auto-rename candidate iterator is unbounded");
             }
             ConflictResolution::Overwrite | ConflictResolution::OverwriteAll => match destination {
                 WriteDestination::File(Some(revision)) if !src_is_directory => {
@@ -848,13 +851,13 @@ fn plan_target(
                     return Err(format!(
                         "Cannot verify the destination before replacing '{}'",
                         dest.display()
-                    ));
+                    ).into());
                 }
                 _ => {
                     return Err(format!(
                         "Cannot safely overwrite '{}' with a different entry type",
                         dest.display()
-                    ));
+                    ).into());
                 }
             },
         },
@@ -973,7 +976,22 @@ fn run_operation(
             )
         {
             ctx.progress.lock().unwrap().current_item = name.to_string_lossy().into_owned();
-            match src_fs.try_rename_noreplace(&src, &dest) {
+            let rename = if dst_fs.local_path(&dest).as_deref() == Some(dest.as_path()) {
+                run_authorized(ctx, src_fs.as_ref(), Endpoint::Rename, &src, |provider| {
+                    let result = provider.try_rename_noreplace(&src, &dest);
+                    if let Err(error) = &result && error.kind == LookupErrorKind::PermissionDenied {
+                        return Err(FsError::permission_denied(FsAction::Rename, &src, Some(dest.clone()), &error.detail, "Permission denied"));
+                    }
+                    Ok(result)
+                })?
+            } else {
+                Some(src_fs.try_rename_noreplace(&src, &dest))
+            };
+            let Some(rename) = rename else {
+                ctx.skipped_move_sources.push(src);
+                continue;
+            };
+            match rename {
                 Ok(true) => {
                     ctx.progress.lock().unwrap().files_done += 1;
                     continue;
@@ -1182,18 +1200,20 @@ fn copy_dir_recursive(
         PlannedTarget::File(_) => unreachable!("directory operation requires a directory plan"),
     }
 
-    let entries = if cleanup.is_some() {
-        src_fs.list_move_source(src).map_err(|error| {
-            format!("Cannot fully enumerate '{}'. Source retained: {error}", src.display())
-        })?
-    } else {
-        let Some(entries) = run_authorized(
-            ctx, src_fs, Endpoint::Source, src, |provider| provider.read_directory_unsorted(src),
-        )? else {
-            *skipped_any = true;
-            return Ok(());
-        };
-        entries
+    let Some(entries) = run_authorized(ctx, src_fs, Endpoint::Source, src, |provider| {
+        if cleanup.is_some() {
+            provider.list_move_source(src)
+        } else {
+            provider.read_directory_unsorted(src)
+        }
+    }).map_err(|error| match error {
+        TransferError::Failed(detail) if cleanup.is_some() => {
+            format!("Cannot fully enumerate '{}'. Source retained: {detail}", src.display()).into()
+        }
+        other => other,
+    })? else {
+        *skipped_any = true;
+        return Ok(());
     };
     for entry in entries {
         if ctx.cancelled.load(Ordering::SeqCst) {

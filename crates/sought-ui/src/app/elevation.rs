@@ -236,6 +236,11 @@ impl Sought {
         };
         let op_id = active.op.id();
         let prompt_id = prompt.id;
+        if self.elevation.in_flight.values().any(|request| {
+            request.active_op_binding().is_some_and(|(op, prompt, _)| op == op_id && prompt == prompt_id)
+        }) {
+            return Task::none();
+        }
         let item_path = prompt.path.clone();
         self.start_elevation_auth(PendingElevation::ActiveOp {
             op_id,
@@ -374,7 +379,9 @@ impl Sought {
                 if tab.generation != generation || tab.fs.local_path(&target).as_deref() != Some(target.as_path()) {
                     return Task::none();
                 }
-                tab.grant_elevated_read_root(target.clone());
+                if status.active {
+                    tab.grant_elevated_read_root(target.clone());
+                }
                 self.start_elevated_directory(side, tab_id, target, mode, elev_fs)
             }
             PendingElevation::PreviewFile { side, tab_id, generation, entry } => {

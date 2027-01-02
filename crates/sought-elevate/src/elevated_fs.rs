@@ -106,7 +106,7 @@ impl Write for RemoteWriter {
 
 impl Drop for RemoteWriter {
     fn drop(&mut self) {
-        self.client.close_handle(self.handle);
+        let _ = self.client.call(&Request::CloseHandle { handle: self.handle });
     }
 }
 
@@ -225,6 +225,17 @@ impl FileSystem for ElevatedFs {
         match self.client.call(&Request::RemoveDirAll { path: path.to_path_buf() })? {
             Response::Unit => Ok(()),
             other => Err(Self::unexpected(other)),
+        }
+    }
+
+    fn try_rename_noreplace(&self, src: &Path, dest: &Path) -> Result<bool, sought_fs::LookupError> {
+        let response = self.client.call(&Request::RenameNoReplace {
+            src: src.to_path_buf(),
+            dest: dest.to_path_buf(),
+        }).map_err(|error| sought_fs::LookupError::new(sought_fs::LookupErrorKind::Offline, error.to_string()))?;
+        match response {
+            Response::Bool(value) => Ok(value),
+            other => Err(Self::unexpected(other).into()),
         }
     }
 

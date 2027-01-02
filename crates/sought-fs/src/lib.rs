@@ -310,8 +310,8 @@ pub trait FileSystem: Send + Sync {
     }
 
     /// Enumerate a source for copy-then-delete. A successful result must be complete.
-    fn list_move_source(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
-        self.read_directory_unsorted(path).map_err(Into::into)
+    fn list_move_source(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
+        self.read_directory_unsorted(path)
     }
 
     /// Observe the identity and revision of a source. Unknown identities prevent cleanup.
@@ -604,7 +604,12 @@ fn scan_totals_default<F: FileSystem + ?Sized>(
         return Ok(false);
     }
     if fs.is_dir(path) {
-        for entry in fs.read_directory_unsorted(path)? {
+        let entries = match fs.read_directory_unsorted(path) {
+            Ok(entries) => entries,
+            Err(error) if error.is_permission_denied() => return Ok(true),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
             if entry.kind != EntryKind::Parent
                 && !scan_totals_default(fs, &entry.path, cancelled, totals)?
             {

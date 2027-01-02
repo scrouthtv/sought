@@ -389,13 +389,19 @@ impl MockFs {
         self.state.lock().unwrap().failed_move_listings.insert(path.into());
     }
 
-    fn rename(&self, src: &Path, dest: &Path, no_replace: bool) -> Result<bool, String> {
+    fn rename(&self, src: &Path, dest: &Path, no_replace: bool) -> Result<bool, FsError> {
         if !self.allow_rename {
             return Ok(false);
         }
         let mut state = self.state.lock().unwrap();
+        if !self.elevated && (state.denied_delete.contains(src)
+            || state.denied_write.contains(dest)
+            || src.parent().is_some_and(|parent| state.denied_write.contains(parent))
+            || dest.parent().is_some_and(|parent| state.denied_write.contains(parent))) {
+            return Err(Self::denied(&state, FsAction::Rename, src, Some(dest)));
+        }
         if no_replace && (state.files.contains_key(dest) || state.dirs.contains(dest)) {
-            return Err(format!("Destination changed: '{}'", dest.display()));
+            return Err(format!("Destination changed: '{}'", dest.display()).into());
         }
         state.rename_calls += 1;
 
@@ -468,7 +474,7 @@ impl MockFs {
             }
             return Ok(true);
         }
-        Err(format!("missing source: {}", src.display()))
+        Err(format!("missing source: {}", src.display()).into())
     }
 
     pub fn rename_calls(&self) -> usize {
@@ -1061,11 +1067,11 @@ impl FileSystem for MockFs {
         Ok(())
     }
 
-    fn list_move_source(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
+    fn list_move_source(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
         if self.state.lock().unwrap().failed_move_listings.contains(path) {
             return Err("Mock move listing interrupted".into());
         }
-        self.read_directory_unsorted(path).map_err(Into::into)
+        self.read_directory_unsorted(path)
     }
 
     fn move_source_stamp(&self, path: &Path) -> Result<Option<crate::MoveSourceStamp>, String> {
@@ -1179,7 +1185,8 @@ impl FileSystem for MockFs {
             return Some(mime);
         }
         let state = self.state.lock().unwrap();
-        let sample = (!state.sequential_files.contains_key(path))
+        let sample = ((self.elevated || !state.denied_read.contains(path))
+            && !state.sequential_files.contains_key(path))
             .then(|| state.files.get(path))
             .flatten()
             .map(|bytes| &bytes[..bytes.len().min(512)]);
@@ -1187,12 +1194,12 @@ impl FileSystem for MockFs {
     }
 
     fn try_rename(&self, src: &Path, dest: &Path) -> Result<bool, FsError> {
-        self.rename(src, dest, false).map_err(FsError::from)
+        self.rename(src, dest, false)
     }
 
     fn try_rename_noreplace(&self, src: &Path, dest: &Path) -> Result<bool, crate::LookupError> {
         self.rename(src, dest, true)
-            .map_err(|detail| crate::LookupError::new(crate::LookupErrorKind::Other, detail))
+            .map_err(Into::into)
     }
     fn stat_entry(&self, path: &Path) -> Result<FileEntry, FsError> {
         let state = self.state.lock().unwrap();

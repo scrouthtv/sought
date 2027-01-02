@@ -265,12 +265,11 @@ pub(crate) fn diagnose_permission_denied_with(
         ),
         FsAction::CreateDir => match parent {
             Some(p) => format!(
-                "No write permission on destination folder '{}' to create '{}'{} .",
+                "No write permission on destination folder '{}' to create '{}'{}.",
                 p.display(),
                 path.display(),
                 meta_note(p)
-            )
-            .replace(" .", "."),
+            ),
             None => format!("No write permission to create folder '{}'.", path.display()),
         },
         FsAction::CreateFile | FsAction::CreateWrite => match parent {

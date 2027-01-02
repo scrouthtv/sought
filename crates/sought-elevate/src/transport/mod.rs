@@ -60,19 +60,20 @@ pub fn run_xpc_service() -> Result<(), String> {
 
 /// Spawn or connect to the elevated helper using OS-native authorization and return an authenticated stream.
 pub fn spawn_and_connect(
-    helper_bin: &std::path::Path,
-    extra_args: &[&str],
     idle_timeout: Duration,
 ) -> Result<Box<dyn ByteStream>, ElevationError> {
     #[cfg(target_os = "linux")]
-    return linux::spawn_and_connect(helper_bin, extra_args, idle_timeout);
+    return linux::spawn_and_connect(idle_timeout);
     #[cfg(target_os = "macos")]
-    return macos::spawn_and_connect(helper_bin, extra_args, idle_timeout);
+    return macos::spawn_and_connect(idle_timeout);
     #[cfg(windows)]
-    return windows::spawn_and_connect(helper_bin, extra_args, idle_timeout);
+    {
+        let (helper_bin, extra_args) = crate::resolve_helper_invocation()?;
+        windows::spawn_and_connect(&helper_bin, &extra_args, idle_timeout)
+    }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
-        let _ = (helper_bin, extra_args, idle_timeout);
+        let _ = idle_timeout;
         Err(ElevationError::Unavailable(
             "Privilege elevation is not supported on this platform".into(),
         ))
@@ -153,7 +154,9 @@ pub(crate) fn accept_with_child_wait(
                     return Err(err);
                 }
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
+                    if child.kill().is_ok() {
+                        let _ = child.wait();
+                    }
                     return Err(ElevationError::AuthFailed(
                         "Timed out waiting for elevated helper".into(),
                     ));

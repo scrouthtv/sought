@@ -1124,12 +1124,12 @@ pub fn view_permission_prompt_window<'a>(
         row![
             button(text("Elevate This File").size(13))
                 .padding(Padding::from([6, 12]))
-                .style(dialog_primary_button_style(palette))
-                .on_press(Message::ResolvePermissionSingle),
+                .style(dialog_button_style(palette))
+                .on_press_maybe((!authorizing).then_some(Message::ResolvePermissionSingle)),
             button(text("Elevate Entire Operation").size(13))
                 .padding(Padding::from([6, 12]))
                 .style(dialog_button_style(palette))
-                .on_press(Message::ResolvePermissionAllForOp),
+                .on_press_maybe((!authorizing).then_some(Message::ResolvePermissionAllForOp)),
             button(text("Skip").size(13))
                 .padding(Padding::from([6, 12]))
                 .style(dialog_button_style(palette))

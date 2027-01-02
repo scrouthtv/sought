@@ -10,6 +10,7 @@ pub use client::IpcClient;
 pub use elevated_fs::ElevatedFs;
 
 use sought_fs::FileSystem;
+#[cfg(any(target_os = "linux", windows, all(target_os = "macos", debug_assertions)))]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -159,6 +160,7 @@ pub fn verify_admin_protected_binary(path: &std::path::Path) -> Result<(), Strin
 ///   user-writable sibling binaries or directories).
 /// - **Development (`debug_assertions`)**: allows local `cargo run` sibling or self-re-exec
 ///   (`current_exe() --elevated-helper`) binaries.
+#[cfg(any(target_os = "linux", windows, all(target_os = "macos", debug_assertions)))]
 pub(crate) fn resolve_helper_invocation() -> Result<(PathBuf, Vec<&'static str>), ElevationError> {
     let exe = std::env::current_exe()
         .map_err(|e| ElevationError::Unavailable(format!("Cannot locate current executable: {e}")))?;
@@ -236,8 +238,7 @@ impl ElevationManager for SystemElevationManager {
             }
         }
 
-        let (helper_bin, extra_args) = resolve_helper_invocation()?;
-        let stream = transport::spawn_and_connect(&helper_bin, &extra_args, idle_timeout)?;
+        let stream = transport::spawn_and_connect(idle_timeout)?;
         let client = IpcClient::new(stream, idle_timeout).into_arc();
         let fs: Arc<dyn FileSystem> = Arc::new(ElevatedFs::new(Arc::clone(&client)));
         let mut session = self.session.lock().unwrap();
@@ -259,7 +260,7 @@ impl ElevationManager for SystemElevationManager {
 
     fn active_elevated_fs(&self) -> Option<Arc<dyn FileSystem>> {
         let session = self.session.lock().unwrap();
-        session.active.as_ref().map(|(_, fs)| Arc::clone(fs))
+        session.active.as_ref().and_then(|(client, fs)| client.is_usable_cached().then(|| Arc::clone(fs)))
     }
 
     fn status(&self) -> ElevationStatus {
@@ -267,12 +268,18 @@ impl ElevationManager for SystemElevationManager {
     }
 
     fn refresh_status(&self) -> ElevationStatus {
+        let existing = self.session.lock().unwrap().active.as_ref().map(|(client, _)| Arc::clone(client));
+        let Some(existing) = existing else {
+            return self.status();
+        };
+        let idle_remaining = existing.idle_remaining();
         let mut session = self.session.lock().unwrap();
-        let idle_remaining = session.active.as_ref().and_then(|(client, _)| client.idle_remaining());
-        if idle_remaining.is_none() {
-            session.active = None;
+        if session.active.as_ref().is_some_and(|(client, _)| Arc::ptr_eq(client, &existing)) {
+            if idle_remaining.is_none() {
+                session.active = None;
+            }
+            session.status = ElevationStatus { active: idle_remaining.is_some(), idle_remaining };
         }
-        session.status = ElevationStatus { active: idle_remaining.is_some(), idle_remaining };
         session.status
     }
 
@@ -308,8 +315,10 @@ impl MockElevationManager {
 
 impl ElevationManager for MockElevationManager {
     fn ensure_elevated_fs(&self, idle_timeout: Duration) -> Result<Arc<dyn FileSystem>, ElevationError> {
-        *self.active.lock().unwrap() = true;
-        *self.idle_remaining.lock().unwrap() = Some(idle_timeout);
+        if !idle_timeout.is_zero() {
+            *self.active.lock().unwrap() = true;
+            *self.idle_remaining.lock().unwrap() = Some(idle_timeout);
+        }
         Ok(Arc::clone(&self.elevated_fs))
     }
 
@@ -402,6 +411,14 @@ mod tests {
         // Chmod
         elev.set_permissions(Path::new("/secret/out.txt"), 0o640).unwrap();
         assert_eq!(elev.get_mode(Path::new("/secret/out.txt")), Some(0o640));
+
+        let source = Path::new("/secret/out.txt");
+        let taken = Path::new("/secret/hello.txt");
+        assert!(elev.try_rename_noreplace(source, taken).is_err());
+        assert_eq!(mock.read_file_bytes(taken).unwrap(), b"hello elevated");
+        let destination = Path::new("/secret/renamed.txt");
+        assert!(elev.try_rename_noreplace(source, destination).unwrap());
+        assert_eq!(mock.read_file_bytes(destination).unwrap(), b"written");
 
         // Shutdown cleanly
         client.call(&protocol::Request::Shutdown).unwrap();

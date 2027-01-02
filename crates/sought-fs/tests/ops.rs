@@ -714,6 +714,31 @@ fn virtual_destination_denial_is_reported_without_elevation() {
 }
 
 #[test]
+fn same_filesystem_move_can_retry_a_denied_native_rename() {
+    let fs = Arc::new(MockFs::new(true).with_local_paths(true));
+    fs.add_file("/src/item", b"source");
+    fs.add_dir("/dst");
+    fs.deny_write("/dst");
+
+    let op = start_move_interactive(
+        fs.clone(),
+        fs.clone(),
+        vec![PathBuf::from("/src/item")],
+        PathBuf::from("/dst"),
+    );
+    let prompt = wait_for_permission_prompt(&op);
+    assert_eq!(prompt.action, FsAction::Rename);
+    assert_eq!(prompt.secondary_path.as_deref(), Some(Path::new("/dst/item")));
+    assert!(op.resolve_permission_for(
+        prompt.id,
+        PermissionResolution::ElevateSingle(fs.bypass_permissions_clone()),
+    ));
+    assert_eq!(op.wait().state, FileOpState::Completed);
+    assert!(!fs.exists(Path::new("/src/item")));
+    assert_eq!(fs.read_file_bytes(Path::new("/dst/item")).unwrap(), b"source");
+}
+
+#[test]
 fn move_permission_skip_preserves_source() {
     let fs = Arc::new(MockFs::new(false).with_local_paths(true));
     fs.add_file("/src/keep.txt", b"keep".as_slice());

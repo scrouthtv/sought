@@ -505,7 +505,6 @@ impl FileSystem for LocalFs {
         crate::local_staged_write::begin(path, context)
     }
 
-    #[cfg(unix)]
     fn try_rename_noreplace(&self, src: &Path, dest: &Path) -> Result<bool, crate::LookupError> {
         crate::local_staged_write::rename_noreplace(src, dest)
             .map_err(crate::local_staged_write::publication_error)
@@ -690,12 +689,13 @@ impl FileSystem for LocalFs {
         fs::canonicalize(path).ok()
     }
 
-    fn list_move_source(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
-        let listing = fs::read_dir(path).map_err(|error| error.to_string())?;
+    fn list_move_source(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
+        let map_error = |error| FsError::from_io(FsAction::ReadDir, path, None, error);
+        let listing = fs::read_dir(path).map_err(map_error)?;
         listing
             .map(|entry| {
-                let entry = entry.map_err(|error| error.to_string())?;
-                self.stat_entry(&entry.path()).map_err(Into::into)
+                let entry = entry.map_err(map_error)?;
+                self.stat_entry(&entry.path())
             })
             .collect()
     }

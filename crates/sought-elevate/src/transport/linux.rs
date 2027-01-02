@@ -421,8 +421,6 @@ pub fn connect_as_helper(
 }
 
 pub fn spawn_and_connect(
-    helper_bin: &Path,
-    extra_args: &[&str],
     idle_timeout: Duration,
 ) -> Result<Box<dyn ByteStream>, ElevationError> {
     // 1. Primary path: System D-Bus Polkit service (`org.sought.Helper`).
@@ -440,7 +438,8 @@ pub fn spawn_and_connect(
     }
 
     // 2. Portable fallback: `pkexec` + `0600` CLOEXEC Unix socket + `SO_PEERCRED` + `pidfd_open`.
-    spawn_via_pkexec(helper_bin, extra_args, idle_timeout)
+    let (helper_bin, extra_args) = crate::resolve_helper_invocation()?;
+    spawn_via_pkexec(&helper_bin, &extra_args, idle_timeout)
 }
 
 /// Verify an accepted helper peer on the un-elevated `sought` listener side.
@@ -507,7 +506,7 @@ fn spawn_via_pkexec(
         .arg(idle_timeout.as_secs().to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::null());
 
     let mut child = cmd.spawn().map_err(|e| {
         ElevationError::Unavailable(format!("Could not invoke pkexec (Polkit): {e}"))
@@ -528,7 +527,21 @@ fn spawn_via_pkexec(
                 )),
             })
         },
-    )?;
+    );
+    let child = Arc::new(std::sync::Mutex::new(Some(child)));
+    let child_to_reap = Arc::clone(&child);
+    if let Err(error) = std::thread::Builder::new().name("sought-pkexec-reaper".into()).spawn(move || {
+        if let Some(mut child) = child_to_reap.lock().unwrap().take() {
+            let _ = child.wait();
+        }
+    }) {
+        drop(stream);
+        if let Some(mut child) = child.lock().unwrap().take() && child.kill().is_ok() {
+            let _ = child.wait();
+        }
+        return Err(ElevationError::IpcError(format!("Cannot schedule helper cleanup: {error}")));
+    }
+    let stream = stream?;
     verify_accepted_helper_peer(&stream, 0)?;
     Ok(Box::new(stream))
 }

@@ -313,11 +313,6 @@ impl Sought {
         target: PathBuf,
         mode: LoadMode,
     ) -> Task<Message> {
-        if self.panel_tabs(side).find_tab(tab_id).is_some_and(|tab| {
-            tab.has_elevated_read_for(&target) && tab.fs.local_path(&target).as_deref() == Some(target.as_path())
-        }) && let Some(provider) = self.elevation.manager.active_elevated_fs() {
-            return self.start_elevated_directory(side, tab_id, target, mode, provider);
-        }
         self.start_load_tab_on(side, tab_id, target, mode, None)
     }
 
@@ -329,6 +324,11 @@ impl Sought {
         mode: LoadMode,
         provider: Option<Arc<dyn FileSystem>>,
     ) -> Task<Message> {
+        if provider.is_none() && self.panel_tabs(side).find_tab(tab_id).is_some_and(|tab| {
+            tab.navigation.current.is_none() && tab.has_elevated_read_for(&target) && tab.fs.local_path(&target).as_deref() == Some(target.as_path())
+        }) && let Some(provider) = self.elevation.manager.active_elevated_fs() {
+            return self.start_elevated_directory(side, tab_id, target, mode, provider);
+        }
         let navigation = if matches!(mode, LoadMode::Reload { .. }) || provider.is_some() {
             None
         } else {
@@ -507,7 +507,8 @@ impl Sought {
         let target = load.input.path.clone();
         let same_provider = Arc::ptr_eq(&tab.fs, &load.input.fs);
         let authorized_source = if load.input.elevated {
-            tab.has_elevated_read_for(&target)
+            tab.navigation.current.is_none()
+                && tab.fs.local_path(&target).as_deref() == Some(target.as_path())
         } else {
             same_provider || load.navigation.is_some() || tab.has_unavailable_location()
         };
@@ -584,6 +585,7 @@ impl Sought {
                 _ => None,
             };
             tab.apply_loaded(target.clone(), entries, mode, case_mode, complete);
+            tab.protected_listing = load.input.elevated;
             if previous != tab.saved_location() && !leaving_unavailable {
                 tab.navigation.previous = Some(previous);
             }

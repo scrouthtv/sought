@@ -52,8 +52,11 @@ fn restricted_dir_browse_grants_tab_scoped_read_and_drop_revokes() {
     let fs = Arc::new(build_fixture_fs().with_local_paths(true));
     fs.add_dir("/root");
     fs.add_dir("/root/sub");
+    fs.add_dir("/unrelated-private");
+    fs.deny_read("/unrelated-private");
     fs.add_file("/root/sub/notes.txt", b"secret".as_slice());
     fs.deny_read("/root");
+    fs.deny_read("/root/sub");
 
     let mut h = TestHarness::with_fs_and_stores(
         Arc::clone(&fs),
@@ -78,6 +81,26 @@ fn restricted_dir_browse_grants_tab_scoped_read_and_drop_revokes() {
             .has_elevated_read_for(Path::new("/root/sub"))
     );
     assert!(h.app.elevation.is_active());
+
+    let index = h.cursor_index_of(Side::Left, "sub");
+    h.update(Message::RowClicked(Side::Left, index));
+    h.update(Message::KeyPressed(
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter),
+        iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Enter),
+        iced::keyboard::Location::Standard,
+        iced::keyboard::Modifiers::empty(),
+    ));
+    assert!(h.app.dialog().is_none());
+    assert_eq!(h.app.active_panel().cwd, Path::new("/root/sub"));
+    assert!(h.active_entry_names().iter().any(|name| name == "notes.txt"));
+    h.update(Message::ReloadActive);
+    assert!(h.app.dialog().is_none());
+    assert!(h.active_entry_names().iter().any(|name| name == "notes.txt"));
+
+    h.update(Message::BreadcrumbClicked(Side::Left, PathBuf::from("/unrelated-private")));
+    assert!(matches!(h.app.dialog(), Some((_, Dialog::ElevationConfirm { .. }))));
+    h.update(Message::DialogCancel);
+    assert_eq!(h.app.active_panel().cwd, Path::new("/root/sub"));
 
     // Drop privileges revokes tab-scoped read grants across all tabs.
     h.update(Message::DropElevatedPrivileges);

@@ -23,6 +23,7 @@ pub enum Request {
     RemoveFile { path: PathBuf },
     RemoveDirAll { path: PathBuf },
     TryRename { src: PathBuf, dest: PathBuf },
+    RenameNoReplace { src: PathBuf, dest: PathBuf },
     SetPermissions { path: PathBuf, mode: u32 },
     SetReadonly { path: PathBuf, readonly: bool },
     OpenRead { path: PathBuf },
@@ -330,6 +331,9 @@ impl<'a> Dec<'a> {
         } else {
             let secs = self.u64()?;
             let nanos = self.u32()?;
+            if nanos >= 1_000_000_000 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid timestamp nanoseconds"));
+            }
             UNIX_EPOCH.checked_add(Duration::new(secs, nanos)).map(Some).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "timestamp out of range"))
         }
     }
@@ -447,6 +451,7 @@ pub fn encode_request(req: &Request) -> Vec<u8> {
         Request::RemoveFile { path } => { e.u8(10); e.path(path); }
         Request::RemoveDirAll { path } => { e.u8(11); e.path(path); }
         Request::TryRename { src, dest } => { e.u8(12); e.path(src); e.path(dest); }
+        Request::RenameNoReplace { src, dest } => { e.u8(26); e.path(src); e.path(dest); }
         Request::SetPermissions { path, mode } => { e.u8(14); e.path(path); e.u32(*mode); }
         Request::SetReadonly { path, readonly } => { e.u8(15); e.path(path); e.bool(*readonly); }
         Request::OpenRead { path } => { e.u8(16); e.path(path); }
@@ -488,6 +493,7 @@ pub fn decode_request(data: &[u8]) -> io::Result<Request> {
         10 => Request::RemoveFile { path: d.path()? },
         11 => Request::RemoveDirAll { path: d.path()? },
         12 => Request::TryRename { src: d.path()?, dest: d.path()? },
+        26 => Request::RenameNoReplace { src: d.path()?, dest: d.path()? },
         14 => Request::SetPermissions { path: d.path()?, mode: d.u32()? },
         15 => Request::SetReadonly { path: d.path()?, readonly: d.bool()? },
         16 => Request::OpenRead { path: d.path()? },
