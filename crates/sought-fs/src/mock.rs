@@ -30,6 +30,15 @@ struct MockState {
     metadata_calls: usize,
     metadata_errors: HashMap<PathBuf, crate::LookupError>,
     metadata_size_hints: HashMap<PathBuf, crate::SizeHint>,
+    preview_access: HashMap<
+        PathBuf,
+        (
+            crate::AccessCost,
+            crate::Residency,
+            Option<crate::SpecialKind>,
+        ),
+    >,
+    sequential_files: HashMap<PathBuf, crate::MockSequentialFile>,
     meta: HashMap<PathBuf, MockMeta>,
     rename_calls: usize,
 }
@@ -73,6 +82,8 @@ impl MockState {
     }
 }
 
+type DirectoryOpen = Result<Box<dyn crate::DirectoryCursor>, crate::LookupError>;
+type DirectoryCursorHook = dyn Fn(&Path, &crate::RequestContext) -> Option<DirectoryOpen> + Send + Sync;
 type DirectoryReadHook = dyn Fn(&Path) + Send + Sync;
 
 type WatcherList = Arc<Mutex<Vec<(u64, PathBuf, Arc<WatchCallback>)>>>;
@@ -98,17 +109,21 @@ fn next_mock_watch_id() -> u64 {
 }
 
 fn notify_watchers(watchers: &WatcherList, changed_dir: &Path) {
+    emit_watch_event(watchers, changed_dir, DirWatchEvent::Changed(changed_dir.to_path_buf()));
+}
+
+fn emit_watch_event(watchers: &WatcherList, path: &Path, event: DirWatchEvent) {
     let callbacks: Vec<Arc<WatchCallback>> = watchers
         .lock()
         .map(|list| {
             list.iter()
-                .filter(|(_, dir, _)| dir == changed_dir)
+                .filter(|(_, dir, _)| dir == path)
                 .map(|(_, _, cb)| Arc::clone(cb))
                 .collect()
         })
         .unwrap_or_default();
     for cb in callbacks {
-        cb(DirWatchEvent::Changed(changed_dir.to_path_buf()));
+        cb(event.clone());
     }
 }
 
@@ -124,6 +139,7 @@ pub struct MockFs {
     expose_local_paths: bool,
     directory_read_hook: Option<Arc<DirectoryReadHook>>,
     write_hook: Option<Arc<MockWriteHook>>,
+    directory_cursor_hook: Option<Arc<DirectoryCursorHook>>,
 }
 
 impl MockFs {
@@ -137,6 +153,7 @@ impl MockFs {
             expose_local_paths: false,
             directory_read_hook: None,
             write_hook: None,
+            directory_cursor_hook: None,
         }
     }
 
@@ -164,6 +181,49 @@ impl MockFs {
     ) -> Self {
         self.directory_read_hook = Some(Arc::new(hook));
         self
+    }
+
+    pub fn add_sequential_file(
+        &self,
+        path: impl Into<PathBuf>,
+        data: Vec<u8>,
+        settings: crate::MockSequentialFile,
+    ) {
+        let path = path.into();
+        self.add_file(path.clone(), data);
+        self.state
+            .lock()
+            .unwrap()
+            .sequential_files
+            .insert(path, settings);
+    }
+
+    pub fn set_preview_access(
+        &self,
+        path: impl Into<PathBuf>,
+        open_cost: crate::AccessCost,
+        residency: crate::Residency,
+        special: Option<crate::SpecialKind>,
+    ) {
+        self.state
+            .lock()
+            .unwrap()
+            .preview_access
+            .insert(path.into(), (open_cost, residency, special));
+    }
+
+    /// Script a native cursor for selected paths, falling back to the normal mock for others.
+    pub fn with_directory_cursor(
+        mut self,
+        open: impl Fn(&Path, &crate::RequestContext) -> Option<DirectoryOpen> + Send + Sync + 'static,
+    ) -> Self {
+        self.directory_cursor_hook = Some(Arc::new(open));
+        self
+    }
+
+    /// Simulate a watch gap or failure without a host watcher.
+    pub fn emit_directory_watch_event(&self, path: &Path, event: DirWatchEvent) {
+        emit_watch_event(&self.watchers, path, event);
     }
 
     pub fn add_dir(&self, path: impl Into<PathBuf>) {
@@ -518,11 +578,29 @@ impl FileSystem for MockFs {
         metadata.modified = mock.and_then(|meta| meta.modified);
         metadata.open_cost = crate::AccessCost::Cheap;
         metadata.residency = crate::Residency::Resident;
+        if let Some(&(cost, residency, special)) = state.preview_access.get(path) {
+            metadata.open_cost = cost;
+            metadata.residency = residency;
+            metadata.flags.special = special;
+        }
         Ok(Some(metadata))
     }
 
     fn path_separator(&self) -> &'static str {
         "/"
+    }
+
+    fn open_directory(
+        &self,
+        path: &Path,
+        _fields: crate::ListingFields,
+        context: &crate::RequestContext,
+    ) -> DirectoryOpen {
+        context.check_cancelled()?;
+        if let Some(result) = self.directory_cursor_hook.as_ref().and_then(|open| open(path, context)) {
+            return result;
+        }
+        crate::listing::vector_cursor(|| self.read_directory_unsorted(path), context)
     }
 
     fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
@@ -658,11 +736,40 @@ impl FileSystem for MockFs {
         Ok(())
     }
 
+    fn open_byte_source(
+        &self,
+        path: &Path,
+        metadata: Option<&crate::EntryMetadata>,
+        context: &crate::RequestContext,
+    ) -> Result<crate::ByteSource, crate::LookupError> {
+        context.check_cancelled()?;
+        let mut hints = metadata.map_or_else(
+            crate::ByteSourceHints::default,
+            crate::ByteSourceHints::from,
+        );
+        let state = self.state.lock().unwrap();
+        let data = state.files.get(path).cloned().ok_or_else(|| {
+            crate::LookupError::new(
+                crate::LookupErrorKind::Other,
+                format!("missing file: {}", path.display()),
+            )
+        })?;
+        if let Some(settings) = state.sequential_files.get(path) {
+            return settings.open(data, hints);
+        }
+        hints.reopenability = crate::Reopenability::Reopenable;
+        Ok(crate::ByteSource::legacy_seekable(
+            Box::new(Cursor::new(data)),
+            hints,
+        ))
+    }
+
     fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, String> {
-        let data = self
-            .state
-            .lock()
-            .unwrap()
+        let state = self.state.lock().unwrap();
+        if state.sequential_files.contains_key(path) {
+            return Err("Use the byte-source interface for a one-shot mock stream".into());
+        }
+        let data = state
             .files
             .get(path)
             .cloned()
@@ -671,10 +778,11 @@ impl FileSystem for MockFs {
     }
 
     fn open_read_seek(&self, path: &Path) -> Result<Option<Box<dyn ReadSeek>>, String> {
-        let data = self
-            .state
-            .lock()
-            .unwrap()
+        let state = self.state.lock().unwrap();
+        if state.sequential_files.contains_key(path) {
+            return Ok(None);
+        }
+        let data = state
             .files
             .get(path)
             .cloned()
@@ -823,14 +931,12 @@ impl FileSystem for MockFs {
         if let Some(mime) = detect_mime_from_bytes(raw_name, None, false, false) {
             return Some(mime);
         }
-        let sample = self
-            .state
-            .lock()
-            .unwrap()
-            .files
-            .get(path)
-            .map(|bytes| bytes[..bytes.len().min(512)].to_vec());
-        detect_mime_from_bytes(raw_name, sample.as_deref(), false, is_executable)
+        let state = self.state.lock().unwrap();
+        let sample = (!state.sequential_files.contains_key(path))
+            .then(|| state.files.get(path))
+            .flatten()
+            .map(|bytes| &bytes[..bytes.len().min(512)]);
+        detect_mime_from_bytes(raw_name, sample, false, is_executable)
     }
 
     fn try_rename(&self, src: &Path, dest: &Path) -> Result<bool, String> {

@@ -1,14 +1,21 @@
 mod local_staged_write;
 mod staged_write;
 pub use staged_write::{CommitOutcome, ExpectedDestination, StagedWrite, WriteDestination};
+mod bytes;
+pub use bytes::{ByteReader, ByteSource, ByteSourceHints, ReadAt, Reopenability};
 mod move_source;
 pub use move_source::MoveSourceStamp;
 pub mod filter;
 pub mod format;
+mod listing;
+pub use listing::{DirectoryBatch, DirectoryCursor, ListingFields};
 pub mod local;
 pub mod metadata;
 pub mod mime;
 pub mod mock;
+mod mock_sequential;
+pub use mock_sequential::MockSequentialFile;
+pub mod mounts;
 pub mod ops;
 pub mod watch;
 pub mod worker;
@@ -128,6 +135,19 @@ pub trait FileSystem: Send + Sync {
     fn read_directory_unsorted(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
         self.read_directory(path)
     }
+    /// Open a cancellable, pull-based directory listing for display.
+    ///
+    /// The compatibility adapter must finish its legacy vector read before the first
+    /// page. Native cursors can emit earlier and interrupt work inside a page.
+    /// This API does not provide authoritative transfer or absence checks.
+    fn open_directory(
+        &self,
+        path: &Path,
+        _fields: ListingFields,
+        context: &RequestContext,
+    ) -> Result<Box<dyn DirectoryCursor>, LookupError> {
+        listing::vector_cursor(|| self.read_directory_unsorted(path), context)
+    }
     /// Recursively count files and bytes for transfer progress estimation.
     fn scan_totals(&self, path: &Path) -> Result<(usize, u64), String> {
         self.scan_totals_cancellable(path, &|| false)?
@@ -166,9 +186,32 @@ pub trait FileSystem: Send + Sync {
     fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, String>;
     /// Optional seekable read handle for random-access file previewing (e.g. Hex offset jumps).
     /// Returns `Ok(None)` if this backend only supports sequential streaming via [`Self::open_read`].
+    /// Callers may seek to arbitrary offsets, so providers must not implement this by sequential discard.
     fn open_read_seek(&self, _path: &Path) -> Result<Option<Box<dyn ReadSeek>>, String> {
         Ok(None)
     }
+    /// Open a byte source using metadata the caller already has. Legacy providers retain
+    /// their cursor for the lifetime of the source. Returning no seek handle must leave
+    /// the provider's streaming open available.
+    fn open_byte_source(
+        &self,
+        path: &Path,
+        metadata: Option<&EntryMetadata>,
+        context: &RequestContext,
+    ) -> Result<ByteSource, LookupError> {
+        let open_error = |error: String| LookupError::new(LookupErrorKind::Other, error);
+        context.check_cancelled()?;
+        let hints = metadata.map_or_else(ByteSourceHints::default, ByteSourceHints::from);
+        let source = if let Some(reader) = self.open_read_seek(path).map_err(open_error)? {
+            ByteSource::legacy_seekable(reader, hints)
+        } else {
+            context.check_cancelled()?;
+            ByteSource::legacy(self.open_read(path).map_err(open_error)?, hints)
+        };
+        context.check_cancelled()?;
+        Ok(source)
+    }
+
     /// Create a new file for streaming writes, failing if it already exists.
     fn create_write(&self, _path: &Path) -> Result<Box<dyn Write + Send>, String> {
         Err("Filesystem mutation unsupported".into())
@@ -313,6 +356,29 @@ pub trait FileSystem: Send + Sync {
         is_executable: bool,
     ) -> Option<String> {
         detect_mime_from_bytes(raw_name, None, is_dir, is_executable)
+    }
+
+    /// Background content sniffing requires a provider's metadata to indicate a cheap
+    /// read. The name-only fallback never opens the file or asks for credentials.
+    fn detect_mime_background(
+        &self,
+        path: &Path,
+        raw_name: &str,
+        is_executable: bool,
+        context: &RequestContext,
+    ) -> Option<String> {
+        if let Some(mime) = detect_mime_from_bytes(raw_name, None, false, false) {
+            return Some(mime);
+        }
+        let metadata = self.lookup_metadata(path, context).ok().flatten();
+        if metadata.is_some_and(|entry| {
+            entry.open_cost == AccessCost::Cheap
+                && entry.allows_preview_content(RequestIntent::Background)
+        }) && context.check_cancelled().is_ok()
+        {
+            return self.detect_mime(path, raw_name, false, is_executable);
+        }
+        detect_mime_from_bytes(raw_name, None, false, is_executable)
     }
 
     /// Returns a [`FileEntry`] describing a single path (used by conflict dialogs).
@@ -468,48 +534,51 @@ fn cmp_chars_ci(
 /// Sort entries: `..` first, then folders, then files.
 /// Within each group, sort according to `spec` (hidden files mixed with normal files).
 pub fn sort_entries_by(entries: &mut [FileEntry], spec: SortSpec) {
-    entries.sort_by(|a, b| {
-        let rank = |kind: EntryKind| match kind {
-            EntryKind::Parent => 0u8,
-            EntryKind::Dir | EntryKind::SymlinkDir => 1u8,
-            EntryKind::File | EntryKind::SymlinkFile => 2u8,
-        };
+    entries.sort_by(|a, b| compare_entries(a, b, spec));
+}
 
-        let ra = rank(a.kind);
-        let rb = rank(b.kind);
-        if ra != rb {
-            return ra.cmp(&rb);
-        }
+/// Compare two rows using the same ordering as a complete directory sort.
+pub fn compare_entries(a: &FileEntry, b: &FileEntry, spec: SortSpec) -> std::cmp::Ordering {
+    let rank = |kind: EntryKind| match kind {
+        EntryKind::Parent => 0u8,
+        EntryKind::Dir | EntryKind::SymlinkDir => 1u8,
+        EntryKind::File | EntryKind::SymlinkFile => 2u8,
+    };
 
-        let cmp_name = || {
-            cmp_chars_ci(
-                entry_name_chars(a, spec.ignore_leading_dot),
-                entry_name_chars(b, spec.ignore_leading_dot),
-            )
-            .then_with(|| {
-                entry_name_chars(a, spec.ignore_leading_dot)
-                    .cmp(entry_name_chars(b, spec.ignore_leading_dot))
-            })
-            .then_with(|| entry_name_chars(a, false).cmp(entry_name_chars(b, false)))
-        };
+    let ra = rank(a.kind);
+    let rb = rank(b.kind);
+    if ra != rb {
+        return ra.cmp(&rb);
+    }
 
-        let ord = match spec.key {
-            SortKey::Name => cmp_name(),
-            SortKey::Ext => cmp_chars_ci(a.ext.chars(), b.ext.chars()).then_with(cmp_name),
-            SortKey::Size => a
-                .size_bytes
-                .unwrap_or(0)
-                .cmp(&b.size_bytes.unwrap_or(0))
-                .then_with(cmp_name),
-            SortKey::Date => a.modified.cmp(&b.modified).then_with(cmp_name),
-            SortKey::Attr => a.attr_text.cmp(&b.attr_text).then_with(cmp_name),
-        };
+    let cmp_name = || {
+        cmp_chars_ci(
+            entry_name_chars(a, spec.ignore_leading_dot),
+            entry_name_chars(b, spec.ignore_leading_dot),
+        )
+        .then_with(|| {
+            entry_name_chars(a, spec.ignore_leading_dot)
+                .cmp(entry_name_chars(b, spec.ignore_leading_dot))
+        })
+        .then_with(|| entry_name_chars(a, false).cmp(entry_name_chars(b, false)))
+    };
 
-        match spec.order {
-            SortOrder::Asc => ord,
-            SortOrder::Desc => ord.reverse(),
-        }
-    });
+    let ord = match spec.key {
+        SortKey::Name => cmp_name(),
+        SortKey::Ext => cmp_chars_ci(a.ext.chars(), b.ext.chars()).then_with(cmp_name),
+        SortKey::Size => a
+            .size_bytes
+            .unwrap_or(0)
+            .cmp(&b.size_bytes.unwrap_or(0))
+            .then_with(cmp_name),
+        SortKey::Date => a.modified.cmp(&b.modified).then_with(cmp_name),
+        SortKey::Attr => a.attr_text.cmp(&b.attr_text).then_with(cmp_name),
+    };
+
+    match spec.order {
+        SortOrder::Asc => ord,
+        SortOrder::Desc => ord.reverse(),
+    }
 }
 
 #[cfg(test)]

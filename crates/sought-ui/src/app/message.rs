@@ -1,4 +1,5 @@
 use super::dnd::DropZones;
+use super::directory::{DirectorySort, DirectoryUpdate};
 use super::panel::LoadedDirectory;
 use super::panel::QuickFilterMode;
 use super::watch::{WatchHandle, WatchKey};
@@ -280,14 +281,13 @@ pub enum Message {
     ReloadActive,
     KeyPressed(Key, Physical, Location, Modifiers),
     // Background task completion messages (never block the UI thread).
-    DirectoryLoaded {
+    DirectoryPage {
         side: Side,
         tab_id: u64,
         generation: u64,
-        target: PathBuf,
-        mode: LoadMode,
-        result: Result<LoadedDirectory, String>,
+        update: DirectoryUpdate,
     },
+    DirectorySorted(DirectorySort, Result<LoadedDirectory, sought_fs::WorkerError>),
     MimeAndIconsReady {
         side: Side,
         tab_id: u64,

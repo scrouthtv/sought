@@ -1,6 +1,7 @@
 mod clipboard;
 mod command;
 mod dialogs;
+mod directory;
 mod dnd;
 mod drives;
 mod keyboard;
@@ -15,6 +16,7 @@ mod watch;
 
 pub use clipboard::ClipboardState;
 pub use dialogs::{ActiveOp, Dialog};
+pub use directory::{DirectorySort, DirectoryUpdate, ListingStatus};
 pub use dnd::{ActiveDrag, DndState, DragCandidate, DropTarget, DropZones, ExternalHoverState};
 pub use drives::{DriveContextMenuState, DriveState};
 pub use message::{
@@ -48,6 +50,7 @@ use sought_config::{
 };
 use sought_console::Console;
 use sought_drives::{DriveManager, SystemDriveManager};
+use sought_fs::mounts::MountRegistry;
 use sought_fs::{FileOpKind, FileSystem, LocalFs};
 use sought_theme::{detect_theme, AppPalette, Rgb};
 use std::collections::HashMap;
@@ -91,6 +94,7 @@ pub struct Sought {
     config_writer: CoalescedWriter<dyn ConfigStore>,
     session_writer: CoalescedWriter<dyn SessionStore>,
     launcher: Arc<dyn Launcher>,
+    mounts: Arc<MountRegistry>,
     config: Config,
     config_warnings: Vec<String>,
     config_error: Option<String>,
@@ -108,6 +112,7 @@ pub struct Sought {
 /// Injected dependencies for constructing [`Sought`] in production, E2E tests,
 /// or headless screenshot generation without touching the local filesystem or OS.
 pub struct AppDeps {
+    pub mounts: Arc<MountRegistry>,
     pub left_fs: Arc<dyn FileSystem>,
     pub right_fs: Arc<dyn FileSystem>,
     pub left_start: PathBuf,
@@ -181,6 +186,7 @@ impl Sought {
             config_writer: CoalescedWriter::new(deps.config_store),
             session_writer: CoalescedWriter::new(deps.session_store),
             launcher: deps.launcher,
+            mounts: deps.mounts,
             config,
             config_warnings,
             config_error,
@@ -225,8 +231,9 @@ impl Sought {
             None => Arc::new(NullSessionStore),
         };
 
-        let left_fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
-        let right_fs: Arc<dyn FileSystem> = Arc::clone(&left_fs);
+        let mounts = Arc::new(MountRegistry::new(Arc::new(LocalFs)));
+        let left_fs = Arc::clone(mounts.local_fs());
+        let right_fs = Arc::clone(mounts.local_fs());
         let fallback_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let left_start = dirs::home_dir().unwrap_or_else(|| fallback_cwd.clone());
         let right_start = root_dir().unwrap_or(fallback_cwd);
@@ -247,6 +254,7 @@ impl Sought {
         let clipboard_attach = Arc::clone(&clipboard);
         let (app, initial_loads) = Self::from_deps(
             AppDeps {
+                mounts,
                 left_fs,
                 right_fs,
                 left_start,
@@ -545,11 +553,11 @@ impl Sought {
         }
         if self.config.file_browsing.auto_refresh {
             subs.push(self.watch.subscription());
-            if self.watch.has_pending_events() {
-                subs.push(time::every(WATCH_EVENT_TICK).map(|_| Message::FsWatchTick));
-            } else if self.watch.has_pending_creates() {
-                subs.push(time::every(WATCH_CREATE_TICK).map(|_| Message::FsWatchTick));
-            }
+        }
+        if self.watch.has_pending_events() {
+            subs.push(time::every(WATCH_EVENT_TICK).map(|_| Message::FsWatchTick));
+        } else if self.config.file_browsing.auto_refresh && self.watch.has_pending_creates() {
+            subs.push(time::every(WATCH_CREATE_TICK).map(|_| Message::FsWatchTick));
         }
         subs.push(self.drives.subscription());
         Subscription::batch(subs)
@@ -784,11 +792,7 @@ impl Sought {
             Message::SortColumnClicked(side, key) => {
                 self.active = side;
                 self.dismiss_transient_ui();
-                let fallback_h = self.fallback_viewport_height();
-                let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
-                let panel = self.active_panel_mut();
-                panel.set_sort(key, case_mode);
-                let scroll_task = panel.scroll_cursor_into_view(fallback_h);
+                let scroll_task = self.sort_directory(side, key);
                 let save_task = self.persist_session();
                 Task::batch([scroll_task, save_task])
             }
@@ -1400,31 +1404,10 @@ impl Sought {
                 self.suppress_hover_cursor();
                 self.handle_key(key, physical_key, location, modifiers)
             }
-            Message::DirectoryLoaded {
-                side,
-                tab_id,
-                generation,
-                target,
-                mode,
-                result,
-            } => {
-                let is_local = result.is_ok()
-                    && self
-                        .panel_tabs(side)
-                        .find_tab(tab_id)
-                        .is_some_and(|t| t.fs.local_path(&target).is_some());
-                let target_for_drive = target.clone();
-                let load_task = self.handle_directory_loaded(side, tab_id, generation, target, mode, result);
-                if is_local {
-                    self.drives.record_visited(side, &target_for_drive, true);
-                }
-                if side == self.active && self.preview.is_quick_view_active() {
-                    let qv_task = self.sync_quick_view();
-                    Task::batch([load_task, qv_task])
-                } else {
-                    load_task
-                }
+            Message::DirectoryPage { side, tab_id, generation, update } => {
+                self.handle_directory_page(side, tab_id, generation, update)
             }
+            Message::DirectorySorted(request, result) => self.apply_directory_sort(request, result),
             Message::MimeAndIconsReady {
                 side,
                 tab_id,

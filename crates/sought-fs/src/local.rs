@@ -1,11 +1,12 @@
 use crate::format::{format_attr, format_relative_date, format_size, split_name_ext};
 use crate::{
     detect_mime_from_bytes, sort_entries, watch, DirWatcher, EntryKind, FileEntry, FileSystem,
-    ReadSeek, WatchCallback,
+    DirectoryBatch, DirectoryCursor, ListingFields, LookupError, RequestContext, ReadSeek, WatchCallback,
 };
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -82,6 +83,147 @@ fn entry_flags(
     flags
 }
 
+/// Windows cloud placeholders expose recall attributes without requesting their data.
+#[cfg(windows)]
+fn is_local_placeholder(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    };
+    metadata.file_attributes()
+        & (FILE_ATTRIBUTE_OFFLINE
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN)
+        != 0
+}
+
+#[cfg(not(windows))]
+fn is_local_placeholder(_metadata: &fs::Metadata) -> bool {
+    false
+}
+
+fn local_entry(dir_entry: fs::DirEntry, fields: ListingFields, now: SystemTime) -> FileEntry {
+    let entry_path = dir_entry.path();
+    let raw_name = dir_entry.file_name().to_string_lossy().into_owned();
+    let sym_meta = if fields == ListingFields::Panel {
+        dir_entry.metadata().ok()
+    } else {
+        None
+    };
+    let file_type = dir_entry.file_type().ok().or_else(|| sym_meta.as_ref().map(fs::Metadata::file_type));
+    let is_symlink = file_type.as_ref().is_some_and(fs::FileType::is_symlink);
+    let target_meta = if is_symlink {
+        fs::metadata(&entry_path).ok()
+    } else {
+        sym_meta.clone()
+    };
+    let is_dir = target_meta.as_ref().map_or_else(
+        || file_type.as_ref().is_some_and(fs::FileType::is_dir),
+        fs::Metadata::is_dir,
+    );
+    let kind = match (is_symlink, is_dir) {
+        (true, true) => EntryKind::SymlinkDir,
+        (true, false) => EntryKind::SymlinkFile,
+        (false, true) => EntryKind::Dir,
+        (false, false) => EntryKind::File,
+    };
+    let meta_for_display = sym_meta.or(target_meta.clone());
+    let (name, ext) = split_name_ext(&raw_name, kind.is_dir_like());
+    if fields == ListingFields::Names {
+        return FileEntry {
+            name,
+            ext,
+            path: entry_path,
+            kind,
+            flags: entry_flags(&raw_name, meta_for_display.as_ref(), target_meta.as_ref()),
+            size_bytes: None,
+            size_text: String::new(),
+            date_text: String::new(),
+            attr_text: String::new(),
+            modified: None,
+            mime_type: None,
+        };
+    }
+
+    let modified = target_meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .or_else(|| meta_for_display.as_ref().and_then(|m| m.modified().ok()));
+    let (size_bytes, size_text) = if kind.is_dir_like() {
+        (None, "<DIR>".to_string())
+    } else if let Some(bytes) = target_meta.as_ref().map(|m| m.len()) {
+        (Some(bytes), format_size(bytes))
+    } else {
+        (None, "?".to_string())
+    };
+    let date_text = modified
+        .map(|m| format_relative_date(m, now))
+        .unwrap_or_default();
+    let attr_text = meta_for_display
+        .as_ref()
+        .map(format_attr)
+        .unwrap_or_else(|| "??????????".to_string());
+    FileEntry {
+        name,
+        ext,
+        path: entry_path,
+        kind,
+        flags: entry_flags(&raw_name, meta_for_display.as_ref(), target_meta.as_ref()),
+        size_bytes,
+        size_text,
+        date_text,
+        attr_text,
+        modified,
+        // MIME detection runs asynchronously in the UI layer so directory listing
+        // never blocks on MIME DB initialization, globbing, or content sniffing.
+        mime_type: None,
+    }
+}
+
+struct LocalDirectory {
+    entries: fs::ReadDir,
+    parent: Option<FileEntry>,
+    fields: ListingFields,
+    now: SystemTime,
+}
+
+impl DirectoryCursor for LocalDirectory {
+    fn next_batch(&mut self, limit: NonZeroUsize, context: &RequestContext) -> DirectoryBatch {
+        let mut entries = Vec::new();
+        let mut end = None;
+        while entries.len() < limit.get() {
+            if let Err(error) = context.check_cancelled() {
+                end = Some(Err(error));
+                break;
+            }
+            let entry = if let Some(parent) = self.parent.take() {
+                context.charge(0, 1).map(|()| parent)
+            } else {
+                match self.entries.next() {
+                    Some(Ok(entry)) => context.charge(0, 1)
+                        .map(|()| local_entry(entry, self.fields, self.now)),
+                    Some(Err(error)) => {
+                        end = Some(Err(LookupError::from_io(error)));
+                        break;
+                    }
+                    None => {
+                        end = Some(Ok(()));
+                        break;
+                    }
+                }
+            };
+            match entry {
+                Ok(entry) => entries.push(entry),
+                Err(error) => {
+                    end = Some(Err(error));
+                    break;
+                }
+            }
+        }
+        DirectoryBatch { entries, end }
+    }
+}
+
 impl FileSystem for LocalFs {
     fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
         let mut entries = self.read_directory_unsorted(path)?;
@@ -90,90 +232,37 @@ impl FileSystem for LocalFs {
     }
 
     fn read_directory_unsorted(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
-        let read_dir = fs::read_dir(path)
-            .map_err(|err| format!("Cannot open '{}': {err}", path.display()))?;
-
-        let now = SystemTime::now();
+        let context = RequestContext::default();
+        let mut cursor = self.open_directory(path, ListingFields::Panel, &context)
+            .map_err(|error| error.to_string())?;
         let mut entries = Vec::new();
-
-        if let Some(parent) = path.parent() {
-            entries.push(FileEntry::parent(parent.to_path_buf()));
+        loop {
+            let batch = cursor.next_batch(NonZeroUsize::new(512).unwrap(), &context);
+            entries.extend(batch.entries);
+            if let Some(result) = batch.end {
+                return result.map(|()| entries).map_err(|error| error.to_string());
+            }
         }
+    }
 
-        for dir_entry in read_dir {
-            let Ok(dir_entry) = dir_entry else {
-                continue;
-            };
-            let entry_path = dir_entry.path();
-            let raw_name = dir_entry.file_name().to_string_lossy().into_owned();
-
-            let sym_meta = dir_entry.metadata();
-            let is_symlink = dir_entry
-                .file_type()
-                .map(|ft| ft.is_symlink())
-                .unwrap_or_else(|_| {
-                    sym_meta
-                        .as_ref()
-                        .map(|m| m.file_type().is_symlink())
-                        .unwrap_or(false)
-                });
-
-            let target_meta = if is_symlink {
-                fs::metadata(&entry_path).ok()
-            } else {
-                sym_meta.as_ref().ok().cloned()
-            };
-
-            let is_dir = target_meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-            let kind = match (is_symlink, is_dir) {
-                (true, true) => EntryKind::SymlinkDir,
-                (true, false) => EntryKind::SymlinkFile,
-                (false, true) => EntryKind::Dir,
-                (false, false) => EntryKind::File,
-            };
-
-            let meta_for_display = sym_meta.ok().or(target_meta.clone());
-            let modified = target_meta
-                .as_ref()
-                .and_then(|m| m.modified().ok())
-                .or_else(|| meta_for_display.as_ref().and_then(|m| m.modified().ok()));
-
-            let (name, ext) = split_name_ext(&raw_name, kind.is_dir_like());
-            let (size_bytes, size_text) = if kind.is_dir_like() {
-                (None, "<DIR>".to_string())
-            } else if let Some(bytes) = target_meta.as_ref().map(|m| m.len()) {
-                (Some(bytes), format_size(bytes))
-            } else {
-                (None, "?".to_string())
-            };
-
-            let date_text = modified
-                .map(|m| format_relative_date(m, now))
-                .unwrap_or_default();
-
-            let attr_text = meta_for_display
-                .as_ref()
-                .map(format_attr)
-                .unwrap_or_else(|| "??????????".to_string());
-
-            entries.push(FileEntry {
-                name,
-                ext,
-                path: entry_path,
-                kind,
-                flags: entry_flags(&raw_name, meta_for_display.as_ref(), target_meta.as_ref()),
-                size_bytes,
-                size_text,
-                date_text,
-                attr_text,
-                modified,
-                // MIME detection runs asynchronously in the UI layer so directory listing
-                // never blocks on MIME DB initialization, globbing, or content sniffing.
-                mime_type: None,
-            });
-        }
-
-        Ok(entries)
+    fn open_directory(
+        &self,
+        path: &Path,
+        fields: ListingFields,
+        context: &RequestContext,
+    ) -> Result<Box<dyn DirectoryCursor>, LookupError> {
+        context.check_cancelled()?;
+        let entries = fs::read_dir(path).map_err(|error| {
+            let error = LookupError::from_io(error);
+            LookupError::new(error.kind, format!("Cannot open '{}': {error}", path.display()))
+        })?;
+        context.check_cancelled()?;
+        Ok(Box::new(LocalDirectory {
+            entries,
+            parent: path.parent().map(|path| FileEntry::parent(path.to_path_buf())),
+            fields,
+            now: SystemTime::now(),
+        }))
     }
 
     fn scan_totals_cancellable(
@@ -402,8 +491,63 @@ impl FileSystem for LocalFs {
         metadata.size = target
             .filter(|meta| meta.is_file())
             .map_or(crate::SizeHint::Unknown, |meta| local_size_hint(meta.len()));
+        if let Some(target) = target.filter(|meta| meta.is_file()) {
+            if is_local_placeholder(target) {
+                metadata.open_cost = crate::AccessCost::Expensive;
+                metadata.residency = crate::Residency::Partial;
+            } else {
+                metadata.open_cost = crate::AccessCost::Cheap;
+            }
+        }
         metadata.modified = target.unwrap_or(&node).modified().ok();
         Ok(Some(metadata))
+    }
+
+    fn open_byte_source(
+        &self,
+        path: &Path,
+        metadata: Option<&crate::EntryMetadata>,
+        context: &crate::RequestContext,
+    ) -> Result<crate::ByteSource, crate::LookupError> {
+        context.check_cancelled()?;
+        if metadata.is_none() {
+            // Metadata lookup may already have returned an error. Recheck the node type
+            // before opening to avoid blocking on an unclassified special file.
+            let node = fs::metadata(path).map_err(crate::LookupError::from_io)?;
+            if !node.is_file() {
+                return Err(crate::LookupError::new(
+                    crate::LookupErrorKind::Unsupported,
+                    "Source is not a regular file",
+                ));
+            }
+            if matches!(context.intent(), crate::RequestIntent::Hover | crate::RequestIntent::Background)
+                && is_local_placeholder(&node)
+            {
+                return Err(crate::LookupError::new(crate::LookupErrorKind::Unsupported, "Source requires an explicit open"));
+            }
+        } else if metadata.is_some_and(|entry| !entry.allows_preview_content(context.intent())) {
+            return Err(crate::LookupError::new(
+                crate::LookupErrorKind::Unsupported,
+                "Source is unavailable for this read",
+            ));
+        }
+        context.check_cancelled()?;
+        let file = File::open(path).map_err(crate::LookupError::from_io)?;
+        let mut hints = metadata.map_or_else(
+            crate::ByteSourceHints::default,
+            crate::ByteSourceHints::from,
+        );
+        let opened = file.metadata().map_err(crate::LookupError::from_io)?;
+        if !opened.is_file() {
+            return Err(crate::LookupError::new(
+                crate::LookupErrorKind::Unsupported,
+                "Source is not a regular file",
+            ));
+        }
+        hints.length = local_size_hint(opened.len());
+        hints.reopenability = crate::Reopenability::Reopenable;
+        context.check_cancelled()?;
+        Ok(crate::ByteSource::legacy_seekable(Box::new(file), hints))
     }
 
     fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
@@ -421,7 +565,10 @@ impl FileSystem for LocalFs {
     }
 
     fn move_source_stamp(&self, path: &Path) -> Result<Option<crate::MoveSourceStamp>, String> {
-        local_move_stamp(path).map_err(|error| format!("Cannot verify '{}': {error}", path.display()))
+        match local_move_stamp(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            result => result.map_err(|error| format!("Cannot verify '{}': {error}", path.display())),
+        }
     }
 
     fn remove_copied_source(&self, path: &Path, expected: &crate::MoveSourceStamp) -> Result<(), String> {
@@ -470,7 +617,8 @@ impl FileSystem for LocalFs {
         {
             // Only sniff regular files; opening a FIFO (named pipe) blocks indefinitely
             // and opening device nodes can hang or trigger side effects.
-            let is_regular_file = fs::metadata(path).map(|m| m.is_file()).unwrap_or(false);
+            let is_regular_file =
+                fs::metadata(path).is_ok_and(|m| m.is_file());
             if is_regular_file {
                 let mut buf = [0u8; 512];
                 if let Some(sample) = File::open(path)

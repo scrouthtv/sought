@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 pub struct EntryId(pub Box<[u8]>);
 
 /// A provider-scoped content validator. A hint alone cannot guard a write.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Revision {
     Validator(Box<[u8]>),
     Hint(Box<[u8]>),
@@ -100,6 +100,16 @@ impl EntryMetadata {
             residency: Residency::Unknown,
         }
     }
+
+    /// Preview only regular, file-like entries. Automatic reads avoid known expensive
+    /// or nonresident sources while explicit preview respects the user's request.
+    pub fn allows_preview_content(&self, intent: RequestIntent) -> bool {
+        !self.kind.is_dir_like()
+            && self.flags.special.is_none()
+            && (!matches!(intent, RequestIntent::Background | RequestIntent::Hover)
+                || (self.open_cost != AccessCost::Expensive
+                    && !matches!(self.residency, Residency::Partial | Residency::Remote)))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +168,7 @@ impl std::error::Error for LookupError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RequestIntent {
     Background,
+    Hover,
     #[default]
     Interactive,
     Transfer,
