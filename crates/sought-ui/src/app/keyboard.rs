@@ -640,19 +640,7 @@ impl Sought {
                     return Task::none();
                 }
                 Key::Named(Named::F6) => {
-                    let entry = {
-                        let panel = self.active_panel();
-                        panel.cursor_entry().cloned()
-                    };
-                    if let Some(entry) = entry
-                        && entry.kind != EntryKind::Parent
-                    {
-                        return self.open_dialog(Dialog::Rename {
-                            source: entry.path.clone(),
-                            input: entry.display_file_name(),
-                        });
-                    }
-                    return Task::none();
+                    return self.open_rename_selected();
                 }
                 _ => {}
             }
@@ -726,6 +714,7 @@ impl Sought {
                 }
                 Task::none()
             }
+            Key::Named(Named::F2) => self.open_rename_selected(),
             Key::Named(Named::F3) => self.open_preview_selected(),
             Key::Named(Named::Home) => {
                 let panel = self.active_panel_mut();
@@ -788,7 +777,7 @@ impl Sought {
             Key::Named(Named::F7) => self.open_dialog(Dialog::CreateDir {
                 input: String::new(),
             }),
-            Key::Named(Named::Delete) => {
+            Key::Named(Named::Delete | Named::F8) => {
                 let targets = self.active_panel().operation_targets();
                 if targets.is_empty() {
                     return Task::none();
@@ -812,6 +801,19 @@ impl Sought {
             }
             _ => Task::none(),
         }
+    }
+
+    fn open_rename_selected(&mut self) -> Task<Message> {
+        let entry = self.active_panel().cursor_entry().cloned();
+        if let Some(entry) = entry
+            && entry.kind != EntryKind::Parent
+        {
+            return self.open_dialog(Dialog::Rename {
+                source: entry.path.clone(),
+                input: entry.display_file_name(),
+            });
+        }
+        Task::none()
     }
 
     pub(super) fn open_quick_filter(&mut self, mode: QuickFilterMode) -> Task<Message> {

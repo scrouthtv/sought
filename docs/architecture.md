@@ -159,6 +159,19 @@ Press `>` to focus the command line (`Escape` returns focus to the active panel;
 >
 > Prefer exact modifier equality (e.g. `modifiers == primary_modifier()`, `modifiers == (primary_modifier() | Modifiers::SHIFT)`, `modifiers.is_empty()`) or an explicit helper for every new keybinding (`primary_modifier()` returns `Modifiers::COMMAND` on macOS and `Modifiers::CTRL` elsewhere), and explicitly allow `Shift` only where intended (such as case-sensitive quick filter triggers).
 
+Function-key bindings in the main file browser (`modifiers.is_empty()` unless noted):
+
+| Key | Action |
+| --- | --- |
+| `F2` / `Shift+F6` | Rename current entry (`Dialog::Rename`) |
+| `F3` | Open standalone file preview |
+| `F4` / `Shift+F4` | Edit file in external editor / Create new file |
+| `F5` / `Shift+F5` | Copy to opposite panel / Copy to name in current directory |
+| `F6` | Move to opposite panel |
+| `F7` | Create directory (`Dialog::CreateDir`) |
+| `F8` / `Delete` | Delete marked or current entries (`Dialog::Delete`) |
+| `F9` | Open terminal in active panel `cwd` (local filesystems only) |
+
 ### Provider metadata and request context
 
 - **Streams** use `open_read`. Mutation methods default to unsupported so read-only providers and restricted wrappers can omit them.
