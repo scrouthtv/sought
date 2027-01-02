@@ -111,4 +111,17 @@ show_inaccessible_indicator = true
 
 Verify the release helper on a clean Windows install under the actual installer directory, including UAC approval, cancellation, and session expiry. On Windows and Linux, exercise native moves and streaming replacement in an administrator-controlled directory, then confirm a denied cleanup or failed publish leaves the source in place. On macOS, sign both binaries with the release Team ID, install and approve the bundled daemon through `SMAppService`, and verify the configured authorization right and mutual XPC signing checks. Exercise approval, cancellation, and an expired session from the installed app.
 
+Use the production Team ID when building the helper and the app. Sign the standalone helper with the identifier expected by XPC, then sign the containing app using its own bundle identifier:
+
+```sh
+codesign --force --options runtime --timestamp \
+  --entitlements packaging/macos/entitlements.plist \
+  --identifier org.sought.helper --sign "$SIGNING_IDENTITY" "$HELPER_BINARY"
+codesign --force --options runtime --timestamp \
+  --entitlements packaging/macos/entitlements.plist \
+  --sign "$SIGNING_IDENTITY" "$APP_BUNDLE"
+```
+
 Release macOS packaging is responsible for registering the daemon with `SMAppService` and provisioning `org.sought.helper.fs` from `packaging/macos/fs-authorization-right.plist`. Confirm that an absent service or right fails before a credentials prompt and that a fresh operation after Drop requests OS authorization. The app connects to the registered service. Its XPC authorization reference is freed with rights destruction after the handshake. Linux packaged Polkit requests use `auth_admin`, while the app manages the lifetime of the resulting session.
+
+Helper builds must match the app's elevation protocol version. Directory pages are bounded and the helper limits open handles. One-shot sessions are never reused and have a five-minute inactivity limit and a one-hour lifetime limit. Dropping privileges wakes blocked transport I/O. Any already submitted mutation must be reconciled if its reply was lost.

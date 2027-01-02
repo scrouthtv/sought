@@ -32,6 +32,7 @@ pub struct ActiveOp {
     pub(super) select_on_complete: Option<(Side, String)>,
     pub(super) clear_cut_on_complete: bool,
     pub(super) conflict_selected: usize,
+    pub(super) preserve_auth_error: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -619,6 +620,7 @@ impl Sought {
             select_on_complete,
             clear_cut_on_complete,
             conflict_selected: 0,
+            preserve_auth_error: false,
         });
         open_task.then(window::gain_focus)
     }
@@ -635,11 +637,12 @@ impl Sought {
         let clear_cut_on_complete = active.clear_cut_on_complete;
         let had_conflict = active.progress.conflict.is_some();
         let had_perm_prompt = active.progress.permission_prompt.is_some();
+        let preserve_auth_error = active.preserve_auth_error;
         let prog = active.op.progress();
         if prog.is_finished() {
             self.elevation.invalidate_op(op_clone.id());
             self.active_op = None;
-            let preserve_notice = matches!(
+            let preserve_notice = preserve_auth_error || matches!(
                 prog.state,
                 FileOpState::Failed(_)
                     | FileOpState::CompletedWithRetainedSources(_)
@@ -771,6 +774,7 @@ impl Sought {
                 select_on_complete,
                 clear_cut_on_complete,
                 conflict_selected: 0,
+                preserve_auth_error,
             });
             tasks.push(window::close(old_id));
             tasks.push(open_task.then(window::gain_focus));
@@ -790,6 +794,7 @@ impl Sought {
                 select_on_complete,
                 clear_cut_on_complete,
                 conflict_selected: 0,
+                preserve_auth_error,
             });
             tasks.push(window::close(old_id));
             tasks.push(open_task.then(window::gain_focus));
@@ -811,6 +816,7 @@ impl Sought {
                 select_on_complete,
                 clear_cut_on_complete,
                 conflict_selected: 0,
+                preserve_auth_error,
             });
             tasks.push(window::close(old_id));
             tasks.push(open_task.then(window::gain_focus));

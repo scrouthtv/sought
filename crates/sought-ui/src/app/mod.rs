@@ -835,9 +835,7 @@ impl Sought {
             }
             Message::PropertiesOctalChanged(raw) => {
                 self.elevation.properties_meta.octal_input = raw.clone();
-                if let Ok(parsed) = u32::from_str_radix(raw.trim(), 8)
-                    && parsed <= 0o7777
-                {
+                if let Some(parsed) = elevation::parse_octal_mode(&raw) {
                     self.elevation.properties_meta.mode = Some(parsed);
                     self.elevation.properties_meta.status_message = None;
                 }
@@ -855,8 +853,7 @@ impl Sought {
                 let path = entry.path.clone();
                 let window = *window;
                 let mode = if entry.mode.is_some() {
-                    let parsed = u32::from_str_radix(self.elevation.properties_meta.octal_input.trim(), 8);
-                    let Some(mode) = parsed.ok().filter(|mode| *mode <= 0o7777) else {
+                    let Some(mode) = elevation::parse_octal_mode(&self.elevation.properties_meta.octal_input) else {
                         self.elevation.properties_meta.status_message = Some("Enter an octal mode between 0000 and 7777.".into());
                         return Task::none();
                     };

@@ -205,7 +205,7 @@ mod linux_runner {
             .arg("--parent-pid")
             .arg(wrong_expected_pid.to_string())
             .arg("--parent-starttime")
-            .arg(read_proc_starttime(wrong_expected_pid).expect("expected parent start time").to_string())
+            .arg(read_proc_starttime(std::process::id()).expect("caller start time").to_string())
             .arg("--idle-timeout")
             .arg("5")
             .stdin(Stdio::null())

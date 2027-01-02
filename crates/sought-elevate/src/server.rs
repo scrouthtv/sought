@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 pub const MAX_IDLE_TIMEOUT_SECS: u64 = 3600;
 /// Maximum time a one-shot helper will wait without any activity before terminating.
 const ONE_SHOT_STALL_TIMEOUT: Duration = Duration::from_secs(300);
+const ONE_SHOT_MAX_LIFETIME: Duration = Duration::from_secs(3600);
 /// Maximum polling slice for `set_read_timeout` so parent-death and expiry checks stay responsive.
 const IDLE_POLL_SLICE: Duration = Duration::from_secs(1);
 
@@ -37,6 +38,7 @@ enum OpenHandle {
     ReadSeek(Box<dyn ReadSeek>),
     Write(Box<dyn Write + Send>),
     Stage(Box<dyn sought_fs::StagedWrite>),
+    Directory(Box<dyn sought_fs::DirectoryCursor>),
 }
 
 /// Parsed command-line options for the elevated helper process.
@@ -241,7 +243,9 @@ pub fn serve_connection<S: ByteStream>(
     };
     let mut handles: HashMap<u64, OpenHandle> = HashMap::new();
     let mut next_handle: u64 = 1;
-    let mut last_activity = Instant::now();
+    let started = Instant::now();
+    let mut last_activity = started;
+    let _ = stream.set_write_timeout(Some(crate::client::RPC_TIMEOUT));
 
     loop {
         if !stream.is_peer_alive() {
@@ -252,11 +256,15 @@ pub fn serve_connection<S: ByteStream>(
             break;
         }
 
-        let remaining = effective_timeout.saturating_sub(elapsed);
+        let mut remaining = effective_timeout.saturating_sub(elapsed);
+        if one_shot {
+            remaining = remaining.min(ONE_SHOT_MAX_LIFETIME.saturating_sub(started.elapsed()));
+            if remaining.is_zero() { break; }
+        }
         let slice = remaining.min(IDLE_POLL_SLICE).max(Duration::from_millis(1));
         let _ = stream.set_read_timeout(Some(slice));
 
-        let frame = match read_frame_idle_aware(&mut stream) {
+        let frame = match read_frame_idle_aware(&mut stream, remaining) {
             Ok(Some(f)) => f,
             Ok(None) => {
                 // Clean read timeout before any bytes of the next frame arrived.
@@ -280,6 +288,7 @@ pub fn serve_connection<S: ByteStream>(
         };
 
         let is_shutdown = matches!(req, Request::Shutdown);
+        let is_probe = matches!(req, Request::Ping);
 
         let resp = dispatch_request(
             req,
@@ -300,7 +309,9 @@ pub fn serve_connection<S: ByteStream>(
             break;
         }
 
-        last_activity = Instant::now();
+        if !is_probe {
+            last_activity = Instant::now();
+        }
         if is_shutdown {
             break;
         }
@@ -315,10 +326,33 @@ fn dispatch_request(
     idle_timeout: Duration,
     last_activity: Instant,
 ) -> Response {
+    const MAX_OPEN_HANDLES: usize = 256;
+    if handles.len() >= MAX_OPEN_HANDLES && matches!(req,
+        Request::OpenDir { .. } | Request::OpenRead { .. } | Request::OpenReadSeek { .. }
+            | Request::CreateWrite { .. } | Request::BeginStage { .. })
+    {
+        return Response::LookupError(sought_fs::LookupError::new(sought_fs::LookupErrorKind::LimitExceeded, "Too many elevated handles"));
+    }
     match req {
-        Request::ReadDir { path } => match fs.read_directory_unsorted(&path) {
-            Ok(list) => Response::Entries(list),
-            Err(e) => Response::Err(e),
+        Request::OpenDir { path } => match fs.open_directory(&path, sought_fs::ListingFields::Panel, &Default::default()) {
+            Ok(cursor) => {
+                let id = *next_handle;
+                *next_handle = next_handle.wrapping_add(1);
+                handles.insert(id, OpenHandle::Directory(cursor));
+                Response::Handle(id)
+            }
+            Err(error) => Response::LookupError(error),
+        },
+        Request::ReadDirBatch { handle, limit } => match handles.get_mut(&handle) {
+            Some(OpenHandle::Directory(cursor)) => {
+                let limit = std::num::NonZeroUsize::new(limit.clamp(1, 128) as usize).unwrap();
+                let batch = cursor.next_batch(limit, &Default::default());
+                if batch.end.is_some() {
+                    handles.remove(&handle);
+                }
+                Response::DirectoryBatch { entries: batch.entries, end: batch.end }
+            }
+            _ => Response::Err(FsError::Other("Invalid directory handle".into())),
         },
         Request::Stat { path } => match fs.stat_entry(&path) {
             Ok(e) => Response::Entry(e),
@@ -386,10 +420,16 @@ fn dispatch_request(
         Request::ReadChunk { handle, max_bytes } => {
             let max = (max_bytes as usize).min(1024 * 1024);
             let mut buf = vec![0u8; max];
-            let res = match handles.get_mut(&handle) {
-                Some(OpenHandle::Read(r)) => r.read(&mut buf),
-                Some(OpenHandle::ReadSeek(r)) => r.read(&mut buf),
-                _ => return Response::Err(FsError::Other("Invalid read handle".into())),
+            let res = loop {
+                let read = match handles.get_mut(&handle) {
+                    Some(OpenHandle::Read(r)) => r.read(&mut buf),
+                    Some(OpenHandle::ReadSeek(r)) => r.read(&mut buf),
+                    _ => return Response::Err(FsError::Other("Invalid read handle".into())),
+                };
+                match read {
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    result => break result,
+                }
             };
             match res {
                 Ok(n) => {

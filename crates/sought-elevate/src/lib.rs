@@ -80,7 +80,10 @@ pub fn verify_admin_protected_binary(path: &std::path::Path) -> Result<(), Strin
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::{ffi::OsStrExt, fs::{MetadataExt, PermissionsExt}};
+        if path.as_os_str().as_bytes().split(|byte| *byte == b'/').any(|part| matches!(part, b"." | b"..")) {
+            return Err("The helper path must have canonical components".into());
+        }
 
         let meta = std::fs::symlink_metadata(path)
             .map_err(|e| format!("Cannot stat helper '{}': {e}", path.display()))?;
@@ -175,7 +178,7 @@ pub(crate) fn resolve_helper_invocation() -> Result<(PathBuf, Vec<&'static str>)
         "sought-helper"
     };
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(debug_assertions)))]
     for candidate in ["/usr/libexec/sought-helper", "/usr/lib/sought/sought-helper"] {
         let p = PathBuf::from(candidate);
         if p.is_file() {
@@ -224,35 +227,53 @@ impl SystemElevationManager {
     }
 }
 
-impl ElevationManager for SystemElevationManager {
-    fn ensure_elevated_fs(&self, idle_timeout: Duration) -> Result<Arc<dyn FileSystem>, ElevationError> {
-        let start_generation = self.session.lock().unwrap().generation;
-        let _authorization = self.authorization.lock().unwrap();
-        let idle_timeout = idle_timeout.min(Duration::from_secs(crate::server::MAX_IDLE_TIMEOUT_SECS));
-        {
-            let mut session = self.session.lock().unwrap();
-            if session.generation != start_generation {
+impl SystemElevationManager {
+    fn warm_session(&self, generation: u64) -> Result<Option<Arc<dyn FileSystem>>, ElevationError> {
+        let lock_error = |_| ElevationError::IpcError("Elevation state is unavailable".into());
+        let Some((client, fs)) = ({
+            let session = self.session.lock().map_err(lock_error)?;
+            if session.generation != generation {
                 return Err(ElevationError::Cancelled);
             }
-            if !idle_timeout.is_zero() {
-                if let Some((client, fs)) = &session.active && client.is_alive() {
-                    return Ok(Arc::clone(fs));
-                }
-                session.active = None;
-                session.status = ElevationStatus::default();
-            }
+            session.active.clone()
+        }) else {
+            return Ok(None);
+        };
+        let alive = client.is_alive();
+        let session = self.session.lock().map_err(lock_error)?;
+        if session.generation != generation {
+            return Err(ElevationError::Cancelled);
+        }
+        Ok((alive && session.active.as_ref().is_some_and(|(current, _)| Arc::ptr_eq(current, &client))).then_some(fs))
+    }
+}
+
+impl ElevationManager for SystemElevationManager {
+    fn ensure_elevated_fs(&self, idle_timeout: Duration) -> Result<Arc<dyn FileSystem>, ElevationError> {
+        let start_generation = self.session.lock()
+            .map_err(|_| ElevationError::IpcError("Elevation state is unavailable".into()))?.generation;
+        let idle_timeout = idle_timeout.min(Duration::from_secs(crate::server::MAX_IDLE_TIMEOUT_SECS));
+        if !idle_timeout.is_zero() && let Some(fs) = self.warm_session(start_generation)? {
+            return Ok(fs);
+        }
+        let _authorization = self.authorization.lock()
+            .map_err(|_| ElevationError::IpcError("Elevation authorization is unavailable".into()))?;
+        let warm = self.warm_session(start_generation)?;
+        if !idle_timeout.is_zero() && let Some(fs) = warm {
+            return Ok(fs);
         }
 
         let stream = transport::spawn_and_connect(idle_timeout)?;
         let client = IpcClient::new(stream, idle_timeout).into_arc();
         let fs: Arc<dyn FileSystem> = Arc::new(ElevatedFs::new(Arc::clone(&client)));
-        let mut session = self.session.lock().unwrap();
+        let mut session = self.session.lock().map_err(|_| ElevationError::IpcError("Elevation state is unavailable".into()))?;
         if session.generation != start_generation {
             return Err(ElevationError::Cancelled);
         }
         if idle_timeout.is_zero() {
             session.one_shots.retain(|client| client.strong_count() > 0);
             session.one_shots.push(Arc::downgrade(&client));
+            session.status.active = true;
         } else {
             session.active = Some((client, Arc::clone(&fs)));
             session.status = ElevationStatus {
@@ -274,16 +295,22 @@ impl ElevationManager for SystemElevationManager {
 
     fn refresh_status(&self) -> ElevationStatus {
         let existing = self.session.lock().unwrap().active.as_ref().map(|(client, _)| Arc::clone(client));
-        let Some(existing) = existing else {
-            return self.status();
-        };
-        let idle_remaining = existing.idle_remaining();
+        let idle_remaining = existing.as_ref().and_then(|client| client.idle_remaining());
         let mut session = self.session.lock().unwrap();
-        if session.active.as_ref().is_some_and(|(client, _)| Arc::ptr_eq(client, &existing)) {
+        let same_cached_session = match (&existing, &session.active) {
+            (Some(old), Some((current, _))) => Arc::ptr_eq(old, current),
+            (None, None) => true,
+            _ => false,
+        };
+        session.one_shots.retain(|client| client.upgrade().is_some_and(|client| client.is_usable_cached()));
+        if same_cached_session {
             if idle_remaining.is_none() {
                 session.active = None;
             }
-            session.status = ElevationStatus { active: idle_remaining.is_some(), idle_remaining };
+            session.status = ElevationStatus {
+                active: idle_remaining.is_some() || !session.one_shots.is_empty(),
+                idle_remaining,
+            };
         }
         session.status
     }
@@ -432,6 +459,34 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn revoking_a_session_wakes_an_in_flight_rpc() {
+        let (client_socket, mut server_socket) = socket_pair();
+        let client = IpcClient::new(Box::new(client_socket), Duration::from_secs(10)).into_arc();
+        let (ready, request_received) = std::sync::mpsc::channel();
+        let (release, server_released) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let frame = protocol::read_frame(&mut server_socket).unwrap();
+            assert_eq!(protocol::decode_request(&frame).unwrap(), protocol::Request::Ping);
+            ready.send(()).unwrap();
+            server_released.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        let (completed, result) = std::sync::mpsc::channel();
+        let worker_client = Arc::clone(&client);
+        let worker = std::thread::spawn(move || {
+            completed.send(worker_client.call(&protocol::Request::Ping)).unwrap();
+        });
+
+        request_received.recv_timeout(Duration::from_secs(5)).unwrap();
+        client.revoke();
+        let response = result.recv_timeout(Duration::from_secs(2));
+        release.send(()).unwrap();
+        server.join().unwrap();
+        worker.join().unwrap();
+        assert!(response.unwrap().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn elevated_rpc_stages_then_rechecks_move_source() {
         use sought_fs::{CommitOutcome, ExpectedDestination, RequestContext, WriteDestination};
 
@@ -467,6 +522,20 @@ mod tests {
         let current = elevated.move_source_stamp(source).unwrap().unwrap();
         elevated.remove_copied_source(source, &current).unwrap();
         assert!(!mock.exists(source));
+        let source_fs = Arc::new(MockFs::new(false));
+        source_fs.add_file("/input", b"streamed through the transfer operation");
+        let target_fs = Arc::new(elevated);
+        let copied = sought_fs::start_copy_to(
+            source_fs, target_fs.clone(), Path::new("/input").to_path_buf(),
+            Path::new("/copied").to_path_buf(),
+        ).wait();
+        assert_eq!(copied.state, sought_fs::FileOpState::Completed);
+        assert_eq!(mock.read_file_bytes(Path::new("/copied")).unwrap(), b"streamed through the transfer operation");
+        for index in 0..300 {
+            mock.add_file(format!("/directory/{index}"), b"");
+        }
+        let entries = target_fs.read_directory_unsorted(Path::new("/directory")).unwrap();
+        assert_eq!(entries.iter().filter(|entry| entry.kind == sought_fs::EntryKind::File).count(), 300);
         client.call(&protocol::Request::Shutdown).unwrap();
         server.join().unwrap();
     }

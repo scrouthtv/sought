@@ -158,6 +158,44 @@ impl StagedWrite for RemoteWriter {
     }
 }
 
+struct RemoteDirectory {
+    client: Arc<IpcClient>,
+    handle: Option<u64>,
+}
+
+impl sought_fs::DirectoryCursor for RemoteDirectory {
+    fn next_batch(&mut self, limit: std::num::NonZeroUsize, context: &RequestContext) -> sought_fs::DirectoryBatch {
+        use sought_fs::DirectoryBatch;
+        if let Err(error) = context.check_cancelled() {
+            return DirectoryBatch { entries: Vec::new(), end: Some(Err(error)) };
+        }
+        let Some(handle) = self.handle else {
+            return DirectoryBatch { entries: Vec::new(), end: Some(Ok(())) };
+        };
+        match self.client.call(&Request::ReadDirBatch { handle, limit: limit.get().min(128) as u32 }) {
+            Ok(Response::DirectoryBatch { entries, end }) => {
+                if end.is_some() {
+                    self.handle = None;
+                }
+                if let Err(error) = context.charge(0, entries.len() as u64) {
+                    return DirectoryBatch { entries: Vec::new(), end: Some(Err(error)) };
+                }
+                DirectoryBatch { entries, end }
+            }
+            Ok(response) => DirectoryBatch { entries: Vec::new(), end: Some(Err(lookup_response(response))) },
+            Err(error) => DirectoryBatch { entries: Vec::new(), end: Some(Err(error.into())) },
+        }
+    }
+}
+
+impl Drop for RemoteDirectory {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.client.close_handle(handle);
+        }
+    }
+}
+
 impl FileSystem for ElevatedFs {
     fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
         let mut entries = self.read_directory_unsorted(path)?;
@@ -166,9 +204,26 @@ impl FileSystem for ElevatedFs {
     }
 
     fn read_directory_unsorted(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
-        match self.client.call(&Request::ReadDir { path: path.to_path_buf() })? {
-            Response::Entries(list) => Ok(list),
-            other => Err(Self::unexpected(other)),
+        let context = RequestContext::default();
+        let mut cursor = self.open_directory(path, sought_fs::ListingFields::Panel, &context)
+            .map_err(|error| FsError::from_lookup(sought_fs::FsAction::ReadDir, path, error))?;
+        let mut entries = Vec::new();
+        loop {
+            let batch = cursor.next_batch(std::num::NonZeroUsize::new(128).unwrap(), &context);
+            entries.extend(batch.entries);
+            if let Some(end) = batch.end {
+                return end.map(|()| entries).map_err(|error| FsError::from_lookup(sought_fs::FsAction::ReadDir, path, error));
+            }
+        }
+    }
+
+    fn open_directory(
+        &self, path: &Path, _fields: sought_fs::ListingFields, context: &RequestContext,
+    ) -> Result<Box<dyn sought_fs::DirectoryCursor>, LookupError> {
+        context.check_cancelled()?;
+        match self.client.call(&Request::OpenDir { path: path.to_path_buf() })? {
+            Response::Handle(handle) => Ok(Box::new(RemoteDirectory { client: Arc::clone(&self.client), handle: Some(handle) })),
+            other => Err(lookup_response(other)),
         }
     }
 

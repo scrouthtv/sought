@@ -161,30 +161,7 @@ mod unix_impl {
         compute_mode: impl FnOnce(&libc::stat) -> Result<u32, FsError>,
     ) -> Result<(), FsError> {
         let (parent_fd, leaf) = open_parent_and_leaf(path, FsAction::SetPermissions)?;
-        let kind = fstatat_nofollow(parent_fd.as_raw_fd(), &leaf)
-            .map_err(|error| FsError::from_io(FsAction::SetPermissions, path, None, error))?
-            .st_mode & libc::S_IFMT;
-        if !matches!(kind, libc::S_IFREG | libc::S_IFDIR) {
-            return Err(FsError::Other(format!("Unsupported node for elevated access: '{}'", path.display())));
-        }
-        let fd = unsafe {
-            libc::openat(
-                parent_fd.as_raw_fd(),
-                leaf.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(map_open_err(
-                FsAction::SetPermissions,
-                path,
-                None,
-                io::Error::last_os_error(),
-            ));
-        }
-        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        let st = fstat_fd(owned.as_raw_fd())
-            .map_err(|e| FsError::from_io(FsAction::SetPermissions, path, None, e))?;
+        let (owned, st) = open_checked_node(parent_fd.as_raw_fd(), &leaf, path, FsAction::SetPermissions, true)?;
         let target_mode = compute_mode(&st)?;
         let rc = unsafe { libc::fchmod(owned.as_raw_fd(), (target_mode & 0o7777) as libc::mode_t) };
         if rc != 0 {
@@ -253,39 +230,60 @@ mod unix_impl {
         Ok(())
     }
 
+    fn open_checked_node(
+        parent: RawFd, leaf: &CStr, path: &Path, action: FsAction, directory_allowed: bool,
+    ) -> Result<(OwnedFd, libc::stat), FsError> {
+        let validate = |stat: &libc::stat| {
+            let kind = stat.st_mode & libc::S_IFMT;
+            if kind == libc::S_IFREG || (directory_allowed && kind == libc::S_IFDIR) {
+                Ok(())
+            } else {
+                Err(FsError::Other(format!("Unsupported node for elevated access: '{}'", path.display())))
+            }
+        };
+        let open = |base, name: &CStr, flags| {
+            let fd = unsafe { libc::openat(base, name.as_ptr(), flags) };
+            if fd < 0 {
+                Err(map_open_err(action, path, None, io::Error::last_os_error()))
+            } else {
+                Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+            }
+        };
+        let stat = |file: &OwnedFd| fstat_fd(file.as_raw_fd())
+            .map_err(|error| FsError::from_io(action, path, None, error));
+        let read_flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        #[cfg(target_os = "linux")]
+        let (file, before) = {
+            // O_PATH pins the node for type checking without invoking a device's open handler.
+            let reference = open(parent, leaf, libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)?;
+            let info = stat(&reference)?;
+            validate(&info)?;
+            let fd_directory = open(libc::AT_FDCWD, c"/proc/self/fd", libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)?;
+            let mut filesystem = std::mem::MaybeUninit::<libc::statfs>::uninit();
+            let rc = unsafe { libc::fstatfs(fd_directory.as_raw_fd(), filesystem.as_mut_ptr()) };
+            if rc != 0 || unsafe { filesystem.assume_init() }.f_type != libc::PROC_SUPER_MAGIC {
+                return Err(FsError::Other("A trusted procfs is required for elevated file opens".into()));
+            }
+            let fd_name = CString::new(reference.as_raw_fd().to_string()).unwrap();
+            (open(fd_directory.as_raw_fd(), &fd_name, read_flags)?, info)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (file, before) = {
+            let info = fstatat_nofollow(parent, leaf).map_err(|error| FsError::from_io(action, path, None, error))?;
+            validate(&info)?;
+            (open(parent, leaf, read_flags | libc::O_NOFOLLOW)?, info)
+        };
+        let after = stat(&file)?;
+        validate(&after)?;
+        if after.st_dev != before.st_dev || after.st_ino != before.st_ino {
+            return Err(FsError::Other(format!("Entry changed before elevated access: '{}'", path.display())));
+        }
+        Ok((file, after))
+    }
+
     fn open_regular_read_nofollow(path: &Path) -> Result<File, FsError> {
         let (parent_fd, leaf) = open_parent_and_leaf(path, FsAction::OpenRead)?;
-        let kind = fstatat_nofollow(parent_fd.as_raw_fd(), &leaf)
-            .map_err(|error| FsError::from_io(FsAction::OpenRead, path, None, error))?
-            .st_mode & libc::S_IFMT;
-        if kind != libc::S_IFREG {
-            return Err(FsError::Other(format!("Unsupported node for elevated access: '{}'", path.display())));
-        }
-        // O_NOFOLLOW rejects leaf symlinks atomically; O_NONBLOCK prevents blocking on FIFOs/devices.
-        let raw_fd = unsafe {
-            libc::openat(
-                parent_fd.as_raw_fd(),
-                leaf.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if raw_fd < 0 {
-            return Err(map_open_err(
-                FsAction::OpenRead,
-                path,
-                None,
-                io::Error::last_os_error(),
-            ));
-        }
-        let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-        let st = fstat_fd(owned.as_raw_fd())
-            .map_err(|e| FsError::from_io(FsAction::Stat, path, None, e))?;
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-            return Err(FsError::Other(format!(
-                "Refusing elevated read on non-regular file '{}'",
-                path.display()
-            )));
-        }
+        let (owned, _) = open_checked_node(parent_fd.as_raw_fd(), &leaf, path, FsAction::OpenRead, false)?;
         clear_nonblock(owned.as_raw_fd())
             .map_err(|e| FsError::from_io(FsAction::OpenRead, path, None, e))?;
         Ok(File::from(owned))
@@ -666,15 +664,7 @@ mod unix_impl {
         }
 
         fn set_permissions(&self, path: &Path, mode: u32) -> Result<(), FsError> {
-            open_and_fchmod(path, |st| {
-                if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
-                    return Err(FsError::Other(format!(
-                        "Refusing elevated chmod on symlink '{}'",
-                        path.display()
-                    )));
-                }
-                Ok(mode)
-            })
+            open_and_fchmod(path, |_| Ok(mode))
         }
 
         fn set_readonly(&self, path: &Path, readonly: bool) -> Result<(), FsError> {
@@ -1083,7 +1073,20 @@ mod windows_impl {
     }
 
     fn open_root_handle(drive_root: &str, action: FsAction) -> Result<OwnedHandle, FsError> {
-        let wide = to_wide_nul(OsStr::new(drive_root));
+        // Pin a physical volume by kernel device name. A DOS alias can point
+        // through a substituted path or a network redirector.
+        use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+        let drive = to_wide_nul(OsStr::new(drive_root.trim_end_matches('\\')));
+        let mut target = [0u16; 512];
+        if unsafe { QueryDosDeviceW(drive.as_ptr(), target.as_mut_ptr(), target.len() as u32) } == 0 {
+            return Err(FsError::from_io(action, Path::new(drive_root), None, io::Error::last_os_error()));
+        }
+        let name = String::from_utf16_lossy(&target[..target.iter().position(|unit| *unit == 0).unwrap_or(target.len())]);
+        let volume = name.strip_prefix(r"\Device\HarddiskVolume").or_else(|| name.strip_prefix(r"\Device\CdRom"));
+        if volume.is_none_or(|number| number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit())) {
+            return Err(FsError::Other(format!("Elevated access requires a physical local volume: '{drive_root}'")));
+        }
+        let wide = to_wide_nul(OsStr::new(&format!(r"\\?\GLOBALROOT{name}\")));
         let h = unsafe {
             CreateFileW(
                 wide.as_ptr(),

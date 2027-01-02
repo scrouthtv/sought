@@ -4,13 +4,14 @@ use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::{AsRawHandle, IntoRawHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     CloseHandle, LocalFree, SetHandleInformation, ERROR_CANCELLED, ERROR_IO_PENDING,
-    ERROR_PIPE_CONNECTED, GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    ERROR_PIPE_CONNECTED, FILETIME, GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
@@ -27,7 +28,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_SHARE_DELETE, FILE_WRITE_ATTRIBUTES,
     FILE_WRITE_DATA, FILE_APPEND_DATA, FILE_WRITE_EA, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
     ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
     SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, SYNCHRONIZE,
@@ -42,7 +43,7 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetProcessId, OpenProcess, WaitForMultipleObjects, WaitForSingleObject,
+    CreateEventW, GetCurrentProcess, GetProcessId, GetProcessTimes, OpenProcess, SetEvent, WaitForMultipleObjects, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
@@ -128,7 +129,7 @@ fn verify_protected_path(path: &Path, leaf_directory: Option<bool>, private_stag
     for part in components.into_iter().rev() {
         let handle = OpenOptions::new()
             .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
-            .share_mode(FILE_SHARE_READ)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
             .open(part)
             .map_err(|error| format!("Open helper path component '{}': {error}", part.display()))?;
@@ -302,16 +303,47 @@ struct WindowsPipeStream {
     pipe: OwnedHandle,
     io_event: OwnedHandle,
     peer_process: OwnedHandle,
+    abort_event: Arc<std::os::windows::io::OwnedHandle>,
     read_timeout_ms: AtomicU32,
+    write_timeout_ms: AtomicU32,
 }
 
 impl WindowsPipeStream {
-    fn new(pipe: OwnedHandle, io_event: OwnedHandle, peer_process: OwnedHandle) -> Self {
-        Self {
+    fn new(pipe: OwnedHandle, io_event: OwnedHandle, peer_process: OwnedHandle) -> Result<Self, ElevationError> {
+        let abort_event = create_manual_reset_event()?;
+        let raw = abort_event.raw();
+        std::mem::forget(abort_event);
+        let abort_event = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(raw) };
+        Ok(Self {
             pipe,
             io_event,
             peer_process,
+            abort_event: Arc::new(abort_event),
             read_timeout_ms: AtomicU32::new(INFINITE_MS),
+            write_timeout_ms: AtomicU32::new(INFINITE_MS),
+        })
+    }
+
+    fn wait_for_io(&self, overlapped: &OVERLAPPED, timeout_ms: u32) -> io::Result<usize> {
+        let wait_handles = [self.io_event.raw(), self.peer_process.raw(), self.abort_event.as_raw_handle()];
+        let wait = unsafe { WaitForMultipleObjects(wait_handles.len() as u32, wait_handles.as_ptr(), 0, timeout_ms) };
+        if wait == WAIT_OBJECT_0 {
+            let mut transferred = 0;
+            if unsafe { GetOverlappedResult(self.pipe.raw(), overlapped, &mut transferred, 0) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(transferred as usize);
+        }
+        let wait_error = io::Error::last_os_error();
+        if let Some(count) = cancel_overlapped(self.pipe.raw(), overlapped) {
+            return Ok(count);
+        }
+        match wait {
+            WAIT_TIMEOUT => Err(io::Error::new(io::ErrorKind::TimedOut, "Elevated pipe I/O timed out")),
+            code if code == WAIT_OBJECT_0 + 1 || code == WAIT_OBJECT_0 + 2 => {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "Elevated pipe session ended"))
+            }
+            _ => Err(wait_error),
         }
     }
 
@@ -348,43 +380,7 @@ impl Read for WindowsPipeStream {
             return Err(err);
         }
 
-        let timeout_ms = self.read_timeout_ms.load(Ordering::Relaxed);
-        let wait_handles = [self.io_event.raw(), self.peer_process.raw()];
-        let wait = unsafe {
-            WaitForMultipleObjects(
-                wait_handles.len() as u32,
-                wait_handles.as_ptr(),
-                0,
-                timeout_ms,
-            )
-        };
-        if wait == WAIT_OBJECT_0 {
-            let ok =
-                unsafe { GetOverlappedResult(self.pipe.raw(), &overlapped, &mut bytes_read, 0) };
-            if ok == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            return Ok(bytes_read as usize);
-        }
-
-        // Either the peer process exited or the read timeout elapsed: cancel overlapped I/O
-        // and wait for cancellation completion before `overlapped` leaves the stack.
-        if let Some(count) = cancel_overlapped(self.pipe.raw(), &overlapped) {
-            return Ok(count);
-        }
-        if wait == WAIT_OBJECT_0 + 1 {
-            Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "IPC peer process exited",
-            ))
-        } else if wait == WAIT_TIMEOUT {
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "IPC read timed out",
-            ))
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        self.wait_for_io(&overlapped, self.read_timeout_ms.load(Ordering::Relaxed))
     }
 }
 
@@ -414,12 +410,7 @@ impl Write for WindowsPipeStream {
         if err.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
             return Err(err);
         }
-        let ok =
-            unsafe { GetOverlappedResult(self.pipe.raw(), &overlapped, &mut bytes_written, 1) };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(bytes_written as usize)
+        self.wait_for_io(&overlapped, self.write_timeout_ms.load(Ordering::Relaxed))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -432,17 +423,38 @@ impl ByteStream for WindowsPipeStream {
         self.is_peer_running()
     }
 
+    fn abort_handle(&self) -> Option<crate::client::TransportAbort> {
+        let event = Arc::clone(&self.abort_event);
+        Some(Box::new(move || { unsafe { SetEvent(event.as_raw_handle()) }; }))
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.write_timeout_ms.store(timeout_ms(timeout), Ordering::Relaxed);
+        Ok(())
+    }
+
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        let ms = match timeout {
-            None => INFINITE_MS,
-            Some(d) => d.as_millis().clamp(1, (u32::MAX - 1) as u128) as u32,
-        };
-        self.read_timeout_ms.store(ms, Ordering::Relaxed);
+        self.read_timeout_ms.store(timeout_ms(timeout), Ordering::Relaxed);
         Ok(())
     }
 }
 
-pub fn connect_as_helper(endpoint: &str, parent_pid: u32) -> Result<Box<dyn ByteStream>, String> {
+fn timeout_ms(timeout: Option<Duration>) -> u32 {
+    timeout.map_or(INFINITE_MS, |duration| duration.as_millis().clamp(1, (u32::MAX - 1) as u128) as u32)
+}
+
+fn process_starttime(process: HANDLE) -> io::Result<u64> {
+    let mut created: FILETIME = unsafe { std::mem::zeroed() };
+    let mut exited = created;
+    let mut kernel = created;
+    let mut user = created;
+    if unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+pub fn connect_as_helper(endpoint: &str, parent_pid: u32, parent_starttime: Option<u64>) -> Result<Box<dyn ByteStream>, String> {
     if parent_pid == 0 {
         return Err("Refusing to connect without a valid parent PID".into());
     }
@@ -451,6 +463,20 @@ pub fn connect_as_helper(endpoint: &str, parent_pid: u32) -> Result<Box<dyn Byte
         suffix.len() != 32 || !suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
     }) {
         return Err("Invalid local helper pipe name".into());
+    }
+
+    let parent_raw = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, parent_pid) };
+    if parent_raw.is_null() || parent_raw == INVALID_HANDLE_VALUE {
+        return Err(format!(
+            "OpenProcess({parent_pid}) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let parent_process = OwnedHandle(parent_raw);
+    let expected = parent_starttime.ok_or_else(|| "Missing parent process creation time".to_string())?;
+    let actual = process_starttime(parent_process.raw()).map_err(|error| error.to_string())?;
+    if expected != actual {
+        return Err("Parent process creation time differs from the caller".into());
     }
 
     // Open with FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION so the
@@ -465,16 +491,7 @@ pub fn connect_as_helper(endpoint: &str, parent_pid: u32) -> Result<Box<dyn Byte
     let raw_handle = file.as_raw_handle() as HANDLE;
     set_non_inheritable(raw_handle)?;
 
-    // Pin the parent process handle (non-inheritable) before verifying server PID to prevent
-    // PID-reuse races and enable immediate termination if sought exits.
-    let parent_raw = unsafe { OpenProcess(SYNCHRONIZE, 0, parent_pid) };
-    if parent_raw.is_null() || parent_raw == INVALID_HANDLE_VALUE {
-        return Err(format!(
-            "OpenProcess({parent_pid}) failed: {}",
-            io::Error::last_os_error()
-        ));
-    }
-    let parent_process = OwnedHandle(parent_raw);
+
     set_non_inheritable(parent_process.raw())?;
 
     let mut server_pid: u32 = 0;
@@ -498,7 +515,7 @@ pub fn connect_as_helper(endpoint: &str, parent_pid: u32) -> Result<Box<dyn Byte
         pipe,
         io_event,
         parent_process,
-    )))
+    ).map_err(|error| error.to_string())?))
 }
 
 pub fn spawn_and_connect(
@@ -565,8 +582,10 @@ pub fn spawn_and_connect(
         ["--elevated-helper"] => "--elevated-helper ",
         _ => return Err(ElevationError::IpcError("Unexpected helper arguments".into())),
     };
+    let parent_starttime = process_starttime(unsafe { GetCurrentProcess() })
+        .map_err(|error| ElevationError::IpcError(format!("Cannot verify caller creation time: {error}")))?;
     let params = format!(
-        r#"{prefix}--ipc "{name}" --parent-pid {} --idle-timeout {}"#,
+        r#"{prefix}--ipc "{name}" --parent-pid {} --parent-starttime {parent_starttime} --idle-timeout {}"#,
         std::process::id(),
         idle_timeout.as_secs()
     );
@@ -683,5 +702,5 @@ pub fn spawn_and_connect(
         pipe,
         io_event,
         child_process,
-    )))
+    )?))
 }

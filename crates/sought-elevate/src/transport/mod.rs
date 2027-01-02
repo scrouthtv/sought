@@ -24,8 +24,7 @@ pub fn connect_as_helper(
     }
     #[cfg(windows)]
     {
-        let _ = parent_starttime;
-        windows::connect_as_helper(endpoint, parent_pid)
+        windows::connect_as_helper(endpoint, parent_pid, parent_starttime)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
@@ -130,6 +129,24 @@ pub fn bind_private_listener(
 }
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", debug_assertions)))]
+pub(crate) fn reap_child(child: std::process::Child) -> Result<(), ElevationError> {
+    use std::sync::{Arc, Mutex};
+    let child = Arc::new(Mutex::new(Some(child)));
+    let child_to_reap = Arc::clone(&child);
+    if let Err(error) = std::thread::Builder::new().name("sought-helper-reaper".into()).spawn(move || {
+        if let Some(mut child) = child_to_reap.lock().unwrap().take() {
+            let _ = child.wait();
+        }
+    }) {
+        if let Some(mut child) = child.lock().unwrap().take() && child.kill().is_ok() {
+            let _ = child.wait();
+        }
+        return Err(ElevationError::IpcError(format!("Cannot schedule helper cleanup: {error}")));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", debug_assertions)))]
 pub(crate) fn accept_with_child_wait(
     listener: &std::os::unix::net::UnixListener,
     child: &mut std::process::Child,
@@ -147,6 +164,7 @@ pub(crate) fn accept_with_child_wait(
                 let _ = stream.set_nonblocking(false);
                 return Ok(stream);
             }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted && Instant::now() < deadline => continue,
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 if let Ok(Some(status)) = child.try_wait()
                     && let Some(err) = on_child_exit(status)

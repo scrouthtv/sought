@@ -366,6 +366,20 @@ impl crate::ScratchStore for LocalFs {
     }
 }
 
+pub(crate) fn directory_link_is_cyclic(
+    root: &Path,
+    link: &Path,
+    canonicalize: impl Fn(&Path) -> Option<PathBuf>,
+) -> bool {
+    let Some(target) = canonicalize(link) else {
+        return false;
+    };
+    link.ancestors()
+        .skip(1)
+        .take_while(|ancestor| ancestor.starts_with(root))
+        .any(|ancestor| canonicalize(ancestor).as_ref() == Some(&target))
+}
+
 fn local_permission_detail(action: FsAction, path: &Path, error: LookupError) -> LookupError {
     if error.kind == crate::LookupErrorKind::PermissionDenied {
         return LookupError::new(error.kind, crate::error::diagnose_permission_denied(action, path, None));
@@ -412,6 +426,76 @@ impl FileSystem for LocalFs {
             fields,
             now: SystemTime::now(),
         }))
+    }
+
+    fn scan_totals_cancellable(
+        &self,
+        path: &Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<(usize, u64)>, String> {
+        fn count_path(
+            path: PathBuf,
+            root: &Path,
+            directories: &mut Vec<PathBuf>,
+            totals: &mut (usize, u64),
+        ) -> Result<(), String> {
+            match fs::metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => {
+                    if path != root
+                        && directory_link_is_cyclic(root, &path, |entry| fs::canonicalize(entry).ok())
+                    {
+                        return Err(format!(
+                            "Directory link '{}' points back to an ancestor",
+                            path.display()
+                        ));
+                    }
+                    directories.push(path);
+                }
+                metadata => {
+                    totals.0 += 1;
+                    totals.1 += metadata.map_or(0, |metadata| metadata.len());
+                }
+            }
+            Ok(())
+        }
+
+        if cancelled() {
+            return Ok(None);
+        }
+        let mut directories = Vec::new();
+        let mut totals = (0, 0);
+        count_path(path.to_path_buf(), path, &mut directories, &mut totals)?;
+        while let Some(dir) = directories.pop() {
+            if cancelled() {
+                return Ok(None);
+            }
+            // Finish scanning this directory before opening a child so deep trees need one handle.
+            let mut entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => continue,
+                Err(error) => return Err(format!("Cannot open '{}': {error}", dir.display())),
+            };
+            loop {
+                if cancelled() {
+                    return Ok(None);
+                }
+                let Some(entry) = entries.next() else {
+                    break;
+                };
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => directories.push(entry.path()),
+                    Ok(kind) if kind.is_file() => {
+                        totals.0 += 1;
+                        totals.1 += entry.metadata().map_or(0, |metadata| metadata.len());
+                    }
+                    _ => count_path(entry.path(), path, &mut directories, &mut totals)?,
+                }
+            }
+        }
+        Ok((!cancelled()).then_some(totals))
     }
 
     fn exists(&self, path: &Path) -> bool {
@@ -576,6 +660,13 @@ impl FileSystem for LocalFs {
         let mut perms = fs::metadata(path)
             .map_err(|err| FsError::from_io(FsAction::Stat, path, None, err))?
             .permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = perms.mode();
+            perms.set_mode(if readonly { mode & !0o222 } else { mode | 0o200 });
+        }
+        #[cfg(not(unix))]
         perms.set_readonly(readonly);
         fs::set_permissions(path, perms)
             .map_err(|err| FsError::from_io(FsAction::SetPermissions, path, None, err))
@@ -588,7 +679,7 @@ impl FileSystem for LocalFs {
     fn stat_owner(&self, path: &Path) -> Option<(String, String)> {
         #[cfg(unix)]
         {
-            let meta = fs::symlink_metadata(path).ok()?;
+            let meta = fs::metadata(path).ok()?;
             format_uid_gid(&meta)
         }
         #[cfg(not(unix))]
@@ -638,6 +729,8 @@ impl FileSystem for LocalFs {
             if is_local_placeholder(target) {
                 metadata.open_cost = crate::AccessCost::Expensive;
                 metadata.residency = crate::Residency::Partial;
+            } else if !is_accessible_meta(target, false) {
+                metadata.open_cost = crate::AccessCost::Expensive;
             } else {
                 metadata.open_cost = crate::AccessCost::Cheap;
             }
@@ -764,7 +857,7 @@ impl FileSystem for LocalFs {
             // Only sniff regular files; opening a FIFO (named pipe) blocks indefinitely
             // and opening device nodes can hang or trigger side effects.
             let is_regular_file =
-                fs::metadata(path).is_ok_and(|m| m.is_file());
+                fs::metadata(path).is_ok_and(|m| m.is_file() && is_accessible_meta(&m, false));
             if is_regular_file {
                 let mut buf = [0u8; 512];
                 use std::os::unix::fs::OpenOptionsExt;
@@ -953,6 +1046,30 @@ mod tests {
     fn zero_from_a_local_stat_preserves_the_value_without_promising_eof() {
         assert_eq!(local_size_hint(0), crate::SizeHint::Estimated(0));
         assert_eq!(local_size_hint(12), crate::SizeHint::Exact(12));
+    }
+
+
+    #[test]
+    fn only_a_link_to_an_ancestor_in_the_source_is_cyclic() {
+        let root = Path::new("tree");
+        let canonicalize = |path: &Path| {
+            [
+                ("tree", "actual/tree"),
+                ("tree/alias", "actual/outside"),
+                ("tree/alias/back", "actual/tree"),
+                ("tree/alias/again", "actual/outside"),
+                ("tree/another_alias", "actual/outside"),
+            ]
+            .into_iter()
+            .find_map(|(name, target)| (Path::new(name) == path).then(|| PathBuf::from(target)))
+        };
+
+        for link in ["tree/alias/back", "tree/alias/again"] {
+            assert!(directory_link_is_cyclic(root, Path::new(link), canonicalize));
+        }
+        for link in ["tree/alias", "tree/another_alias", "tree/broken"] {
+            assert!(!directory_link_is_cyclic(root, Path::new(link), canonicalize));
+        }
     }
 
 }

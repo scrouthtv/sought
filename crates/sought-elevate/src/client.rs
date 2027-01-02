@@ -4,11 +4,18 @@ use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub type TransportAbort = Box<dyn Fn() + Send + Sync>;
+pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(120);
+
 pub trait ByteStream: Read + Write + Send {
     /// Non-blocking liveness check for the underlying peer process/transport.
     fn is_peer_alive(&self) -> bool {
         true
     }
+
+    fn abort_handle(&self) -> Option<TransportAbort> { None }
+
+    fn set_write_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> { Ok(()) }
 
     /// Configure a read timeout so idle sessions can wake up and expire cleanly.
     fn set_read_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
@@ -19,6 +26,12 @@ pub trait ByteStream: Read + Write + Send {
 impl ByteStream for Box<dyn ByteStream> {
     fn is_peer_alive(&self) -> bool {
         (**self).is_peer_alive()
+    }
+
+    fn abort_handle(&self) -> Option<TransportAbort> { (**self).abort_handle() }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        (**self).set_write_timeout(timeout)
     }
 
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
@@ -54,6 +67,15 @@ impl ByteStream for std::os::unix::net::UnixStream {
         )
     }
 
+    fn abort_handle(&self) -> Option<TransportAbort> {
+        let abort_socket = self.try_clone().ok()?;
+        Some(Box::new(move || { let _ = abort_socket.shutdown(std::net::Shutdown::Both); }))
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        std::os::unix::net::UnixStream::set_write_timeout(self, timeout)
+    }
+
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         std::os::unix::net::UnixStream::set_read_timeout(self, timeout)
     }
@@ -62,6 +84,8 @@ impl ByteStream for std::os::unix::net::UnixStream {
 /// Shared thread-safe RPC client connected to an elevated helper session.
 pub struct IpcClient {
     stream: Mutex<Option<Box<dyn ByteStream>>>,
+    abort: Option<TransportAbort>,
+    pending_closes: Mutex<Vec<u64>>,
     last_activity: Mutex<Instant>,
     idle_timeout: Duration,
     alive: Mutex<bool>,
@@ -69,7 +93,11 @@ pub struct IpcClient {
 
 impl IpcClient {
     pub fn new(stream: Box<dyn ByteStream>, idle_timeout: Duration) -> Self {
+        let _ = stream.set_read_timeout(Some(RPC_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
         Self {
+            abort: stream.abort_handle(),
+            pending_closes: Mutex::new(Vec::new()),
             stream: Mutex::new(Some(stream)),
             last_activity: Mutex::new(Instant::now()),
             idle_timeout,
@@ -87,33 +115,31 @@ impl IpcClient {
         let stream = guard.as_mut()
             .ok_or_else(|| FsError::Other("Elevated session ended".into()))?;
         let response = (|| {
-            write_frame(stream, &encode_request(req))
-                .map_err(|error| FsError::Other(format!("Elevated IPC write failed: {error}")))?;
-            let bytes = read_frame(stream)
-                .map_err(|error| FsError::Other(format!("Elevated IPC read failed: {error}")))?;
-            decode_response(&bytes)
-                .map_err(|error| FsError::Other(format!("Elevated IPC decode failed: {error}")))
+            let closes = std::mem::take(&mut *self.pending_closes.lock()
+                .map_err(|_| FsError::Other("Elevated handle queue poisoned".into()))?);
+            for handle in closes {
+                exchange(stream, &Request::CloseHandle { handle })?;
+            }
+            exchange(stream, req)
         })();
-        if let Ok(mut last) = self.last_activity.lock() {
+        if !matches!(req, Request::Ping) && let Ok(mut last) = self.last_activity.lock() {
             *last = Instant::now();
         }
         if let Ok(mut alive) = self.alive.lock()
             && (!*alive || response.is_err() || matches!(response, Ok(Response::Bye)))
         {
             *alive = false;
+            if let Some(abort) = self.abort.as_ref() { abort(); }
             guard.take();
         }
         response
     }
 
-    pub fn close_handle(self: &Arc<Self>, handle: u64) {
-        let client = Arc::clone(self);
-        match sought_fs::spawn_worker(sought_fs::WorkerLane::SlowIo, move || {
-            let _ = client.call(&Request::CloseHandle { handle });
-        }) {
-            Ok(job) => job.detach(),
-            // Closing the session also closes its handles if the cleanup queue is full.
-            Err(_) => self.revoke(),
+    pub fn close_handle(&self, handle: u64) {
+        // Keep drops nonblocking on the UI. Before any subsequent request, the
+        // server releases previously dropped handles under the same stream lock.
+        if let Ok(mut pending) = self.pending_closes.lock() {
+            pending.push(handle);
         }
     }
 
@@ -172,12 +198,16 @@ impl IpcClient {
         }
         let last = self.last_activity.lock().ok()?;
         let elapsed = last.elapsed();
-        Some(self.idle_timeout.saturating_sub(elapsed))
+        let remaining = self.idle_timeout.saturating_sub(elapsed);
+        (!remaining.is_zero()).then_some(remaining)
     }
 
     pub fn revoke(&self) {
         if let Ok(mut alive) = self.alive.lock() {
             *alive = false;
+        }
+        if let Some(abort) = self.abort.as_ref() {
+            abort();
         }
         if let Ok(mut stream) = self.stream.try_lock() {
             stream.take();
@@ -187,4 +217,14 @@ impl IpcClient {
     pub fn into_arc(self) -> Arc<Self> {
         Arc::new(self)
     }
+}
+
+
+fn exchange(stream: &mut Box<dyn ByteStream>, request: &Request) -> Result<Response, FsError> {
+    write_frame(stream, &encode_request(request))
+        .map_err(|error| FsError::Other(format!("Elevated IPC write failed: {error}")))?;
+    let bytes = read_frame(stream)
+        .map_err(|error| FsError::Other(format!("Elevated IPC read failed: {error}")))?;
+    decode_response(&bytes)
+        .map_err(|error| FsError::Other(format!("Elevated IPC decode failed: {error}")))
 }

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Maximum allowed single IPC frame size (16 MiB).
+pub const PROTOCOL_VERSION: u8 = 0xA1;
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 
 /// Strictly allowlisted RPC request sent from un-elevated `sought` to the elevated helper.
@@ -12,7 +13,8 @@ pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 /// The helper never executes arbitrary shell commands or spawns child processes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
-    ReadDir { path: PathBuf },
+    OpenDir { path: PathBuf },
+    ReadDirBatch { handle: u64, limit: u32 },
     Stat { path: PathBuf },
     Exists { path: PathBuf },
     IsDir { path: PathBuf },
@@ -54,7 +56,7 @@ pub enum Response {
     U64(u64),
     OptU32(Option<u32>),
     OptOwner(Option<(String, String)>),
-    Entries(Vec<FileEntry>),
+    DirectoryBatch { entries: Vec<FileEntry>, end: Option<Result<(), LookupError>> },
     Entry(FileEntry),
     Handle(u64),
     OptHandle(Option<u64>),
@@ -284,7 +286,7 @@ impl<'a> Dec<'a> {
         Self { data, pos: 0 }
     }
     fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
-        if self.pos + n > self.data.len() {
+        if n > self.data.len().saturating_sub(self.pos) {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated IPC frame"));
         }
         let slice = &self.data[self.pos..self.pos + n];
@@ -522,8 +524,10 @@ fn invalid(detail: &str) -> io::Error {
 
 pub fn encode_request(req: &Request) -> Vec<u8> {
     let mut e = Enc::new();
+    e.u8(PROTOCOL_VERSION);
     match req {
-        Request::ReadDir { path } => { e.u8(1); e.path(path); }
+        Request::OpenDir { path } => { e.u8(1); e.path(path); }
+        Request::ReadDirBatch { handle, limit } => { e.u8(34); e.u64(*handle); e.u32(*limit); }
         Request::Stat { path } => { e.u8(2); e.path(path); }
         Request::Exists { path } => { e.u8(3); e.path(path); }
         Request::IsDir { path } => { e.u8(4); e.path(path); }
@@ -577,8 +581,12 @@ pub fn encode_request(req: &Request) -> Vec<u8> {
 
 pub fn decode_request(data: &[u8]) -> io::Result<Request> {
     let mut d = Dec::new(data);
+    if d.u8()? != PROTOCOL_VERSION {
+        return Err(invalid("Incompatible elevation protocol version"));
+    }
     let value = match d.u8()? {
-        1 => Request::ReadDir { path: d.path()? },
+        1 => Request::OpenDir { path: d.path()? },
+        34 => Request::ReadDirBatch { handle: d.u64()?, limit: d.u32()? },
         2 => Request::Stat { path: d.path()? },
         3 => Request::Exists { path: d.path()? },
         4 => Request::IsDir { path: d.path()? },
@@ -639,6 +647,7 @@ pub fn decode_request(data: &[u8]) -> io::Result<Request> {
 
 pub fn encode_response(resp: &Response) -> Vec<u8> {
     let mut e = Enc::new();
+    e.u8(PROTOCOL_VERSION);
     match resp {
         Response::Unit => { e.u8(1); }
         Response::Bool(b) => { e.u8(2); e.bool(*b); }
@@ -651,11 +660,16 @@ pub fn encode_response(resp: &Response) -> Vec<u8> {
                 None => e.u8(0),
             }
         }
-        Response::Entries(list) => {
+        Response::DirectoryBatch { entries, end } => {
             e.u8(7);
-            e.u32(list.len() as u32);
-            for item in list {
+            e.u32(entries.len() as u32);
+            for item in entries {
                 e.entry(item);
+            }
+            match end {
+                None => e.u8(0),
+                Some(Ok(())) => e.u8(1),
+                Some(Err(error)) => { e.u8(2); e.lookup_error(error); }
             }
         }
         Response::Entry(item) => { e.u8(8); e.entry(item); }
@@ -696,6 +710,9 @@ pub fn encode_response(resp: &Response) -> Vec<u8> {
 
 pub fn decode_response(data: &[u8]) -> io::Result<Response> {
     let mut d = Dec::new(data);
+    if d.u8()? != PROTOCOL_VERSION {
+        return Err(invalid("Incompatible elevation protocol version"));
+    }
     let value = match d.u8()? {
         1 => Response::Unit,
         2 => Response::Bool(d.bool()?),
@@ -714,7 +731,13 @@ pub fn decode_response(data: &[u8]) -> io::Result<Response> {
             for _ in 0..count {
                 list.push(d.entry()?);
             }
-            Response::Entries(list)
+            let end = match d.u8()? {
+                0 => None,
+                1 => Some(Ok(())),
+                2 => Some(Err(d.lookup_error()?)),
+                _ => return Err(invalid("Invalid directory completion tag")),
+            };
+            Response::DirectoryBatch { entries: list, end }
         }
         8 => Response::Entry(d.entry()?),
         9 => Response::Handle(d.u64()?),
@@ -786,7 +809,7 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
 /// Read the next length-prefixed frame, returning `Ok(None)` if the read timed out
 /// cleanly *before* any byte of the frame arrived (so idle timeouts can be enforced
 /// without corrupting frame boundaries).
-pub fn read_frame_idle_aware<R: Read>(r: &mut R) -> io::Result<Option<Vec<u8>>> {
+pub fn read_frame_idle_aware<R: crate::client::ByteStream>(r: &mut R, remaining: Duration) -> io::Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 4];
     loop {
         match r.read(&mut len_buf[..1]) {
@@ -798,13 +821,20 @@ pub fn read_frame_idle_aware<R: Read>(r: &mut R) -> io::Result<Option<Vec<u8>>> 
         }
     }
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + remaining.min(Duration::from_secs(30));
     let resume = |buffer: &mut [u8]| loop {
         if std::time::Instant::now() >= deadline {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "IPC frame deadline exceeded"));
         }
         match r.read(buffer) {
-            Err(err) if matches!(err.kind(), io::ErrorKind::Interrupted | io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => continue,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                if !r.is_peer_alive() {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "IPC peer disconnected"));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+
             result => return result,
         }
     };

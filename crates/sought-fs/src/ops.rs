@@ -747,7 +747,8 @@ fn run_authorized<T>(
     if !error.is_permission_denied() || base.local_path(path).as_deref() != Some(path) {
         return Err(error.into());
     }
-    if let Some(approved) = ctx.elevation[side as usize].as_ref() {
+    let slot = if ctx.intra_fs { Endpoint::Source } else { side } as usize;
+    if let Some(approved) = ctx.elevation[slot].as_ref() {
         return action(approved.as_ref()).map(Some).map_err(Into::into);
     }
     match ctx.resolve_permission_error(error)? {
@@ -755,7 +756,7 @@ fn run_authorized<T>(
             action(approved.as_ref()).map(Some).map_err(Into::into)
         }
         PermissionResolution::ElevateAllForOp(approved) => {
-            ctx.elevation[side as usize] = Some(approved.clone());
+            ctx.elevation[slot] = Some(approved.clone());
             action(approved.as_ref()).map(Some).map_err(Into::into)
         }
         PermissionResolution::Skip => Ok(None),
@@ -814,6 +815,19 @@ fn inspect_target(
     })
 }
 
+fn available_target(
+    fs: &dyn FileSystem, dest: &Path, is_dir: bool, ctx: &mut OpContext<'_>,
+) -> Result<Option<(PathBuf, PlannedTarget)>, TransferError> {
+    for candidate in auto_rename_candidates(dest, is_dir) {
+        match inspect_target(fs, &candidate, ctx)? {
+            Some(WriteDestination::Absent) => return Ok(Some((candidate, new_target(is_dir)))),
+            Some(_) => continue,
+            None => return Ok(None),
+        }
+    }
+    unreachable!("auto-rename candidate iterator is unbounded")
+}
+
 fn plan_target(
     src_fs: &dyn FileSystem,
     dst_fs: &dyn FileSystem,
@@ -834,14 +848,7 @@ fn plan_target(
             | ConflictResolution::SkipAll
             | ConflictResolution::OverwriteOlder => return Ok(None),
             ConflictResolution::AutoRename => {
-                for candidate in auto_rename_candidates(&dest, src_is_directory) {
-                    match inspect_target(dst_fs, &candidate, ctx)? {
-                        Some(WriteDestination::Absent) => return Ok(Some((candidate, new_target(src_is_directory)))),
-                        Some(_) => continue,
-                        None => return Ok(None),
-                    }
-                }
-                unreachable!("auto-rename candidate iterator is unbounded");
+                return available_target(dst_fs, &dest, src_is_directory, ctx);
             }
             ConflictResolution::Overwrite | ConflictResolution::OverwriteAll => match destination {
                 WriteDestination::File(Some(revision)) if !src_is_directory => {
@@ -940,10 +947,7 @@ fn run_operation(
             && let OpTarget::IntoDir(dest_dir) = &target
             && is_same_parent(src_fs.as_ref(), &src, dest_dir)
         {
-            Some((
-                auto_rename_path(dst_fs.as_ref(), &dest, src_is_dir),
-                new_target(src_is_dir),
-            ))
+            available_target(dst_fs.as_ref(), &dest, src_is_dir, ctx)?
         } else {
             plan_target(
                 src_fs.as_ref(),
@@ -1235,6 +1239,12 @@ fn copy_dir_recursive(
             *skipped_any = true;
             continue;
         }
+        if entry.kind == EntryKind::SymlinkDir
+            && let Some(root) = entry.path.ancestors().last()
+            && crate::local::directory_link_is_cyclic(root, &entry.path, |path| src_fs.canonicalize(path))
+        {
+            return Err(format!("Directory link '{}' points back to an ancestor", entry.path.display()).into());
+        }
         let child_dest = dest.join(entry.display_file_name());
         let Some(destination) = inspect_target(dst_fs, &child_dest, ctx)? else {
             *skipped_any = true;
@@ -1361,7 +1371,7 @@ fn copy_single_file(
             }
             if !ctx.cancelled.load(Ordering::SeqCst) {
                 if let Some(mode) = mode {
-                    writer.set_unix_mode(mode).map_err(|error| {
+                    writer.set_unix_mode(mode & 0o777).map_err(|error| {
                         format!(
                             "Setting staged permissions for '{}' failed: {error}",
                             target.display()

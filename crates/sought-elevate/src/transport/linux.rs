@@ -220,8 +220,9 @@ impl Drop for SessionPermit {
 }
 
 struct PolkitHelperService {
-    conn: zbus::blocking::Connection,
+    conn: zbus::Connection,
     sessions: Arc<std::sync::atomic::AtomicUsize>,
+    pending_authorization: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[zbus::interface(name = "org.sought.Helper")]
@@ -229,7 +230,7 @@ impl PolkitHelperService {
     /// Authorize the actual D-Bus caller via Polkit (`system-bus-name` subject from
     /// `header.sender()`, never a client-supplied PID/UID) and return one end of a fresh
     /// `SOCK_CLOEXEC` socketpair bound exclusively to this authorized session.
-    fn open_session(
+    async fn open_session(
         &self,
         idle_timeout_secs: u64,
         #[zbus(header)] header: zbus::message::Header<'_>,
@@ -239,12 +240,10 @@ impl PolkitHelperService {
             .ok_or_else(|| zbus::fdo::Error::AuthFailed("Missing D-Bus sender".into()))?;
 
         use std::sync::atomic::Ordering;
-        self.sessions
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < MAX_SESSIONS).then_some(count + 1)
-            })
-            .map_err(|_| zbus::fdo::Error::LimitsExceeded("Too many elevation sessions".into()))?;
-        let permit = SessionPermit(Arc::clone(&self.sessions));
+        self.pending_authorization.try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < MAX_SESSIONS).then_some(count + 1)
+        }).map_err(|_| zbus::fdo::Error::LimitsExceeded("Too many pending elevation requests".into()))?;
+        let authorization = SessionPermit(Arc::clone(&self.pending_authorization));
 
         // Call org.freedesktop.PolicyKit1.Authority.CheckAuthorization using the kernel-verified
         // D-Bus unique bus name (`system-bus-name`).
@@ -268,6 +267,7 @@ impl PolkitHelperService {
                     "",
                 ),
             )
+            .await
             .map_err(|e| {
                 zbus::fdo::Error::Failed(format!("Polkit CheckAuthorization call failed: {e}"))
             })?;
@@ -289,6 +289,14 @@ impl PolkitHelperService {
             ));
         }
 
+        drop(authorization);
+        self.sessions
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < MAX_SESSIONS).then_some(count + 1)
+            })
+            .map_err(|_| zbus::fdo::Error::LimitsExceeded("Too many elevation sessions".into()))?;
+        let permit = SessionPermit(Arc::clone(&self.sessions));
+
         // Authorization succeeded: create a fresh CLOEXEC socketpair bound strictly to this
         // single session and serve LocalFs exclusively on the server end.
         let (server_fd, client_fd) = create_cloexec_socketpair()
@@ -309,7 +317,7 @@ pub fn run_polkit_dbus_service() -> Result<(), String> {
     let conn = zbus::blocking::connection::Builder::system()
         .and_then(|builder| builder.method_timeout(POLKIT_AUTH_TIMEOUT).build())
         .map_err(|e| format!("Failed to connect to system D-Bus: {e}"))?;
-    let service = PolkitHelperService { conn: conn.clone(), sessions: Default::default() };
+    let service = PolkitHelperService { conn: conn.inner().clone(), sessions: Default::default(), pending_authorization: Default::default() };
     conn.object_server()
         .at(HELPER_OBJECT_PATH, service)
         .map_err(|e| format!("Failed to export {HELPER_OBJECT_PATH}: {e}"))?;
@@ -478,11 +486,9 @@ fn spawn_via_pkexec(
     let my_starttime = read_proc_starttime(my_pid)
         .ok_or_else(|| ElevationError::IpcError("Unable to identify the calling process".into()))?;
 
-    let pkexec_bin = if Path::new("/usr/bin/pkexec").is_file() {
-        "/usr/bin/pkexec"
-    } else {
-        "pkexec"
-    };
+    let pkexec_bin = ["/usr/bin/pkexec", "/bin/pkexec"]
+        .into_iter().find(|candidate| Path::new(candidate).is_file())
+        .ok_or_else(|| ElevationError::Unavailable("Polkit pkexec is not installed".into()))?;
     let mut cmd = Command::new(pkexec_bin);
     // Strip dynamic-linker and shell-injection env vars as defense-in-depth.
     for var in [
@@ -530,19 +536,7 @@ fn spawn_via_pkexec(
             })
         },
     );
-    let child = Arc::new(std::sync::Mutex::new(Some(child)));
-    let child_to_reap = Arc::clone(&child);
-    if let Err(error) = std::thread::Builder::new().name("sought-pkexec-reaper".into()).spawn(move || {
-        if let Some(mut child) = child_to_reap.lock().unwrap().take() {
-            let _ = child.wait();
-        }
-    }) {
-        drop(stream);
-        if let Some(mut child) = child.lock().unwrap().take() && child.kill().is_ok() {
-            let _ = child.wait();
-        }
-        return Err(ElevationError::IpcError(format!("Cannot schedule helper cleanup: {error}")));
-    }
+    super::reap_child(child)?;
     let stream = stream?;
     verify_accepted_helper_peer(&stream, 0)?;
     Ok(Box::new(stream))

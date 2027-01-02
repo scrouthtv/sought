@@ -83,6 +83,14 @@ impl PendingElevation {
     }
 }
 
+pub(super) fn parse_octal_mode(input: &str) -> Option<u32> {
+    let input = input.trim();
+    if input.is_empty() || input.len() > 4 || !input.bytes().all(|byte| matches!(byte, b'0'..=b'7')) {
+        return None;
+    }
+    u32::from_str_radix(input, 8).ok()
+}
+
 /// Interactive owner/group & permissions state for the Properties window.
 #[derive(Debug, Clone, Default)]
 pub struct PropertiesMetaState {
@@ -278,7 +286,9 @@ impl Sought {
         status: ElevationStatus,
     ) -> Task<Message> {
         let Some(pending) = self.elevation.in_flight.remove(&request_id) else {
-            return Task::none();
+            // The authorization worker can finish after Skip, Cancel or Drop.
+            // Refresh the manager instead of applying the stale operation result.
+            return if status.active { self.handle_elevation_status_tick() } else { Task::none() };
         };
         self.elevation.apply_status(status);
 
@@ -299,6 +309,7 @@ impl Sought {
                         .as_ref()
                         .is_some_and(|p| p.id == prompt_id && p.path == item_path)
                 {
+                    active.preserve_auth_error = true;
                     active.op.resolve_permission_for(prompt_id, PermissionResolution::Cancel);
                     active.progress.permission_prompt = None;
                     return self.reopen_progress_window_after_prompt();
@@ -373,13 +384,14 @@ impl Sought {
                 target,
                 mode,
             } => {
+                let warm = self.elevation.manager.active_elevated_fs().is_some();
                 let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) else {
                     return Task::none();
                 };
                 if tab.generation != generation || tab.fs.local_path(&target).as_deref() != Some(target.as_path()) {
                     return Task::none();
                 }
-                if status.active {
+                if warm {
                     tab.grant_elevated_read_root(target.clone());
                 }
                 self.start_elevated_directory(side, tab_id, target, mode, elev_fs)

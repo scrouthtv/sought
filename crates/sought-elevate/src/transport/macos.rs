@@ -392,11 +392,11 @@ fn spawn_and_connect_xpc(idle_timeout: Duration) -> Result<Box<dyn ByteStream>, 
     }
     let _probe_guard = XpcGuard(probe);
     let key = c"elevation_protocol";
-    unsafe { xpc_dictionary_set_uint64(probe, key.as_ptr(), 1) };
+    unsafe { xpc_dictionary_set_uint64(probe, key.as_ptr(), u64::from(crate::protocol::PROTOCOL_VERSION)) };
     let ready = unsafe { xpc_connection_send_message_with_reply_sync(conn, probe) };
     let _ready_guard = XpcGuard(ready);
     if ready.is_null() || unsafe { xpc_get_type(ready) } != unsafe { &_xpc_type_dictionary as *const c_void }
-        || unsafe { xpc_dictionary_get_uint64(ready, key.as_ptr()) } != 1
+        || unsafe { xpc_dictionary_get_uint64(ready, key.as_ptr()) } != u64::from(crate::protocol::PROTOCOL_VERSION)
     {
         unsafe { xpc_connection_cancel(conn); xpc_release(conn); }
         return Err(ElevationError::AuthFailed("Signed XPC helper is unavailable or uses an incompatible protocol".into()));
@@ -513,9 +513,9 @@ extern "C" fn xpc_peer_message_handler(_block: *const c_void, event: XpcObject) 
     }
     let _reply_guard = XpcGuard(reply);
     let protocol = c"elevation_protocol";
-    if unsafe { xpc_dictionary_get_uint64(event, protocol.as_ptr()) } == 1 {
+    if unsafe { xpc_dictionary_get_uint64(event, protocol.as_ptr()) } != 0 {
         unsafe {
-            xpc_dictionary_set_uint64(reply, protocol.as_ptr(), 1);
+            xpc_dictionary_set_uint64(reply, protocol.as_ptr(), u64::from(crate::protocol::PROTOCOL_VERSION));
             xpc_connection_send_message(peer, reply);
         }
         return;
@@ -712,7 +712,9 @@ mod dev_osascript {
         if kq < 0 {
             return Err(format!("kqueue failed: {}", std::io::Error::last_os_error()));
         }
-        set_cloexec(kq)?;
+        use std::os::fd::OwnedFd;
+        let kq = unsafe { OwnedFd::from_raw_fd(kq) };
+        set_cloexec(kq.as_raw_fd())?;
         let kev = libc::kevent {
             ident: parent_pid as usize,
             filter: libc::EVFILT_PROC,
@@ -721,20 +723,18 @@ mod dev_osascript {
             data: 0,
             udata: std::ptr::null_mut(),
         };
-        let rc = unsafe { libc::kevent(kq, &kev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+        let rc = unsafe { libc::kevent(kq.as_raw_fd(), &kev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
         if rc < 0 {
-            unsafe { libc::close(kq) };
             return Err(format!(
                 "kevent(NOTE_EXIT, {parent_pid}) failed: {}",
                 std::io::Error::last_os_error()
             ));
         }
-        std::thread::spawn(move || {
+        std::thread::Builder::new().name("sought-parent-watchdog".into()).spawn(move || {
             let mut out: libc::kevent = unsafe { std::mem::zeroed() };
-            let _ = unsafe { libc::kevent(kq, std::ptr::null(), 0, &mut out, 1, std::ptr::null()) };
-            unsafe { libc::close(kq) };
+            let _ = unsafe { libc::kevent(kq.as_raw_fd(), std::ptr::null(), 0, &mut out, 1, std::ptr::null()) };
             std::process::exit(0);
-        });
+        }).map_err(|error| error.to_string())?;
         Ok(())
     }
 
@@ -810,7 +810,9 @@ mod dev_osascript {
             &mut child,
             Duration::from_secs(120),
             |status| (!status.success()).then_some(ElevationError::Cancelled),
-        )?;
+        );
+        crate::transport::reap_child(child)?;
+        let stream = stream?;
         let uid = peer_uid(&stream).map_err(ElevationError::IpcError)?;
         if uid != 0 {
             return Err(ElevationError::AuthFailed(format!(
