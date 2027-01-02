@@ -231,7 +231,7 @@ impl Sought {
             None => Arc::new(NullSessionStore),
         };
 
-        let mounts = Arc::new(MountRegistry::new(Arc::new(LocalFs)));
+        let mounts = Arc::new(MountRegistry::new(Arc::new(LocalFs)).with_scratch_store(Arc::new(LocalFs)));
         let left_fs = Arc::clone(mounts.local_fs());
         let right_fs = Arc::clone(mounts.local_fs());
         let fallback_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));

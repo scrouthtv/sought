@@ -157,3 +157,13 @@ Use the task helpers for bounded one-shot and streaming work. Dedicated threads 
 - **Exact modifier matching**: Always match the full `Modifiers` value in `Sought::handle_key` (never only `modifiers.control()`).
 - **No `std::fs` outside `LocalFs`**: Route all filesystem access, MIME sniffing, separators, and breadcrumbs through `FileSystem` so UI code stays non-blocking on future remote backends and E2E tests stay hermetic.
 - **No `window::resize` on fixed-size windows**: On Wayland/KWin, open a new window at the target size, store the new `window::Id` first, then close the old window.
+
+### Seekable backing for stream consumers
+
+A parser can request an independent `Read + Seek` cursor or a checked nested slice from `SeekableBacking`. A known end is a logical offset. For an unknown end, an end-relative seek reads forward to EOF under the shared work and retention limits. Slices enforce their declared bounds even when the parent length is unknown.
+
+Positional sources share aligned 64 KiB cache blocks per opened source. Nearby probes share a block and simultaneous requests for the same block wait for one fetch. An uncached jump fetches only the addressed block. Cache eviction uses recent access and leaves the provider free to fetch a different extent while another is pending. A mount-backed session validates backing revisions around fetches and checks access before returning cached bytes. Callers supplying their own positional adapters must bind them to a revision or install a source access check.
+
+Sequential sources advance one reader and retain a high-water prefix. Retention is selected before reading. The retained prefix spills from RAM to an injected private scratch object when necessary, and is never evicted during forward progress. Local scratch is anonymous where supported and is deleted when its handle closes. Exhaustion produces a typed limit error. The parser can choose forward mode before requesting seekable backing if retention will be insufficient.
+
+The backing context owns shared cancellation and charged work. It reserves a block's requested bytes before fetching and charges one work unit per underlying read. Each cursor carries independent cancellation. Access loss and backing invalidation release retained data and prevent old cursors from returning it. No scratch pathname is exposed to parsers or cached in the session.

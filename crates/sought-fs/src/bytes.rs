@@ -123,6 +123,17 @@ impl ByteSource {
         Ok(())
     }
 
+    pub(crate) fn access_check(&self) -> impl Fn(&RequestContext) -> Result<(), LookupError> + Send + Sync + use<> {
+        let access = self.access.clone();
+        move |context| {
+            context.check_cancelled()?;
+            if let Some(access) = &access {
+                access()?;
+            }
+            Ok(())
+        }
+    }
+
     /// A cloneable, independent handle if the provider implements native positional reads.
     /// The handle enforces the same access check as the source.
     pub fn read_at(&self) -> Option<impl ReadAt + use<>> {

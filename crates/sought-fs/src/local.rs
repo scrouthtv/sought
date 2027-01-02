@@ -224,6 +224,13 @@ impl DirectoryCursor for LocalDirectory {
     }
 }
 
+impl crate::ScratchStore for LocalFs {
+    fn open(&self) -> Result<Box<dyn crate::ScratchFile>, crate::LookupError> {
+        tempfile::tempfile().map(|file| Box::new(file) as Box<dyn crate::ScratchFile>)
+            .map_err(|error| crate::LookupError::new(crate::LookupError::from_io(error).kind, "Cannot open private scratch storage"))
+    }
+}
+
 impl FileSystem for LocalFs {
     fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
         let mut entries = self.read_directory_unsorted(path)?;
