@@ -20,3 +20,8 @@ hayro = { version = "0.10", optional = true }
 htmd = { version = "0.8", optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"], optional = true }
 two-face = { version = "0.5", default-features = false, features = ["syntect-default-fancy"], optional = true }
+
+[dev-dependencies]
+iced_runtime = "0.14"
+iced_test = "0.14"
+image = { version = "0.25", default-features = false, features = ["png"] }

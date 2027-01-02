@@ -975,6 +975,10 @@ impl PreviewInstance for MarkdownInstance {
         self.doc_view.cursor.clear_selection();
     }
 
+    fn set_viewport_height(&mut self, height: f32) {
+        self.doc_view.viewport_height = height.max(0.0);
+    }
+
     fn save_state(&self) -> Option<PreviewViewerState> {
         self.doc_view.save_state(self.doc().is_some())
     }

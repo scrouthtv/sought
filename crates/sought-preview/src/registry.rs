@@ -208,6 +208,9 @@ pub trait PreviewInstance {
     }
     /// Clear any active selection inside this viewer.
     fn clear_selection(&mut self) {}
+    /// Hint the logical viewport height (used by virtualized viewers when rendering
+    /// headlessly before a scroll event has reported the window bounds).
+    fn set_viewport_height(&mut self, _height: f32) {}
     /// Returns `true` while a transient notification (such as a "Copied" toast) is active
     /// and needs periodic timer ticks to expire.
     fn has_transient_feedback(&self) -> bool {

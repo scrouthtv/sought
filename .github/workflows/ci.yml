@@ -50,6 +50,21 @@ jobs:
         with:
           cache-on-failure: true
 
+      - name: Cache deterministic test fonts
+        uses: actions/cache@v4
+        with:
+          path: crates/sought-preview/tests/fixtures/fonts
+          key: test-fonts-${{ hashFiles('scripts/fetch-test-fonts.py') }}
+
+      - name: Fetch deterministic test fonts
+        shell: bash
+        run: |
+          if command -v python3 >/dev/null 2>&1; then
+            python3 scripts/fetch-test-fonts.py
+          else
+            python scripts/fetch-test-fonts.py
+          fi
+
       - name: Run workspace tests
         run: cargo test --workspace
 

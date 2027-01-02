@@ -186,3 +186,27 @@ To support future file discovery by contents without instantiating GUI widgets o
 - **Anti-injection placeholders**: Internal `<img>` and `<iframe>` substitution uses per-conversion unique nonces backed by indexed side tables and Markdown escaping so untrusted HTML cannot forge placeholders or inject raw Markdown links.
 - **Strict link scheme allowlist (defense in depth)**: Only `http://`, `https://`, and `mailto:` links are clickable in HTML conversion (`javascript:`, `file:`, `data:`, and `vbscript:` links are neutralized to plain text), and `sought-ui::open_preview_url` enforces the same allowlist before invoking the OS launcher.
 - **Bidi / control sanitization**: Unsafe display characters are stripped before rendering.
+
+---
+
+## 8. Visual Regression Tests (Markdown)
+
+`crates/sought-preview/tests/markdown_visual.rs` provides isolated, pixel-perfect visual regression tests for `MarkdownInstance::view()` (without `Previewer` chrome or `sought-ui`).
+
+- **Fixtures & golden PNGs**: Sample `.md` files and their committed reference images live in `crates/sought-preview/tests/fixtures/` (for example, `markdown_basic_syntax_test.md` with `-dark.png` and `-light.png`).
+- **Both themes, full document**: Each fixture is rendered with `AppPalette::default_dark()` and `AppPalette::default_light()` at a fixed logical width (`860 px`) and dynamically measured full-document height (`set_viewport_height` disables virtualization so every item is rendered).
+- **Cross-OS deterministic fonts**: CI (Linux, macOS, Windows) and local runs use pinned **DejaVu 2.37** fonts (`DejaVu Sans` / `DejaVu Sans Mono`, all 4 faces each), fetched into the gitignored `crates/sought-preview/tests/fixtures/fonts/` directory and verified by SHA-256:
+
+```bash
+python3 scripts/fetch-test-fonts.py
+```
+
+- **Running & updating baselines**:
+
+```bash
+# Strict pixel-for-pixel comparison (writes actual & diff PNGs to target/visual-diffs/markdown/ on mismatch)
+cargo test -p sought-preview --test markdown_visual
+
+# Regenerate / bless golden PNGs after intentional rendering changes
+UPDATE_SNAPSHOTS=1 cargo test -p sought-preview --test markdown_visual
+```

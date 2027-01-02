@@ -1,4 +1,5 @@
 /target
 /docs/screenshots/assets/beach-fishing.jpg
 /crates/sought-ui/assets/*.png
+/crates/sought-preview/tests/fixtures/fonts/
 *.ico

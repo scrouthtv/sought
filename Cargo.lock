@@ -4779,6 +4779,8 @@ dependencies = [
  "hayro",
  "htmd",
  "iced",
+ "iced_runtime",
+ "iced_test",
  "image",
  "sought-config",
  "sought-fs",
