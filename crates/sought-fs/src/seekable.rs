@@ -25,7 +25,7 @@ impl ScratchStore for MemoryScratch {
 }
 
 /// Limits for one backing. Scratch storage replaces, rather than adds to, the retained
-/// in-memory prefix. Active requests additionally need a single block of working storage.
+/// in-memory prefix. A range fetch may hold up to four blocks of working storage.
 #[derive(Clone, Copy, Debug)]
 pub struct SeekPolicy {
     pub ram_bytes: usize,
@@ -248,8 +248,11 @@ impl Backing {
     }
 
     fn check_revision(&self) -> Result<(), LookupError> {
-        if let Some(check) = &self.revision_check {
-            check(&self.work)?;
+        if let Some(check) = &self.revision_check
+            && let Err(error) = check(&self.work)
+        {
+            self.discard(error.clone());
+            return Err(error);
         }
         Ok(())
     }
@@ -337,7 +340,7 @@ impl RangeBacking {
         cursor: &RequestContext,
         readahead: usize,
     ) -> Result<Arc<[u8]>, LookupError> {
-        let offsets = loop {
+        let mut offsets = loop {
             backing.check(cursor)?;
             let mut state = self.state.lock().unwrap();
             if let Some(error) = &state.failure {
@@ -364,13 +367,6 @@ impl RangeBacking {
                     }
                     offsets.push(offset);
                 }
-                while state.pages.len() + state.pending.len() + offsets.len() > self.capacity {
-                    let Some((&oldest, _)) = state.pages.iter().min_by_key(|(_, (used, _))| *used)
-                    else {
-                        break;
-                    };
-                    state.pages.remove(&oldest);
-                }
                 state.pending.extend(&offsets);
                 break offsets;
             }
@@ -386,14 +382,18 @@ impl RangeBacking {
                 available.min((count * BLOCK) as u64) as usize
             };
             backing.check_revision()?;
-            let mut count = offsets.len();
-            let mut block_limit = fit(count);
+            let mut block_limit = fit(offsets.len());
             if let Err(error) = backing.work.charge(block_limit as u64, 0) {
-                if count == 1 || error.kind != LookupErrorKind::LimitExceeded {
+                if offsets.len() == 1 || error.kind != LookupErrorKind::LimitExceeded {
                     return Err(error);
                 }
-                count = 1;
-                block_limit = fit(count);
+                let mut state = self.state.lock().unwrap();
+                for offset in offsets.drain(1..) {
+                    state.pending.remove(&offset);
+                }
+                self.ready.notify_all();
+                drop(state);
+                block_limit = fit(1);
                 backing.work.charge(block_limit as u64, 0)?;
             }
             let mut buf = vec![0u8; block_limit];
@@ -421,7 +421,7 @@ impl RangeBacking {
             (backing.access)(&backing.work)?;
             backing.check_revision()?;
             buf.truncate(filled);
-            Ok::<_, LookupError>((buf, count))
+            Ok::<_, LookupError>(buf)
         })();
 
         let mut state = self.state.lock().unwrap();
@@ -429,11 +429,20 @@ impl RangeBacking {
             state.pending.remove(offset);
         }
         let cached = match result {
-            Ok((data, count)) if state.failure.is_none() => {
+            Ok(data) if state.failure.is_none() => {
                 let clock = state.clock;
                 let mut first = Arc::<[u8]>::from([]);
-                for (i, offset) in offsets.into_iter().take(count).enumerate() {
-                    let start = (i * BLOCK).min(data.len());
+                for (i, offset) in offsets.into_iter().enumerate() {
+                    let start = i * BLOCK;
+                    if start >= data.len() {
+                        break;
+                    }
+                    if state.pages.len() == self.capacity
+                        && let Some((&oldest, _)) =
+                            state.pages.iter().min_by_key(|(_, (used, _))| *used)
+                    {
+                        state.pages.remove(&oldest);
+                    }
                     let end = (start + BLOCK).min(data.len());
                     let page = Arc::<[u8]>::from(&data[start..end]);
                     if i == 0 {
@@ -447,7 +456,9 @@ impl RangeBacking {
             Err(error) => {
                 if matches!(
                     error.kind,
-                    LookupErrorKind::SourceChanged | LookupErrorKind::PermissionDenied
+                    LookupErrorKind::SourceChanged
+                        | LookupErrorKind::PermissionDenied
+                        | LookupErrorKind::AuthenticationRequired
                 ) {
                     state.pages.clear();
                     state.failure = Some(error.clone());
@@ -473,7 +484,10 @@ impl SequentialBacking {
             if let Some(error) = &state.failure {
                 return Err(error.clone());
             }
-            if state.eof || target.is_some_and(|target| state.length >= target) {
+            if state.eof
+                || backing.exact_length == Some(state.length)
+                || target.is_some_and(|target| state.length >= target)
+            {
                 return Ok(state.length);
             }
             let Some(mut producer) = state.producer.take() else {
@@ -488,15 +502,30 @@ impl SequentialBacking {
             } else {
                 self.policy.ram_bytes as u64
             };
-            // At the quota, one sentinel byte distinguishes exact EOF from a stream
-            // that cannot be retained. No cursor can continue after that failure.
-            let want = maximum
+            let remaining = backing
+                .exact_length
+                .unwrap_or(u64::MAX)
+                .min(maximum)
                 .saturating_sub(length)
-                .saturating_add(1)
-                .min(BLOCK as u64) as usize;
+                .min(backing.work.remaining_bytes());
+            let want = remaining.min(BLOCK as u64) as usize;
             let mut buffer = vec![0; want];
             let result = (|| {
                 backing.check_revision()?;
+                if want == 0 {
+                    if backing.exact_length.is_some() {
+                        return Err(limit("Seekable backing byte or retention limit exceeded"));
+                    }
+                    // An unknown-length stream may end exactly at the budget. The
+                    // EOF probe costs one operation and charges no decoded bytes
+                    // unless it finds data. A nonempty probe fails the backing.
+                    backing.work.charge(0, 1)?;
+                    if producer.read(&mut [0], &backing.work)? != 0 {
+                        return Err(limit("Seekable backing byte or retention limit exceeded"));
+                    }
+                    backing.check_revision()?;
+                    return Ok((0, length, true));
+                }
                 backing.work.charge(want as u64, 0)?;
                 let mut filled = 0;
                 let mut eof = false;
@@ -520,6 +549,12 @@ impl SequentialBacking {
                     .checked_add(filled as u64)
                     .filter(|end| *end <= maximum)
                     .ok_or_else(|| limit("Seekable retention quota exhausted"))?;
+                if eof && backing.exact_length.is_some_and(|length| length != end) {
+                    return Err(LookupError::new(
+                        LookupErrorKind::SourceChanged,
+                        "Source ended before its declared length",
+                    ));
+                }
                 Ok((filled, end, eof))
             })();
 
@@ -560,7 +595,8 @@ impl SequentialBacking {
                 .ok_or_else(|| limit("Scratch unavailable"))?
                 .open()?;
             scratch.write_all(past).map_err(scratch_error)?;
-            let prefix = past[..window.min(past.len())].to_vec();
+            let mut prefix = past[..window.min(past.len())].to_vec();
+            prefix.extend_from_slice(&bytes[..bytes.len().min(window - prefix.len())]);
             let tail = past[past.len().saturating_sub(window)..].to_vec();
             state.retained = Retained::Scratch {
                 file: scratch,
@@ -628,8 +664,11 @@ impl SequentialBacking {
     }
 }
 
-fn scratch_error(_error: io::Error) -> LookupError {
-    LookupError::new(LookupErrorKind::Other, "Private scratch I/O failed")
+fn scratch_error(error: io::Error) -> LookupError {
+    LookupError::new(
+        LookupError::from_io(error).kind,
+        "Private scratch I/O failed",
+    )
 }
 
 fn io_error(error: LookupError) -> io::Error {
@@ -868,6 +907,11 @@ mod tests {
         assert!(backing.slice(u64::MAX, 2, Default::default()).is_err());
         assert_eq!(fixture.open_count(), 1);
         assert_eq!(fixture.bytes_read(), end);
+        let Mode::Sequential(sequence) = &backing.0.mode else {
+            panic!("expected sequential backing")
+        };
+        assert!(matches!(&sequence.state.lock().unwrap().retained,
+            Retained::Scratch { prefix, .. } if prefix.len() == 256 && prefix[0] == 0 && prefix[1] == 1));
 
         fixture.revoke();
         assert!(probe.seek(SeekFrom::Start(0)).is_err());
@@ -905,6 +949,68 @@ mod tests {
         let mut buf = [0; 2];
         cursor.read_exact(&mut buf).unwrap();
         assert_eq!(buf, [42; 2]);
+    }
+
+    #[test]
+    fn read_ahead_does_not_evict_for_unfunded_or_unfilled_blocks() {
+        use crate::{RequestIntent, ResourceLimits};
+
+        let work = RequestContext::new(
+            RequestIntent::Interactive,
+            ResourceLimits {
+                bytes: Some(3 * BLOCK as u64),
+                entries: None,
+            },
+        );
+        let source = ByteSource::new(Box::new(NoForward), ByteSourceHints::default())
+            .with_read_at(Arc::new(Zeros));
+        let policy = SeekPolicy {
+            ram_bytes: 4 * BLOCK,
+            ..Default::default()
+        };
+        let backing = SeekableBacking::new(source, policy, None, work).unwrap();
+        let Mode::Range(range) = &backing.0.mode else {
+            panic!("expected range backing")
+        };
+        let cursor = RequestContext::default();
+        for start in [0, BLOCK as u64] {
+            range.block(&backing.0, start, &cursor, 1).unwrap();
+        }
+        range
+            .block(&backing.0, 2 * BLOCK as u64, &cursor, 4)
+            .unwrap();
+        assert_eq!(range.state.lock().unwrap().pages.len(), 3);
+        assert!(range.state.lock().unwrap().pending.is_empty());
+        range.block(&backing.0, 0, &cursor, 1).unwrap();
+
+        struct ShortRange;
+        impl ReadAt for ShortRange {
+            fn read_at(
+                &self,
+                offset: u64,
+                buf: &mut [u8],
+                _: &RequestContext,
+            ) -> Result<usize, LookupError> {
+                let n = buf
+                    .len()
+                    .min((BLOCK as u64 + 9).saturating_sub(offset) as usize);
+                buf[..n].fill(42);
+                Ok(n)
+            }
+        }
+        let source = ByteSource::new(Box::new(NoForward), ByteSourceHints::default())
+            .with_read_at(Arc::new(ShortRange));
+        let backing = SeekableBacking::new(source, policy, None, Default::default()).unwrap();
+        let Mode::Range(range) = &backing.0.mode else {
+            panic!("expected range backing")
+        };
+        range.block(&backing.0, 0, &cursor, 4).unwrap();
+        let state = range.state.lock().unwrap();
+        assert_eq!(
+            state.pages.keys().copied().collect::<Vec<_>>(),
+            [0, BLOCK as u64]
+        );
+        assert_eq!(state.pages[&(BLOCK as u64)].1.len(), 9);
     }
 
     #[test]
@@ -1002,6 +1108,90 @@ mod tests {
         backing.invalidate();
         assert_eq!(live.load(Ordering::Relaxed), 0);
         assert!(cursor.read_exact(&mut [0]).is_err());
+    }
+
+    #[test]
+    fn exact_and_unknown_streams_can_end_at_the_byte_budget() {
+        use crate::{RequestIntent, ResourceLimits};
+        for size in [SizeHint::Exact(100), SizeHint::Unknown] {
+            let fs = MockFs::new(false);
+            let fixture = MockSequentialFile::default().with_max_read(17);
+            fs.add_sequential_file("/data", vec![7; 100], fixture.clone());
+            fs.set_metadata_size_hint(Path::new("/data"), size);
+            let context = RequestContext::new(
+                RequestIntent::Interactive,
+                ResourceLimits {
+                    bytes: Some(100),
+                    entries: None,
+                },
+            );
+            let metadata = fs.lookup_metadata(Path::new("/data"), &context).unwrap();
+            let source = fs
+                .open_byte_source(Path::new("/data"), metadata.as_ref(), &context)
+                .unwrap();
+            let backing = SeekableBacking::new(
+                source,
+                SeekPolicy {
+                    ram_bytes: 100,
+                    ..Default::default()
+                },
+                None,
+                context,
+            )
+            .unwrap();
+            let mut reader = backing.cursor(Default::default());
+            assert_eq!(reader.seek(SeekFrom::End(0)).unwrap(), 100);
+            reader.seek(SeekFrom::Start(0)).unwrap();
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, vec![7; 100]);
+            assert_eq!(fixture.bytes_read(), 100);
+        }
+    }
+
+    #[test]
+    fn revision_lookup_failure_invalidates_other_cached_reads() {
+        let log = Arc::new(AtomicBool::new(false));
+        let check = log.clone();
+        let source = ByteSource::new(Box::new(NoForward), ByteSourceHints::default())
+            .with_read_at(Arc::new(Zeros));
+        let backing = SeekableBacking::new_checked(
+            source,
+            SeekPolicy::default(),
+            None,
+            Default::default(),
+            Some(Arc::new(move |_| {
+                if check.load(Ordering::Relaxed) {
+                    Err(LookupError::new(
+                        LookupErrorKind::Other,
+                        "legacy provider lost the backing entry",
+                    ))
+                } else {
+                    Ok(())
+                }
+            })),
+        )
+        .unwrap();
+        let mut first = backing.cursor(Default::default());
+        first.read_exact(&mut [0]).unwrap();
+        log.store(true, Ordering::Relaxed);
+        let mut second = backing.cursor(Default::default());
+        second.seek(SeekFrom::Start(BLOCK as u64)).unwrap();
+        assert!(second.read_exact(&mut [0]).is_err());
+        assert!(first.read_exact(&mut [0]).is_err());
+    }
+
+    struct Zeros;
+    impl ReadAt for Zeros {
+        fn read_at(
+            &self,
+            _: u64,
+            buf: &mut [u8],
+            _: &RequestContext,
+        ) -> Result<usize, LookupError> {
+            buf.fill(0);
+            Ok(buf.len())
+        }
     }
 
     #[test]
