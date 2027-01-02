@@ -272,28 +272,37 @@ fn preprocess_markdown(source: &str) -> String {
         // - Top-level (or inside blockquote without list): >= 4 columns after a blank line.
         // - Inside a list item: >= list_content_indent + 4 columns after a blank line.
         let lead_cols = leading_columns(rest);
-        let code_indent_threshold = match active_list_indent {
+        let effective_list_indent = if bq_prefix.is_empty() {
+            active_list_indent
+        } else {
+            None
+        };
+        let code_indent_threshold = match effective_list_indent {
             Some(list_indent) => list_indent + 4,
             None => 4,
         };
 
-        if prev_blank && lead_cols >= code_indent_threshold && bq_prefix.is_empty() {
+        if prev_blank && lead_cols >= code_indent_threshold {
             let strip_cols = code_indent_threshold;
-            let fence_indent = active_list_indent.unwrap_or(0);
+            let fence_indent = effective_list_indent.unwrap_or(0);
             let mut block_lines: Vec<String> = Vec::new();
             let mut j = i;
             let mut trailing_blanks = 0usize;
 
             while j < raw_lines.len() {
                 let lraw = raw_lines[j].strip_suffix('\r').unwrap_or(raw_lines[j]);
-                if lraw.trim().is_empty() {
+                let (lbq, lrest) = split_blockquote_prefix(lraw);
+                if lbq.trim_end() != bq_prefix.trim_end() {
+                    break;
+                }
+                if lrest.trim().is_empty() {
                     block_lines.push(String::new());
                     trailing_blanks += 1;
                     j += 1;
                     continue;
                 }
-                if leading_columns(lraw) >= strip_cols {
-                    block_lines.push(strip_columns(lraw, strip_cols).to_string());
+                if leading_columns(lrest) >= strip_cols {
+                    block_lines.push(strip_columns(lrest, strip_cols).to_string());
                     trailing_blanks = 0;
                     j += 1;
                 } else {
@@ -313,17 +322,17 @@ fn preprocess_markdown(source: &str) -> String {
                 .unwrap_or(0);
             let fence = "`".repeat(max_ticks.max(2) + 1);
             let pad = " ".repeat(fence_indent);
-            out.push(format!("{pad}{fence}"));
+            out.push(format!("{bq_prefix}{pad}{fence}"));
             for bl in &block_lines {
                 if bl.is_empty() {
-                    out.push(String::new());
+                    out.push(bq_prefix.trim_end().to_string());
                 } else {
-                    out.push(format!("{pad}{bl}"));
+                    out.push(format!("{bq_prefix}{pad}{bl}"));
                 }
             }
-            out.push(format!("{pad}{fence}"));
+            out.push(format!("{bq_prefix}{pad}{fence}"));
             for _ in 0..blanks {
-                out.push(String::new());
+                out.push(bq_prefix.trim_end().to_string());
             }
 
             prev_blank = blanks > 0;
@@ -1951,6 +1960,33 @@ mod tests {
         assert!(!inst.doc_view.cursor.has_selection());
         let (handled, _) = inst.handle_key(&ctx, &Key::Named(Named::Escape), Modifiers::empty());
         assert!(!handled);
+    }
+
+    #[test]
+    fn preprocess_fences_indented_code_block_inside_blockquote() {
+        let src = "> Here's some example code:\n>\n>     return shell_exec(\"echo $input\");\n>\n> After code.\n";
+        let out = preprocess_markdown(src);
+        assert!(
+            out.contains("> ```\n> return shell_exec(\"echo $input\");\n> ```"),
+            "indented code inside blockquote should be fenced with blockquote prefix: {out:?}"
+        );
+
+        let doc = parse_markdown_off_ui(src);
+        assert_eq!(
+            doc.items.len(),
+            1,
+            "blockquote should remain a single Item::Quote, got {} items",
+            doc.items.len()
+        );
+        match &doc.items[0] {
+            markdown::Item::Quote(contents) => {
+                let has_code = contents.iter().any(|it| {
+                    matches!(it, markdown::Item::CodeBlock { lines, .. } if lines.len() == 1)
+                });
+                assert!(has_code, "expected 1-line Item::CodeBlock inside quote");
+            }
+            other => panic!("expected Item::Quote, got {other:?}"),
+        }
     }
 
     #[test]

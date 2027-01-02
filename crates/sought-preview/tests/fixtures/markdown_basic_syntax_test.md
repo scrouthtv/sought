@@ -38,6 +38,9 @@ And this is the second line.
 This is a line with an HTML break tag.<br>
 And this is the line immediately following it.
 
+Also test lines with HTML5 break.<br />
+This should be below.
+
 ---
 
 ## 4. Emphasis
@@ -87,7 +90,7 @@ And this is the line immediately following it.
 > #### The quarterly results look great!
 >
 > - Revenue was off the chart.
-> - Profits were higher than ever.
+> - Profits were _higher_ than ever.
 >
 > *Everything* is going according to **plan**.
 
