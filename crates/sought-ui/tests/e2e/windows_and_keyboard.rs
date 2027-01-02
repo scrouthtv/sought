@@ -3,7 +3,8 @@ use iced::keyboard::key::Named;
 use iced::keyboard::Modifiers;
 use iced::Size;
 use sought_config::QuickFilterShortcut;
-use sought_ui::app::{Message, Side, TopMenu};
+use sought_fs::EntryKind;
+use sought_ui::app::{Dialog, Message, Side, TopMenu};
 use sought_ui::launcher::LaunchEvent;
 use sought_ui::ui::options::{CategoryId, OPTIONS_WINDOW_SIZE};
 use std::path::PathBuf;
@@ -139,6 +140,94 @@ fn extra_modifiers_do_not_trigger_shortcuts() {
     );
     h.press_named_with_mods(Named::Home, Modifiers::SHIFT);
     assert_eq!(h.app.active_panel().cursor, filtered_cursor);
+}
+
+#[test]
+fn f2_renames_and_f8_deletes_alongside_existing_bindings() {
+    let mut h = TestHarness::new_with_fixture();
+
+    // Navigate into a subdirectory so the parent entry `..` is at index 0.
+    let crates_idx = h.cursor_index_of(Side::Left, "crates");
+    h.update(Message::RowClicked(Side::Left, crates_idx));
+    h.press_named(Named::Enter);
+
+    // F2 on the parent entry `..` is a no-op.
+    assert_eq!(
+        h.app.active_panel().cursor_entry().map(|e| e.kind),
+        Some(EntryKind::Parent)
+    );
+    h.press_named(Named::F2);
+    assert!(h.app.dialog().is_none());
+
+    // Return to the project root for file operations.
+    h.press_named(Named::Backspace);
+    let readme_idx = h.cursor_index_of(Side::Left, "README.md");
+    let readme_path = PathBuf::from("/home/alex/projects/sought/README.md");
+    h.update(Message::RowClicked(Side::Left, readme_idx));
+
+    // Modified F2 / F8 chords must not open Rename or Delete dialogs.
+    h.press_named_with_mods(Named::F2, Modifiers::SHIFT);
+    h.press_named_with_mods(Named::F2, Modifiers::ALT);
+    h.press_named_with_mods(Named::F8, Modifiers::SHIFT);
+    h.press_named_with_mods(Named::F8, Modifiers::ALT);
+    assert!(h.app.dialog().is_none());
+
+    // Unmodified F2 opens Rename for the current entry.
+    h.press_named(Named::F2);
+    assert!(matches!(
+        h.app.dialog(),
+        Some((_, Dialog::Rename { source, input }))
+            if source == &readme_path && input == "README.md"
+    ));
+    h.press_named(Named::Escape);
+    assert!(h.app.dialog().is_none());
+
+    // Shift+F6 continues to open Rename.
+    h.press_named_with_mods(Named::F6, Modifiers::SHIFT);
+    assert!(matches!(
+        h.app.dialog(),
+        Some((_, Dialog::Rename { source, input }))
+            if source == &readme_path && input == "README.md"
+    ));
+    h.press_named(Named::Escape);
+    assert!(h.app.dialog().is_none());
+
+    // Unmodified F8 opens Delete for the current entry.
+    h.press_named(Named::F8);
+    assert!(matches!(
+        h.app.dialog(),
+        Some((_, Dialog::Delete { targets }))
+            if targets == &vec![readme_path.clone()]
+    ));
+    h.press_named(Named::Escape);
+    assert!(h.app.dialog().is_none());
+
+    // Delete key continues to open Delete.
+    h.press_named(Named::Delete);
+    assert!(matches!(
+        h.app.dialog(),
+        Some((_, Dialog::Delete { targets }))
+            if targets == &vec![readme_path.clone()]
+    ));
+    h.press_named(Named::Escape);
+    assert!(h.app.dialog().is_none());
+
+    // Unmodified F8 uses marked entries when present.
+    let cargo_idx = h.cursor_index_of(Side::Left, "Cargo.toml");
+    let cargo_path = PathBuf::from("/home/alex/projects/sought/Cargo.toml");
+    h.update(Message::RowClicked(Side::Left, cargo_idx));
+    h.press_named(Named::Space);
+    h.update(Message::RowClicked(Side::Left, readme_idx));
+    h.press_named(Named::Space);
+    h.press_named(Named::F8);
+    match h.app.dialog() {
+        Some((_, Dialog::Delete { targets })) => {
+            assert_eq!(targets.len(), 2);
+            assert!(targets.contains(&cargo_path));
+            assert!(targets.contains(&readme_path));
+        }
+        other => panic!("expected Dialog::Delete for marked entries, got {other:?}"),
+    }
 }
 
 #[test]
