@@ -37,3 +37,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Further Reading
+Further examples may be found on:
+ - https://github.com/github/cmark-gfm/blob/master/test/pathological_tests.py
+ - https://github.com/markdown-it/markdown-it/tree/master/test/fixtures/markdown-it
+ - https://github.com/markedjs/marked/tree/master/test/specs
+ - https://github.com/github/cmark-gfm/blob/master/test/spec.txt
+ - https://github.com/commonmark/commonmark-spec/blob/master/spec.txt
+
