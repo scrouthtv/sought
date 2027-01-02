@@ -129,6 +129,7 @@ fn file_operations_create_copy_move_delete_and_collision_guard() {
     assert!(matches!(dlg, Dialog::Delete { .. }));
     h.assert_window_renders(dlg_id, Size::new(460.0, 150.0));
     h.click_window(dlg_id, Size::new(460.0, 150.0), "Delete");
+    h.wait_for_active_op();
     assert!(!h.fs_exists("/home/alex/projects/sought/new_folder"));
 }
 

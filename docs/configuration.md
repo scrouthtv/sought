@@ -58,6 +58,10 @@ show_ignored = false
 click_behavior = "root"
 hidden_mounts = []
 
+[elevation]
+idle_timeout_secs = 300
+show_inaccessible_indicator = true
+
 [file_browsing]
 open_folder_on_single_click = false
 advance_cursor_on_select = false
@@ -104,6 +108,15 @@ size = 13
 | `hidden_mounts` | `Vec<String>` | `[]` | Mountpoints, drive IDs, or device paths to hide from the drive bar. |
 
 See [Drives & Drive Bar](drives.md) for backend and interaction details.
+
+#### `[elevation]`
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `idle_timeout_secs` | `u64` | `300` | Inactivity timeout in seconds before the elevated helper exits automatically (clamped server-side to `3600`). Set to `0` for strict **one-shot mode** scoped to a single user operation (never cached across operations). |
+| `show_inaccessible_indicator` | `bool` | `true` | Prefix `!` in warning color on file-list entries that the un-elevated process cannot read or traverse. |
+
+See [Permissions & Privilege Elevation](permissions-and-elevation.md) for the helper security model and interactive elevation flows.
 
 #### `[color]`
 

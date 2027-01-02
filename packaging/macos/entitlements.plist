@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Production Hardened Runtime entitlements for sought.app and sought-helper.
+  Intentionally omits all runtime-weakening exceptions (no allow-jit, no
+  allow-unsigned-executable-memory, no disable-library-validation, no get-task-allow).
+  See docs/permissions-and-elevation.md for the release signing commands.
+-->
+<plist version="1.0">
+<dict/>
+</plist>

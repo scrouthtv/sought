@@ -56,6 +56,9 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --no-deps -- -D warnings
 
+      - name: Check release build
+        run: cargo check --workspace --release
+
       - name: Verify screenshots are up to date
         if: runner.os == 'Linux'
         run: python3 docs/screenshots/verify.py
@@ -67,6 +70,36 @@ jobs:
           name: generated-screenshots
           path: docs/screenshots/*.png
           retention-days: 7
+
+  elevation-integration:
+    name: Elevation Integration (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Run Linux elevation integration example
+        if: runner.os == 'Linux'
+        run: |
+          cargo build -p sought-elevate --bin sought-helper
+          cargo run -p sought-elevate --example security_integration
+
+      - name: Run Windows elevation integration example
+        if: runner.os == 'Windows'
+        run: cargo run -p sought-elevate --example windows_security_integration
 
   docs-metric:
     name: Docs Metric (>= 2% changed lines)

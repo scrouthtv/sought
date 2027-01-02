@@ -1,6 +1,7 @@
+use crate::error::diagnose_permission_denied_with;
 use crate::{
     detect_mime_from_bytes, format_size, sort_entries, split_name_ext, DirWatchEvent, DirWatcher,
-    EntryKind, FileEntry, FileSystem, ReadSeek, WatchCallback,
+    EntryKind, FileEntry, FileSystem, FsAction, FsError, ReadSeek, WatchCallback,
 };
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
@@ -17,7 +18,9 @@ pub struct MockMeta {
     pub modified: Option<SystemTime>,
     pub is_symlink: bool,
     pub is_executable: bool,
+    pub mode: Option<u32>,
     pub readonly: bool,
+    pub owner: Option<(String, String)>,
 }
 
 #[derive(Default)]
@@ -41,6 +44,10 @@ struct MockState {
     sequential_files: HashMap<PathBuf, crate::MockSequentialFile>,
     meta: HashMap<PathBuf, MockMeta>,
     rename_calls: usize,
+    denied_read: HashSet<PathBuf>,
+    denied_write: HashSet<PathBuf>,
+    denied_delete: HashSet<PathBuf>,
+    denied_chmod: HashSet<PathBuf>,
 }
 
 /// Checkpoint for an injected staged-write failure or a concurrent test action.
@@ -137,6 +144,7 @@ pub struct MockFs {
     watchers: WatcherList,
     allow_rename: bool,
     expose_local_paths: bool,
+    elevated: bool,
     directory_read_hook: Option<Arc<DirectoryReadHook>>,
     write_hook: Option<Arc<MockWriteHook>>,
     directory_cursor_hook: Option<Arc<DirectoryCursorHook>>,
@@ -151,10 +159,97 @@ impl MockFs {
             watchers: Arc::new(Mutex::new(Vec::new())),
             allow_rename,
             expose_local_paths: false,
+            elevated: false,
             directory_read_hook: None,
             write_hook: None,
             directory_cursor_hook: None,
         }
+    }
+
+    /// Return a handle sharing the exact same in-memory state with permission checks bypassed,
+    /// simulating an elevated helper acting on the same filesystem in hermetic tests.
+    pub fn bypass_permissions_clone(&self) -> Arc<MockFs> {
+        Arc::new(Self {
+            state: Arc::clone(&self.state),
+            watchers: Arc::clone(&self.watchers),
+            allow_rename: self.allow_rename,
+            expose_local_paths: self.expose_local_paths,
+            elevated: true,
+            directory_read_hook: self.directory_read_hook.clone(),
+            directory_cursor_hook: self.directory_cursor_hook.clone(),
+            write_hook: self.write_hook.clone(),
+        })
+    }
+
+    /// Deny reading/listing `path` until accessed through an elevated clone.
+    pub fn deny_read(&self, path: impl Into<PathBuf>) {
+        self.state.lock().unwrap().denied_read.insert(path.into());
+    }
+
+    /// Deny creating/writing inside directory `path` (or overwriting file `path`).
+    pub fn deny_write(&self, path: impl Into<PathBuf>) {
+        self.state.lock().unwrap().denied_write.insert(path.into());
+    }
+
+    /// Deny deleting `path`.
+    pub fn deny_delete(&self, path: impl Into<PathBuf>) {
+        self.state.lock().unwrap().denied_delete.insert(path.into());
+    }
+
+    /// Deny changing permissions on `path`.
+    pub fn deny_chmod(&self, path: impl Into<PathBuf>) {
+        self.state.lock().unwrap().denied_chmod.insert(path.into());
+    }
+
+    /// Set simulated Unix mode bits for `path`.
+    pub fn set_mock_mode(&self, path: impl Into<PathBuf>, mode: u32) {
+        let path = path.into();
+        let mut state = self.state.lock().unwrap();
+        let entry = state.meta.entry(path).or_default();
+        entry.mode = Some(mode & 0o7777);
+    }
+
+    /// Set simulated `(owner, group)` names for `path`.
+    pub fn set_mock_owner(
+        &self,
+        path: impl Into<PathBuf>,
+        user: impl Into<String>,
+        group: impl Into<String>,
+    ) {
+        let path = path.into();
+        let mut state = self.state.lock().unwrap();
+        let entry = state.meta.entry(path).or_default();
+        entry.owner = Some((user.into(), group.into()));
+    }
+
+    fn denied(
+        state: &MockState,
+        action: FsAction,
+        path: &Path,
+        secondary: Option<&Path>,
+    ) -> FsError {
+        let detail = diagnose_permission_denied_with(action, path, secondary, |p| {
+            let Some(meta) = state.meta.get(p) else {
+                return String::new();
+            };
+            #[cfg(unix)]
+            let mode_str = meta.mode.map(unix_mode::to_string);
+            #[cfg(not(unix))]
+            let mode_str = meta.mode.map(|m| format!("{m:04o}"));
+            match (mode_str, &meta.owner) {
+                (Some(mode), Some((u, g))) => format!(" (mode {mode}, owned by {u}:{g})"),
+                (Some(mode), None) => format!(" (mode {mode})"),
+                (None, Some((u, g))) => format!(" (owned by {u}:{g})"),
+                (None, None) => String::new(),
+            }
+        });
+        FsError::permission_denied(
+            action,
+            path.to_path_buf(),
+            secondary.map(Path::to_path_buf),
+            detail,
+            "Permission denied (mock)",
+        )
     }
 
     /// Control whether [`FileSystem::local_path`] returns `Some(path)` for this mock backend.
@@ -294,13 +389,19 @@ impl MockFs {
         self.state.lock().unwrap().failed_move_listings.insert(path.into());
     }
 
-    fn rename(&self, src: &Path, dest: &Path, no_replace: bool) -> Result<bool, String> {
+    fn rename(&self, src: &Path, dest: &Path, no_replace: bool) -> Result<bool, FsError> {
         if !self.allow_rename {
             return Ok(false);
         }
         let mut state = self.state.lock().unwrap();
+        if !self.elevated && (state.denied_delete.contains(src)
+            || state.denied_write.contains(dest)
+            || src.parent().is_some_and(|parent| state.denied_write.contains(parent))
+            || dest.parent().is_some_and(|parent| state.denied_write.contains(parent))) {
+            return Err(Self::denied(&state, FsAction::Rename, src, Some(dest)));
+        }
         if no_replace && (state.files.contains_key(dest) || state.dirs.contains(dest)) {
-            return Err(format!("Destination changed: '{}'", dest.display()));
+            return Err(format!("Destination changed: '{}'", dest.display()).into());
         }
         state.rename_calls += 1;
 
@@ -373,7 +474,7 @@ impl MockFs {
             }
             return Ok(true);
         }
-        Err(format!("missing source: {}", src.display()))
+        Err(format!("missing source: {}", src.display()).into())
     }
 
     pub fn rename_calls(&self) -> usize {
@@ -440,6 +541,7 @@ fn mock_revision(revision: u64) -> crate::Revision {
 }
 
 struct MockStagedWrite {
+    mode: Option<u32>,
     fs: MockFs,
     path: PathBuf,
     buf: Vec<u8>,
@@ -471,6 +573,11 @@ impl Write for MockStagedWrite {
 }
 
 impl crate::StagedWrite for MockStagedWrite {
+    fn set_unix_mode(&mut self, mode: u32) -> Result<(), crate::LookupError> {
+        self.mode = Some(mode & 0o7777);
+        Ok(())
+    }
+
     fn commit(
         self: Box<Self>,
         expected: &crate::ExpectedDestination,
@@ -485,7 +592,7 @@ impl crate::StagedWrite for MockStagedWrite {
             return CommitOutcome::Failed(error);
         }
 
-        let Self { fs, path, buf } = *self;
+        let Self { fs, path, buf, mode } = *self;
         let mut state = fs.state.lock().unwrap();
         let destination = if state.meta.get(&path).is_some_and(|meta| meta.is_symlink) {
             WriteDestination::Other
@@ -504,6 +611,12 @@ impl crate::StagedWrite for MockStagedWrite {
         }
         state.files.insert(path.clone(), buf);
         state.meta.remove(&path);
+        if let Some(mode) = mode {
+            let meta = state.meta.entry(path.clone()).or_default();
+            meta.mode = Some(mode);
+            meta.readonly = mode & 0o222 == 0;
+            meta.is_executable = mode & 0o111 != 0;
+        }
         state.touch(&path);
         let revision = mock_revision(state.next_revision);
         drop(state);
@@ -576,7 +689,11 @@ impl FileSystem for MockFs {
             });
         metadata.revision = state.revisions.get(path).copied().map(mock_revision);
         metadata.modified = mock.and_then(|meta| meta.modified);
-        metadata.open_cost = crate::AccessCost::Cheap;
+        metadata.open_cost = if !self.elevated && state.denied_read.contains(path) {
+            crate::AccessCost::Expensive
+        } else {
+            crate::AccessCost::Cheap
+        };
         metadata.residency = crate::Residency::Resident;
         if let Some(&(cost, residency, special)) = state.preview_access.get(path) {
             metadata.open_cost = cost;
@@ -603,26 +720,33 @@ impl FileSystem for MockFs {
         crate::listing::vector_cursor(|| self.read_directory_unsorted(path), context)
     }
 
-    fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
+    fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
         let mut entries = self.read_directory_unsorted(path)?;
         sort_entries(&mut entries);
         Ok(entries)
     }
 
-    fn read_directory_unsorted(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
+    fn read_directory_unsorted(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
         if let Some(hook) = &self.directory_read_hook {
             hook(path);
         }
         let state = self.state.lock().unwrap();
+        if !self.elevated && state.denied_read.contains(path) {
+            return Err(Self::denied(&state, FsAction::ReadDir, path, None));
+        }
         if !state.dirs.contains(path) {
-            return Err(format!("not found: {}", path.display()));
+            return Err(FsError::NotFound {
+                path: path.to_path_buf(),
+                message: format!("not found: {}", path.display()),
+            });
         }
 
         let mut entries = Vec::new();
         if let Some(parent) = path.parent()
-            && parent != path {
-                entries.push(FileEntry::parent(parent.to_path_buf()));
-            }
+            && parent != path
+        {
+            entries.push(FileEntry::parent(parent.to_path_buf()));
+        }
 
         for dir in &state.dirs {
             if dir.parent() == Some(path) && dir != path {
@@ -638,6 +762,7 @@ impl FileSystem for MockFs {
                 } else {
                     EntryKind::Dir
                 };
+                let accessible = self.elevated || !state.denied_read.contains(dir);
                 entries.push(FileEntry {
                     name: stem,
                     ext,
@@ -650,6 +775,9 @@ impl FileSystem for MockFs {
                     attr_text: meta.map(|m| m.attr_text.clone()).unwrap_or_default(),
                     modified: meta.and_then(|m| m.modified),
                     mime_type: None,
+                    mode: meta.and_then(|m| m.mode),
+                    readonly: meta.is_some_and(|m| m.readonly),
+                    accessible,
                 });
             }
         }
@@ -669,6 +797,7 @@ impl FileSystem for MockFs {
                 } else {
                     EntryKind::File
                 };
+                let accessible = self.elevated || !state.denied_read.contains(file);
                 entries.push(FileEntry {
                     name: stem,
                     ext,
@@ -682,6 +811,9 @@ impl FileSystem for MockFs {
                     modified: meta.and_then(|m| m.modified),
                     // Match LocalFs: MIME detection runs asynchronously in the UI layer.
                     mime_type: None,
+                    mode: meta.and_then(|m| m.mode),
+                    readonly: meta.is_some_and(|m| m.readonly),
+                    accessible,
                 });
             }
         }
@@ -698,20 +830,32 @@ impl FileSystem for MockFs {
         self.state.lock().unwrap().dirs.contains(path)
     }
 
-    fn file_size(&self, path: &Path) -> Result<u64, String> {
+    fn file_size(&self, path: &Path) -> Result<u64, FsError> {
         self.state
             .lock()
             .unwrap()
             .files
             .get(path)
             .map(|b| b.len() as u64)
-            .ok_or_else(|| format!("missing file: {}", path.display()))
+            .ok_or_else(|| FsError::NotFound {
+                path: path.to_path_buf(),
+                message: format!("missing file: {}", path.display()),
+            })
     }
 
-    fn create_dir(&self, path: &Path) -> Result<(), String> {
+    fn create_dir(&self, path: &Path) -> Result<(), FsError> {
         let mut state = self.state.lock().unwrap();
+        if !self.elevated
+            && (state.denied_write.contains(path)
+                || path.parent().is_some_and(|p| state.denied_write.contains(p)))
+        {
+            return Err(Self::denied(&state, FsAction::CreateDir, path, None));
+        }
         if state.dirs.contains(path) || state.files.contains_key(path) {
-            return Err(format!("already exists: {}", path.display()));
+            return Err(FsError::AlreadyExists {
+                path: path.to_path_buf(),
+                message: format!("already exists: {}", path.display()),
+            });
         }
         state.dirs.insert(path.to_path_buf());
         state.touch(path);
@@ -722,10 +866,19 @@ impl FileSystem for MockFs {
         Ok(())
     }
 
-    fn create_file(&self, path: &Path) -> Result<(), String> {
+    fn create_file(&self, path: &Path) -> Result<(), FsError> {
         let mut state = self.state.lock().unwrap();
+        if !self.elevated
+            && (state.denied_write.contains(path)
+                || path.parent().is_some_and(|p| state.denied_write.contains(p)))
+        {
+            return Err(Self::denied(&state, FsAction::CreateFile, path, None));
+        }
         if state.dirs.contains(path) || state.files.contains_key(path) {
-            return Err(format!("already exists: {}", path.display()));
+            return Err(FsError::AlreadyExists {
+                path: path.to_path_buf(),
+                message: format!("already exists: {}", path.display()),
+            });
         }
         state.files.insert(path.to_path_buf(), Vec::new());
         state.touch(path);
@@ -748,6 +901,10 @@ impl FileSystem for MockFs {
             crate::ByteSourceHints::from,
         );
         let state = self.state.lock().unwrap();
+        if !self.elevated && state.denied_read.contains(path) {
+            return Err(Self::denied(&state, FsAction::OpenRead, path, None).into());
+        }
+
         let data = state.files.get(path).cloned().ok_or_else(|| {
             crate::LookupError::new(
                 crate::LookupErrorKind::Other,
@@ -764,8 +921,12 @@ impl FileSystem for MockFs {
         ))
     }
 
-    fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, String> {
+    fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, FsError> {
         let state = self.state.lock().unwrap();
+        if !self.elevated && state.denied_read.contains(path) {
+            return Err(Self::denied(&state, FsAction::OpenRead, path, None));
+        }
+
         if state.sequential_files.contains_key(path) {
             return Err("Use the byte-source interface for a one-shot mock stream".into());
         }
@@ -773,12 +934,19 @@ impl FileSystem for MockFs {
             .files
             .get(path)
             .cloned()
-            .ok_or_else(|| format!("missing file: {}", path.display()))?;
+            .ok_or_else(|| FsError::NotFound {
+                path: path.to_path_buf(),
+                message: format!("missing file: {}", path.display()),
+            })?;
         Ok(Box::new(Cursor::new(data)))
     }
 
-    fn open_read_seek(&self, path: &Path) -> Result<Option<Box<dyn ReadSeek>>, String> {
+    fn open_read_seek(&self, path: &Path) -> Result<Option<Box<dyn ReadSeek>>, FsError> {
         let state = self.state.lock().unwrap();
+        if !self.elevated && state.denied_read.contains(path) {
+            return Err(Self::denied(&state, FsAction::OpenRead, path, None));
+        }
+
         if state.sequential_files.contains_key(path) {
             return Ok(None);
         }
@@ -786,14 +954,26 @@ impl FileSystem for MockFs {
             .files
             .get(path)
             .cloned()
-            .ok_or_else(|| format!("missing file: {}", path.display()))?;
+            .ok_or_else(|| FsError::NotFound {
+                path: path.to_path_buf(),
+                message: format!("missing file: {}", path.display()),
+            })?;
         Ok(Some(Box::new(Cursor::new(data))))
     }
 
-    fn create_write(&self, path: &Path) -> Result<Box<dyn Write + Send>, String> {
+    fn create_write(&self, path: &Path) -> Result<Box<dyn Write + Send>, FsError> {
         let mut state = self.state.lock().unwrap();
+        if !self.elevated
+            && (state.denied_write.contains(path)
+                || path.parent().is_some_and(|p| state.denied_write.contains(p)))
+        {
+            return Err(Self::denied(&state, FsAction::CreateWrite, path, None));
+        }
         if state.dirs.contains(path) || state.files.contains_key(path) {
-            return Err(format!("already exists: {}", path.display()));
+            return Err(FsError::AlreadyExists {
+                path: path.to_path_buf(),
+                message: format!("already exists: {}", path.display()),
+            });
         }
         state.files.insert(path.to_path_buf(), Vec::new());
         state.touch(path);
@@ -815,6 +995,15 @@ impl FileSystem for MockFs {
         context: &crate::RequestContext,
     ) -> Result<Box<dyn crate::StagedWrite>, crate::LookupError> {
         context.check_cancelled()?;
+        if !self.elevated {
+            let state = self.state.lock().unwrap();
+            if state.denied_write.contains(path)
+                || path.parent().is_some_and(|parent| state.denied_write.contains(parent))
+            {
+                return Err(Self::denied(&state, FsAction::CreateWrite, path, None).into());
+            }
+        }
+
         if let Some(MockWriteFault::Fail(error)) = self
             .write_hook
             .as_ref()
@@ -823,21 +1012,31 @@ impl FileSystem for MockFs {
             return Err(error);
         }
         Ok(Box::new(MockStagedWrite {
+            mode: None,
             fs: self.clone(),
             path: path.to_path_buf(),
             buf: Vec::new(),
         }))
     }
 
-    fn remove_file(&self, path: &Path) -> Result<(), String> {
+    fn remove_file(&self, path: &Path) -> Result<(), FsError> {
         let mut state = self.state.lock().unwrap();
+        if !self.elevated
+            && (state.denied_delete.contains(path)
+                || path.parent().is_some_and(|p| state.denied_delete.contains(p)))
+        {
+            return Err(Self::denied(&state, FsAction::RemoveFile, path, None));
+        }
         state.meta.remove(path);
         state.revisions.remove(path);
         let removed = state
             .files
             .remove(path)
             .map(|_| ())
-            .ok_or_else(|| format!("missing file: {}", path.display()));
+            .ok_or_else(|| FsError::NotFound {
+                path: path.to_path_buf(),
+                message: format!("missing file: {}", path.display()),
+            });
         drop(state);
         if removed.is_ok()
             && let Some(parent) = path.parent()
@@ -847,10 +1046,19 @@ impl FileSystem for MockFs {
         removed
     }
 
-    fn remove_dir_all(&self, path: &Path) -> Result<(), String> {
+    fn remove_dir_all(&self, path: &Path) -> Result<(), FsError> {
         let mut state = self.state.lock().unwrap();
+        if !self.elevated
+            && (state.denied_delete.contains(path)
+                || path.parent().is_some_and(|p| state.denied_delete.contains(p)))
+        {
+            return Err(Self::denied(&state, FsAction::RemoveDir, path, None));
+        }
         if !state.dirs.contains(path) {
-            return Err(format!("missing dir: {}", path.display()));
+            return Err(FsError::NotFound {
+                path: path.to_path_buf(),
+                message: format!("missing dir: {}", path.display()),
+            });
         }
         state.dirs.retain(|d| !d.starts_with(path));
         state.files.retain(|f, _| !f.starts_with(path));
@@ -863,27 +1071,36 @@ impl FileSystem for MockFs {
         Ok(())
     }
 
-    fn list_move_source(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
+    fn list_move_source(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
         if self.state.lock().unwrap().failed_move_listings.contains(path) {
             return Err("Mock move listing interrupted".into());
         }
         self.read_directory_unsorted(path)
     }
 
-    fn move_source_stamp(&self, path: &Path) -> Result<Option<crate::MoveSourceStamp>, String> {
+    fn move_source_stamp(&self, path: &Path) -> Result<Option<crate::MoveSourceStamp>, FsError> {
         Ok(self.state.lock().unwrap().stamp(path))
     }
 
-    fn remove_copied_source(&self, path: &Path, expected: &crate::MoveSourceStamp) -> Result<(), String> {
+    fn remove_copied_source(&self, path: &Path, expected: &crate::MoveSourceStamp) -> Result<(), FsError> {
         let mut state = self.state.lock().unwrap();
+        if !self.elevated && (state.denied_delete.contains(path)
+            || path.parent().is_some_and(|parent| state.denied_write.contains(parent))) {
+            let action = if expected.directory {
+                FsAction::RemoveDir
+            } else {
+                FsAction::RemoveFile
+            };
+            return Err(Self::denied(&state, action, path, None));
+        }
         if state.stamp(path).as_ref() != Some(expected) {
-            return Err(format!("Source changed: '{}'", path.display()));
+            return Err(format!("Source changed: '{}'", path.display()).into());
         }
         if expected.directory {
             if state.dirs.iter().chain(state.files.keys()).any(|child| {
                 child != path && child.starts_with(path)
             }) {
-                return Err(format!("Source directory is no longer empty: '{}'", path.display()));
+                return Err(format!("Source directory is no longer empty: '{}'", path.display()).into());
             }
             state.dirs.remove(path);
         } else {
@@ -896,6 +1113,51 @@ impl FileSystem for MockFs {
             notify_watchers(&self.watchers, parent);
         }
         Ok(())
+    }
+
+    fn set_permissions(&self, path: &Path, mode: u32) -> Result<(), FsError> {
+        let mut state = self.state.lock().unwrap();
+        if !self.elevated && state.denied_chmod.contains(path) {
+            return Err(Self::denied(&state, FsAction::SetPermissions, path, None));
+        }
+        if !state.dirs.contains(path) && !state.files.contains_key(path) {
+            return Err(FsError::NotFound {
+                path: path.to_path_buf(),
+                message: format!("missing entry: {}", path.display()),
+            });
+        }
+        let entry = state.meta.entry(path.to_path_buf()).or_default();
+        entry.mode = Some(mode & 0o7777);
+        Ok(())
+    }
+
+    fn set_readonly(&self, path: &Path, readonly: bool) -> Result<(), FsError> {
+        let mut state = self.state.lock().unwrap();
+        if !self.elevated && state.denied_chmod.contains(path) {
+            return Err(Self::denied(&state, FsAction::SetPermissions, path, None));
+        }
+        if !state.dirs.contains(path) && !state.files.contains_key(path) {
+            return Err(FsError::NotFound {
+                path: path.to_path_buf(),
+                message: format!("missing entry: {}", path.display()),
+            });
+        }
+        let entry = state.meta.entry(path.to_path_buf()).or_default();
+        entry.readonly = readonly;
+        Ok(())
+    }
+
+    fn get_mode(&self, path: &Path) -> Option<u32> {
+        self.state.lock().unwrap().meta.get(path).and_then(|m| m.mode)
+    }
+
+    fn stat_owner(&self, path: &Path) -> Option<(String, String)> {
+        self.state
+            .lock()
+            .unwrap()
+            .meta
+            .get(path)
+            .and_then(|m| m.owner.clone())
     }
 
     fn local_path(&self, path: &Path) -> Option<PathBuf> {
@@ -932,22 +1194,23 @@ impl FileSystem for MockFs {
             return Some(mime);
         }
         let state = self.state.lock().unwrap();
-        let sample = (!state.sequential_files.contains_key(path))
+        let sample = ((self.elevated || !state.denied_read.contains(path))
+            && !state.sequential_files.contains_key(path))
             .then(|| state.files.get(path))
             .flatten()
             .map(|bytes| &bytes[..bytes.len().min(512)]);
         detect_mime_from_bytes(raw_name, sample, false, is_executable)
     }
 
-    fn try_rename(&self, src: &Path, dest: &Path) -> Result<bool, String> {
+    fn try_rename(&self, src: &Path, dest: &Path) -> Result<bool, FsError> {
         self.rename(src, dest, false)
     }
 
     fn try_rename_noreplace(&self, src: &Path, dest: &Path) -> Result<bool, crate::LookupError> {
         self.rename(src, dest, true)
-            .map_err(|detail| crate::LookupError::new(crate::LookupErrorKind::Other, detail))
+            .map_err(Into::into)
     }
-    fn stat_entry(&self, path: &Path) -> Result<FileEntry, String> {
+    fn stat_entry(&self, path: &Path) -> Result<FileEntry, FsError> {
         let state = self.state.lock().unwrap();
         let raw_name = path
             .file_name()
@@ -955,6 +1218,7 @@ impl FileSystem for MockFs {
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
         let meta = state.meta.get(path);
         let is_symlink = meta.is_some_and(|m| m.is_symlink);
+        let accessible = self.elevated || !state.denied_read.contains(path);
 
         if state.dirs.contains(path) {
             let kind = if is_symlink {
@@ -975,6 +1239,9 @@ impl FileSystem for MockFs {
                 attr_text: meta.map(|m| m.attr_text.clone()).unwrap_or_default(),
                 modified: meta.and_then(|m| m.modified),
                 mime_type: None,
+                mode: meta.and_then(|m| m.mode),
+                readonly: meta.is_some_and(|m| m.readonly),
+                accessible,
             });
         }
         if let Some(bytes) = state.files.get(path) {
@@ -997,9 +1264,15 @@ impl FileSystem for MockFs {
                 attr_text: meta.map(|m| m.attr_text.clone()).unwrap_or_default(),
                 modified: meta.and_then(|m| m.modified),
                 mime_type: None,
+                mode: meta.and_then(|m| m.mode),
+                readonly: meta.is_some_and(|m| m.readonly),
+                accessible,
             });
         }
-        Err(format!("missing entry: {}", path.display()))
+        Err(FsError::NotFound {
+            path: path.to_path_buf(),
+            message: format!("missing entry: {}", path.display()),
+        })
     }
 }
 
@@ -1050,5 +1323,61 @@ mod tests {
         assert_eq!(fs.active_watch_count(), 0);
         fs.create_file(Path::new("/watched/c.txt")).unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn mock_fs_permission_denial_and_elevated_bypass() {
+        let fs = Arc::new(MockFs::new(true));
+        fs.add_file("/secret/data.txt", b"top-secret".as_slice());
+        fs.deny_read("/secret");
+        fs.deny_write("/secret");
+        fs.deny_delete("/secret/data.txt");
+        fs.deny_chmod("/secret/data.txt");
+        fs.set_mock_mode("/secret/data.txt", 0o600);
+        fs.set_mock_owner("/secret/data.txt", "root", "root");
+
+        assert!(fs.read_directory(Path::new("/secret")).unwrap_err().is_permission_denied());
+        assert!(fs.create_file(Path::new("/secret/new.txt")).unwrap_err().is_permission_denied());
+        assert!(fs.remove_file(Path::new("/secret/data.txt")).unwrap_err().is_permission_denied());
+        assert!(fs.set_permissions(Path::new("/secret/data.txt"), 0o644).unwrap_err().is_permission_denied());
+
+        let elevated = fs.bypass_permissions_clone();
+        assert!(elevated.read_directory(Path::new("/secret")).is_ok());
+        assert!(elevated.create_file(Path::new("/secret/new.txt")).is_ok());
+        assert!(elevated.set_permissions(Path::new("/secret/data.txt"), 0o644).is_ok());
+        assert_eq!(fs.get_mode(Path::new("/secret/data.txt")), Some(0o644));
+        assert_eq!(
+            fs.stat_owner(Path::new("/secret/data.txt")),
+            Some(("root".into(), "root".into()))
+        );
+    }
+
+    #[test]
+    fn mock_fs_denied_never_reads_host_metadata() {
+        let fs = MockFs::new(true);
+        // "/" exists on every Unix host with real mode/owner metadata; MockFs must NOT probe it.
+        fs.deny_read("/");
+        let err = fs.read_directory(Path::new("/")).unwrap_err();
+        let detail = match err {
+            FsError::PermissionDenied { detail, .. } => detail,
+            other => panic!("expected PermissionDenied, got {other:?}"),
+        };
+        assert!(
+            !detail.contains("owned by") && !detail.contains("mode "),
+            "MockFs::denied leaked host metadata: {detail}"
+        );
+
+        // When mock metadata is configured, MockFs::denied reports only the simulated values.
+        fs.set_mock_mode("/", 0o700);
+        fs.set_mock_owner("/", "mockuser", "mockgroup");
+        let err2 = fs.read_directory(Path::new("/")).unwrap_err();
+        let detail2 = match err2 {
+            FsError::PermissionDenied { detail, .. } => detail,
+            other => panic!("expected PermissionDenied, got {other:?}"),
+        };
+        assert!(
+            detail2.contains("mockuser:mockgroup"),
+            "expected simulated mock owner in detail, got: {detail2}"
+        );
     }
 }

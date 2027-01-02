@@ -5,9 +5,9 @@ use crate::icons::ResolvedIcons;
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::Task;
 use sought_config::SessionState;
-use sought_fs::{EntryKind, detect_mime_from_bytes};
+use sought_fs::{EntryKind, FsError, detect_mime_from_bytes};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -628,26 +628,36 @@ impl Sought {
         self.open_entry_layer(entry.path, false)
     }
 
+    pub(super) fn can_retry_local_create(&self, side: Side, tab_id: u64, origin: &Arc<dyn sought_fs::FileSystem>, target: &Path) -> bool {
+        self.panel_tabs(side).find_tab(tab_id).is_some_and(|tab| {
+            Arc::ptr_eq(&tab.fs, origin) && target.parent() == Some(tab.cwd.as_path())
+                && origin.local_path(target).as_deref() == Some(target)
+        })
+    }
+
     pub(super) fn handle_create_dir_finished(
         &mut self,
         side: Side,
         tab_id: u64,
+        target: PathBuf,
         name: String,
-        result: Result<(), String>,
+        outcome: (super::message::FsRef, bool, Result<(), FsError>),
     ) -> Task<Message> {
+        let (origin, elevated, result) = outcome;
+        if self.panel_tabs(side).find_tab(tab_id).is_none_or(|tab| !Arc::ptr_eq(&tab.fs, &origin.0)) {
+            return Task::none();
+        }
         match result {
             Ok(()) => {
-                let Some(target) = self
-                    .panel_tabs(side)
-                    .find_tab(tab_id)
-                    .map(|t| t.cwd.clone())
-                else {
+                let Some(parent) = target.parent().filter(|parent| {
+                    self.panel_tabs(side).find_tab(tab_id).is_some_and(|tab| tab.cwd == *parent)
+                }) else {
                     return Task::none();
                 };
                 self.start_load_tab(
                     side,
                     tab_id,
-                    target,
+                    parent.to_path_buf(),
                     LoadMode::Reload {
                         select_name: Some(name),
                         scroll_into_view: true,
@@ -657,7 +667,21 @@ impl Sought {
             }
             Err(err) => {
                 if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) {
-                    tab.error = Some(err);
+                    tab.error = Some(err.to_string());
+                }
+                if !elevated && err.is_permission_denied() && self.can_retry_local_create(side, tab_id, &origin.0, &target) {
+                    let summary = format!("Creating folder '{}' requires elevated privileges.", target.display());
+                    return self.prompt_elevation(
+                        super::elevation::PendingElevation::CreateDir {
+                            origin,
+                            side,
+                            tab_id,
+                            target,
+                            name,
+                        },
+                        summary,
+                        &err,
+                    );
                 }
                 Task::none()
             }
@@ -670,10 +694,23 @@ impl Sought {
         tab_id: u64,
         target: PathBuf,
         name: String,
-        result: Result<(), String>,
+        outcome: (super::message::FsRef, bool, Result<(), FsError>),
     ) -> Task<Message> {
+        let (origin, elevated, result) = outcome;
+        if self.panel_tabs(side).find_tab(tab_id).is_none_or(|tab| !Arc::ptr_eq(&tab.fs, &origin.0)) {
+            return Task::none();
+        }
         match result {
             Ok(()) => {
+                let still_in_parent = self
+                    .panel_tabs(side)
+                    .find_tab(tab_id)
+                    .is_some_and(|t| target.parent() == Some(t.cwd.as_path()));
+                if still_in_parent
+                    && let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id)
+                {
+                    tab.error = None;
+                }
                 let tab = self.panel_tabs(side).find_tab(tab_id);
                 let local_target = tab.and_then(|t| t.fs.local_path(&target));
                 let edit_task = if let Some(local_path) = local_target {
@@ -682,7 +719,9 @@ impl Sought {
                 } else {
                     Task::none()
                 };
-                let reload_task = if let Some(cwd) = tab.map(|t| t.cwd.clone()) {
+                let reload_task = if still_in_parent
+                    && let Some(cwd) = tab.map(|t| t.cwd.clone())
+                {
                     self.start_load_tab(
                         side,
                         tab_id,
@@ -700,20 +739,25 @@ impl Sought {
             }
             Err(err) => {
                 if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) {
-                    tab.error = Some(err);
+                    tab.error = Some(err.to_string());
+                }
+                if !elevated && err.is_permission_denied() && self.can_retry_local_create(side, tab_id, &origin.0, &target) {
+                    let summary = format!("Creating file '{}' requires elevated privileges.", target.display());
+                    return self.prompt_elevation(
+                        super::elevation::PendingElevation::CreateFile {
+                            origin,
+                            side,
+                            tab_id,
+                            target,
+                            name,
+                        },
+                        summary,
+                        &err,
+                    );
                 }
                 Task::none()
             }
         }
-    }
-
-    pub(super) fn handle_delete_finished(&mut self, error: Option<String>) -> Task<Message> {
-        self.active_panel_mut().select_none();
-        let has_err = error.is_some();
-        if let Some(err) = error {
-            self.active_panel_mut().error = Some(err);
-        }
-        self.reload_all_tabs(has_err, None)
     }
 }
 

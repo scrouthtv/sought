@@ -13,6 +13,7 @@ Keep core domain crates GUI-free and cross-platform (Linux Wayland/X11, Windows,
 | `crates/sought-fs` | `FileSystem` trait, `LocalFs`, `MockFs`, sorting, wildcard filtering, MIME detection, formatting, background `ops`. Zero GUI dependencies. |
 | `crates/sought-config` | TOML `Config` / `SessionState` schemas, `ConfigStore` / `SessionStore` traits, `Memory*Store`, unknown-key validation. Zero GUI dependencies. |
 | `crates/sought-theme` | Toolkit-agnostic `AppPalette`, KDE `kdeglobals`/`.colors` parsing, `dark-light` fallback. Zero GUI dependencies. |
+| `crates/sought-elevate` | Hardened elevated helper (`sought-helper`), allowlisted binary IPC, `SafeElevatedFs`, `ElevatedFs`, `ElevationManager`, `MockElevationManager`. Zero GUI dependencies. |
 | `crates/sought-ui` | `iced` 0.14 multi-window daemon (`sought`), library target (`lib.rs`), panels, menus, dialogs, context menu, icons, launcher, DnD bridge, E2E tests, screenshot generator. |
 
 When introducing new features that don't match an existing crate, consider creating a new crate.
@@ -59,7 +60,7 @@ cargo run -r -p sought-ui --quiet
 
 ### 1. Hermetic Tests — Never Touch Host Files or Spawn OS Processes
 - `cargo test` must **never** read/write the user's local filesystem (`~/.config/sought`, real directories, disk MIME sniffing, OS icon lookups) or spawn external processes.
-- Any new OS/IO integration must live behind a trait injected via `AppDeps` (`crates/sought-ui/src/app/mod.rs`) with a matching in-memory mock/noop implementation (`MockFs`, `MemoryConfigStore`, `MemorySessionStore`, `MockLauncher`, `NoopDndPlatform`, `IconSet::embedded`).
+- Any new OS/IO integration must live behind a trait injected via `AppDeps` (`crates/sought-ui/src/app/mod.rs`) with a matching in-memory mock/noop implementation (`MockFs`, `MemoryConfigStore`, `MemorySessionStore`, `MockLauncher`, `NoopDndPlatform`, `MockElevationManager`, `IconSet::embedded`).
 - In non-local/mock code paths, call `fs.detect_mime(...)` (via `FileSystem::detect_mime`) or `sought_fs::detect_mime_from_bytes` — never perform direct `std::fs` MIME sniffing outside `LocalFs`.
 
 ### 2. Docs and Screenshots
@@ -102,7 +103,7 @@ cargo run -r -p sought-ui --quiet
 
 ### 9. Group Concerns in `struct Sought`
 - Do **not** add new flat fields directly to `struct Sought` (`crates/sought-ui/src/app/mod.rs`) when they belong to a cohesive subsystem.
-- Place new state and its public accessors on the matching grouped struct instead — `windows: WindowState` (including `options: OptionsState`), `dnd: DndState`, `menus: MenuState`, `pointer: PointerState`, `appearance: Appearance`, or `CoalescedWriter<S>` — or introduce a new focused struct when adding a distinct concern.
+- Place new state and its public accessors on the matching grouped struct instead — `windows: WindowState` (including `options: OptionsState`), `elevation: ElevationState`, `dnd: DndState`, `menus: MenuState`, `pointer: PointerState`, `appearance: Appearance`, or `CoalescedWriter<S>` — or introduce a new focused struct when adding a distinct concern.
 
 ---
 
@@ -117,4 +118,5 @@ cargo run -r -p sought-ui --quiet
 | Right-click hold trigger, floating overlay, adding context menu items | [`docs/context-menu.md`](docs/context-menu.md) |
 | In-app & cross-app DnD (Wayland, X11, Windows, macOS) | [`docs/drag-and-drop.md`](docs/drag-and-drop.md) |
 | Cross-platform OS icon lookup, MIME detection, `papirus-icons` | [`docs/icons.md`](docs/icons.md) |
+| Structured `FsError`, `sought-elevate` helper security model, interactive elevation UI | [`docs/permissions-and-elevation.md`](docs/permissions-and-elevation.md) |
 | Secondary window lifecycle, focus/select-all, dialog button styles, Enter/Escape | [`docs/windows-and-dialogs.md`](docs/windows-and-dialogs.md) |

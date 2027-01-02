@@ -257,6 +257,9 @@ fn capture_main_screen(palette: AppPalette, output_path: &Path) {
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
+        elevation_manager: std::sync::Arc::new(sought_elevate::MockElevationManager::new(
+            std::sync::Arc::new(sought_fs::MockFs::new(true)),
+        )),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,
@@ -322,6 +325,9 @@ fn capture_console_screenshot(
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
+        elevation_manager: std::sync::Arc::new(sought_elevate::MockElevationManager::new(
+            std::sync::Arc::new(sought_fs::MockFs::new(true)),
+        )),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,
@@ -387,6 +393,9 @@ fn capture_quick_view_code(palette: AppPalette, output_path: &Path) {
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
+        elevation_manager: std::sync::Arc::new(sought_elevate::MockElevationManager::new(
+            std::sync::Arc::new(sought_fs::MockFs::new(true)),
+        )),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,
@@ -452,6 +461,9 @@ fn capture_preview_image_window(palette: AppPalette, image_bytes: Vec<u8>, outpu
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
+        elevation_manager: std::sync::Arc::new(sought_elevate::MockElevationManager::new(
+            std::sync::Arc::new(sought_fs::MockFs::new(true)),
+        )),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,
@@ -532,6 +544,9 @@ fn capture_conflict_dialog(palette: AppPalette, output_path: &Path) {
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
+        elevation_manager: std::sync::Arc::new(sought_elevate::MockElevationManager::new(
+            std::sync::Arc::new(sought_fs::MockFs::new(true)),
+        )),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,
@@ -603,6 +618,9 @@ fn capture_options_color_window(palette: AppPalette, output_path: &Path) {
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(MockClipboard::new()),
         drive_manager: showcase_drive_manager(),
+        elevation_manager: std::sync::Arc::new(sought_elevate::MockElevationManager::new(
+            std::sync::Arc::new(sought_fs::MockFs::new(true)),
+        )),
         palette,
         icons: IconSet::embedded(palette.is_dark),
         window_size: SCREENSHOT_SIZE,

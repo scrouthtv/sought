@@ -142,16 +142,19 @@ impl LookupError {
     }
 
     pub(crate) fn from_io(error: io::Error) -> Self {
-        let kind = match error.kind() {
-            io::ErrorKind::PermissionDenied => LookupErrorKind::PermissionDenied,
-            io::ErrorKind::Unsupported => LookupErrorKind::Unsupported,
-            io::ErrorKind::ReadOnlyFilesystem => LookupErrorKind::ReadOnly,
-            io::ErrorKind::NotConnected
-            | io::ErrorKind::NetworkUnreachable
-            | io::ErrorKind::HostUnreachable
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::TimedOut => LookupErrorKind::Offline,
-            _ => LookupErrorKind::Other,
+        let kind = if crate::error::is_io_permission_denied(&error) {
+            LookupErrorKind::PermissionDenied
+        } else {
+            match error.kind() {
+                io::ErrorKind::Unsupported => LookupErrorKind::Unsupported,
+                io::ErrorKind::ReadOnlyFilesystem => LookupErrorKind::ReadOnly,
+                io::ErrorKind::NotConnected
+                | io::ErrorKind::NetworkUnreachable
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::TimedOut => LookupErrorKind::Offline,
+                _ => LookupErrorKind::Other,
+            }
         };
         Self::new(kind, error.to_string())
     }
@@ -352,7 +355,7 @@ mod tests {
             self.0.lookup_metadata(path, context)
         }
 
-        fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
+        fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, crate::FsError> {
             self.0.read_directory(path)
         }
 
@@ -364,11 +367,11 @@ mod tests {
             self.0.is_dir(path)
         }
 
-        fn file_size(&self, path: &Path) -> Result<u64, String> {
+        fn file_size(&self, path: &Path) -> Result<u64, crate::FsError> {
             self.0.file_size(path)
         }
 
-        fn open_read(&self, _path: &Path) -> Result<Box<dyn Read + Send>, String> {
+        fn open_read(&self, _path: &Path) -> Result<Box<dyn Read + Send>, crate::FsError> {
             Ok(Box::new(Cursor::new(b"readable")))
         }
     }

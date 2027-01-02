@@ -300,7 +300,10 @@ pub struct PanelState {
     pub loading: bool,
     pub locked: bool,
     pub(crate) generation: u64,
+    pub(crate) nav_generation: u64,
     pub(super) icon_work: PanelIconWork,
+    pub(super) elevated_read_roots: Vec<PathBuf>,
+    pub(super) protected_listing: bool,
     pub(super) stale: bool,
     pub listing_status: ListingStatus,
     pub(super) listing_revision: u64,
@@ -348,7 +351,10 @@ impl PanelState {
             loading: false,
             locked: false,
             generation: 0,
+            nav_generation: 0,
             icon_work: PanelIconWork::default(),
+            elevated_read_roots: Vec::new(),
+            protected_listing: false,
             stale: false,
             listing_status: ListingStatus::Incomplete,
             listing_revision: 0,
@@ -365,7 +371,8 @@ impl PanelState {
     }
 
     fn duplicate_from(other: &Self, scroll_id: &'static str) -> Self {
-        Self {
+        let protected = other.protected_listing;
+        let mut duplicate = Self {
             id: next_tab_id(),
             fs: Arc::clone(&other.fs),
             cwd: other.cwd.clone(),
@@ -390,10 +397,13 @@ impl PanelState {
             loading: false,
             locked: false,
             generation: 0,
+            nav_generation: 0,
             icon_work: PanelIconWork {
                 sniffed_paths: other.icon_work.sniffed_paths.clone(),
                 ..PanelIconWork::default()
             },
+            elevated_read_roots: Vec::new(),
+            protected_listing: false,
             stale: false,
             listing_status: if other.listing_status == ListingStatus::Partial {
                 ListingStatus::Incomplete
@@ -410,7 +420,12 @@ impl PanelState {
             viewport_height: other.viewport_height,
             row_height: other.row_height,
             last_page_move: None,
+        };
+        if protected {
+            duplicate.clear_protected_listing();
+            duplicate.listing_status = ListingStatus::Unavailable;
         }
+        duplicate
     }
 
     /// Persist the current location, including unresolved or mounted layers.
@@ -530,7 +545,9 @@ impl PanelState {
     }
 
     pub(super) fn clear_protected_listing(&mut self) {
+        self.protected_listing = false;
         self.generation = self.generation.wrapping_add(1);
+        self.nav_generation = self.nav_generation.wrapping_add(1);
         self.listing_revision = self.listing_revision.wrapping_add(1);
         self.cancel_background_mime();
         self.icon_work = PanelIconWork::default();
@@ -1365,6 +1382,29 @@ impl PanelState {
             AbsoluteOffset { x: 0.0, y: 0.0 },
         )
     }
+
+    pub(super) fn grant_elevated_read_root(&mut self, root: PathBuf) {
+        if !self.elevated_read_roots.iter().any(|r| r == &root) {
+            self.elevated_read_roots.push(root);
+        }
+    }
+
+    pub fn has_elevated_read_for(&self, path: &Path) -> bool {
+        !path.components().any(|part| part == std::path::Component::ParentDir)
+            && self.elevated_read_roots.iter().any(|root| path.starts_with(root))
+    }
+
+    pub(super) fn clear_elevated_read_roots(&mut self) {
+        let protected = self.protected_listing;
+        if self.directory_load.as_ref().is_some_and(|load| load.is_elevated()) {
+            self.cancel_directory_load();
+        }
+        self.elevated_read_roots.clear();
+        if protected {
+            self.clear_protected_listing();
+            self.listing_status = ListingStatus::Unavailable;
+        }
+    }
 }
 
 /// No OS paths or mutations are available while a saved provider is unresolved.
@@ -1372,21 +1412,21 @@ struct UnavailableFs;
 
 const UNAVAILABLE_LOCATION: &str = "Saved location unavailable";
 
-fn unavailable<T>() -> Result<T, String> {
+fn unavailable<T>() -> Result<T, sought_fs::FsError> {
     Err(UNAVAILABLE_LOCATION.into())
 }
 
 impl FileSystem for UnavailableFs {
-    fn read_directory(&self, _path: &Path) -> Result<Vec<FileEntry>, String> { unavailable() }
+    fn read_directory(&self, _path: &Path) -> Result<Vec<FileEntry>, sought_fs::FsError> { unavailable() }
     fn exists(&self, _path: &Path) -> bool { false }
     fn is_dir(&self, _path: &Path) -> bool { false }
-    fn file_size(&self, _path: &Path) -> Result<u64, String> { unavailable() }
-    fn open_read(&self, _path: &Path) -> Result<Box<dyn std::io::Read + Send>, String> { unavailable() }
-    fn create_dir(&self, _path: &Path) -> Result<(), String> { unavailable() }
-    fn create_file(&self, _path: &Path) -> Result<(), String> { unavailable() }
-    fn create_write(&self, _path: &Path) -> Result<Box<dyn std::io::Write + Send>, String> { unavailable() }
-    fn remove_file(&self, _path: &Path) -> Result<(), String> { unavailable() }
-    fn remove_dir_all(&self, _path: &Path) -> Result<(), String> { unavailable() }
+    fn file_size(&self, _path: &Path) -> Result<u64, sought_fs::FsError> { unavailable() }
+    fn open_read(&self, _path: &Path) -> Result<Box<dyn std::io::Read + Send>, sought_fs::FsError> { unavailable() }
+    fn create_dir(&self, _path: &Path) -> Result<(), sought_fs::FsError> { unavailable() }
+    fn create_file(&self, _path: &Path) -> Result<(), sought_fs::FsError> { unavailable() }
+    fn create_write(&self, _path: &Path) -> Result<Box<dyn std::io::Write + Send>, sought_fs::FsError> { unavailable() }
+    fn remove_file(&self, _path: &Path) -> Result<(), sought_fs::FsError> { unavailable() }
+    fn remove_dir_all(&self, _path: &Path) -> Result<(), sought_fs::FsError> { unavailable() }
 }
 
 /// Collection of open tabs belonging to a single browsing panel (left or right).
@@ -1616,16 +1656,22 @@ impl TabGroup {
                 .collect(),
         }
     }
+
+    pub(super) fn clear_all_elevated_read_roots(&mut self) {
+        for tab in &mut self.tabs {
+            tab.clear_elevated_read_roots();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sought_fs::split_name_ext;
+    use sought_fs::{split_name_ext, FsError};
 
     struct DummyFs;
     impl FileSystem for DummyFs {
-        fn read_directory(&self, _path: &std::path::Path) -> Result<Vec<FileEntry>, String> {
+        fn read_directory(&self, _path: &std::path::Path) -> Result<Vec<FileEntry>, FsError> {
             Ok(Vec::new())
         }
         fn exists(&self, _path: &std::path::Path) -> bool {
@@ -1634,31 +1680,31 @@ mod tests {
         fn is_dir(&self, _path: &std::path::Path) -> bool {
             false
         }
-        fn file_size(&self, _path: &std::path::Path) -> Result<u64, String> {
+        fn file_size(&self, _path: &std::path::Path) -> Result<u64, FsError> {
             Ok(0)
         }
-        fn create_dir(&self, _path: &std::path::Path) -> Result<(), String> {
+        fn create_dir(&self, _path: &std::path::Path) -> Result<(), FsError> {
             Ok(())
         }
-        fn create_file(&self, _path: &std::path::Path) -> Result<(), String> {
+        fn create_file(&self, _path: &std::path::Path) -> Result<(), FsError> {
             Ok(())
         }
         fn open_read(
             &self,
             _path: &std::path::Path,
-        ) -> Result<Box<dyn std::io::Read + Send>, String> {
-            Err("unused".into())
+        ) -> Result<Box<dyn std::io::Read + Send>, FsError> {
+            Err(FsError::Other("unused".into()))
         }
         fn create_write(
             &self,
             _path: &std::path::Path,
-        ) -> Result<Box<dyn std::io::Write + Send>, String> {
-            Err("unused".into())
+        ) -> Result<Box<dyn std::io::Write + Send>, FsError> {
+            Err(FsError::Other("unused".into()))
         }
-        fn remove_file(&self, _path: &std::path::Path) -> Result<(), String> {
+        fn remove_file(&self, _path: &std::path::Path) -> Result<(), FsError> {
             Ok(())
         }
-        fn remove_dir_all(&self, _path: &std::path::Path) -> Result<(), String> {
+        fn remove_dir_all(&self, _path: &std::path::Path) -> Result<(), FsError> {
             Ok(())
         }
     }
@@ -1677,6 +1723,9 @@ mod tests {
             attr_text: String::new(),
             modified: None,
             mime_type: None,
+            mode: None,
+            readonly: false,
+            accessible: true,
         }
     }
 

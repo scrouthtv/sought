@@ -1,3 +1,4 @@
+pub mod error;
 mod seekable;
 pub use seekable::{BackingCursor, MemoryScratch, ScratchFile, ScratchStore, SeekPolicy, SeekableBacking};
 mod local_staged_write;
@@ -22,6 +23,7 @@ pub mod ops;
 pub mod watch;
 pub mod worker;
 
+pub use error::{FsAction, FsError};
 pub use filter::{CompiledFilter, matches_filter, matches_filter_with_case};
 
 pub use format::{format_attr, format_relative_date, format_size, split_name_ext};
@@ -34,9 +36,9 @@ pub use mime::{detect_mime_from_bytes, icon_candidates_for_mime};
 pub use mock::{MockFs, MockMeta, MockWriteFault, MockWritePhase};
 pub use ops::{
     auto_rename_path, start_copy, start_copy_interactive, start_copy_to, start_copy_to_interactive,
-    start_move, start_move_interactive, start_move_to, start_move_to_interactive,
-    start_paste_copy_interactive, ConflictResolution, FileConflict, FileOpKind, FileOpProgress,
-    FileOpState, FileOperation,
+    start_delete_interactive, start_move, start_move_interactive, start_move_to,
+    start_move_to_interactive, start_paste_copy_interactive, ConflictResolution, FileConflict,
+    FileOpKind, FileOpProgress, FileOpState, FileOperation, PermissionPrompt, PermissionResolution,
 };
 pub use watch::{DirWatchEvent, DirWatcher, WatchCallback};
 pub use worker::{WorkerError, WorkerJob, WorkerLane, run_worker_job, spawn_worker};
@@ -85,6 +87,12 @@ pub struct FileEntry {
     pub attr_text: String,
     pub modified: Option<SystemTime>,
     pub mime_type: Option<String>,
+    /// Unix permission bits (`st_mode & 0o7777`), or `None` on non-Unix backends.
+    pub mode: Option<u32>,
+    /// Cross-platform read-only attribute flag.
+    pub readonly: bool,
+    /// Best-effort indicator of whether the current un-elevated process can access/read this entry.
+    pub accessible: bool,
 }
 
 impl FileEntry {
@@ -110,6 +118,9 @@ impl FileEntry {
             attr_text: String::new(),
             modified: None,
             mime_type: None,
+            mode: None,
+            readonly: false,
+            accessible: true,
         }
     }
 }
@@ -131,10 +142,10 @@ pub trait FileSystem: Send + Sync {
     }
 
     /// List all entries in `path`, including a synthetic `..` entry when `path` has a parent.
-    fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, String>;
+    fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, FsError>;
     /// List all entries in `path` without guaranteeing sort order.
     /// Backends may override this to skip redundant sorting when the caller sorts immediately.
-    fn read_directory_unsorted(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
+    fn read_directory_unsorted(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
         self.read_directory(path)
     }
     /// Open a cancellable, pull-based directory listing for display.
@@ -174,22 +185,22 @@ pub trait FileSystem: Send + Sync {
     /// Returns `true` if `path` is a directory (or symlink to a directory).
     fn is_dir(&self, path: &Path) -> bool;
     /// Returns the size in bytes of the file at `path`.
-    fn file_size(&self, path: &Path) -> Result<u64, String>;
+    fn file_size(&self, path: &Path) -> Result<u64, FsError>;
 
     /// Create a single new directory at `path`, failing if it already exists.
-    fn create_dir(&self, _path: &Path) -> Result<(), String> {
+    fn create_dir(&self, _path: &Path) -> Result<(), FsError> {
         Err("Filesystem mutation unsupported".into())
     }
     /// Create a new empty file at `path`, failing if it already exists.
-    fn create_file(&self, _path: &Path) -> Result<(), String> {
+    fn create_file(&self, _path: &Path) -> Result<(), FsError> {
         Err("Filesystem mutation unsupported".into())
     }
     /// Open an existing file for streaming reads.
-    fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, String>;
+    fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, FsError>;
     /// Optional seekable read handle for random-access file previewing (e.g. Hex offset jumps).
     /// Returns `Ok(None)` if this backend only supports sequential streaming via [`Self::open_read`].
     /// Callers may seek to arbitrary offsets, so providers must not implement this by sequential discard.
-    fn open_read_seek(&self, _path: &Path) -> Result<Option<Box<dyn ReadSeek>>, String> {
+    fn open_read_seek(&self, _path: &Path) -> Result<Option<Box<dyn ReadSeek>>, FsError> {
         Ok(None)
     }
     /// Open a byte source using metadata the caller already has. Legacy providers retain
@@ -201,21 +212,20 @@ pub trait FileSystem: Send + Sync {
         metadata: Option<&EntryMetadata>,
         context: &RequestContext,
     ) -> Result<ByteSource, LookupError> {
-        let open_error = |error: String| LookupError::new(LookupErrorKind::Other, error);
         context.check_cancelled()?;
         let hints = metadata.map_or_else(ByteSourceHints::default, ByteSourceHints::from);
-        let source = if let Some(reader) = self.open_read_seek(path).map_err(open_error)? {
+        let source = if let Some(reader) = self.open_read_seek(path).map_err(LookupError::from)? {
             ByteSource::legacy_seekable(reader, hints)
         } else {
             context.check_cancelled()?;
-            ByteSource::legacy(self.open_read(path).map_err(open_error)?, hints)
+            ByteSource::legacy(self.open_read(path).map_err(LookupError::from)?, hints)
         };
         context.check_cancelled()?;
         Ok(source)
     }
 
     /// Create a new file for streaming writes, failing if it already exists.
-    fn create_write(&self, _path: &Path) -> Result<Box<dyn Write + Send>, String> {
+    fn create_write(&self, _path: &Path) -> Result<Box<dyn Write + Send>, FsError> {
         Err("Filesystem mutation unsupported".into())
     }
     /// Inspect a destination without following the final path component through a symlink.
@@ -239,11 +249,6 @@ pub trait FileSystem: Send + Sync {
         Err(staged_write::unsupported())
     }
 
-    /// Source Unix permission bits, when the provider can supply them.
-    fn get_mode(&self, _path: &Path) -> Option<u32> {
-        None
-    }
-
     /// Optional native move with an atomic no-clobber guarantee. A provider returning
     /// `Ok(false)` confirms that it did not move the item and streaming may proceed.
     fn try_rename_noreplace(&self, _src: &Path, _dest: &Path) -> Result<bool, LookupError> {
@@ -251,25 +256,52 @@ pub trait FileSystem: Send + Sync {
     }
 
     /// Delete a single file or symlink at `path`.
-    fn remove_file(&self, _path: &Path) -> Result<(), String> {
+    fn remove_file(&self, _path: &Path) -> Result<(), FsError> {
         Err("Filesystem mutation unsupported".into())
     }
     /// Recursively delete a directory and all of its contents.
-    fn remove_dir_all(&self, _path: &Path) -> Result<(), String> {
+    fn remove_dir_all(&self, _path: &Path) -> Result<(), FsError> {
         Err("Filesystem mutation unsupported".into())
     }
 
     /// Optional native rename for callers that allow the provider to replace the target.
     /// Returns `Ok(true)` if handled and `Ok(false)` if native rename is unavailable.
-    fn try_rename(&self, _src: &Path, _dest: &Path) -> Result<bool, String> {
+    fn try_rename(&self, _src: &Path, _dest: &Path) -> Result<bool, FsError> {
         Ok(false)
     }
 
     /// Optional direct native file copy. Callers must account for the provider's replacement
     /// semantics. Use `StagedWrite::try_copy_from` for unpublished data.
     /// Returns `Ok(Some(bytes_copied))` if handled or `Ok(None)` when unavailable.
-    fn try_copy_file(&self, _src: &Path, _dest: &Path) -> Result<Option<u64>, String> {
+    fn try_copy_file(&self, _src: &Path, _dest: &Path) -> Result<Option<u64>, FsError> {
         Ok(None)
+    }
+
+    /// Set Unix permission mode bits (`0o7777`) on `path`.
+    fn set_permissions(&self, path: &Path, _mode: u32) -> Result<(), FsError> {
+        Err(FsError::Other(format!(
+            "Changing permissions is not supported on '{}'",
+            path.display()
+        )))
+    }
+
+    /// Set the cross-platform read-only flag on `path`.
+    fn set_readonly(&self, path: &Path, _readonly: bool) -> Result<(), FsError> {
+        Err(FsError::Other(format!(
+            "Changing read-only flag is not supported on '{}'",
+            path.display()
+        )))
+    }
+
+    /// Return the Unix mode bits (`st_mode & 0o7777`) for `path`, if supported.
+    fn get_mode(&self, _path: &Path) -> Option<u32> {
+        None
+    }
+
+    /// Return `(owner, group)` display names for `path`, if supported.
+    /// Called lazily (e.g. Properties window), never during directory listing.
+    fn stat_owner(&self, _path: &Path) -> Option<(String, String)> {
+        None
     }
 
     /// Optional canonicalization used for intra-FS self-descendant safety checks.
@@ -278,18 +310,18 @@ pub trait FileSystem: Send + Sync {
     }
 
     /// Enumerate a source for copy-then-delete. A successful result must be complete.
-    fn list_move_source(&self, path: &Path) -> Result<Vec<FileEntry>, String> {
+    fn list_move_source(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
         self.read_directory_unsorted(path)
     }
 
     /// Observe the identity and revision of a source. Unknown identities prevent cleanup.
-    fn move_source_stamp(&self, _path: &Path) -> Result<Option<MoveSourceStamp>, String> {
+    fn move_source_stamp(&self, _path: &Path) -> Result<Option<MoveSourceStamp>, FsError> {
         Ok(None)
     }
 
     /// Remove the same source if it still matches. Directories must be empty.
     /// Providers without a safe implementation refuse cleanup.
-    fn remove_copied_source(&self, _path: &Path, _expected: &MoveSourceStamp) -> Result<(), String> {
+    fn remove_copied_source(&self, _path: &Path, _expected: &MoveSourceStamp) -> Result<(), FsError> {
         Err("Checked move-source removal unsupported".into())
     }
 
@@ -384,7 +416,7 @@ pub trait FileSystem: Send + Sync {
     }
 
     /// Returns a [`FileEntry`] describing a single path (used by conflict dialogs).
-    fn stat_entry(&self, path: &Path) -> Result<FileEntry, String> {
+    fn stat_entry(&self, path: &Path) -> Result<FileEntry, FsError> {
         let raw_name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -412,6 +444,9 @@ pub trait FileSystem: Send + Sync {
             attr_text: String::new(),
             modified: None,
             mime_type: None,
+            mode: self.get_mode(path),
+            readonly: false,
+            accessible: true,
         })
     }
 }
@@ -481,30 +516,6 @@ fn entry_name_chars(
     name.chars()
         .chain((!entry.ext.is_empty()).then_some('.'))
         .chain(entry.ext.chars())
-}
-
-fn scan_totals_default<F: FileSystem + ?Sized>(
-    fs: &F,
-    path: &Path,
-    cancelled: &dyn Fn() -> bool,
-    totals: &mut (usize, u64),
-) -> Result<bool, String> {
-    if cancelled() {
-        return Ok(false);
-    }
-    if fs.is_dir(path) {
-        for entry in fs.read_directory_unsorted(path)? {
-            if entry.kind != EntryKind::Parent
-                && !scan_totals_default(fs, &entry.path, cancelled, totals)?
-            {
-                return Ok(false);
-            }
-        }
-    } else {
-        totals.0 += 1;
-        totals.1 += fs.file_size(path).unwrap_or(0);
-    }
-    Ok(true)
 }
 
 fn cmp_chars_ci(
@@ -583,6 +594,35 @@ pub fn compare_entries(a: &FileEntry, b: &FileEntry, spec: SortSpec) -> std::cmp
     }
 }
 
+fn scan_totals_default<F: FileSystem + ?Sized>(
+    fs: &F,
+    path: &Path,
+    cancelled: &dyn Fn() -> bool,
+    totals: &mut (usize, u64),
+) -> Result<bool, String> {
+    if cancelled() {
+        return Ok(false);
+    }
+    if fs.is_dir(path) {
+        let entries = match fs.read_directory_unsorted(path) {
+            Ok(entries) => entries,
+            Err(error) if error.is_permission_denied() => return Ok(true),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            if entry.kind != EntryKind::Parent
+                && !scan_totals_default(fs, &entry.path, cancelled, totals)?
+            {
+                return Ok(false);
+            }
+        }
+    } else {
+        totals.0 += 1;
+        totals.1 += fs.file_size(path).unwrap_or(0);
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,6 +682,9 @@ mod tests {
                 attr_text: "-rw-r--r--".into(),
                 modified: Some(base + Duration::from_secs(10)),
                 mime_type: None,
+                mode: None,
+                readonly: false,
+                accessible: true,
             },
             FileEntry {
                 name: "a".into(),
@@ -655,6 +698,9 @@ mod tests {
                 attr_text: "-rwxr-xr-x".into(),
                 modified: Some(base + Duration::from_secs(30)),
                 mime_type: None,
+                mode: None,
+                readonly: false,
+                accessible: true,
             },
             FileEntry {
                 name: "c".into(),
@@ -668,6 +714,9 @@ mod tests {
                 attr_text: "-rw-------".into(),
                 modified: Some(base + Duration::from_secs(20)),
                 mime_type: None,
+                mode: None,
+                readonly: false,
+                accessible: true,
             },
         ];
 
@@ -836,16 +885,16 @@ mod tests {
         };
         let source = Path::new("/mock/tree");
 
-        assert_eq!(
-            fs.scan_totals_cancellable(source, &cancelled).unwrap(),
-            None
-        );
+        let mut totals = (0, 0);
+        assert!(!scan_totals_default(&fs, source, &cancelled, &mut totals).unwrap());
         assert_eq!(checks.get(), 5);
-        assert_eq!(fs.scan_totals(source).unwrap(), (32, 160));
-        assert_eq!(
-            LocalFs.scan_totals_cancellable(source, &|| true).unwrap(),
-            None
-        );
+
+        let mut full_totals = (0, 0);
+        assert!(scan_totals_default(&fs, source, &|| false, &mut full_totals).unwrap());
+        assert_eq!(full_totals, (32, 160));
+
+        let mut local_totals = (0, 0);
+        assert!(!scan_totals_default(&LocalFs, source, &|| true, &mut local_totals).unwrap());
     }
 
     #[test]
@@ -857,8 +906,14 @@ mod tests {
         fs.add_file("/mock/tree/a.txt", b"hello".as_slice());
         fs.add_file("/mock/tree/sub/b.bin", vec![0u8; 128]);
 
-        assert_eq!(fs.scan_totals(Path::new("/mock/tree")).unwrap(), (2, 133));
-        assert_eq!(fs.scan_totals(Path::new("/mock/tree/empty")).unwrap(), (0, 0));
-        assert_eq!(fs.scan_totals(Path::new("/mock/tree/a.txt")).unwrap(), (1, 5));
+        let scan = |p: &str| {
+            let mut totals = (0, 0);
+            assert!(scan_totals_default(&fs, Path::new(p), &|| false, &mut totals).unwrap());
+            totals
+        };
+
+        assert_eq!(scan("/mock/tree"), (2, 133));
+        assert_eq!(scan("/mock/tree/empty"), (0, 0));
+        assert_eq!(scan("/mock/tree/a.txt"), (1, 5));
     }
 }

@@ -15,6 +15,7 @@ regex = { version = "1", default-features = false, features = ["std", "perf", "u
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(unix)'.dependencies]
+libc = "0.2"
 unix_mode = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]

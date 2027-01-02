@@ -22,10 +22,38 @@ pub struct Config {
     pub color: ColorConfig,
     pub command_line: CommandLineConfig,
     pub drives: DrivesConfig,
+    pub elevation: ElevationConfig,
     pub file_browsing: FileBrowsingConfig,
     pub file_operations: FileOperationsConfig,
     pub fonts: FontsConfig,
     pub preview: PreviewConfig,
+}
+
+/// `[elevation]` configuration section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ElevationConfig {
+    /// Idle timeout in seconds before the elevated helper exits automatically.
+    /// Default: 300 (5 minutes). Maximum: 3600. Set to `0` for one-shot mode (scoped to a single
+    /// user operation and never cached or reused across operations).
+    pub idle_timeout_secs: u64,
+    /// Highlight inaccessible/restricted entries in file panels.
+    pub show_inaccessible_indicator: bool,
+}
+
+impl ElevationConfig {
+    pub fn clamped_idle_timeout_secs(&self) -> u64 {
+        self.idle_timeout_secs.min(3600)
+    }
+}
+
+impl Default for ElevationConfig {
+    fn default() -> Self {
+        Self {
+            idle_timeout_secs: 300,
+            show_inaccessible_indicator: true,
+        }
+    }
 }
 
 /// Navigation target when left-clicking an already-mounted drive button.
@@ -955,7 +983,7 @@ pub(crate) fn atomic_write(fs: &dyn FileSystem, path: &Path, content: &[u8]) -> 
                 if fs.exists(&candidate) {
                     continue;
                 }
-                return Err(err);
+                return Err(err.to_string());
             }
         }
     };
@@ -1071,6 +1099,12 @@ fn collect_unknown_keys(root: &toml::Table) -> Vec<String> {
                     );
                 }
             }
+            "elevation" => check_section_keys(
+                "elevation",
+                value,
+                &["idle_timeout_secs", "show_inaccessible_indicator"],
+                &mut warnings,
+            ),
             "file_operations" => check_section_keys("file_operations", value, &[], &mut warnings),
             "fonts" => {
                 check_section_keys(
@@ -1586,5 +1620,27 @@ size = 16
             .warnings
             .iter()
             .any(|w| w.contains("fonts.file_list.bogus")));
+    }
+
+    #[test]
+    fn elevation_config_defaults_roundtrip_and_unknown_keys() {
+        let def = Config::default();
+        assert_eq!(def.elevation.idle_timeout_secs, 300);
+        assert!(def.elevation.show_inaccessible_indicator);
+
+        let parsed = parse_config_toml(
+            "[elevation]\nidle_timeout_secs = 0\nshow_inaccessible_indicator = false\n",
+        )
+        .expect("valid toml");
+        assert!(parsed.warnings.is_empty());
+        assert_eq!(parsed.config.elevation.idle_timeout_secs, 0);
+        assert!(!parsed.config.elevation.show_inaccessible_indicator);
+
+        let clamped = parse_config_toml("[elevation]\nidle_timeout_secs = 99999\n")
+            .expect("valid toml");
+        assert_eq!(clamped.config.elevation.clamped_idle_timeout_secs(), 3600);
+
+        let unknown = parse_config_toml("[elevation]\nbogus = 123\n").expect("valid toml");
+        assert!(unknown.warnings.iter().any(|w| w.contains("elevation.bogus")));
     }
 }

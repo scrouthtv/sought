@@ -52,6 +52,10 @@ pub(super) struct DirectoryLoad {
 }
 
 impl DirectoryLoad {
+    pub(super) fn is_elevated(&self) -> bool {
+        self.input.elevated
+    }
+
     pub(super) fn path(&self) -> &std::path::Path {
         &self.input.path
     }
@@ -71,7 +75,7 @@ impl DirectoryLoad {
     }
 
     pub(super) fn restart(&self) -> Option<(PathBuf, LoadMode, Arc<dyn FileSystem>)> {
-        self.invalidated.then(|| {
+        (self.invalidated && !self.input.elevated).then(|| {
             let mode = if self.applied {
                 let select_name = match &self.mode {
                     LoadMode::GoUp { select_name } => select_name.clone(),
@@ -97,12 +101,20 @@ impl Drop for DirectoryLoad {
     }
 }
 
+enum DirectoryProvider {
+    Current,
+    Explicit(Arc<dyn FileSystem>),
+    Resolved(Box<ResolvedNavigation>),
+    Elevated(Arc<dyn FileSystem>),
+}
+
 struct DirectoryInput {
     fs: Arc<dyn FileSystem>,
     path: PathBuf,
     context: RequestContext,
     lane: WorkerLane,
     keep_snapshot: bool,
+    elevated: bool,
     mounted: Option<MountedLocation>,
     pages: Mutex<DirectoryPages>,
 }
@@ -312,6 +324,11 @@ impl Sought {
         mode: LoadMode,
         provider: Option<Arc<dyn FileSystem>>,
     ) -> Task<Message> {
+        if provider.is_none() && self.panel_tabs(side).find_tab(tab_id).is_some_and(|tab| {
+            tab.navigation.current.is_none() && tab.has_elevated_read_for(&target) && tab.fs.local_path(&target).as_deref() == Some(target.as_path())
+        }) && let Some(provider) = self.elevation.manager.active_elevated_fs() {
+            return self.start_elevated_directory(side, tab_id, target, mode, provider);
+        }
         let navigation = if matches!(mode, LoadMode::Reload { .. }) || provider.is_some() {
             None
         } else {
@@ -333,14 +350,25 @@ impl Sought {
                 }
                 Task::none()
             }
-            None => self.start_directory_on(side, tab_id, target, mode, provider, None),
+            None => self.start_directory_on(side, tab_id, target, mode, provider.map_or(DirectoryProvider::Current, DirectoryProvider::Explicit)),
         }
     }
 
     pub(super) fn start_resolved_directory(
         &mut self, side: Side, tab_id: u64, location: ResolvedNavigation, mode: LoadMode,
     ) -> Task<Message> {
-        self.start_directory_on(side, tab_id, location.path.clone(), mode, Some(location.fs.clone()), Some(location))
+        self.start_directory_on(side, tab_id, location.path.clone(), mode, DirectoryProvider::Resolved(Box::new(location)))
+    }
+
+    pub(super) fn start_elevated_directory(
+        &mut self,
+        side: Side,
+        tab_id: u64,
+        target: PathBuf,
+        mode: LoadMode,
+        fs: Arc<dyn FileSystem>,
+    ) -> Task<Message> {
+        self.start_directory_on(side, tab_id, target, mode, DirectoryProvider::Elevated(fs))
     }
 
     fn start_directory_on(
@@ -349,14 +377,21 @@ impl Sought {
         tab_id: u64,
         target: PathBuf,
         mode: LoadMode,
-        provider: Option<Arc<dyn FileSystem>>,
-        navigation: Option<ResolvedNavigation>,
+        provider: DirectoryProvider,
     ) -> Task<Message> {
         let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) else {
             return Task::none();
         };
         let generation = tab.begin_load();
-        let fs = provider.unwrap_or_else(|| Arc::clone(&tab.fs));
+        if !matches!(mode, LoadMode::Reload { .. }) {
+            tab.nav_generation = tab.nav_generation.wrapping_add(1);
+        }
+        let (fs, navigation, elevated) = match provider {
+            DirectoryProvider::Current => (Arc::clone(&tab.fs), None, false),
+            DirectoryProvider::Explicit(fs) => (fs, None, false),
+            DirectoryProvider::Resolved(location) => (Arc::clone(&location.fs), Some(*location), false),
+            DirectoryProvider::Elevated(fs) => (fs, None, true),
+        };
         let lane = if fs.local_path(&target).is_some() {
             WorkerLane::Interactive
         } else {
@@ -389,6 +424,7 @@ impl Sought {
                 context: RequestContext::new(intent, ResourceLimits::default()),
                 lane,
                 keep_snapshot,
+                elevated,
                 mounted,
                 pages: Mutex::default(),
             }),
@@ -473,7 +509,12 @@ impl Sought {
         }
         let target = load.input.path.clone();
         let same_provider = Arc::ptr_eq(&tab.fs, &load.input.fs);
-        let authorized_source = same_provider || load.navigation.is_some() || tab.has_unavailable_location();
+        let authorized_source = if load.input.elevated {
+            tab.navigation.current.is_none()
+                && tab.fs.local_path(&target).as_deref() == Some(target.as_path())
+        } else {
+            same_provider || load.navigation.is_some() || tab.has_unavailable_location()
+        };
         if !authorized_source {
             tab.loading = false;
             return Task::none();
@@ -529,7 +570,7 @@ impl Sought {
             if let Some(navigation) = navigation {
                 tab.fs = navigation.fs;
                 tab.navigation.current = navigation.mounted;
-            } else if leaving_unavailable {
+            } else if leaving_unavailable && !load.input.elevated {
                 tab.fs = Arc::clone(&load.input.fs);
             }
             let anchor = tab.scroll_anchor();
@@ -547,6 +588,7 @@ impl Sought {
                 _ => None,
             };
             tab.apply_loaded(target.clone(), entries, mode, case_mode, complete);
+            tab.protected_listing = load.input.elevated;
             if previous != tab.saved_location() && !leaving_unavailable {
                 tab.navigation.previous = Some(previous);
             }
@@ -575,6 +617,7 @@ impl Sought {
         }
 
         tab.loading = !finished;
+        let mut retry = None;
         if let Some(error) = failure {
             if target == tab.cwd && same_provider && !inaccessible {
                 tab.listing_status = if tab.has_unavailable_location() {
@@ -586,6 +629,18 @@ impl Sought {
                 } else {
                     ListingStatus::Incomplete
                 };
+            }
+            if active
+                && !load.input.elevated
+                && same_provider
+                && error.kind == LookupErrorKind::PermissionDenied
+                && !matches!(load.mode, LoadMode::Reload { .. })
+                && tab.fs.local_path(&target).as_deref() == Some(target.as_path())
+            {
+                let err = sought_fs::FsError::from_lookup(sought_fs::FsAction::ReadDir, &target, error.clone());
+                retry = Some((super::elevation::PendingElevation::BrowseDir {
+                    side, tab_id, generation: tab.nav_generation, target: target.clone(), mode: load.mode.clone(),
+                }, err));
             }
             tab.error = Some(error.to_string());
         }
@@ -615,6 +670,9 @@ impl Sought {
             if side == self.active && self.preview.is_quick_view_active() {
                 tasks.push(self.sync_quick_view());
             }
+        }
+        if let Some((pending, error)) = retry {
+            tasks.push(self.prompt_elevation(pending, format!("Opening '{}' requires elevated privileges.", target.display()), &error));
         }
         Task::batch(tasks)
     }

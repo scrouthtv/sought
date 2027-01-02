@@ -30,11 +30,11 @@ Short-to-medium background work uses two helpers in `crates/sought-ui/src/app/ta
 - **`spawn_blocking(f) -> Task<Message>`** submits interactive work and delivers a completion or typed failure through a oneshot. Directory loads and persistence select their lane explicitly.
 - **`spawn_blocking_stream(f) -> Task<Message>`** uses the bounded stream lane and a bounded message channel for multi-phase MIME and icon delivery.
 
-Traits injected via `AppDeps` (`FileSystem`, `ConfigStore`, `SessionStore`, `Launcher`, `DndPlatform`) are all `Send + Sync` and wrapped in `Arc` so they can be cloned cheaply into background closures.
+Traits injected via `AppDeps` (`FileSystem`, `ConfigStore`, `SessionStore`, `Launcher`, `DndPlatform`, `GesturePlatform`, `Clipboard`, `DriveManager`, `ElevationManager`) are all `Send + Sync` and wrapped in `Arc` so they can be cloned cheaply into background closures.
 
 ### B. Long-Running `FileOperation` Handles (`crates/sought-fs/src/ops.rs`)
 
-Recursive copies and moves (`start_copy_interactive`, `start_move_interactive`) run on a dedicated background thread and return a cloneable `FileOperation` handle. The source walk checks cancellation before each local directory entry and before descending into a child. Backends using the default walker check between entries from each listing. A cancelled walk exits before publishing totals or streaming files. `Sought::subscription()` polls `Message::PollActiveOp` every `50 ms` **only** while `active_op` is running and **not** paused on a conflict prompt (`conflict.is_none()`), keeping conflict dialogs idle-free. Cancelling a conflict via `Escape` or `Cancel` clears `conflict` so polling resumes immediately to close the window.
+Recursive copies, moves, and deletes (`start_copy_interactive`, `start_move_interactive`, `start_delete_interactive`) run on a dedicated background thread and return a cloneable `FileOperation` handle. The source pre-scan checks cancellation between entries and defers permission denials so unreadable subtrees are deferred to the transfer phase for interactive elevation or skip. A cancelled walk exits before publishing totals or streaming files. `Sought::subscription()` polls `Message::PollActiveOp` every `50 ms` **only** while `active_op` is running and **not** paused on a conflict or permission prompt (`conflict.is_none() && permission_prompt.is_none()`), keeping prompt dialogs idle-free. Cancelling a conflict or permission prompt via `Escape` or `Cancel` clears the prompt so polling resumes immediately to close the window.
 
 ---
 
@@ -53,11 +53,14 @@ Config and session writers each keep a single pending snapshot. While a save is 
 | Directory load & reload | Startup, `Enter`, `Backspace`, breadcrumbs, `Ctrl+R`, new tab, post-op reload | `start_load_tab` (interactive or slow I/O lane) | `DirectoryPage` | Tab, provider, generation, page sequence, and sort guard deliveries; `LoadMode::Reload { preserve_error }` keeps op errors visible |
 | Two-phase MIME & OS icons | Directory load, tab activation, viewport or filter changes | `update_viewport_icons` (`spawn_blocking_stream` + `IconResolver`) | `MimeAndIconsReady`, `ViewportIconsFinished` | At most one viewport job per tab generation. Visible rows take priority over overscan. |
 | Properties MIME sniff | Context menu → `Properties` on unsniffed file | `spawn_blocking` calling `fs.detect_mime` | `PropertiesMimeReady` | Path check against currently open `properties_window` |
+| Properties owner lookup | Context menu → `Properties` | `spawn_blocking` calling `fs.stat_owner` | `PropertiesOwnerReady` | Path check against currently open `properties_window` |
+| Properties permissions apply | Properties → `Apply` | `spawn_blocking` calling `fs.set_permissions` / `fs.set_readonly` | `ApplyPropertiesPermissionsFinished` | Prompts for elevation on `PermissionDenied`; reloads tabs on success |
+| `F3` preview byte source | `F3` on a file | Preview worker opens the byte source | `PreviewMessage::SniffReady` | Prompts on an actual local permission denial when the originating tab still matches |
+| Elevation authorization | Confirming `Dialog::ElevationConfirm` or mid-op Elevate button | `WorkerLane::SlowIo` calling `ElevationManager::ensure_elevated_fs` | `ElevationAuthFinished` | Bound by `(request_id, op_id, prompt_id, item_path)`; stale completions discarded |
+| Elevation status refresh / drop | 1 s timer while elevated, or toolbar **Drop** button | `spawn_blocking` calling `refresh_status` / `drop_privileges` | `ElevationStatusRefreshed` | Coalesced by `status_refresh_in_flight`; revokes tab read roots on deactivation |
 | Conflict dialog icons | File conflict prompt in `app/dialogs.rs` | `spawn_blocking` + `IconResolver` | `ConflictIconsReady` | Merged into `IconSet` via `apply_resolved` |
-| Create folder / file | `F7`, `Shift+F4`, context menu → `New` | `spawn_blocking` calling `fs.create_dir` / `fs.create_file` | `CreateDirFinished` / `CreateFileFinished` | Reloads target tab and selects created entry |
-| Delete files / folders | `Delete` / context menu → `Delete` | `spawn_blocking` calling `fs.remove_dir_all` / `fs.remove_file` | `DeleteFinished` | Preserves error across subsequent `reload_all_tabs` |
-| Rename | `Shift+F6` / `Dialog::Rename` | `spawn_blocking` calling `fs.try_rename` | `RenameFinished` | Reloads panel and selects renamed entry |
-| Copy / Move | `F5`, `F6`, `Shift+F5`, drag-and-drop | `sought-fs::ops` background thread + `PollActiveOp` | `PollActiveOp` | `Arc<AtomicBool>` cancel + interactive conflict channel |
+| Create folder / file | `F7`, `Shift+F4`, context menu → `New` | `spawn_blocking` calling `fs.create_dir` / `fs.create_file` | `CreateDirFinished` / `CreateFileFinished` | Reloads target tab and selects created entry; prompts for elevation on `PermissionDenied` |
+| Copy / Move / Rename / Delete | `F5`, `F6`, `Shift+F5`, `Shift+F6`, `Delete`, drag-and-drop | `sought-fs::ops` background thread + `PollActiveOp` | `PollActiveOp` | `Arc<AtomicBool>` cancel + interactive conflict & permission_prompt channels |
 | Config persistence | Options changes, column resize end | `persist_config` (`CoalescedWriter` on the persistence lane) | `ConfigSaved` | One pending configuration snapshot |
 | Session persistence | Navigation, tab open/close/switch | `persist_session` (`CoalescedWriter` on the persistence lane) | `SessionSaved` | One pending session snapshot |
 | External launcher | `Enter` (file), `F4`, `F9`, `Open with...` | `spawn_blocking` calling `Launcher::*` | `LaunchFinished` | Guarded by `fs.local_path(&path)` |
@@ -139,10 +142,11 @@ Follow these rules whenever adding features, widgets, subscriptions, or dialogs 
 - Key any listener cache by `window::Id` (see `cursor_positions()` in `app/mod.rs`), read only `self.main_window` in `sync_cursor_pos()`, and remove entries in `handle_window_closed(id)`.
 - Return `None` from passive listeners (such as cursor tracking) so ordinary mouse movement does not trigger `update()` + `view()` on every pixel.
 
-### D. Keep `Sought::subscription()` Idle-Free and Conflict-Aware
+### D. Keep `Sought::subscription()` Idle-Free and Prompt-Aware
 - Only subscribe timers (`time::every(...)`) and drag/resize listeners while the corresponding state is actually active.
-- For `active_op`, poll `Message::PollActiveOp` every `50 ms` **only** while `conflict.is_none()`. When a file conflict pauses the worker thread on a `Condvar`, the timer must stop so idle CPU usage stays at zero.
-- Any action that cancels a paused conflict (`Escape` or clicking `Cancel`) must clear `active.progress.conflict = None` alongside calling `active.op.cancel()` so the poll timer immediately resumes and closes the window.
+- For `active_op`, poll `Message::PollActiveOp` every `50 ms` **only** while `conflict.is_none() && permission_prompt.is_none()`. When a file conflict or permission prompt pauses the worker thread on a `Condvar`, the timer must stop so idle CPU usage stays at zero.
+- `Message::ElevationStatusTick` (`1 s`) is subscribed **only** while `self.elevation.is_active()`, and its background `refresh_status()` call is coalesced by `status_refresh_in_flight`.
+- Any action that cancels a paused conflict or permission prompt (`Escape` or clicking `Cancel`) must clear `active.progress.conflict = None` and `active.progress.permission_prompt = None` alongside calling `active.op.cancel()` so the poll timer immediately resumes and closes the window.
 
 ### E. Watch Out for `Task::stream` Deadlocks in `TestHarness`
 - `TestHarness::run_task` drains every `Task<Message>` returned from `update()` synchronously to completion before the test can send another message.

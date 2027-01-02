@@ -28,12 +28,12 @@ pub trait DirectoryCursor: Send {
 }
 
 pub(crate) fn vector_cursor(
-    read: impl FnOnce() -> Result<Vec<FileEntry>, String>,
+    read: impl FnOnce() -> Result<Vec<FileEntry>, crate::FsError>,
     context: &RequestContext,
 ) -> Result<Box<dyn DirectoryCursor>, LookupError> {
     context.check_cancelled()?;
     let entries =
-        read().map_err(|detail| LookupError::new(crate::LookupErrorKind::Other, detail))?;
+        read().map_err(LookupError::from)?;
     context.check_cancelled()?;
     Ok(Box::new(VectorCursor(entries.into_iter())))
 }

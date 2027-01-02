@@ -101,6 +101,9 @@ impl Sought {
             if self.dialog.is_some() {
                 return self.close_dialog();
             }
+            if self.active_op.as_ref().is_some_and(|a| a.progress.permission_prompt.is_some()) {
+                return self.handle_resolve_permission_cancel();
+            }
             if self
                 .active_op
                 .as_ref()
@@ -170,7 +173,7 @@ impl Sought {
             if self.windows.focused.is_some()
                 && self.windows.focused == self.windows.properties.as_ref().map(|(id, _)| *id)
             {
-                return self.close_properties();
+                return self.update(Message::ApplyPropertiesPermissions);
             }
         }
 

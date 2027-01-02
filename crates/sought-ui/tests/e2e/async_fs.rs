@@ -99,6 +99,9 @@ fn async_mime_sniffing_populates_extensionless_script() {
         gestures: Arc::new(sought_ui::gestures::NoopGesturePlatform),
         clipboard: Arc::new(clipboard.clone()),
         drive_manager: Arc::clone(&drives) as Arc<dyn sought_drives::DriveManager>,
+        elevation_manager: Arc::new(sought_elevate::MockElevationManager::new(
+            Arc::new(sought_fs::MockFs::new(true)),
+        )),
         palette: AppPalette::default_dark(),
         icons: IconSet::embedded(true),
         window_size: TEST_WINDOW_SIZE,
@@ -405,6 +408,9 @@ fn listed_file(name: &str) -> sought_fs::FileEntry {
         attr_text: String::new(),
         modified: None,
         mime_type: None,
+        mode: None,
+        accessible: true,
+        readonly: false,
     }
 }
 
@@ -759,9 +765,13 @@ fn watch_restart_preserves_post_create_selection_and_clears_the_previous_error()
     let watches = h.app.flush_watches_at(now);
     h.run_task(watches);
     let tab_id = h.app.active_panel().id;
+    let origin = sought_ui::app::FsRef(h.app.active_panel().fs.clone());
     let finished = |result| Message::CreateDirFinished {
+        origin: origin.clone(),
+        elevated: false,
         side: Side::Left,
         tab_id,
+        target: Path::new("/start/new").to_path_buf(),
         name: "new".into(),
         result,
     };

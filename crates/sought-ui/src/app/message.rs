@@ -18,7 +18,8 @@ use sought_config::{
 };
 use sought_console::CommandOutput;
 use sought_drives::{DriveId, DriveInfo};
-use sought_fs::{ConflictResolution, DirWatchEvent, SortKey};
+use sought_elevate::ElevationError;
+use sought_fs::{ConflictResolution, DirWatchEvent, FsError, SortKey};
 use sought_preview::PreviewMessage;
 use std::fmt;
 use std::path::PathBuf;
@@ -117,6 +118,36 @@ pub enum Message {
     ContextNewFile,
     ContextNewFromClipboard,
     CloseProperties,
+    PropertiesOwnerReady {
+        window: window::Id,
+        path: PathBuf,
+        owner: Option<(String, String)>,
+    },
+    PropertiesModeBitToggled(u32),
+    PropertiesOctalChanged(String),
+    PropertiesReadonlyToggled(bool),
+    ApplyPropertiesPermissions,
+    ApplyPropertiesPermissionsFinished {
+        window: window::Id,
+        elevated: bool,
+        path: PathBuf,
+        mode: Option<u32>,
+        readonly: bool,
+        attributes: Option<String>,
+        error: Option<FsError>,
+    },
+    ElevationAuthFinished {
+        request_id: u64,
+        result: Result<FsRef, ElevationError>,
+        status: sought_elevate::ElevationStatus,
+    },
+    ElevationStatusTick,
+    ElevationStatusRefreshed(u64, sought_elevate::ElevationStatus),
+    DropElevatedPrivileges,
+    ResolvePermissionSingle,
+    ResolvePermissionAllForOp,
+    ResolvePermissionSkip,
+    ResolvePermissionCancel,
     SortColumnClicked(Side, SortKey),
     NavigationResolved {
         side: Side,
@@ -329,20 +360,22 @@ pub enum Message {
         icons: ResolvedIcons,
     },
     CreateDirFinished {
-        side: Side,
-        tab_id: u64,
-        name: String,
-        result: Result<(), String>,
-    },
-    CreateFileFinished {
+        origin: FsRef,
+        elevated: bool,
         side: Side,
         tab_id: u64,
         target: PathBuf,
         name: String,
-        result: Result<(), String>,
+        result: Result<(), FsError>,
     },
-    DeleteFinished {
-        error: Option<String>,
+    CreateFileFinished {
+        origin: FsRef,
+        elevated: bool,
+        side: Side,
+        tab_id: u64,
+        target: PathBuf,
+        name: String,
+        result: Result<(), FsError>,
     },
     ConfigSaved(Result<(), String>),
     ConfigWarningsRefreshed {

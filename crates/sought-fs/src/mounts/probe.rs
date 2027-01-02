@@ -1,6 +1,6 @@
 use super::{
     AccessScope, EntryRef, MountError, MountErrorKind, MountResult, VfsProvider, check_entry,
-    read_error, unsupported,
+    unsupported,
 };
 use crate::{LookupError, RequestContext};
 use std::ffi::OsStr;
@@ -67,7 +67,7 @@ impl LayerBytes for EntryBytes {
             .namespace
             .fs
             .open_read(&entry.path)
-            .map_err(read_error)?;
+            .map_err(LookupError::from)?;
         check_entry(&self.0, context)?;
         Ok(self.guard(stream, context))
     }
@@ -84,7 +84,7 @@ impl LayerBytes for EntryBytes {
             .namespace
             .fs
             .open_read_seek(&entry.path)
-            .map_err(read_error)?
+            .map_err(LookupError::from)?
         else {
             return Ok(None);
         };

@@ -12,8 +12,10 @@ use iced::widget::{
 use iced::{Element, Font, Length, Padding};
 use sought_config::{CommandExecutionMode, FontSpec, MIN_FONT_SIZE};
 use sought_console::{Console, ConsoleOutput, BUILTIN_HELP};
+use sought_elevate::ElevationStatus;
 use sought_fs::{
     format_size, ConflictResolution, FileConflict, FileEntry, FileOpKind, FileOpProgress,
+    PermissionPrompt,
 };
 use sought_theme::AppPalette;
 
@@ -136,6 +138,7 @@ pub fn view_icon_bar<'a>(
     palette: AppPalette,
     icons: &'a IconSet,
     quick_view_active: bool,
+    elevation_status: ElevationStatus,
     toolbar_font: &FontSpec,
 ) -> Element<'a, Message> {
     let font = sought_preview::resolve_optional_font(toolbar_font);
@@ -185,11 +188,43 @@ pub fn view_icon_bar<'a>(
         tooltip::Position::Bottom,
     );
 
-    let bar = container(
-        row![reload_with_tip, qv_with_tip, Space::new().width(Length::Fill)]
-            .spacing(4)
+    let mut bar_row = row![reload_with_tip, qv_with_tip, Space::new().width(Length::Fill)]
+        .spacing(4)
+        .align_y(Vertical::Center);
+
+    if elevation_status.active {
+        let label = match elevation_status.idle_remaining {
+            Some(rem) if !rem.is_zero() => {
+                let secs = rem.as_secs();
+                format!("Elevated ({}:{:02})", secs / 60, secs % 60)
+            }
+            _ => "Elevated".to_string(),
+        };
+        let badge = container(
+            row![
+                apply_font(
+                    text(label)
+                        .size(item_size)
+                        .color(to_color(palette.warning_fg)),
+                ),
+                button(apply_font(
+                    text("Drop")
+                        .size(item_size)
+                        .color(to_color(palette.warning_fg)),
+                ))
+                .padding(Padding::from([2, 8]))
+                .style(dialog_button_style(palette))
+                .on_press(Message::DropElevatedPrivileges),
+            ]
+            .spacing(6)
             .align_y(Vertical::Center),
-    )
+        )
+        .padding(Padding::from([2, 6]))
+        .style(menu_dropdown_style(palette));
+        bar_row = bar_row.push(badge);
+    }
+
+    let bar = container(bar_row)
     .width(Length::Fill)
     .padding(Padding::from([3, 6]))
     .style(toolbar_style(palette));
@@ -603,6 +638,58 @@ pub fn view_about_window<'a>(palette: AppPalette, icons: &'a IconSet) -> Element
 }
 
 pub fn view_dialog_window<'a>(dialog: &'a Dialog, palette: AppPalette) -> Element<'a, Message> {
+    if let Dialog::ElevationConfirm {
+        title,
+        summary,
+        detail,
+        os_message,
+    } = dialog
+    {
+        let mut body = column![
+            text(title.as_str())
+                .size(14)
+                .color(to_color(palette.warning_fg)),
+            text(summary.as_str()).size(13),
+            container(column![text(detail.as_str()).size(12)].spacing(4))
+                .width(Length::Fill)
+                .padding(10)
+                .style(menu_dropdown_style(palette)),
+        ]
+        .spacing(8)
+        .height(Length::Fill);
+
+        if !os_message.is_empty() {
+            body = body.push(
+                text(format!("OS error: {os_message}"))
+                    .size(11)
+                    .color(to_color(palette.muted_fg)),
+            );
+        }
+
+        body = body.push(Space::new().height(Length::Fill));
+        body = body.push(
+            row![
+                Space::new().width(Length::Fill),
+                button(text("Cancel").size(13))
+                    .padding(Padding::from([6, 16]))
+                    .style(dialog_button_style(palette))
+                    .on_press(Message::DialogCancel),
+                button(text("Elevate & Retry").size(13))
+                    .padding(Padding::from([6, 16]))
+                    .style(dialog_primary_button_style(palette))
+                    .on_press(Message::DialogConfirm),
+            ]
+            .spacing(8),
+        );
+
+        return container(body)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(18)
+            .style(toolbar_style(palette))
+            .into();
+    }
+
     if matches!(dialog, Dialog::LockedTabNotice) {
         return container(
             column![
@@ -779,7 +866,10 @@ pub fn view_dialog_window<'a>(dialog: &'a Dialog, palette: AppPalette) -> Elemen
                 "Open",
             )
         }
-        Dialog::CreateFromClipboard { .. } | Dialog::Delete { .. } | Dialog::LockedTabNotice => {
+        Dialog::CreateFromClipboard { .. }
+        | Dialog::Delete { .. }
+        | Dialog::LockedTabNotice
+        | Dialog::ElevationConfirm { .. } => {
             unreachable!()
         }
     };
@@ -907,6 +997,7 @@ pub fn view_conflict_window<'a>(
     let verb = match conflict.kind {
         FileOpKind::Copy => "copying",
         FileOpKind::Move => "moving",
+        FileOpKind::Delete => "deleting",
     };
 
     let btn_el = |content: Element<'a, Message>, res: ConflictResolution| {
@@ -973,6 +1064,95 @@ pub fn view_conflict_window<'a>(
     .into()
 }
 
+/// Interactive mid-operation window shown when a copy, move, or delete hits a permission error.
+pub fn view_permission_prompt_window<'a>(
+    prompt: &'a PermissionPrompt,
+    authorizing: bool,
+    palette: AppPalette,
+) -> Element<'a, Message> {
+    let op_label = match prompt.op_kind {
+        FileOpKind::Copy => "copy",
+        FileOpKind::Move => "move",
+        FileOpKind::Delete => "delete",
+    };
+
+    let mut body = column![
+        text(format!("Permission denied during {op_label}"))
+            .size(14)
+            .color(to_color(palette.warning_fg)),
+        container(
+            column![
+                text(prompt.detail.as_str()).size(12),
+                text(format!("Action: {}", prompt.action.label()))
+                    .size(11)
+                    .color(to_color(palette.muted_fg)),
+                text(format!("Path: {}", prompt.path.display()))
+                    .size(11)
+                    .color(to_color(palette.muted_fg)),
+            ]
+            .spacing(4),
+        )
+        .width(Length::Fill)
+        .padding(10)
+        .style(menu_dropdown_style(palette)),
+    ]
+    .spacing(8)
+    .height(Length::Fill);
+
+    if let Some(sec) = &prompt.secondary_path {
+        body = body.push(
+            text(format!("Target: {}", sec.display()))
+                .size(11)
+                .color(to_color(palette.muted_fg)),
+        );
+    }
+
+    if authorizing {
+        body = body.push(
+            text("Waiting for OS authorization...")
+                .size(12)
+                .color(to_color(palette.accent)),
+        );
+    } else if !prompt.os_message.is_empty() {
+        body = body.push(
+            text(format!("OS error: {}", prompt.os_message))
+                .size(11)
+                .color(to_color(palette.muted_fg)),
+        );
+    }
+
+    body = body.push(Space::new().height(Length::Fill));
+    body = body.push(
+        row![
+            button(text("Elevate This Item").size(13))
+                .padding(Padding::from([6, 12]))
+                .style(dialog_button_style(palette))
+                .on_press_maybe((!authorizing).then_some(Message::ResolvePermissionSingle)),
+            button(text("Elevate Entire Operation").size(13))
+                .padding(Padding::from([6, 12]))
+                .style(dialog_button_style(palette))
+                .on_press_maybe((!authorizing).then_some(Message::ResolvePermissionAllForOp)),
+            button(text("Skip").size(13))
+                .padding(Padding::from([6, 12]))
+                .style(dialog_button_style(palette))
+                .on_press(Message::ResolvePermissionSkip),
+            Space::new().width(Length::Fill),
+            button(text("Cancel").size(13))
+                .padding(Padding::from([6, 12]))
+                .style(dialog_button_style(palette))
+                .on_press(Message::ResolvePermissionCancel),
+        ]
+        .spacing(8),
+    );
+
+    container(body)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(18)
+        .style(toolbar_style(palette))
+        .into()
+}
+
 pub fn view_progress_window<'a>(
     prog: &'a FileOpProgress,
     palette: AppPalette,
@@ -980,6 +1160,7 @@ pub fn view_progress_window<'a>(
     let verb = match prog.kind {
         FileOpKind::Copy => "Copying",
         FileOpKind::Move => "Moving",
+        FileOpKind::Delete => "Deleting",
     };
     let current = if prog.current_item.is_empty() {
         "Preparing...".to_string()

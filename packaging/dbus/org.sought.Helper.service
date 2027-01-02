@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.sought.Helper
+Exec=/usr/libexec/sought-helper --polkit-dbus
+User=root

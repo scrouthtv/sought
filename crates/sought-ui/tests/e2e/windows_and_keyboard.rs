@@ -33,8 +33,8 @@ fn context_menu_properties_options_and_about_windows() {
         .properties_window()
         .expect("Properties window should open");
     assert_eq!(entry.display_file_name(), "README.md");
-    h.assert_window_renders(prop_id, Size::new(460.0, 260.0));
-    h.click_window(prop_id, Size::new(460.0, 260.0), "Close");
+    h.assert_window_renders(prop_id, Size::new(480.0, 390.0));
+    h.click_window(prop_id, Size::new(480.0, 390.0), "Close");
     assert!(h.app.windows.properties_window().is_none());
 
     // Context menu -> Open with... records MockLauncher::OpenWith.

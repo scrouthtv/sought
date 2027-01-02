@@ -4,6 +4,7 @@ mod dialogs;
 mod directory;
 mod dnd;
 mod drives;
+mod elevation;
 mod keyboard;
 mod message;
 mod navigation;
@@ -20,8 +21,9 @@ pub use dialogs::{ActiveOp, Dialog};
 pub use directory::{DirectorySort, DirectoryUpdate, ListingStatus};
 pub use dnd::{ActiveDrag, DndState, DragCandidate, DropTarget, DropZones, ExternalHoverState};
 pub use drives::{DriveContextMenuState, DriveState};
+pub use elevation::{ElevationState, PendingElevation, PropertiesMetaState};
 pub use message::{
-    CONSOLE_INPUT_ID, DIALOG_INPUT_ID, FILTER_INPUT_ID, LoadMode, Message, Side, TopMenu,
+    CONSOLE_INPUT_ID, DIALOG_INPUT_ID, FILTER_INPUT_ID, FsRef, LoadMode, Message, Side, TopMenu,
 };
 pub use panel::{
     DirHistory, LoadedDirectory, MAX_TAB_HISTORY, PanelState, QuickFilterMode, TabGroup,
@@ -51,6 +53,7 @@ use sought_config::{
 };
 use sought_console::Console;
 use sought_drives::{DriveManager, SystemDriveManager};
+use sought_elevate::{ElevationManager, SystemElevationManager};
 use sought_fs::mounts::MountRegistry;
 use sought_fs::{FileOpKind, FileSystem, LocalFs};
 use sought_theme::{detect_theme, AppPalette, Rgb};
@@ -88,6 +91,7 @@ pub struct Sought {
     pub dnd: DndState,
     pub clipboard: ClipboardState,
     pub drives: DriveState,
+    pub elevation: ElevationState,
     pub menus: MenuState,
     pub watch: WatchState,
     pointer: PointerState,
@@ -125,6 +129,7 @@ pub struct AppDeps {
     pub gestures: Arc<dyn GesturePlatform>,
     pub clipboard: Arc<dyn Clipboard>,
     pub drive_manager: Arc<dyn DriveManager>,
+    pub elevation_manager: Arc<dyn ElevationManager>,
     pub palette: AppPalette,
     pub icons: IconSet,
     pub window_size: Size,
@@ -180,6 +185,7 @@ impl Sought {
             dnd: DndState::new(deps.dnd),
             clipboard: ClipboardState::new(deps.clipboard),
             drives: DriveState::new(deps.drive_manager),
+            elevation: ElevationState::new(deps.elevation_manager),
             menus: MenuState::new(),
             watch: WatchState::new(),
             pointer: PointerState::new(),
@@ -267,6 +273,7 @@ impl Sought {
                 gestures,
                 clipboard,
                 drive_manager: Arc::new(SystemDriveManager::new()),
+                elevation_manager: Arc::new(SystemElevationManager::new()),
                 palette,
                 icons,
                 window_size: Size::new(1280.0, 768.0),
@@ -352,6 +359,20 @@ impl Sought {
         self.active_op.as_ref().map(|a| a.window_id)
     }
 
+    pub fn active_op_permission_prompt(&self) -> Option<&sought_fs::PermissionPrompt> {
+        self.active_op
+            .as_ref()
+            .and_then(|a| a.progress.permission_prompt.as_ref())
+    }
+
+    pub fn listens_for_captured_escape(&self) -> bool {
+        self.dialog.is_some()
+            || self.windows.options.window.is_some()
+            || self.windows.properties.is_some()
+            || (self.active_panel().filter_active && self.filter_focused)
+            || self.console.focused
+    }
+
     pub fn has_active_conflict(&self) -> bool {
         self.active_op
             .as_ref()
@@ -390,18 +411,23 @@ impl Sought {
                     Dialog::OpenWith { .. } => "Open with",
                     Dialog::Delete { .. } => "Confirm delete",
                     Dialog::LockedTabNotice => "Tab is locked",
+                    Dialog::ElevationConfirm { title, .. } => title.as_str(),
                 }
                 .to_string();
             }
         if let Some(active) = &self.active_op
             && window == active.window_id
         {
+            if active.progress.permission_prompt.is_some() {
+                return "Permission denied".to_string();
+            }
             if active.progress.conflict.is_some() {
                 return "File conflict".to_string();
             }
             return match active.progress.kind {
                 FileOpKind::Copy => "Copying...",
                 FileOpKind::Move => "Moving...",
+                FileOpKind::Delete => "Deleting...",
             }
             .to_string();
         }
@@ -479,11 +505,7 @@ impl Sought {
         });
 
         let mut subs = vec![keyboard, resizes, closes, global_events];
-        if self.dialog.is_some()
-            || self.windows.options.window.is_some()
-            || (self.active_panel().filter_active && self.filter_focused)
-            || self.console.focused
-        {
+        if self.listens_for_captured_escape() {
             subs.push(event::listen_with(|evt, status, _id| match evt {
                 Event::Keyboard(iced::keyboard::Event::KeyPressed {
                     key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
@@ -505,9 +527,14 @@ impl Sought {
         if self
             .active_op
             .as_ref()
-            .is_some_and(|op| op.progress.conflict.is_none())
+            .is_some_and(|op| {
+                op.progress.conflict.is_none() && op.progress.permission_prompt.is_none()
+            })
         {
             subs.push(time::every(Duration::from_millis(50)).map(|_| Message::PollActiveOp));
+        }
+        if self.elevation.is_active() {
+            subs.push(time::every(Duration::from_secs(1)).map(|_| Message::ElevationStatusTick));
         }
         if self.dnd.is_dragging() {
             subs.push(event::listen_with(|evt, _status, _id| match evt {
@@ -790,6 +817,132 @@ impl Sought {
                 Task::none()
             }
             Message::CloseProperties => self.close_properties(),
+            Message::PropertiesOwnerReady { window, path, owner } => {
+                if let Some((id, prop_entry)) = &self.windows.properties
+                    && *id == window
+                    && prop_entry.path == path
+                {
+                    self.elevation.properties_meta.owner = owner;
+                }
+                Task::none()
+            }
+            Message::PropertiesModeBitToggled(bit) => {
+                if let Some(m) = self.elevation.properties_meta.mode.as_mut() {
+                    *m ^= bit;
+                    self.elevation.properties_meta.sync_octal_from_mode();
+                    self.elevation.properties_meta.status_message = None;
+                }
+                Task::none()
+            }
+            Message::PropertiesOctalChanged(raw) => {
+                self.elevation.properties_meta.octal_input = raw.clone();
+                if let Some(parsed) = elevation::parse_octal_mode(&raw) {
+                    self.elevation.properties_meta.mode = Some(parsed);
+                    self.elevation.properties_meta.status_message = None;
+                }
+                Task::none()
+            }
+            Message::PropertiesReadonlyToggled(val) => {
+                self.elevation.properties_meta.readonly = val;
+                self.elevation.properties_meta.status_message = None;
+                Task::none()
+            }
+            Message::ApplyPropertiesPermissions => {
+                let (Some((window, entry)), Some(fs)) = (&self.windows.properties, &self.elevation.properties_fs) else {
+                    return Task::none();
+                };
+                let path = entry.path.clone();
+                let window = *window;
+                let mode = if entry.mode.is_some() {
+                    let Some(mode) = elevation::parse_octal_mode(&self.elevation.properties_meta.octal_input) else {
+                        self.elevation.properties_meta.status_message = Some("Enter an octal mode between 0000 and 7777.".into());
+                        return Task::none();
+                    };
+                    Some(mode)
+                } else {
+                    None
+                };
+                let readonly = self.elevation.properties_meta.readonly;
+                let fs = Arc::clone(fs);
+                tasks::spawn_blocking(move || {
+                    let res = if let Some(m) = mode {
+                        fs.set_permissions(&path, m)
+                    } else {
+                        fs.set_readonly(&path, readonly)
+                    };
+                    let attributes = res.as_ref().ok().and_then(|_| fs.stat_entry(&path).ok()).map(|entry| entry.attr_text);
+                    Message::ApplyPropertiesPermissionsFinished {
+                        window,
+                        elevated: false,
+                        path,
+                        mode,
+                        readonly,
+                        attributes,
+                        error: res.err(),
+                    }
+                })
+            }
+            Message::ApplyPropertiesPermissionsFinished {
+                window,
+                elevated,
+                path,
+                mode,
+                readonly,
+                attributes,
+                error,
+            } => {
+                let Some((id, entry)) = self.windows.properties.as_mut() else {
+                    return Task::none();
+                };
+                if *id != window || entry.path != path {
+                    return Task::none();
+                }
+                if let Some(err) = error {
+                    if !elevated && err.is_permission_denied()
+                        && self.elevation.properties_fs.as_ref().is_some_and(|fs| fs.local_path(&path).as_deref() == Some(path.as_path()))
+                    {
+                        let summary = format!(
+                            "Changing permissions on '{}' requires elevated privileges.",
+                            path.display()
+                        );
+                        return self.prompt_elevation(
+                            PendingElevation::SetPermissions {
+                                window,
+                                path,
+                                mode,
+                                readonly,
+                            },
+                            summary,
+                            &err,
+                        );
+                    }
+                    self.elevation.properties_meta.status_message = Some(err.to_string());
+                    return Task::none();
+                }
+                entry.mode = mode;
+                entry.readonly = mode.map_or(readonly, |mode| mode & 0o222 == 0);
+                entry.flags.readonly = entry.readonly;
+                if let Some(attributes) = attributes {
+                    entry.attr_text = attributes;
+                }
+                self.elevation.properties_meta.status_message =
+                    Some("Permissions updated.".to_string());
+                self.reload_all_tabs(false, None)
+            }
+            Message::ElevationAuthFinished {
+                request_id,
+                result,
+                status,
+            } => self.handle_elevation_auth_finished(request_id, result.map(|r| r.0), status),
+            Message::ElevationStatusTick => self.handle_elevation_status_tick(),
+            Message::ElevationStatusRefreshed(epoch, status) => {
+                self.handle_elevation_status_refreshed(epoch, status)
+            }
+            Message::DropElevatedPrivileges => self.handle_drop_elevated_privileges(),
+            Message::ResolvePermissionSingle => self.start_active_op_elevation(false),
+            Message::ResolvePermissionAllForOp => self.start_active_op_elevation(true),
+            Message::ResolvePermissionSkip => self.handle_resolve_permission_skip(),
+            Message::ResolvePermissionCancel => self.handle_resolve_permission_cancel(),
             Message::SortColumnClicked(side, key) => {
                 self.active = side;
                 self.dismiss_transient_ui();
@@ -1514,20 +1667,16 @@ impl Sought {
                 }
                 Task::none()
             }
-            Message::CreateDirFinished {
-                side,
-                tab_id,
-                name,
-                result,
-            } => self.handle_create_dir_finished(side, tab_id, name, result),
+            Message::CreateDirFinished { origin, elevated, side, tab_id, target, name, result } => self.handle_create_dir_finished(side, tab_id, target, name, (origin, elevated, result)),
             Message::CreateFileFinished {
+                origin,
+                elevated,
                 side,
                 tab_id,
                 target,
                 name,
                 result,
-            } => self.handle_create_file_finished(side, tab_id, target, name, result),
-            Message::DeleteFinished { error } => self.handle_delete_finished(error),
+            } => self.handle_create_file_finished(side, tab_id, target, name, (origin, elevated, result)),
             Message::ConfigSaved(result) => {
                 if result.is_ok() {
                     self.config_warnings.clear();
