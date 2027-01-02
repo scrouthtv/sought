@@ -70,7 +70,12 @@ impl Sought {
                 .view(
                     self.appearance.palette,
                     PreviewHostMode::Standalone,
-                    &self.config.fonts.previewer,
+                    sought_preview::PreviewFonts {
+                        toolbar: &self.config.fonts.toolbar,
+                        mono: &self.config.fonts.previewer,
+                        code: &self.config.fonts.previewer_code,
+                        prose: &self.config.fonts.previewer_prose,
+                    },
                 )
                 .map(move |m| Message::PreviewWindow(window, m));
         }
@@ -160,7 +165,12 @@ impl Sought {
                     .view(
                         self.appearance.palette,
                         PreviewHostMode::Inline { focused: qv.focused },
-                        &self.config.fonts.previewer,
+                        sought_preview::PreviewFonts {
+                            toolbar: &self.config.fonts.toolbar,
+                            mono: &self.config.fonts.previewer,
+                            code: &self.config.fonts.previewer_code,
+                            prose: &self.config.fonts.previewer_prose,
+                        },
                     )
                     .map(Message::QuickView),
             )
@@ -190,7 +200,12 @@ impl Sought {
                     .view(
                         self.appearance.palette,
                         PreviewHostMode::Inline { focused: qv.focused },
-                        &self.config.fonts.previewer,
+                        sought_preview::PreviewFonts {
+                            toolbar: &self.config.fonts.toolbar,
+                            mono: &self.config.fonts.previewer,
+                            code: &self.config.fonts.previewer_code,
+                            prose: &self.config.fonts.previewer_prose,
+                        },
                     )
                     .map(Message::QuickView),
             )

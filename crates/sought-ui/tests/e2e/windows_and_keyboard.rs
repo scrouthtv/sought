@@ -413,6 +413,16 @@ fn font_options_configure_file_list_toolbar_and_previewer_independently() {
         "JetBrains Mono".into(),
     ));
     h.update(Message::SetFontSize(FontArea::Previewer, 18));
+    h.update(Message::SetFontFamily(
+        FontArea::PreviewerCode,
+        "Fira Code".into(),
+    ));
+    h.update(Message::SetFontSize(FontArea::PreviewerCode, 14));
+    h.update(Message::SetFontFamily(
+        FontArea::PreviewerProse,
+        "Noto Serif".into(),
+    ));
+    h.update(Message::SetFontSize(FontArea::PreviewerProse, 17));
 
     assert_eq!(
         h.app.config().fonts.file_list.trimmed_family(),
@@ -429,6 +439,16 @@ fn font_options_configure_file_list_toolbar_and_previewer_independently() {
         Some("JetBrains Mono")
     );
     assert_eq!(h.app.config().fonts.previewer.clamped_size(), 18);
+    assert_eq!(
+        h.app.config().fonts.previewer_code.trimmed_family(),
+        Some("Fira Code")
+    );
+    assert_eq!(h.app.config().fonts.previewer_code.clamped_size(), 14);
+    assert_eq!(
+        h.app.config().fonts.previewer_prose.trimmed_family(),
+        Some("Noto Serif")
+    );
+    assert_eq!(h.app.config().fonts.previewer_prose.clamped_size(), 17);
 
     // Out-of-bounds sizes clamp cleanly.
     h.update(Message::SetFontSize(FontArea::Toolbar, 1));
@@ -457,6 +477,14 @@ fn font_options_configure_file_list_toolbar_and_previewer_independently() {
     assert_eq!(
         h.app.config().fonts.previewer.trimmed_family(),
         Some("JetBrains Mono")
+    );
+    assert_eq!(
+        h.app.config().fonts.previewer_code.trimmed_family(),
+        Some("Fira Code")
+    );
+    assert_eq!(
+        h.app.config().fonts.previewer_prose.trimmed_family(),
+        Some("Noto Serif")
     );
 
     // Blank family clears the override back to default.
