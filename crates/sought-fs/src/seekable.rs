@@ -98,7 +98,11 @@ struct SequentialState {
 
 enum Retained {
     Memory(Vec<u8>),
-    Scratch(Box<dyn ScratchFile>),
+    Scratch {
+        file: Box<dyn ScratchFile>,
+        prefix: Vec<u8>,
+        tail: Vec<u8>,
+    },
 }
 
 fn limit(message: &str) -> LookupError {
@@ -179,6 +183,7 @@ impl SeekableBacking {
             position: 0,
             start: 0,
             length: self.0.exact_length,
+            readahead: 1,
         }
     }
 
@@ -242,6 +247,7 @@ impl Backing {
         position: u64,
         buf: &mut [u8],
         cursor: &RequestContext,
+        readahead: usize,
     ) -> Result<usize, LookupError> {
         self.check(cursor)?;
         let limit = self.exact_length.map_or(buf.len(), |length| {
@@ -254,7 +260,7 @@ impl Backing {
         let n = match &self.mode {
             Mode::Range(range) => {
                 let block_start = position / BLOCK as u64 * BLOCK as u64;
-                let data = range.block(self, block_start, cursor)?;
+                let data = range.block(self, block_start, cursor, readahead)?;
                 let start = (position - block_start) as usize;
                 let n = limit.min(data.len().saturating_sub(start));
                 if n != 0 {
@@ -287,7 +293,7 @@ impl Backing {
         };
         let mut start = 0u64;
         loop {
-            let block = range.block(self, start, cursor)?;
+            let block = range.block(self, start, cursor, 1)?;
             let end = start
                 .checked_add(block.len() as u64)
                 .ok_or_else(|| limit("Length overflow"))?;
@@ -305,8 +311,9 @@ impl RangeBacking {
         backing: &Backing,
         start: u64,
         cursor: &RequestContext,
+        readahead: usize,
     ) -> Result<Arc<[u8]>, LookupError> {
-        loop {
+        let offsets = loop {
             backing.check(cursor)?;
             let mut state = self.state.lock().unwrap();
             if let Some(error) = &state.failure {
@@ -318,30 +325,62 @@ impl RangeBacking {
                 *used = clock;
                 return Ok(data.clone());
             }
-            if state.pending.len() < self.capacity && state.pending.insert(start) {
-                break;
+            if state.pending.len() < self.capacity && !state.pending.contains(&start) {
+                let available = (self.capacity - state.pending.len()).min(readahead);
+                let mut offsets = vec![start];
+                for block in 1..available {
+                    let Some(offset) = start.checked_add(block as u64 * BLOCK as u64) else {
+                        break;
+                    };
+                    if state.pending.contains(&offset)
+                        || state.pages.contains_key(&offset)
+                        || backing.exact_length.is_some_and(|len| offset >= len)
+                    {
+                        break;
+                    }
+                    offsets.push(offset);
+                }
+                while state.pages.len() + state.pending.len() + offsets.len() > self.capacity {
+                    let Some((&oldest, _)) = state.pages.iter().min_by_key(|(_, (used, _))| *used)
+                    else {
+                        break;
+                    };
+                    state.pages.remove(&oldest);
+                }
+                state.pending.extend(&offsets);
+                break offsets;
             }
             drop(self.ready.wait_timeout(state, WAIT_INTERVAL).unwrap());
-        }
+        };
 
         let result = (|| {
-            let mut buf = vec![0u8; BLOCK];
-            let mut filled = 0;
-            let block_limit = backing
-                .exact_length
-                .map_or(BLOCK, |length| {
-                    length.saturating_sub(start).min(BLOCK as u64) as usize
-                })
-                .min(u64::MAX.saturating_sub(start).min(BLOCK as u64) as usize);
+            let fit = |count: usize| {
+                let available = backing
+                    .exact_length
+                    .unwrap_or(u64::MAX)
+                    .saturating_sub(start);
+                available.min((count * BLOCK) as u64) as usize
+            };
             backing.check_revision()?;
-            backing.work.charge(block_limit as u64, 0)?;
+            let mut count = offsets.len();
+            let mut block_limit = fit(count);
+            if let Err(error) = backing.work.charge(block_limit as u64, 0) {
+                if count == 1 || error.kind != LookupErrorKind::LimitExceeded {
+                    return Err(error);
+                }
+                count = 1;
+                block_limit = fit(count);
+                backing.work.charge(block_limit as u64, 0)?;
+            }
+            let mut buf = vec![0u8; block_limit];
+            let mut filled = 0;
             while filled < block_limit {
                 (backing.access)(&backing.work)?;
                 let size = block_limit - filled;
                 backing.work.charge(0, 1)?;
                 let n = self.source.read_at(
                     start + filled as u64,
-                    &mut buf[filled..block_limit],
+                    &mut buf[filled..],
                     &backing.work,
                 )?;
                 if n == 0 {
@@ -358,33 +397,42 @@ impl RangeBacking {
             (backing.access)(&backing.work)?;
             backing.check_revision()?;
             buf.truncate(filled);
-            Ok::<Arc<[u8]>, LookupError>(buf.into())
+            Ok::<_, LookupError>((buf, count))
         })();
 
         let mut state = self.state.lock().unwrap();
-        state.pending.remove(&start);
-        if let Err(error) = &result
-            && matches!(
-                error.kind,
-                LookupErrorKind::SourceChanged | LookupErrorKind::PermissionDenied
-            )
-        {
-            state.pages.clear();
-            state.failure = Some(error.clone());
+        for offset in &offsets {
+            state.pending.remove(offset);
         }
-        if state.failure.is_none()
-            && let Ok(data) = &result
-        {
-            if state.pages.len() == self.capacity
-                && let Some((&oldest, _)) = state.pages.iter().min_by_key(|(_, (used, _))| *used)
-            {
-                state.pages.remove(&oldest);
+        let cached = match result {
+            Ok((data, count)) if state.failure.is_none() => {
+                let clock = state.clock;
+                let mut first = Arc::<[u8]>::from([]);
+                for (i, offset) in offsets.into_iter().take(count).enumerate() {
+                    let start = (i * BLOCK).min(data.len());
+                    let end = (start + BLOCK).min(data.len());
+                    let page = Arc::<[u8]>::from(&data[start..end]);
+                    if i == 0 {
+                        first = page.clone();
+                    }
+                    state.pages.insert(offset, (clock, page));
+                }
+                Ok(first)
             }
-            let clock = state.clock;
-            state.pages.insert(start, (clock, data.clone()));
-        }
+            Ok(_) => Err(state.failure.clone().unwrap()),
+            Err(error) => {
+                if matches!(
+                    error.kind,
+                    LookupErrorKind::SourceChanged | LookupErrorKind::PermissionDenied
+                ) {
+                    state.pages.clear();
+                    state.failure = Some(error.clone());
+                }
+                Err(error)
+            }
+        };
         self.ready.notify_all();
-        state.failure.clone().map_or(result, Err)
+        cached
     }
 }
 
@@ -478,6 +526,7 @@ impl SequentialBacking {
         bytes: &[u8],
         end: u64,
     ) -> Result<(), LookupError> {
+        let window = (self.policy.ram_bytes / 2).min(BLOCK);
         if end > self.policy.ram_bytes as u64
             && let Retained::Memory(past) = &mut state.retained
         {
@@ -487,18 +536,27 @@ impl SequentialBacking {
                 .ok_or_else(|| limit("Scratch unavailable"))?
                 .open()?;
             scratch.write_all(past).map_err(scratch_error)?;
-            state.retained = Retained::Scratch(scratch);
+            let prefix = past[..window.min(past.len())].to_vec();
+            let tail = past[past.len().saturating_sub(window)..].to_vec();
+            state.retained = Retained::Scratch {
+                file: scratch,
+                prefix,
+                tail,
+            };
         }
         match &mut state.retained {
             Retained::Memory(past) => {
                 past.reserve_exact(bytes.len());
                 past.extend_from_slice(bytes);
             }
-            Retained::Scratch(scratch) => {
-                scratch
-                    .seek(SeekFrom::Start(state.length))
+            Retained::Scratch { file, tail, .. } => {
+                file.seek(SeekFrom::Start(state.length))
                     .map_err(scratch_error)?;
-                scratch.write_all(bytes).map_err(scratch_error)?;
+                file.write_all(bytes).map_err(scratch_error)?;
+                let incoming = &bytes[bytes.len().saturating_sub(window)..];
+                let surplus = (tail.len() + incoming.len()).saturating_sub(window);
+                tail.drain(..surplus);
+                tail.extend_from_slice(incoming);
             }
         }
         state.length = end;
@@ -524,13 +582,22 @@ impl SequentialBacking {
         if n == 0 {
             return Ok(0);
         }
+        let length = state.length;
         match &mut state.retained {
             Retained::Memory(bytes) => {
                 buf[..n].copy_from_slice(&bytes[pos as usize..pos as usize + n])
             }
-            Retained::Scratch(file) => {
-                file.seek(SeekFrom::Start(pos)).map_err(scratch_error)?;
-                file.read_exact(&mut buf[..n]).map_err(scratch_error)?;
+            Retained::Scratch { file, prefix, tail } => {
+                let tail_start = length - tail.len() as u64;
+                if pos + n as u64 <= prefix.len() as u64 {
+                    buf[..n].copy_from_slice(&prefix[pos as usize..pos as usize + n]);
+                } else if pos >= tail_start {
+                    let offset = (pos - tail_start) as usize;
+                    buf[..n].copy_from_slice(&tail[offset..offset + n]);
+                } else {
+                    file.seek(SeekFrom::Start(pos)).map_err(scratch_error)?;
+                    file.read_exact(&mut buf[..n]).map_err(scratch_error)?;
+                }
             }
         }
         Ok(n)
@@ -552,6 +619,7 @@ pub struct BackingCursor {
     position: u64,
     start: u64,
     length: Option<u64>,
+    readahead: usize,
 }
 
 impl BackingCursor {
@@ -569,6 +637,7 @@ impl BackingCursor {
         self.start += offset;
         self.length = Some(length);
         self.position = 0;
+        self.readahead = 1;
         Ok(self)
     }
 }
@@ -589,12 +658,16 @@ impl Read for BackingCursor {
         let read = self
             .backing
             .0
-            .read_at(offset, &mut buf[..n], &self.context)
+            .read_at(offset, &mut buf[..n], &self.context, self.readahead)
             .map_err(io_error)?;
         self.position = self
             .position
             .checked_add(read as u64)
             .ok_or_else(|| io_error(limit("Read offset overflow")))?;
+        if offset / BLOCK as u64 != offset.saturating_add(read as u64) / BLOCK as u64 {
+            self.readahead = (self.readahead * 2).min(4);
+        }
+
         Ok(read)
     }
 }
@@ -613,8 +686,12 @@ impl Seek for BackingCursor {
                 length.checked_add_signed(delta)
             }
         };
-        self.position =
+        let next =
             next.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid seek offset"))?;
+        if next != self.position {
+            self.readahead = 1;
+        }
+        self.position = next;
         Ok(self.position)
     }
 }
@@ -776,6 +853,103 @@ mod tests {
         assert!(
             matches!(&sequence.state.lock().unwrap().retained, Retained::Memory(bytes) if bytes.is_empty())
         );
+    }
+
+    #[test]
+    fn readahead_grows_on_forward_reads_and_resets_after_a_jump() {
+        struct Log(Mutex<Vec<(u64, usize)>>);
+        impl ReadAt for Log {
+            fn read_at(
+                &self,
+                offset: u64,
+                buf: &mut [u8],
+                _: &RequestContext,
+            ) -> Result<usize, LookupError> {
+                self.0.lock().unwrap().push((offset, buf.len()));
+                buf.fill(0);
+                Ok(buf.len())
+            }
+        }
+        let log = Arc::new(Log(Mutex::new(Vec::new())));
+        let source = ByteSource::new(Box::new(NoForward), ByteSourceHints::default())
+            .with_read_at(log.clone());
+        let backing =
+            SeekableBacking::new(source, SeekPolicy::default(), None, Default::default()).unwrap();
+        let mut reader = backing.cursor(Default::default());
+        let mut block = vec![0; BLOCK];
+        for _ in 0..3 {
+            reader.read_exact(&mut block).unwrap();
+        }
+        reader.seek(SeekFrom::Start(10 * BLOCK as u64)).unwrap();
+        reader.read_exact(&mut block).unwrap();
+        assert_eq!(
+            *log.0.lock().unwrap(),
+            [
+                (0, BLOCK),
+                (BLOCK as u64, BLOCK * 2),
+                (10 * BLOCK as u64, BLOCK)
+            ]
+        );
+    }
+
+    struct TrackingScratch(Arc<AtomicUsize>);
+    struct TrackedFile(io::Cursor<Vec<u8>>, Arc<AtomicUsize>);
+
+    impl ScratchStore for TrackingScratch {
+        fn open(&self) -> Result<Box<dyn ScratchFile>, LookupError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(TrackedFile(
+                io::Cursor::new(Vec::new()),
+                self.0.clone(),
+            )))
+        }
+    }
+
+    impl Drop for TrackedFile {
+        fn drop(&mut self) {
+            self.1.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    impl Read for TrackedFile {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+    impl Write for TrackedFile {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+    impl Seek for TrackedFile {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.0.seek(position)
+        }
+    }
+
+    #[test]
+    fn invalidation_releases_scratch_with_live_cursors() {
+        let (source, _) = forward_source(BLOCK * 2);
+        let live = Arc::new(AtomicUsize::new(0));
+        let backing = SeekableBacking::new(
+            source,
+            SeekPolicy {
+                ram_bytes: 512,
+                ..Default::default()
+            },
+            Some(Arc::new(TrackingScratch(live.clone()))),
+            Default::default(),
+        )
+        .unwrap();
+        let mut cursor = backing.cursor(Default::default());
+        cursor.seek(SeekFrom::End(0)).unwrap();
+        assert_eq!(live.load(Ordering::Relaxed), 1);
+        backing.invalidate();
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+        assert!(cursor.read_exact(&mut [0]).is_err());
     }
 
     #[test]
