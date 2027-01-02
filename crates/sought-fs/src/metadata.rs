@@ -131,6 +131,7 @@ pub enum LookupErrorKind {
 pub struct LookupError {
     pub kind: LookupErrorKind,
     pub detail: String,
+    pub challenge: Option<Box<crate::auth::AuthChallenge>>,
 }
 
 impl LookupError {
@@ -138,10 +139,22 @@ impl LookupError {
         Self {
             kind,
             detail: detail.into(),
+            challenge: None,
+        }
+    }
+
+    pub fn authentication(challenge: crate::auth::AuthChallenge) -> Self {
+        Self {
+            kind: LookupErrorKind::AuthenticationRequired,
+            detail: "Provider authentication required".into(),
+            challenge: Some(Box::new(challenge)),
         }
     }
 
     pub(crate) fn from_io(error: io::Error) -> Self {
+        if let Some(lookup) = error.get_ref().and_then(|inner| inner.downcast_ref::<Self>()) {
+            return lookup.clone();
+        }
         let kind = match error.kind() {
             io::ErrorKind::PermissionDenied => LookupErrorKind::PermissionDenied,
             io::ErrorKind::Unsupported => LookupErrorKind::Unsupported,

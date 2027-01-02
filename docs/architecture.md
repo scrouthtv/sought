@@ -179,3 +179,11 @@ Live mounts pin backing mounts. The graph only references previously opened moun
 An approval token partitions live access scopes and invalidates dependent mount validations and retained backing reads when it is revoked, expires or is dropped. A layered open supplies its scope explicitly and it must match the backing namespace. The token carries no authority to open host files. The permission authorizer and its scoped operation boundary are separate integration points for #65. Existing ordinary `FileSystem` consumers cannot acquire approved handles through this registry.
 
 The local panel roots and host imports share one injected `FileSystem` instance. Existing same-namespace path checks still use `Arc::ptr_eq`. Future transfer compatibility can cover different mounts without making their paths comparable. Root discovery and opening may block and belong on workers. This registry has no codec, remote transport or plugin ABI.
+
+### Provider authentication and credential ownership
+
+A provider may attach an `AuthChallenge` to a typed lookup error. The diagnostic remains generic and the challenge carries only the provider, account, purpose, scope and challenge kind. Mount errors preserve the challenge. Local permission denial has its own error kind.
+
+`AppDeps` supplies the credential store. The in-memory implementation supports session and one-shot credentials, expiry and Forget. Its keys are ephemeral access scopes. Credentials have no locator or session serialization, and their debug representation is redacted.
+
+The continuation tracker coalesces equivalent prompts and binds each completion to its request, tab, mount, generation, operation, item, action and endpoint role. Background and hover requests and uncertain publication cannot register a retry. Completing a prompt consumes one owner's record. Closing a tab invalidates its requests. Before retrying, a consumer must verify the live operation again. This foundation is independent of the local elevation helper. Prompt rendering and integration with the final #65 flow are follow-up work.

@@ -1,3 +1,4 @@
+pub mod auth;
 mod local_staged_write;
 mod staged_write;
 pub use staged_write::{CommitOutcome, ExpectedDestination, StagedWrite, WriteDestination};

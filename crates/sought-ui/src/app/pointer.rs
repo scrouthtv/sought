@@ -370,7 +370,11 @@ impl Sought {
 
     pub(super) fn handle_tab_close(&mut self, side: Side, idx: usize) -> Task<Message> {
         self.dismiss_transient_ui();
+        let tab_id = self.panel_tabs(side).tabs.get(idx).map(|tab| tab.id);
         if self.panel_tabs_mut(side).close(idx) {
+            if let Some(tab_id) = tab_id {
+                self.authentication.requests.cancel_tab(tab_id);
+            }
             let mime_task = self.on_tab_activated(side);
             let save_task = self.persist_session();
             let scroll_task = self.restore_tab_scroll(side);
