@@ -291,11 +291,11 @@ impl<'a> Dec<'a> {
         {
             use std::os::windows::ffi::OsStringExt;
             let bytes = self.bytes()?;
-            let pairs = bytes.chunks_exact(2);
-            if !pairs.remainder().is_empty() {
+            let (pairs, remainder) = bytes.as_chunks::<2>();
+            if !remainder.is_empty() {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "Odd byte count in Windows path"));
             }
-            let units: Vec<_> = pairs.map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
+            let units: Vec<_> = pairs.iter().copied().map(u16::from_le_bytes).collect();
             Ok(PathBuf::from(std::ffi::OsString::from_wide(&units)))
         }
         #[cfg(not(any(unix, windows)))]
