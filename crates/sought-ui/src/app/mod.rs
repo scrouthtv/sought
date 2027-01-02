@@ -316,6 +316,10 @@ impl Sought {
         )
     }
 
+    pub fn is_opening_file(&self) -> bool {
+        self.pointer.is_opening_file()
+    }
+
     pub fn active_side(&self) -> Side {
         self.active
     }
@@ -552,6 +556,9 @@ impl Sought {
                 _ => None,
             }));
         }
+        if self.pointer.has_launch_cursor_grace() {
+            subs.push(time::every(pointer::LAUNCH_CURSOR_TICK).map(|_| Message::LaunchCursorTick));
+        }
         if self.config.file_browsing.auto_refresh {
             subs.push(self.watch.subscription());
         }
@@ -678,6 +685,7 @@ impl Sought {
                 self.windows.on_unfocused(id);
                 if id == self.windows.main {
                     self.dnd.on_main_window_unfocused();
+                    self.pointer.clear_launch_cursor_grace();
                 }
                 Task::none()
             }
@@ -1269,8 +1277,8 @@ impl Sought {
                 self.invalidate_icon_viewports();
                 Task::none()
             }
-            Message::SetOpenFolderOnSingleClick(enabled) => {
-                self.config.file_browsing.open_folder_on_single_click = enabled;
+            Message::SetOpenOnSingleClick(enabled) => {
+                self.config.file_browsing.open_on_single_click = enabled;
                 self.persist_config()
             }
             Message::SetAdvanceCursorOnSelect(enabled) => {
@@ -1547,9 +1555,14 @@ impl Sought {
                 Task::none()
             }
             Message::LaunchFinished(result) => {
+                self.pointer.finish_launch(result.is_ok());
                 if let Err(err) = result {
                     self.active_panel_mut().error = Some(err);
                 }
+                Task::none()
+            }
+            Message::LaunchCursorTick => {
+                self.pointer.tick_launch_cursor();
                 Task::none()
             }
             Message::FsWatchTick => self.handle_fs_watch_tick(),

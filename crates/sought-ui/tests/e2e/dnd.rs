@@ -145,7 +145,7 @@ fn drag_safety_parent_not_draggable_and_click_compatibility() {
     h.update(Message::LeftPointerReleased);
 
     // Pressing and releasing below 6 px still triggers normal selection / single-click open.
-    h.update(Message::SetOpenFolderOnSingleClick(true));
+    h.update(Message::SetOpenOnSingleClick(true));
     let docs_idx = h.cursor_index_of(Side::Left, "docs");
     h.update(Message::CursorMoved(iced::Point::new(100.0, 200.0)));
     h.update(Message::RowLeftPressed(Side::Left, docs_idx));

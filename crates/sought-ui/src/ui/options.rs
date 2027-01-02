@@ -402,9 +402,9 @@ pub fn view_options_window<'a>(state: OptionsViewState<'a>) -> Element<'a, Messa
             .into()
         }
         CategoryId::FileBrowsing => column![
-            checkbox(config.file_browsing.open_folder_on_single_click)
-                .label("Open folders with single-click")
-                .on_toggle(Message::SetOpenFolderOnSingleClick)
+            checkbox(config.file_browsing.open_on_single_click)
+                .label("Open files and folders with single-click")
+                .on_toggle(Message::SetOpenOnSingleClick)
                 .size(16)
                 .text_size(13),
             checkbox(config.file_browsing.advance_cursor_on_select)

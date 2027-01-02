@@ -249,7 +249,7 @@ pub enum Message {
     SetFontSize(FontArea, u16),
     ResetFont(FontArea),
     BaseIconsReloaded(Box<crate::icons::IconSet>),
-    SetOpenFolderOnSingleClick(bool),
+    SetOpenOnSingleClick(bool),
     SetAdvanceCursorOnSelect(bool),
     SetAutoRefresh(bool),
     SetQuickFilterHideNonMatching(bool),
@@ -351,6 +351,7 @@ pub enum Message {
     },
     SessionSaved(Result<(), String>),
     LaunchFinished(Result<(), String>),
+    LaunchCursorTick,
     FsWatchTick,
     FsWatchStarted {
         watch_id: u64,

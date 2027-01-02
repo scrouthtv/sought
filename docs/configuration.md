@@ -59,7 +59,7 @@ click_behavior = "root"
 hidden_mounts = []
 
 [file_browsing]
-open_folder_on_single_click = false
+open_on_single_click = false
 advance_cursor_on_select = false
 auto_refresh = true
 direct_typing_action = "none"
@@ -148,7 +148,7 @@ Command history (capped at 200 deduplicated entries) is persisted under `command
 #### `[file_browsing]`
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `open_folder_on_single_click` | `bool` | `false` | When `true`, clicking a folder or `..` once enters it immediately, and the cursor follows mouse hover in the active panel. When `false`, double-click is required to open folders. |
+| `open_on_single_click` | `bool` | `false` | When `true`, clicking a file, folder, or `..` once opens/enters it immediately, and the cursor follows mouse hover in the active panel. When `false`, double-click is required to open files and folders. |
 | `advance_cursor_on_select` | `bool` | `false` | When `true`, pressing `Space` to toggle selection advances the cursor to the next row. When `false`, the cursor stays on the current row. |
 | `auto_refresh` | `bool` | `true` | When `true`, `sought` watches the currently visible folders (debounced non-recursively) and automatically refreshes panels when external changes occur, even while unfocused. |
 | `direct_typing_action` | `"none"` \| `"command_prompt"` \| `"quick_search_filter"` | `"none"` | Action taken when typing any ASCII letter (with no modifiers or `Shift`) directly in an active panel while no text input is focused. `"none"` does nothing (use explicit shortcuts); `"command_prompt"` focuses the command line and inserts the character; `"quick_search_filter"` opens the quick search/filter bar (using `quick_filter_hide_non_matching`) and inserts the character. |
@@ -195,14 +195,14 @@ Update the category struct and implement `Default` if the default differs from R
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FileBrowsingConfig {
-    pub open_folder_on_single_click: bool,
+    pub open_on_single_click: bool,
     pub show_hidden_files: bool,
 }
 
 impl Default for FileBrowsingConfig {
     fn default() -> Self {
         Self {
-            open_folder_on_single_click: false,
+            open_on_single_click: false,
             show_hidden_files: true,
         }
     }
@@ -217,7 +217,7 @@ In `collect_unknown_keys()` inside `crates/sought-config/src/lib.rs`, add the ne
 "file_browsing" => check_section_keys(
     "file_browsing",
     value,
-    &["open_folder_on_single_click", "show_hidden_files"],
+    &["open_on_single_click", "show_hidden_files"],
     &mut warnings,
 ),
 ```
@@ -246,9 +246,9 @@ In `view_options_window`, add the widget inside the matching `CategoryId` arm:
 
 ```rust
 CategoryId::FileBrowsing => column![
-    checkbox(config.file_browsing.open_folder_on_single_click)
-        .label("Open folders with single-click")
-        .on_toggle(Message::SetOpenFolderOnSingleClick)
+    checkbox(config.file_browsing.open_on_single_click)
+        .label("Open files and folders with single-click")
+        .on_toggle(Message::SetOpenOnSingleClick)
         .size(16)
         .text_size(13),
     checkbox(config.file_browsing.show_hidden_files)

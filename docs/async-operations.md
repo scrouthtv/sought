@@ -55,12 +55,12 @@ Config and session writers each keep a single pending snapshot. While a save is 
 | Properties MIME sniff | Context menu → `Properties` on unsniffed file | `spawn_blocking` calling `fs.detect_mime` | `PropertiesMimeReady` | Path check against currently open `properties_window` |
 | Conflict dialog icons | File conflict prompt in `app/dialogs.rs` | `spawn_blocking` + `IconResolver` | `ConflictIconsReady` | Merged into `IconSet` via `apply_resolved` |
 | Create folder / file | `F7`, `Shift+F4`, context menu → `New` | `spawn_blocking` calling `fs.create_dir` / `fs.create_file` | `CreateDirFinished` / `CreateFileFinished` | Reloads target tab and selects created entry |
-| Delete files / folders | `Delete` / context menu → `Delete` | `spawn_blocking` calling `fs.remove_dir_all` / `fs.remove_file` | `DeleteFinished` | Preserves error across subsequent `reload_all_tabs` |
+| Delete files / folders | `Delete` / context menu → `Delete` | `worker_task(WorkerLane::SlowIo, ...)` calling `fs.remove_dir_all` / `fs.remove_file` | `DeleteFinished` | Preserves error across subsequent `reload_all_tabs` |
 | Rename | `Shift+F6` / `Dialog::Rename` | `spawn_blocking` calling `fs.try_rename` | `RenameFinished` | Reloads panel and selects renamed entry |
 | Copy / Move | `F5`, `F6`, `Shift+F5`, drag-and-drop | `sought-fs::ops` background thread + `PollActiveOp` | `PollActiveOp` | `Arc<AtomicBool>` cancel + interactive conflict channel |
 | Config persistence | Options changes, column resize end | `persist_config` (`CoalescedWriter` on the persistence lane) | `ConfigSaved` | One pending configuration snapshot |
 | Session persistence | Navigation, tab open/close/switch | `persist_session` (`CoalescedWriter` on the persistence lane) | `SessionSaved` | One pending session snapshot |
-| External launcher | `Enter` (file), `F4`, `F9`, `Open with...` | `spawn_blocking` calling `Launcher::*` | `LaunchFinished` | Guarded by `fs.local_path(&path)` |
+| External launcher | `Enter` (file), single-click (when enabled), `F4`, `F9`, `Open with...` | `spawn_launch` (`spawn_blocking_with_failure`) calling `Launcher::*` | `LaunchFinished` | Guarded by `fs.local_path(&path)`; shows `Progress` cursor while pending and for up to `1.2 s` post-launch (cleared on `WindowUnfocused` or error) via idle-free `LaunchCursorTick` |
 
 ---
 
