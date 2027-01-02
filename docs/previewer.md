@@ -197,7 +197,7 @@ To support future file discovery by contents without instantiating GUI widgets o
 - `harness.rs` — shared font loading, `MockFs`/`MarkdownModule` setup, task draining, height measurement, RGBA capture, and golden diff/update helpers.
 - `interactions.rs` — interactive visual tests (e.g. link-hover tooltip overlay).
 
-- **Fixtures & golden PNGs**: Sample `.md` files and their committed reference images live in `crates/sought-preview/tests/fixtures/` (`markdown_basic_syntax_test.md`, `markdown_extended_syntax_test.md`, and `TEST.md`, each with `-dark.png` and `-light.png`).
+- **Fixtures & golden PNGs**: Sample `.md` files and their committed reference images live in `crates/sought-preview/tests/fixtures/markdown/` (`markdown_basic_syntax_test.md`, `markdown_extended_syntax_test.md`, and `TEST.md`, each with `-dark.png` and `-light.png`).
 - **Both themes, full document**: Each fixture is rendered with `AppPalette::default_dark()` and `AppPalette::default_light()` at a fixed logical width (`860 px`) and dynamically measured full-document height (`set_viewport_height` disables virtualization so every item is rendered).
 - **Cross-OS deterministic fonts**: CI (Linux, macOS, Windows) and local runs use pinned **DejaVu 2.37** fonts (`DejaVu Sans` / `DejaVu Sans Mono`, all 4 faces each), fetched into the gitignored `crates/sought-preview/tests/fixtures/fonts/` directory and verified by SHA-256:
 

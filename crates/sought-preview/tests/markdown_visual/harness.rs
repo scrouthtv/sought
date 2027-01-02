@@ -28,6 +28,10 @@ pub(crate) fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
 
+pub(crate) fn markdown_fixtures_dir() -> PathBuf {
+    fixtures_dir().join("markdown")
+}
+
 fn load_test_fonts() -> Vec<Cow<'static, [u8]>> {
     static LOADED: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
     let font_dir = fixtures_dir().join("fonts");
@@ -351,7 +355,7 @@ pub(crate) fn check_rgba_matches(
 }
 
 pub(crate) fn check_markdown_visual(fixture_stem: &str) -> Result<(), String> {
-    let md_path = fixtures_dir().join(format!("{fixture_stem}.md"));
+    let md_path = markdown_fixtures_dir().join(format!("{fixture_stem}.md"));
     let md_bytes = std::fs::read(&md_path)
         .unwrap_or_else(|err| panic!("failed to read fixture '{}': {err}", md_path.display()));
     let (toolbar, mono, code, prose) = test_font_specs();
@@ -381,7 +385,7 @@ pub(crate) fn check_markdown_visual(fixture_stem: &str) -> Result<(), String> {
         );
 
         let label = format!("{fixture_stem}-{theme_name}");
-        let golden_path = fixtures_dir().join(format!("{label}.png"));
+        let golden_path = markdown_fixtures_dir().join(format!("{label}.png"));
         if let Err(err) = check_rgba_matches(&label, &golden_path, w, h, &rgba) {
             errors.push(err);
         }

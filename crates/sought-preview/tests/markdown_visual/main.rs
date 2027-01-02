@@ -29,7 +29,7 @@ fn markdown_fixtures_visual_regression() {
 #[cfg(feature = "code")]
 #[test]
 fn markdown_code_highlighting_visual_regression() {
-    let md_path = harness::fixtures_dir().join("code.md");
+    let md_path = harness::markdown_fixtures_dir().join("code.md");
     let md_bytes = std::fs::read(&md_path)
         .unwrap_or_else(|err| panic!("failed to read fixture '{}': {err}", md_path.display()));
     let (toolbar, mono, code, prose) = harness::test_font_specs();
@@ -52,7 +52,7 @@ fn markdown_code_highlighting_visual_regression() {
         instance.set_viewport_height(size.height);
         let (w, h, rgba) = harness::render_markdown_rgba(instance.as_ref(), palette, fonts, size);
         let label = format!("code-{theme_name}");
-        let golden_path = harness::fixtures_dir().join(format!("{label}.png"));
+        let golden_path = harness::markdown_fixtures_dir().join(format!("{label}.png"));
         if let Err(err) = harness::check_rgba_matches(&label, &golden_path, w, h, &rgba) {
             failures.push(err);
         }
