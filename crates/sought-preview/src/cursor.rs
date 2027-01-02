@@ -1187,21 +1187,30 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for SelectableSpansWidget
                 }
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                if !self.dragging && bounds.contains(*position) {
-                    let next_hover = self
-                        .link_at(state, bounds, *position)
-                        .map(|url| (url, *position));
-                    if state.hovered_link != next_hover {
-                        state.hovered_link = next_hover;
-                        shell.request_redraw();
+                let next_hover = if !self.dragging {
+                    cursor
+                        .position_over(bounds)
+                        .and_then(|pos| self.link_at(state, bounds, pos).map(|url| (url, pos)))
+                } else {
+                    None
+                };
+                if state.hovered_link != next_hover {
+                    let toggled = state.hovered_link.is_some() != next_hover.is_some()
+                        || state
+                            .hovered_link
+                            .as_ref()
+                            .zip(next_hover.as_ref())
+                            .is_some_and(|((a, _), (b, _))| a != b);
+                    state.hovered_link = next_hover;
+                    if toggled {
+                        shell.invalidate_layout();
                     }
-                } else if state.hovered_link.is_some() {
-                    state.hovered_link = None;
                     shell.request_redraw();
                 }
                 if let Some((_, press_pos)) = &state.pressed_link {
-                    let dx = position.x - press_pos.x;
-                    let dy = position.y - press_pos.y;
+                    let cur_pos = cursor.position().unwrap_or(*position);
+                    let dx = cur_pos.x - press_pos.x;
+                    let dy = cur_pos.y - press_pos.y;
                     if dx * dx + dy * dy > 16.0 {
                         state.pressed_link = None;
                     }

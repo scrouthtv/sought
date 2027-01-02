@@ -18,7 +18,9 @@ use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex};
 
 const MD_OVERSCAN_PX: f32 = 600.0;
-const MD_VIRTUALIZE_THRESHOLD: usize = 80;
+/// Bypass height-estimated virtualization for documents up to this many top-level items so
+/// normal READMEs/docs use exact native scrolling without spacer-height feedback jitter.
+const MD_VIRTUALIZE_THRESHOLD: usize = 400;
 
 /// Built-in Markdown viewer accepting `text/markdown`, `text/x-markdown`, and `.md`/`.markdown` files.
 pub struct MarkdownModule;
@@ -293,6 +295,23 @@ fn preprocess_markdown(source: &str) -> String {
             continue;
         }
 
+        // Block-level HTML (outside code blocks and not starting with `<br>` or an autolink):
+        // emit a visible placeholder instead of letting `iced_widget::markdown` drop it silently.
+        if prev_blank && bq_prefix.is_empty() && is_html_block_start(trimmed_rest) {
+            let mut j = i;
+            while j < raw_lines.len() {
+                let lraw = raw_lines[j].strip_suffix('\r').unwrap_or(raw_lines[j]);
+                if lraw.trim().is_empty() {
+                    break;
+                }
+                j += 1;
+            }
+            out.push("*[HTML block omitted]*".to_string());
+            prev_blank = false;
+            i = j;
+            continue;
+        }
+
         // Update active list-item content indentation when seeing list markers or dedented lines.
         if bq_prefix.is_empty() {
             if let Some(content_indent) = parse_list_marker_indent(rest) {
@@ -304,7 +323,7 @@ fn preprocess_markdown(source: &str) -> String {
             }
         }
 
-        out.push(format!("{bq_prefix}{}", replace_html_br(rest)));
+        out.push(format!("{bq_prefix}{}", replace_html_tags(rest)));
         prev_blank = false;
         i += 1;
     }
@@ -447,9 +466,101 @@ fn parse_list_marker_indent(line: &str) -> Option<usize> {
     None
 }
 
+/// Returns `true` when `trimmed` opens a CommonMark HTML block (excluding `<br>` breaks
+/// and `<scheme://...>` / `<user@host>` autolinks).
+fn is_html_block_start(trimmed: &str) -> bool {
+    if !trimmed.starts_with('<') || match_br_tag(trimmed).is_some() {
+        return false;
+    }
+    if trimmed.starts_with("<!--") || trimmed.starts_with("<!DOCTYPE") || trimmed.starts_with("<!doctype") {
+        return true;
+    }
+    let Some(tag_len) = match_html_tag(trimmed) else {
+        return false;
+    };
+    // Only treat as a block-level HTML block when the tag is a known block container,
+    // so inline HTML starting a paragraph (e.g. `<em>Hello</em> world`) stays inline.
+    let inner = trimmed[1..tag_len - 1].trim().trim_start_matches('/').trim_end_matches('/');
+    let name = inner
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "details"
+            | "dialog"
+            | "dd"
+            | "div"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hr"
+            | "iframe"
+            | "li"
+            | "main"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "script"
+            | "section"
+            | "style"
+            | "summary"
+            | "table"
+            | "tbody"
+            | "td"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "tr"
+            | "ul"
+    )
+}
+
+/// Match a single HTML opening/closing/self-closing tag at the start of `s`,
+/// excluding autolinks (`<https://...>`, `<user@example.com>`).
+fn match_html_tag(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.len() < 3 || b[0] != b'<' {
+        return None;
+    }
+    let mut i = 1usize;
+    if b[i] == b'/' {
+        i += 1;
+    }
+    if i >= b.len() || !b[i].is_ascii_alphabetic() {
+        return None;
+    }
+    let close = s[i..].find('>')?;
+    let end = i + close;
+    let inner = &s[i..end];
+    // Skip URL and email autolinks.
+    if inner.contains("://") || inner.contains('@') {
+        return None;
+    }
+    Some(end + 1)
+}
+
 /// Replace HTML `<br>`, `<br/>`, `<br />` tags (outside inline backtick code spans) with
-/// CommonMark hard line breaks (`  ` at end of line, or `  \n` mid-line).
-fn replace_html_br(line: &str) -> String {
+/// CommonMark hard line breaks (`  ` at end of line, or `  \n` mid-line), and replace other
+/// inline HTML tags with a visible `*[HTML: \<tag>]*` placeholder so nothing is dropped silently.
+fn replace_html_tags(line: &str) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
@@ -471,18 +582,26 @@ fn replace_html_br(line: &str) -> String {
             continue;
         }
 
-        if in_code_ticks == 0
-            && bytes[i] == b'<'
-            && let Some(tag_len) = match_br_tag(&line[i..])
-        {
-            let after = &line[i + tag_len..];
-            if after.trim().is_empty() {
-                out.push_str("  ");
-            } else {
-                out.push_str("  \n");
+        if in_code_ticks == 0 && bytes[i] == b'<' {
+            if let Some(tag_len) = match_br_tag(&line[i..]) {
+                let after = &line[i + tag_len..];
+                if after.trim().is_empty() {
+                    out.push_str("  ");
+                } else {
+                    out.push_str("  \n");
+                }
+                i += tag_len;
+                continue;
             }
-            i += tag_len;
-            continue;
+            if let Some(tag_len) = match_html_tag(&line[i..]) {
+                let tag = &line[i..i + tag_len];
+                let escaped = tag.replace('<', "\\<").replace('>', "\\>");
+                // Avoid `*...*` delimiters inline so adjacent placeholders cannot accidentally
+                // italicize the prose between an opening and closing tag (e.g. `<em>word</em>`).
+                out.push_str(&format!("[HTML: {escaped}]"));
+                i += tag_len;
+                continue;
+            }
         }
 
         let ch = line[i..].chars().next().unwrap();
@@ -1668,6 +1787,16 @@ mod tests {
         let doc = parse_markdown_off_ui(src);
         let has_code_block = doc.items.iter().any(|it| matches!(it, markdown::Item::CodeBlock { lines, .. } if lines.len() == 3));
         assert!(has_code_block, "expected parsed 3-line Item::CodeBlock");
+    }
+
+    #[test]
+    fn preprocess_replaces_omitted_html_with_placeholders_and_preserves_autolinks() {
+        let src = "This <em>word</em> is html.\n<https://example.com> <user@example.com>\n\n<div>\n  <p>inside</p>\n</div>\n";
+        let out = preprocess_markdown(src);
+        assert!(out.contains("[HTML: \\<em\\>]word[HTML: \\</em\\>]"), "unexpected inline html placeholder: {out:?}");
+        assert!(out.contains("<https://example.com> <user@example.com>"), "autolinks must stay intact: {out:?}");
+        assert!(out.contains("*[HTML block omitted]*"), "expected block html placeholder: {out:?}");
+        assert!(!out.contains("<div>"), "raw block html should be replaced: {out:?}");
     }
 
     #[test]
