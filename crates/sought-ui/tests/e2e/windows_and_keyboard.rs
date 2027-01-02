@@ -537,3 +537,62 @@ fn options_dropdown_escape_closes_only_dropdown_and_longest_option_does_not_wrap
     h.press_named(Named::Escape);
     assert!(h.app.windows.options_window().is_none());
 }
+
+fn collect_gain_focus_targets(task: iced::Task<Message>) -> Vec<iced::window::Id> {
+    use iced::futures::StreamExt;
+    let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+        return Vec::new();
+    };
+    iced::futures::executor::block_on(async {
+        let mut out = Vec::new();
+        while let Some(action) = stream.next().await {
+            if let iced_runtime::Action::Window(iced_runtime::window::Action::GainFocus(id)) =
+                action
+            {
+                out.push(id);
+            }
+        }
+        out
+    })
+}
+
+#[test]
+fn focusing_main_window_refocuses_blocking_popup() {
+    let mut h = TestHarness::new_with_fixture();
+    let main_id = h.main_window();
+
+    // No popup open: focusing main does not redirect focus.
+    let task = h.app.update(Message::WindowFocused(main_id));
+    assert!(collect_gain_focus_targets(task).is_empty());
+
+    // Non-modal secondary window (About) open: focusing main leaves focus on main.
+    h.update(Message::OpenAbout);
+    assert!(h.app.windows.about_window().is_some());
+    let task = h.app.update(Message::WindowFocused(main_id));
+    assert!(collect_gain_focus_targets(task).is_empty());
+    h.update(Message::CloseAbout);
+
+    // Modal dialog open: focusing main redirects focus back to the dialog.
+    h.press_named(Named::F7);
+    let (dlg_id, _) = h.app.dialog().expect("CreateDir dialog should be open");
+    assert_eq!(h.app.blocking_popup_window(), Some(dlg_id));
+    let task = h.app.update(Message::WindowFocused(main_id));
+    assert_eq!(collect_gain_focus_targets(task), vec![dlg_id]);
+    h.update(Message::DialogCancel);
+    assert!(h.app.blocking_popup_window().is_none());
+
+    // Active file operation window open: focusing main redirects focus back to the op window.
+    let readme_idx = h.cursor_index_of(Side::Left, "README.md");
+    h.update(Message::RowClicked(Side::Left, readme_idx));
+    h.press_named(Named::F5);
+    assert!(h.app.dialog().is_some());
+    h.press_named(Named::Enter);
+    let op_id = h
+        .app
+        .active_op_window()
+        .expect("active file operation window should open");
+    assert_eq!(h.app.blocking_popup_window(), Some(op_id));
+    let task = h.app.update(Message::WindowFocused(main_id));
+    assert_eq!(collect_gain_focus_targets(task), vec![op_id]);
+    h.update(Message::CancelActiveOp);
+}

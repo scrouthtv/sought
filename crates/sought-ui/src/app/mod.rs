@@ -352,6 +352,13 @@ impl Sought {
         self.active_op.as_ref().map(|a| a.window_id)
     }
 
+    pub fn blocking_popup_window(&self) -> Option<window::Id> {
+        self.dialog
+            .as_ref()
+            .map(|(id, _)| *id)
+            .or_else(|| self.active_op_window())
+    }
+
     pub fn has_active_conflict(&self) -> bool {
         self.active_op
             .as_ref()
@@ -672,6 +679,11 @@ impl Sought {
             }
             Message::WindowFocused(id) => {
                 self.windows.on_focused(id);
+                if id == self.windows.main
+                    && let Some(popup_id) = self.blocking_popup_window()
+                {
+                    return window::gain_focus(popup_id);
+                }
                 Task::none()
             }
             Message::WindowUnfocused(id) => {
