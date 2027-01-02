@@ -4685,6 +4685,7 @@ dependencies = [
  "notify",
  "regex",
  "rustix 1.1.7",
+ "tempfile",
  "timeago",
  "unix_mode",
  "windows-sys 0.59.0",

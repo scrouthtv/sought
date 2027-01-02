@@ -489,6 +489,7 @@ pub struct MountRegistry {
     local: Arc<LiveMount>,
     providers: HashMap<String, Arc<dyn VfsProvider>>,
     mounts: Mutex<HashMap<MountKey, Arc<MountSlot>>>,
+    scratch: Option<Arc<dyn crate::ScratchStore>>,
 }
 
 impl MountRegistry {
@@ -508,6 +509,7 @@ impl MountRegistry {
             }),
             providers: HashMap::new(),
             mounts: Mutex::new(HashMap::new()),
+            scratch: None,
         }
     }
 
@@ -517,6 +519,44 @@ impl MountRegistry {
 
     pub fn opens_by_default(&self, id: &str) -> bool {
         self.providers.get(id).is_some_and(|provider| provider.open_by_default())
+    }
+
+    pub fn with_scratch_store(mut self, scratch: Arc<dyn crate::ScratchStore>) -> Self {
+        self.scratch = Some(scratch);
+        self
+    }
+
+    /// Open a per-revision backing for an authorized parser request on a worker.
+    /// The backing context governs its lifetime. Individual cursors use separate contexts.
+    pub fn open_seekable_entry(
+        &self,
+        entry: &EntryRef,
+        access: &AccessScope,
+        mut policy: crate::SeekPolicy,
+        context: RequestContext,
+    ) -> MountResult<crate::SeekableBacking> {
+        let mount = &entry.location.mount;
+        require_scope(mount, access)?;
+        check_entry(entry, &context)?;
+        policy.depth = policy.depth.max(mount.depth.try_into().unwrap_or(u16::MAX));
+        if policy.depth > policy.max_depth {
+            return Err(LookupError::new(LookupErrorKind::LimitExceeded, "Seekable backing nesting limit exceeded").into());
+        }
+        let source = mount.namespace.fs.open_byte_source(&entry.location.path, None, &context)?;
+        check_entry(entry, &context)?;
+        let scope = mount.access.clone();
+        let source = source.with_access_check(move || {
+            scope.check().map_err(|error| LookupError::new(LookupErrorKind::PermissionDenied, error.to_string()))
+        });
+        let entry = entry.clone();
+        let revision_check = Arc::new(move |validation: &RequestContext| {
+            check_entry(&entry, validation).map_err(|error| match error.kind {
+                MountErrorKind::Lookup(kind) => LookupError::new(kind, error.to_string()),
+                MountErrorKind::AccessExpired => LookupError::new(LookupErrorKind::PermissionDenied, error.to_string()),
+                _ => LookupError::new(LookupErrorKind::SourceChanged, error.to_string()),
+            })
+        });
+        Ok(crate::SeekableBacking::new_checked(source, policy, self.scratch.clone(), context, Some(revision_check))?)
     }
 
     pub fn local(&self, path: PathBuf) -> Location {

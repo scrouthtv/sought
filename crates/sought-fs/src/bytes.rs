@@ -66,6 +66,7 @@ pub struct ByteSource {
     hints: ByteSourceHints,
     positional: Option<Arc<dyn ReadAt>>,
     access: Option<AccessCheck>,
+    efficient_seek: bool,
 }
 
 impl ByteSource {
@@ -87,6 +88,7 @@ impl ByteSource {
             hints,
             positional: None,
             access: None,
+            efficient_seek: false,
         }
     }
 
@@ -123,6 +125,17 @@ impl ByteSource {
         Ok(())
     }
 
+    pub(crate) fn access_check(&self) -> impl Fn(&RequestContext) -> Result<(), LookupError> + Send + Sync + use<> {
+        let access = self.access.clone();
+        move |context| {
+            context.check_cancelled()?;
+            if let Some(access) = &access {
+                access()?;
+            }
+            Ok(())
+        }
+    }
+
     /// A cloneable, independent handle if the provider implements native positional reads.
     /// The handle enforces the same access check as the source.
     pub fn read_at(&self) -> Option<impl ReadAt + use<>> {
@@ -130,6 +143,15 @@ impl ByteSource {
             reader: Arc::clone(self.positional.as_ref()?),
             access: self.access.clone(),
         })
+    }
+
+    pub(crate) fn with_efficient_seek(mut self) -> Self {
+        self.efficient_seek = true;
+        self
+    }
+
+    pub(crate) fn efficient_seek(&self) -> bool {
+        self.efficient_seek
     }
 
     pub fn can_seek(&self) -> bool {

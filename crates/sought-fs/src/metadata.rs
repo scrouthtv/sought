@@ -238,6 +238,12 @@ impl RequestContext {
         Ok(())
     }
 
+    pub(crate) fn remaining_bytes(&self) -> u64 {
+        self.limits.bytes.map_or(u64::MAX, |limit| {
+            limit.saturating_sub(self.work.lock().unwrap().bytes)
+        })
+    }
+
     /// Charge work before starting it. The sink runs without the accounting lock.
     /// Concurrent reporters may deliver progress in a different order than they charge it.
     pub fn charge(&self, bytes: u64, entries: u64) -> Result<(), LookupError> {

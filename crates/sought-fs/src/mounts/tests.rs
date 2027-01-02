@@ -633,3 +633,117 @@ fn layers_probe_and_find_siblings_using_the_backing_providers_path_rules() {
             .is_ok()
     );
 }
+
+#[test]
+fn seekable_mount_backing_checks_scope_depth_and_revocation() {
+    use crate::{MemoryScratch, SeekPolicy};
+
+    let (_, registry) = local_fixture();
+    let mut registry = registry.with_scratch_store(Arc::new(MemoryScratch));
+    registry.register(Arc::new(Fixture::new("remote"))).unwrap();
+    let context = RequestContext::default();
+    let grant = MountGrant::new(Instant::now() + Duration::from_secs(30));
+    let access = AccessScope::approved("alice", &grant);
+    let root = registry
+        .open_root("remote", &Fixture::root(), &access, &context)
+        .unwrap();
+    let entry = Location {
+        mount: root,
+        path: "/one".into(),
+    }
+    .entry_ref(&context)
+    .unwrap();
+    assert_eq!(
+        error(registry.open_seekable_entry(
+            &entry,
+            &AccessScope::ordinary("alice"),
+            SeekPolicy::default(),
+            context.clone()
+        )),
+        MountErrorKind::ScopeMismatch,
+    );
+    let layer = registry
+        .open_layer(
+            &entry,
+            &pipeline(&["remote"]),
+            &access,
+            ProbeBudget::default(),
+            &context,
+        )
+        .unwrap();
+    let nested = Location {
+        mount: layer,
+        path: "/one".into(),
+    }
+    .entry_ref(&context)
+    .unwrap();
+    assert_eq!(
+        error(registry.open_seekable_entry(
+            &nested,
+            &access,
+            SeekPolicy {
+                max_depth: 0,
+                ..Default::default()
+            },
+            context.clone()
+        )),
+        MountErrorKind::Lookup(LookupErrorKind::LimitExceeded),
+    );
+    let backing = registry
+        .open_seekable_entry(&entry, &access, SeekPolicy::default(), context)
+        .unwrap();
+    let mut cached = backing.cursor(Default::default());
+    cached.read_exact(&mut [0]).unwrap();
+    grant.revoke();
+    let failure = cached.read_exact(&mut [0]).unwrap_err();
+    assert_eq!(
+        failure
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<LookupError>()
+            .unwrap()
+            .kind,
+        LookupErrorKind::PermissionDenied
+    );
+}
+
+#[test]
+fn seekable_mount_backing_detects_deleted_entries_on_the_next_fetch() {
+    use crate::SeekPolicy;
+    use std::io::{Seek, SeekFrom};
+
+    let (fs, registry) = local_fixture();
+    fs.add_file("/big", vec![7; 180_000]);
+    let context = RequestContext::default();
+    let entry = registry.local("/big".into()).entry_ref(&context).unwrap();
+    let backing = registry
+        .open_seekable_entry(
+            &entry,
+            &AccessScope::default(),
+            SeekPolicy::default(),
+            context,
+        )
+        .unwrap();
+    let mut cursor = backing.cursor(Default::default());
+    let mut first = [0];
+    cursor.read_exact(&mut first).unwrap();
+    assert_eq!(first, [7]);
+    fs.remove_file(Path::new("/big")).unwrap();
+    cursor.seek(SeekFrom::Start(100_000)).unwrap();
+    let failure = cursor.read_exact(&mut first).unwrap_err();
+    assert_eq!(
+        failure
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<LookupError>()
+            .unwrap()
+            .kind,
+        LookupErrorKind::SourceChanged
+    );
+    assert!(
+        backing
+            .cursor(Default::default())
+            .read_exact(&mut first)
+            .is_err()
+    );
+}
