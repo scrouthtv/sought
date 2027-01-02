@@ -231,7 +231,23 @@ impl LiveMount {
         }
     }
 
-    fn split_parent_and_name<'a>(&self, path: &'a Path) -> MountResult<(&'a Path, &'a OsStr)> {
+    /// Encode a path relative to the namespace root for a saved locator.
+    pub fn relative_components(&self, path: &Path) -> MountResult<Vec<Vec<u8>>> {
+        let mut path = path;
+        let mut parts = Vec::new();
+        while path != self.namespace.root {
+            let (parent, name) = self.split_parent_and_name(path)?;
+            if path == parent || parent.as_os_str().is_empty() {
+                return Err(invalid_path());
+            }
+            parts.push(name.as_encoded_bytes().to_vec());
+            path = parent;
+        }
+        parts.reverse();
+        Ok(parts)
+    }
+
+    pub fn split_parent_and_name<'a>(&self, path: &'a Path) -> MountResult<(&'a Path, &'a OsStr)> {
         if let Some(provider) = &self.provider {
             provider.split_parent_and_name(path)
         } else {
@@ -336,6 +352,12 @@ pub enum LayerOutput {
 
 pub trait VfsProvider: Send + Sync {
     fn id(&self) -> &str;
+
+    /// Containers may opt into Enter. Hybrid documents remain available through
+    /// the explicit mount action.
+    fn open_by_default(&self) -> bool {
+        false
+    }
 
     fn discover_roots(
         &self,
@@ -489,6 +511,14 @@ impl MountRegistry {
             mounts: Mutex::new(HashMap::new()),
             scratch: None,
         }
+    }
+
+    pub fn has_providers(&self) -> bool {
+        !self.providers.is_empty()
+    }
+
+    pub fn opens_by_default(&self, id: &str) -> bool {
+        self.providers.get(id).is_some_and(|provider| provider.open_by_default())
     }
 
     pub fn with_scratch_store(mut self, scratch: Arc<dyn crate::ScratchStore>) -> Self {

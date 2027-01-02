@@ -258,7 +258,7 @@ impl Sought {
             .into();
 
         if let Some(menu) = &self.menus.context {
-            stack![with_menu, view_context_menu(menu, win_size, self.appearance.palette)].into()
+            stack![with_menu, view_context_menu(menu, win_size, self.appearance.palette, self.mounts.has_providers())].into()
         } else if let Some(menu) = &self.menus.tab_context {
             stack![
                 with_menu,

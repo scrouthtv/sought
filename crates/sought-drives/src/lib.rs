@@ -56,7 +56,7 @@ impl DriveState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriveTarget {
     Local(PathBuf),
-    Remote { uri: String, display_host: String },
+    Remote { root: sought_config::SavedRoot, display_host: String },
 }
 
 /// Metadata describing a single drive or shortcut button.

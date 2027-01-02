@@ -63,7 +63,10 @@ impl DirHistory {
     }
 
     pub fn push(&mut self, path: PathBuf) {
-        let path = SavedLocation::from(path);
+        self.push_saved(path.into());
+    }
+
+    fn push_saved(&mut self, path: SavedLocation) {
         if self.entries.get(self.index) == Some(&path) {
             return;
         }
@@ -76,12 +79,24 @@ impl DirHistory {
         self.index = self.entries.len() - 1;
     }
 
+    pub(super) fn saved_entry(&self, idx: usize) -> Option<&SavedLocation> {
+        self.entries.get(idx).filter(|entry| !matches!(entry, SavedLocation::Unavailable(_)))
+    }
+
+    pub(super) fn saved_back(&self) -> Option<usize> {
+        (0..self.index).rev().find(|&index| self.saved_entry(index).is_some())
+    }
+
+    pub(super) fn saved_forward(&self) -> Option<usize> {
+        (self.index + 1..self.entries.len()).find(|&index| self.saved_entry(index).is_some())
+    }
+
     pub fn can_go_back(&self) -> bool {
-        self.back_target().is_some()
+        self.saved_back().is_some()
     }
 
     pub fn can_go_forward(&self) -> bool {
-        self.forward_target().is_some()
+        self.saved_forward().is_some()
     }
 
     pub fn back_by(&self, steps: usize) -> Option<(usize, PathBuf)> {
@@ -209,6 +224,16 @@ impl LoadedDirectory {
             indices_by_path,
         }
     }
+
+    pub(super) fn add_parent_if_missing(&mut self, root: &Path) {
+        if self.entries.first().is_none_or(|entry| entry.kind != EntryKind::Parent) {
+            let path = root.join("..");
+            self.entries.insert(0, Arc::new(FileEntry::parent(path.clone())));
+            self.indices_by_path.values_mut().for_each(|index| *index += 1);
+            self.indices_by_path.insert(path, 0);
+        }
+    }
+
 }
 
 #[derive(Default)]
@@ -257,6 +282,7 @@ pub struct PanelState {
     pub prev_cwd: Option<PathBuf>,
     unavailable_location: Option<SavedLocation>,
     pub history: DirHistory,
+    pub(crate) navigation: super::navigation::TabNavigation,
     all_entries: Vec<Arc<FileEntry>>,
     indices_by_path: HashMap<PathBuf, usize>,
     visible_indices: Vec<usize>,
@@ -304,6 +330,7 @@ impl PanelState {
             prev_cwd: None,
             unavailable_location: None,
             history,
+            navigation: Default::default(),
             all_entries: Vec::new(),
             indices_by_path: HashMap::new(),
             visible_indices: Vec::new(),
@@ -345,6 +372,7 @@ impl PanelState {
             prev_cwd: other.prev_cwd.clone(),
             unavailable_location: other.unavailable_location.clone(),
             history: other.history.clone(),
+            navigation: other.navigation.duplicate(),
             all_entries: other.all_entries.clone(),
             indices_by_path: other.indices_by_path.clone(),
             visible_indices: (0..other.all_entries.len()).collect(),
@@ -383,6 +411,23 @@ impl PanelState {
             row_height: other.row_height,
             last_page_move: None,
         }
+    }
+
+    /// Persist the current location, including unresolved or mounted layers.
+    pub fn saved_location(&self) -> SavedLocation {
+        self.navigation.current.as_ref().map(|location| location.saved.clone())
+            .or_else(|| self.unavailable_location.clone())
+            .unwrap_or_else(|| SavedLocation::local(&self.cwd))
+    }
+
+    pub(super) fn select_by_path(&mut self, path: &Path) -> bool {
+        if let Some(index) = self.indices_by_path.get(path)
+            && let Ok(row) = self.visible_indices.binary_search(index)
+        {
+            self.cursor = row;
+            return true;
+        }
+        false
     }
 
     /// Number of currently visible (filtered) entries in this panel.
@@ -473,6 +518,7 @@ impl PanelState {
 
     pub(super) fn begin_load(&mut self) -> u64 {
         self.directory_load = None;
+        self.navigation.pending = None;
         self.cancel_background_mime();
         self.icon_work = PanelIconWork {
             sniffed_paths: std::mem::take(&mut self.icon_work.sniffed_paths),
@@ -498,7 +544,9 @@ impl PanelState {
     }
 
     pub(super) fn cancel_directory_load(&mut self) {
-        if self.directory_load.take().is_some() {
+        let listing = self.directory_load.take().is_some();
+        let resolving = self.navigation.pending.take().is_some();
+        if listing || resolving {
             self.stop_directory_work();
         }
     }
@@ -576,7 +624,7 @@ impl PanelState {
                     self.prev_cwd = Some(self.cwd.clone());
                 }
                 self.cwd = target;
-                self.history.push(self.cwd.clone());
+                self.history.push_saved(self.saved_location());
                 self.cached_breadcrumbs = self.fs.breadcrumbs(&self.cwd);
                 self.icon_work.sniffed_paths.clear();
                 self.visible_indices = (0..entries.len()).collect();
@@ -593,7 +641,7 @@ impl PanelState {
                     self.prev_cwd = Some(self.cwd.clone());
                 }
                 self.cwd = target;
-                self.history.push(self.cwd.clone());
+                self.history.push_saved(self.saved_location());
                 self.cached_breadcrumbs = self.fs.breadcrumbs(&self.cwd);
                 self.icon_work.sniffed_paths.clear();
                 self.visible_indices = (0..entries.len()).collect();
@@ -615,7 +663,12 @@ impl PanelState {
                     self.prev_cwd = Some(self.cwd.clone());
                 }
                 self.cwd = target;
-                self.history.jump_to(index, &self.cwd);
+                let saved = self.saved_location();
+                if self.history.saved_entry(index) == Some(&saved) {
+                    self.history.index = index;
+                } else {
+                    self.history.push_saved(saved);
+                }
                 self.cached_breadcrumbs = self.fs.breadcrumbs(&self.cwd);
                 self.icon_work.sniffed_paths.clear();
                 self.visible_indices = (0..entries.len()).collect();
@@ -1426,15 +1479,44 @@ impl TabGroup {
         } else {
             Arc::clone(&active.fs)
         };
-        let ignore_leading_dot = active.sort.ignore_leading_dot;
+        let mounted = active.navigation.current.as_ref().and_then(|location| location.at(&path).ok());
+        self.insert_path_tab(path, scroll_id, fs, mounted)
+    }
+
+    pub(super) fn open_local_path(&mut self, path: PathBuf, scroll_id: &'static str) -> u64 {
+        self.insert_path_tab(path, scroll_id, self.local_fs(), None)
+    }
+
+    fn insert_path_tab(
+        &mut self,
+        path: PathBuf,
+        scroll_id: &'static str,
+        fs: Arc<dyn FileSystem>,
+        mounted: Option<super::navigation::MountedLocation>,
+    ) -> u64 {
+        let active = self.active_tab();
         let mut tab = PanelState::new_empty(fs, path, scroll_id);
-        tab.sort.ignore_leading_dot = ignore_leading_dot;
+        tab.navigation.current = mounted;
+        tab.history = DirHistory::from_saved_location(None, tab.saved_location());
+        tab.sort.ignore_leading_dot = active.sort.ignore_leading_dot;
         tab.row_height = active.row_height;
         let tab_id = tab.id;
         let insert_idx = self.active + 1;
         self.tabs.insert(insert_idx, tab);
         self.active = insert_idx;
         tab_id
+    }
+
+    pub(super) fn open_saved(&mut self, saved: SavedLocation, scroll_id: &'static str) -> u64 {
+        let mut tab = PanelState::new_empty(Arc::new(UnavailableFs), UNAVAILABLE_LOCATION.into(), scroll_id);
+        tab.history = DirHistory::from_saved_location(None, saved.clone());
+        tab.unavailable_location = Some(saved);
+        tab.listing_status = ListingStatus::Unavailable;
+        tab.row_height = self.active_tab().row_height;
+        let id = tab.id;
+        self.tabs.insert(self.active + 1, tab);
+        self.active += 1;
+        id
     }
 
     /// Open a new tab duplicating the active tab's filesystem, current directory, and entries,
@@ -1523,7 +1605,7 @@ impl TabGroup {
         PanelSession {
             active: self.active,
             tabs: self.tabs.iter().map(|tab| {
-                tab.unavailable_location.clone().unwrap_or_else(|| SavedLocation::local(&tab.cwd))
+                tab.saved_location()
             }).collect(),
             locked,
             history: self.tabs.iter().map(|t| t.history.to_session()).collect(),

@@ -377,3 +377,271 @@ fn drive_bar_navigation_mount_unmount_hotplug_and_options() {
     let opts_id = h.app.windows.options_window().expect("options window open");
     h.assert_window_renders(opts_id, Size::new(720.0, 480.0));
 }
+
+struct ArchiveFixture;
+
+impl sought_fs::mounts::VfsProvider for ArchiveFixture {
+    fn id(&self) -> &str {
+        "fixture-archive"
+    }
+
+    fn open_by_default(&self) -> bool {
+        true
+    }
+
+    fn probe(&self, data: &sought_fs::mounts::ProbeData<'_>) -> sought_fs::mounts::ProbeResult {
+        use sought_fs::mounts::ProbeResult;
+        match data.name.to_str() {
+            Some(name) if name.ends_with(".zip") => ProbeResult::Match,
+            _ => ProbeResult::NoMatch,
+        }
+    }
+
+    fn open_layer(
+        &self,
+        primary: Arc<dyn sought_fs::mounts::LayerBytes>,
+        _: &[Arc<dyn sought_fs::mounts::LayerBytes>],
+        _: &[u8],
+        _: &sought_fs::mounts::AccessScope,
+        context: &sought_fs::RequestContext,
+    ) -> sought_fs::mounts::MountResult<sought_fs::mounts::LayerOutput> {
+        use sought_fs::mounts::{LayerOutput, MountError, MountErrorKind, MountNamespace};
+        use std::io::Read;
+        let mut bytes = String::new();
+        primary.open(context)?.read_to_string(&mut bytes)?;
+        let fs = MockFs::new(false);
+        fs.add_dir("/dir");
+        fs.add_file("/same.txt", b"virtual");
+        match bytes.as_str() {
+            "outer" => fs.add_file("/inner.zip", b"inner"),
+            "inner" => fs.add_file("/dir/inner.txt", b"nested"),
+            _ => return Err(MountError::new(MountErrorKind::Corrupt, "Invalid archive fixture")),
+        }
+        Ok(LayerOutput::Namespace(MountNamespace { fs: Arc::new(fs), root: "/".into() }))
+    }
+}
+
+fn archive_fixture(session: MemorySessionStore) -> TestHarness {
+    let fs = Arc::new(MockFs::new(false).with_local_paths(true));
+    fs.add_dir("/left");
+    fs.add_dir("/right");
+    fs.add_file("/left/outer.zip", b"outer");
+    fs.add_file("/left/same.txt", b"local");
+    fs.add_file("/left/broken.zip", b"broken");
+    let mut registry = sought_fs::mounts::MountRegistry::new(fs.clone());
+    registry.register(Arc::new(ArchiveFixture)).unwrap();
+    TestHarness::with_registry(
+        fs,
+        "/left".into(),
+        "/right".into(),
+        MemoryConfigStore::new(),
+        session,
+        Arc::new(sought_ui::dnd::NoopDndPlatform),
+        Arc::new(registry),
+    )
+}
+
+fn enter_archive_fixture(h: &mut TestHarness, name: &str) {
+    let index = h.cursor_index_of(Side::Left, name);
+    h.update(Message::RowClicked(Side::Left, index));
+    h.press_named(Named::Enter);
+}
+
+#[test]
+fn nested_archive_navigation_uses_typed_history_and_reselects_the_source() {
+    use sought_config::{SavedLocation, SessionStore};
+
+    let mut h = archive_fixture(MemorySessionStore::new());
+    enter_archive_fixture(&mut h, "outer.zip");
+    let outer = h.app.active_panel().saved_location();
+    enter_archive_fixture(&mut h, "inner.zip");
+    let inner = h.app.active_panel().saved_location();
+    assert!(matches!(&inner, SavedLocation::Mounted { layers, .. } if layers.len() == 2), "{inner:?} {:?}", h.app.active_panel().error);
+    assert_ne!(outer, inner);
+    assert_eq!(h.app.active_panel().cwd, PathBuf::from("/"));
+    h.update(Message::ConsoleChanged("cd dir".into()));
+    h.update(Message::ConsoleSubmit);
+    assert_eq!(h.app.active_panel().cwd, PathBuf::from("/dir"));
+    assert!(h.active_entry_names().contains(&"inner.txt".into()));
+
+    let session = h.session_store.load().unwrap().unwrap();
+    let restored = archive_fixture(MemorySessionStore::with_session(session));
+    assert_eq!(restored.app.active_panel().saved_location(), h.app.active_panel().saved_location());
+    assert_eq!(restored.app.active_panel().cwd, PathBuf::from("/dir"));
+    assert!(restored.active_entry_names().contains(&"inner.txt".into()));
+
+    h.update(Message::MountedBreadcrumbClicked(Side::Left, inner.clone()));
+    assert_eq!(h.app.active_panel().saved_location(), inner);
+    h.press_named(Named::Backspace);
+    assert_eq!(h.app.active_panel().saved_location(), outer);
+    assert_eq!(h.app.active_panel().cursor_entry().unwrap().display_file_name(), "inner.zip");
+
+    h.update(Message::HistoryEntryClicked(Side::Left, h.app.active_panel().history.index - 1));
+    assert_eq!(h.app.active_panel().saved_location(), inner);
+    h.update(Message::MountedBreadcrumbClicked(Side::Left, outer));
+    h.press_named(Named::Backspace);
+    assert_eq!(h.app.active_panel().cwd, PathBuf::from("/left"));
+    assert_eq!(h.app.active_panel().cursor_entry().unwrap().display_file_name(), "outer.zip");
+    assert!(h.launcher.take_events().is_empty());
+}
+
+#[test]
+fn a_failed_container_open_keeps_the_old_tab_without_launching() {
+    let mut h = archive_fixture(MemorySessionStore::new());
+    enter_archive_fixture(&mut h, "broken.zip");
+    assert_eq!(h.app.active_panel().cwd, PathBuf::from("/left"));
+    assert_eq!(h.app.active_panel().error.as_deref(), Some("Invalid archive fixture"));
+    assert!(h.launcher.take_events().is_empty());
+}
+
+#[test]
+fn closing_the_origin_tab_disarms_a_resolved_mount() {
+    use iced::futures::{StreamExt, executor::block_on};
+    use sought_config::{NativePath, SavedLayer, SavedLocation, SavedPath, SavedRoot};
+
+    let mut h = archive_fixture(MemorySessionStore::new());
+    h.update(Message::TabNew(Side::Left));
+    let locator = SavedLocation::Mounted {
+        root: SavedRoot::Local { path: NativePath::from_path(std::path::Path::new("/left")) },
+        layers: vec![SavedLayer {
+            provider: "fixture-archive".into(),
+            transforms: vec![],
+            source: SavedPath { components: vec![b"outer.zip".to_vec()] },
+            entry_id: None,
+        }],
+        path: SavedPath::default(),
+    };
+    let task = h.app.update(Message::MountedBreadcrumbClicked(Side::Left, locator));
+    let mut stream = iced_runtime::task::into_stream(task).unwrap();
+    let result = block_on(async {
+        while let Some(action) = stream.next().await {
+            if let iced_runtime::Action::Output(message @ Message::NavigationResolved { .. }) = action {
+                return message;
+            }
+        }
+        panic!("mount resolution did not produce an outcome")
+    });
+    h.update(Message::TabClose(Side::Left, 1));
+    h.update(result);
+    assert_eq!(h.app.active_panel().cwd, PathBuf::from("/left"));
+    assert!(matches!(h.app.active_panel().saved_location(), SavedLocation::Local(_)));
+}
+
+#[test]
+fn an_ordinary_duplicate_keeps_its_mount_when_the_original_tab_leaves() {
+    let mut h = archive_fixture(MemorySessionStore::new());
+    enter_archive_fixture(&mut h, "outer.zip");
+    let mounted = h.app.active_panel().saved_location();
+    h.update(Message::TabNew(Side::Left));
+    assert_eq!(h.app.active_panel().saved_location(), mounted);
+    h.press_named(Named::Backspace);
+    assert_eq!(h.app.active_panel().cwd, PathBuf::from("/left"));
+    h.update(Message::TabSelected(Side::Left, 0));
+    assert_eq!(h.app.active_panel().saved_location(), mounted);
+    h.update(Message::SetPreventLockedTabNavigation(true));
+    h.update(Message::TabRightClicked(Side::Left, 0));
+    h.update(Message::TabContextToggleLock);
+    h.press_named(Named::Backspace);
+    assert_eq!(h.app.active_panel().saved_location(), mounted);
+    assert!(h.app.active_panel().locked);
+}
+
+#[test]
+fn local_drive_opens_a_persisted_local_tab_from_an_archive() {
+    use sought_config::SavedLocation;
+    use sought_drives::DriveId;
+
+    let mut h = archive_fixture(MemorySessionStore::new());
+    h.fs.add_dir("/home/alex");
+    h.update(Message::SetSortIgnoreLeadingDot(true));
+    enter_archive_fixture(&mut h, "outer.zip");
+    assert!(matches!(h.app.active_panel().saved_location(), SavedLocation::Mounted { .. }));
+    // Inspect the tab before polling the queued directory and persistence work.
+    let load = h.app.update(Message::DriveMiddleClicked(Side::Left, DriveId("home".into())));
+    assert_eq!(h.app.active_panel().cwd, PathBuf::from("/home/alex"));
+    assert!(h.app.active_panel().sort.ignore_leading_dot);
+    assert_eq!(h.app.active_panel().fs.local_path(std::path::Path::new("/home/alex")), Some("/home/alex".into()));
+    h.run_task(load);
+    let session = h.session_store.current().unwrap();
+    assert_eq!(session.left.tabs.len(), 2);
+    assert_eq!(session.left.tabs[1].local_path(), Some("/home/alex".into()));
+}
+
+fn submit_cd(h: &mut TestHarness, text: &str) {
+    h.update(Message::ConsoleChanged(text.into()));
+    h.update(Message::ConsoleSubmit);
+}
+
+#[test]
+fn console_parent_paths_cross_layers_and_clear_old_output() {
+    use std::{io::Read, path::Path};
+
+    let mut h = archive_fixture(MemorySessionStore::new());
+    enter_archive_fixture(&mut h, "outer.zip");
+    let mut text = String::new();
+    h.app.active_panel().fs.open_read(Path::new("/same.txt")).unwrap()
+        .read_to_string(&mut text).unwrap();
+    assert_eq!(text, "virtual");
+
+    submit_cd(&mut h, "cd dir");
+    submit_cd(&mut h, "cd missing");
+    assert!(h.app.console().output.as_ref().unwrap().error.is_some());
+    submit_cd(&mut h, "cd ../..");
+    assert!(h.app.console().output.is_none());
+    assert_eq!(h.app.active_panel().cwd, PathBuf::from("/left"));
+    assert_eq!(h.app.active_panel().cursor_entry().unwrap().display_file_name(), "outer.zip");
+    text.clear();
+    h.app.active_panel().fs.open_read(Path::new("/left/same.txt")).unwrap()
+        .read_to_string(&mut text).unwrap();
+    assert_eq!(text, "local");
+    submit_cd(&mut h, "cd -");
+    assert_eq!(h.app.active_panel().cwd, PathBuf::from("/dir"));
+}
+
+#[test]
+fn console_mount_pop_failure_report_stays_in_the_console() {
+    use sought_fs::FileSystem;
+
+    let mut h = archive_fixture(MemorySessionStore::new());
+    enter_archive_fixture(&mut h, "outer.zip");
+    enter_archive_fixture(&mut h, "inner.zip");
+    let previous = h.app.active_panel().saved_location();
+    h.fs.remove_file(std::path::Path::new("/left/outer.zip")).unwrap();
+    submit_cd(&mut h, "cd ..");
+    let output = h.app.console().output.as_ref().unwrap();
+    assert!(output.error.as_deref().is_some_and(|message| message.contains("missing")));
+    assert_eq!(h.app.active_panel().saved_location(), previous);
+    assert!(h.app.active_panel().error.is_none());
+}
+
+#[test]
+fn inactive_saved_mount_activates_lazily_and_can_retry_when_its_source_arrives() {
+    use sought_config::{NativePath, PanelSession, SavedLayer, SavedLocation, SavedPath, SavedRoot, SessionState};
+
+    let saved = SavedLocation::Mounted {
+        root: SavedRoot::Local { path: NativePath::from_path(std::path::Path::new("/left")) },
+        layers: vec![SavedLayer {
+            provider: "fixture-archive".into(),
+            transforms: vec![],
+            source: SavedPath { components: vec![b"late.zip".to_vec()] },
+            entry_id: None,
+        }],
+        path: SavedPath::default(),
+    };
+    let session = SessionState {
+        left: PanelSession { tabs: vec![SavedLocation::local(std::path::Path::new("/left")), saved.clone()], ..Default::default() },
+        ..Default::default()
+    };
+    let mut h = archive_fixture(MemorySessionStore::with_session(session));
+    assert_eq!(h.app.active_panel().cwd, PathBuf::from("/left"));
+    assert!(h.app.active_panel().error.is_none());
+
+    h.update(Message::TabSelected(Side::Left, 1));
+    assert_eq!(h.app.active_panel().saved_location(), saved);
+    assert_eq!(h.app.active_panel().listing_status, sought_ui::app::ListingStatus::Unavailable);
+    assert!(h.app.active_panel().error.as_deref().is_some_and(|error| error.contains("missing")));
+    h.fs.add_file("/left/late.zip", b"outer");
+    h.update(Message::ReloadActive);
+    assert_eq!(h.app.active_panel().saved_location(), saved);
+    assert!(h.active_entry_names().contains(&"inner.zip".into()));
+}
