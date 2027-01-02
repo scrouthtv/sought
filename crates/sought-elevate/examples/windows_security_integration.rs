@@ -182,7 +182,7 @@ mod windows_runner {
     }
 
     fn verify_admin_protected_binary_enforces_windows_acls() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = TempDir::new("acl");
         let user_exe = tmp.path().join("user-helper.exe");
         std::fs::write(&user_exe, b"not-protected").expect("write user exe");
 

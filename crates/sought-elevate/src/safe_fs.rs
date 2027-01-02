@@ -1500,7 +1500,6 @@ mod windows_impl {
         let items = list_dir_by_handle(dir_handle, path_for_err, FsAction::RemoveDir)?;
         for item in items {
             let child_path = path_for_err.join(&item.name);
-            let child_is_reparse = (item.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
             let child_is_dir = (item.attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
 
             let open_opts = if child_is_dir {
