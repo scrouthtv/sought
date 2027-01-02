@@ -1,5 +1,5 @@
 use super::message::{Message, Side, DIALOG_INPUT_ID};
-use super::tasks::spawn_blocking;
+use super::tasks::{spawn_blocking, worker_task};
 use super::Sought;
 use crate::app_icon;
 use iced::widget::{operation, Id};
@@ -326,9 +326,8 @@ impl Sought {
                 if !cmd.is_empty() {
                     if let Some(local_path) = self.active_panel().fs.local_path(&path) {
                         let launcher = Arc::clone(&self.launcher);
-                        let launch_task = spawn_blocking(move || {
-                            Message::LaunchFinished(launcher.open_with(&cmd, &local_path))
-                        });
+                        let launch_task =
+                            self.spawn_launch(move || launcher.open_with(&cmd, &local_path));
                         return Task::batch([close_task, launch_task]);
                     }
                     self.active_panel_mut().error =
@@ -338,21 +337,27 @@ impl Sought {
             }
             Dialog::Delete { targets } => {
                 let fs = Arc::clone(&self.active_panel().fs);
-                let delete_task = spawn_blocking(move || {
-                    let mut last_err = None;
-                    for target in targets {
-                        let res = if fs.is_dir(&target) {
-                            fs.remove_dir_all(&target)
-                        } else {
-                            fs.remove_file(&target)
-                        };
-                        if let Err(err) = res {
-                            last_err = Some(err);
-                            break;
+                let delete_task = worker_task(
+                    sought_fs::WorkerLane::SlowIo,
+                    move || {
+                        let mut last_err = None;
+                        for target in targets {
+                            let res = if fs.is_dir(&target) {
+                                fs.remove_dir_all(&target)
+                            } else {
+                                fs.remove_file(&target)
+                            };
+                            if let Err(err) = res {
+                                last_err = Some(err);
+                                break;
+                            }
                         }
-                    }
-                    Message::DeleteFinished { error: last_err }
-                });
+                        Message::DeleteFinished { error: last_err }
+                    },
+                    |error| Message::DeleteFinished {
+                        error: Some(error.to_string()),
+                    },
+                );
                 Task::batch([close_task, delete_task])
             }
             Dialog::LockedTabNotice => {

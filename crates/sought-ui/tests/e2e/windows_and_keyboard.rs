@@ -59,9 +59,9 @@ fn context_menu_properties_options_and_about_windows() {
     h.click_window(
         opt_id,
         Size::new(680.0, 460.0),
-        "Open folders with single-click",
+        "Open files and folders with single-click",
     );
-    assert!(h.app.config().file_browsing.open_folder_on_single_click);
+    assert!(h.app.config().file_browsing.open_on_single_click);
     h.interact_window(opt_id, Size::new(680.0, 460.0), |ui| {
         assert!(ui.find("Column widths (px)").is_err());
     });

@@ -60,7 +60,7 @@ flowchart TD
 | --- | --- |
 | **Default action** | **Copy** by default; hold **`Shift`** to **Move** (applies to both in-app and inbound external drops). |
 | **Payload selection** | Dragging a **marked** row drags all marked items in that panel; dragging an **unmarked** row drags only that single item (preserving existing marks). The `..` parent row is never draggable. |
-| **Click compatibility** | Pressing and releasing a row before moving `6 px` (`DRAG_THRESHOLD_PX`) dispatches `handle_row_click`, preserving normal selection, double-click, and `open_folder_on_single_click`. |
+| **Click compatibility** | Pressing and releasing a row before moving `6 px` (`DRAG_THRESHOLD_PX`) dispatches `handle_row_click`, preserving normal selection, double-click, and `open_on_single_click`. |
 | **In-app drop targets** | Folder rows (including symlinked folders) in either panel, the `..` parent row in either panel, and the other panel's body (`cwd`). |
 | **No-op safety** | Rejects dropping an item onto itself, into its own descendant, or into the directory it already resides in (`is_valid_drop_target`). |
 | **Tab hover-to-focus** | Hovering an inactive tab during an active drag focuses that tab after a `350 ms` dwell (`TAB_HOVER_DWELL`) so you can drop directly into any open tab. |

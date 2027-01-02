@@ -76,7 +76,7 @@ fn startup_navigation_breadcrumbs_and_reload() {
     assert_eq!(h.app.active_panel().cwd, PathBuf::from("/home/alex"));
 
     // Single-click folder opening when enabled in config.
-    h.update(Message::SetOpenFolderOnSingleClick(true));
+    h.update(Message::SetOpenOnSingleClick(true));
     let docs_idx = h.cursor_index_of(Side::Left, "Documents");
     h.update(Message::RowClicked(Side::Left, docs_idx));
     assert_eq!(
@@ -88,6 +88,39 @@ fn startup_navigation_breadcrumbs_and_reload() {
     h.fs.add_file("/home/alex/Documents/fresh.txt", b"hi".as_slice());
     h.press_char_with_mods("r", primary_mod());
     assert!(h.active_entry_names().contains(&"fresh.txt".to_string()));
+}
+
+#[test]
+fn single_click_opens_files_and_sets_launch_cursor() {
+    let mut h = TestHarness::new_with_local_mock_fixture();
+    let readme_idx = h.cursor_index_of(Side::Left, "README.md");
+
+    // With single-click disabled, a single click only selects the file.
+    assert!(!h.app.config().file_browsing.open_on_single_click);
+    assert!(!h.app.is_opening_file());
+    h.update(Message::RowClicked(Side::Left, readme_idx));
+    assert!(h.launcher.take_events().is_empty());
+    assert!(!h.app.is_opening_file());
+
+    // With single-click enabled, a single click opens the file via Launcher::view_file.
+    h.update(Message::SetOpenOnSingleClick(true));
+    h.update(Message::RowClicked(Side::Left, readme_idx));
+    assert_eq!(
+        h.launcher.take_events(),
+        vec![sought_ui::launcher::LaunchEvent::View(PathBuf::from(
+            "/home/alex/projects/sought/README.md"
+        ))]
+    );
+    // Successful launch keeps the Progress cursor grace period active until unfocused.
+    assert!(h.app.is_opening_file());
+    let main_win = h.main_window();
+    h.update(Message::WindowUnfocused(main_win));
+    assert!(!h.app.is_opening_file());
+
+    // Failed launch clears the Progress cursor immediately.
+    h.update(Message::LaunchFinished(Err("boom".into())));
+    assert!(!h.app.is_opening_file());
+    assert_eq!(h.app.active_panel().error.as_deref(), Some("boom"));
 }
 
 #[test]
@@ -191,8 +224,8 @@ fn backspace_go_up_preserves_cursor_against_synthetic_hover() {
         MemoryConfigStore::new(),
         MemorySessionStore::new(),
     );
-    h.update(Message::SetOpenFolderOnSingleClick(true));
-    assert!(h.app.config().file_browsing.open_folder_on_single_click);
+    h.update(Message::SetOpenOnSingleClick(true));
+    assert!(h.app.config().file_browsing.open_on_single_click);
 
     // Go up via Backspace: cursor should land on `Videos` (well past the first page).
     h.press_named(Named::Backspace);

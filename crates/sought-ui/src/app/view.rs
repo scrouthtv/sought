@@ -12,8 +12,12 @@ use crate::ui::context_menu::{
 };
 use crate::ui::options::{view_options_window, OptionsViewState};
 use crate::ui::panel::{view_panel, DragViewState};
+use iced::advanced::layout;
+use iced::advanced::renderer;
+use iced::advanced::widget::{self, Widget};
+use iced::advanced::{Clipboard, Layout, Shell};
 use iced::widget::{column, mouse_area, row, stack};
-use iced::{window, Element, Length, Padding, Point, Size};
+use iced::{event, mouse, window, Element, Length, Padding, Point, Rectangle, Size, Vector};
 use sought_preview::PreviewHostMode;
 
 impl Sought {
@@ -148,7 +152,7 @@ impl Sought {
                 hovered_tab,
                 track_row_hover: self.dnd.active.as_ref().is_some_and(|d| !d.native_started)
                     || self.pointer.right_drag.is_some()
-                    || self.config.file_browsing.open_folder_on_single_click,
+                    || self.config.file_browsing.open_on_single_click,
             }
         };
         let qv_focused = self.preview.is_quick_view_focused();
@@ -257,7 +261,7 @@ impl Sought {
             .padding(Padding::ZERO)
             .into();
 
-        if let Some(menu) = &self.menus.context {
+        let main_view: Element<'_, Message> = if let Some(menu) = &self.menus.context {
             stack![with_menu, view_context_menu(menu, win_size, self.appearance.palette, self.mounts.has_providers())].into()
         } else if let Some(menu) = &self.menus.tab_context {
             stack![
@@ -338,6 +342,140 @@ impl Sought {
             }
         } else {
             with_menu
+        };
+
+        if self.pointer.is_opening_file() {
+            Element::new(CursorOverride::new(
+                main_view,
+                mouse::Interaction::Progress,
+            ))
+        } else {
+            main_view
         }
+    }
+}
+
+/// Transparent wrapper that overrides the window cursor without affecting
+/// layout, rendering, or event hit-testing (unlike stacking a `mouse_area`,
+/// which causes `stack::update` to levitate the cursor for lower children).
+struct CursorOverride<'a, Message> {
+    content: Element<'a, Message>,
+    interaction: mouse::Interaction,
+}
+
+impl<'a, Message> CursorOverride<'a, Message> {
+    fn new(content: Element<'a, Message>, interaction: mouse::Interaction) -> Self {
+        Self {
+            content,
+            interaction,
+        }
+    }
+}
+
+impl<Message> Widget<Message, iced::Theme, iced::Renderer> for CursorOverride<'_, Message> {
+    fn tag(&self) -> widget::tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> widget::tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<widget::Tree> {
+        self.content.as_widget().children()
+    }
+
+    fn diff(&self, tree: &mut widget::Tree) {
+        self.content.as_widget().diff(tree);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut widget::Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    fn draw(
+        &self,
+        tree: &widget::Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content
+            .as_widget()
+            .draw(tree, renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut widget::Tree,
+        event: &event::Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &widget::Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        if cursor.is_over(layout.bounds()) {
+            self.interaction
+        } else {
+            self.content
+                .as_widget()
+                .mouse_interaction(tree, layout, cursor, viewport, renderer)
+        }
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut widget::Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn widget::Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(tree, layout, renderer, operation);
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut widget::Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        self.content
+            .as_widget_mut()
+            .overlay(tree, layout, renderer, viewport, translation)
     }
 }

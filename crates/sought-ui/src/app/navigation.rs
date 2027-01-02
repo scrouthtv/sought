@@ -1,5 +1,5 @@
 use super::message::{LoadMode, Message, Side};
-use super::tasks::{spawn_blocking, worker_task};
+use super::tasks::worker_task;
 use super::{Dialog, Sought};
 use iced::Task;
 use sought_config::{NativePath, SavedLayer, SavedLocation, SavedPath, SavedRoot};
@@ -309,7 +309,7 @@ impl Sought {
             }
             NavigationOutcome::Launch(path) if active => {
                 let launcher = self.launcher.clone();
-                spawn_blocking(move || Message::LaunchFinished(launcher.view_file(&path)))
+                self.spawn_launch(move || launcher.view_file(&path))
             }
             NavigationOutcome::Launch(_) => Task::none(),
             NavigationOutcome::Failed(error) => {
@@ -441,7 +441,7 @@ impl Sought {
     pub(super) fn launch_entry_locally(&mut self, path: &Path) -> Task<Message> {
         if let Some(path) = self.active_panel().fs.local_path(path) {
             let launcher = self.launcher.clone();
-            return spawn_blocking(move || Message::LaunchFinished(launcher.view_file(&path)));
+            return self.spawn_launch(move || launcher.view_file(&path));
         }
         self.active_panel_mut().error =
             Some("Opening files on a non-local filesystem is not supported yet".into());

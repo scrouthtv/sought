@@ -1,7 +1,6 @@
 use super::dialogs::Dialog;
 use super::message::{LoadMode, Message, FILTER_INPUT_ID};
 use super::panel::QuickFilterMode;
-use super::tasks::spawn_blocking;
 use super::Sought;
 use iced::keyboard::key::{Code, Named, Physical};
 use iced::keyboard::{Key, Location, Modifiers};
@@ -43,9 +42,7 @@ impl Sought {
                 PreviewAction::Close => self.close_preview_window(focused_id),
                 PreviewAction::OpenUrl(url) => {
                     let launcher = Arc::clone(&self.launcher);
-                    spawn_blocking(move || {
-                        Message::LaunchFinished(launcher.view_file(std::path::Path::new(&url)))
-                    })
+                    self.spawn_launch(move || launcher.view_file(std::path::Path::new(&url)))
                 }
             };
         }
@@ -85,9 +82,7 @@ impl Sought {
                     }
                     PreviewAction::OpenUrl(url) => {
                         let launcher = Arc::clone(&self.launcher);
-                        spawn_blocking(move || {
-                            Message::LaunchFinished(launcher.view_file(std::path::Path::new(&url)))
-                        })
+                        self.spawn_launch(move || launcher.view_file(std::path::Path::new(&url)))
                     }
                 };
             }
@@ -749,9 +744,7 @@ impl Sought {
                 {
                     if let Some(local_path) = fs.local_path(&entry.path) {
                         let launcher = Arc::clone(&self.launcher);
-                        return spawn_blocking(move || {
-                            Message::LaunchFinished(launcher.edit_file(&local_path))
-                        });
+                        return self.spawn_launch(move || launcher.edit_file(&local_path));
                     }
                     self.active_panel_mut().error =
                         Some("Editing files on a non-local filesystem is not supported yet".into());
@@ -791,9 +784,7 @@ impl Sought {
                 };
                 if let Some(local_cwd) = fs.local_path(&cwd) {
                     let launcher = Arc::clone(&self.launcher);
-                    return spawn_blocking(move || {
-                        Message::LaunchFinished(launcher.open_terminal(&local_cwd))
-                    });
+                    return self.spawn_launch(move || launcher.open_terminal(&local_cwd));
                 }
                 self.active_panel_mut().error =
                     Some("Opening a terminal on a non-local filesystem is not supported yet".into());

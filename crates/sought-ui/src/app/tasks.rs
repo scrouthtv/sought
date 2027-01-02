@@ -153,6 +153,17 @@ fn spawn_blocking_stream(
 }
 
 impl Sought {
+    pub(super) fn spawn_launch(
+        &mut self,
+        work: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) -> Task<Message> {
+        self.pointer.begin_launch();
+        spawn_blocking_with_failure(
+            move || Message::LaunchFinished(work()),
+            |error| Message::LaunchFinished(Err(error.to_string())),
+        )
+    }
+
     pub(super) fn load_all_initial_tabs(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
         for side in [Side::Left, Side::Right] {
@@ -676,13 +687,14 @@ impl Sought {
             Ok(()) => {
                 let tab = self.panel_tabs(side).find_tab(tab_id);
                 let local_target = tab.and_then(|t| t.fs.local_path(&target));
+                let reload_cwd = tab.map(|t| t.cwd.clone());
                 let edit_task = if let Some(local_path) = local_target {
                     let launcher = Arc::clone(&self.launcher);
-                    spawn_blocking(move || Message::LaunchFinished(launcher.edit_file(&local_path)))
+                    self.spawn_launch(move || launcher.edit_file(&local_path))
                 } else {
                     Task::none()
                 };
-                let reload_task = if let Some(cwd) = tab.map(|t| t.cwd.clone()) {
+                let reload_task = if let Some(cwd) = reload_cwd {
                     self.start_load_tab(
                         side,
                         tab_id,

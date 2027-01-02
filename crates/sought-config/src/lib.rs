@@ -709,7 +709,7 @@ pub const MAX_RIGHT_CLICK_HOLD_MS: u32 = 2000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FileBrowsingConfig {
-    pub open_folder_on_single_click: bool,
+    pub open_on_single_click: bool,
     pub advance_cursor_on_select: bool,
     pub auto_refresh: bool,
     pub direct_typing_action: DirectTypingAction,
@@ -736,7 +736,7 @@ impl FileBrowsingConfig {
 impl Default for FileBrowsingConfig {
     fn default() -> Self {
         Self {
-            open_folder_on_single_click: false,
+            open_on_single_click: false,
             advance_cursor_on_select: false,
             auto_refresh: true,
             direct_typing_action: DirectTypingAction::default(),
@@ -1046,7 +1046,7 @@ fn collect_unknown_keys(root: &toml::Table) -> Vec<String> {
                     "file_browsing",
                     value,
                     &[
-                        "open_folder_on_single_click",
+                        "open_on_single_click",
                         "advance_cursor_on_select",
                         "auto_refresh",
                         "direct_typing_action",
@@ -1189,7 +1189,7 @@ mod tests {
     fn round_trip_toml_contains_top_level_category_tables() {
         let mut config = Config::default();
         config.command_line.execution_mode = CommandExecutionMode::ExternalTerminal;
-        config.file_browsing.open_folder_on_single_click = true;
+        config.file_browsing.open_on_single_click = true;
         config.file_browsing.advance_cursor_on_select = true;
         config.file_browsing.direct_typing_action = DirectTypingAction::QuickSearchFilter;
         config.file_browsing.quick_filter_hide_non_matching = true;
@@ -1209,7 +1209,8 @@ mod tests {
         assert!(toml_text.contains("[file_browsing]"));
         assert!(toml_text.contains("[file_browsing.column_widths]"));
         assert!(toml_text.contains("[file_operations]"));
-        assert!(toml_text.contains("open_folder_on_single_click = true"));
+        assert!(toml_text.contains("open_on_single_click = true"));
+        assert!(!toml_text.contains("open_folder_on_single_click"));
         assert!(toml_text.contains("advance_cursor_on_select = true"));
         assert!(toml_text.contains("direct_typing_action = \"quick_search_filter\""));
         assert!(toml_text.contains("quick_filter_hide_non_matching = true"));
@@ -1238,7 +1239,7 @@ mod tests {
     #[test]
     fn partial_toml_uses_defaults() {
         let loaded = parse_config_toml("[file_browsing]\n").expect("parse partial");
-        assert!(!loaded.config.file_browsing.open_folder_on_single_click);
+        assert!(!loaded.config.file_browsing.open_on_single_click);
         assert!(!loaded.config.file_browsing.advance_cursor_on_select);
         assert_eq!(
             loaded.config.file_browsing.direct_typing_action,
@@ -1292,7 +1293,7 @@ extra_top = 123
 theme = "breeze"
 
 [file_browsing]
-open_folder_on_single_click = true
+open_on_single_click = true
 bogus_flag = false
 
 [file_operations]
@@ -1300,7 +1301,7 @@ confirm_delete = true
 "#;
 
         let loaded = parse_config_toml(raw).expect("unknown keys should not error");
-        assert!(loaded.config.file_browsing.open_folder_on_single_click);
+        assert!(loaded.config.file_browsing.open_on_single_click);
         assert_eq!(loaded.warnings.len(), 4);
         assert!(loaded
             .warnings
@@ -1333,7 +1334,7 @@ confirm_delete = true
     #[test]
     fn load_or_init_does_not_overwrite_existing_or_corrupt() {
         let mut custom = Config::default();
-        custom.file_browsing.open_folder_on_single_click = true;
+        custom.file_browsing.open_on_single_click = true;
         let existing_store = MockConfigStore::existing(custom.clone(), vec!["warn".into()]);
         let (cfg, warnings, err) = load_or_init(&existing_store);
         assert_eq!(cfg, custom);
@@ -1358,7 +1359,7 @@ confirm_delete = true
         assert!(store.load().unwrap().is_none());
 
         let mut cfg = Config::default();
-        cfg.file_browsing.open_folder_on_single_click = true;
+        cfg.file_browsing.open_on_single_click = true;
         store.save(&cfg).expect("save config");
 
         let raw = mock_fs
@@ -1382,12 +1383,12 @@ confirm_delete = true
         let store = TomlFileStore::with_fs(path.clone(), mock_fs.clone());
 
         let mut first = Config::default();
-        first.file_browsing.open_folder_on_single_click = true;
+        first.file_browsing.open_on_single_click = true;
         first.file_browsing.column_widths.ext = 111;
         store.save(&first).expect("save first config");
 
         let mut second = Config::default();
-        second.file_browsing.open_folder_on_single_click = false;
+        second.file_browsing.open_on_single_click = false;
         second.file_browsing.column_widths.ext = 222;
         store.save(&second).expect("overwrite config");
 

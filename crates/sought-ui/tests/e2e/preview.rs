@@ -142,7 +142,7 @@ fn preview_image_switched_to_text_viewer_renders_without_cosmic_text_panic() {
 #[test]
 fn quick_view_follows_mouse_hover_when_single_click_mode_enabled() {
     let mut h = TestHarness::new_with_fixture();
-    h.update(Message::SetOpenFolderOnSingleClick(true));
+    h.update(Message::SetOpenOnSingleClick(true));
     h.update(Message::ToggleQuickView);
     assert!(h.app.preview.is_quick_view_active());
 
@@ -287,7 +287,6 @@ fn automatic_quick_view_leaves_expensive_and_special_entries_unopened() {
         Some(SpecialKind::Fifo),
     );
     h.press_char_with_mods("r", primary_mod());
-    h.update(Message::SetOpenFolderOnSingleClick(true));
     let index = h.cursor_index_of(Side::Left, "cold-placeholder");
     h.update(Message::RowClicked(Side::Left, index));
     h.update(Message::ToggleQuickView);
@@ -296,6 +295,7 @@ fn automatic_quick_view_leaves_expensive_and_special_entries_unopened() {
     let readme = h.cursor_index_of(Side::Left, "README.md");
     h.update(Message::RowClicked(Side::Left, readme));
     h.update(Message::ToggleQuickView);
+    h.update(Message::SetOpenOnSingleClick(true));
     for (name, y) in [("cold-placeholder", 240.0), ("named-pipe", 280.0)] {
         let index = h.cursor_index_of(Side::Left, name);
         h.update(Message::CursorMoved(iced::Point::new(120.0, y)));

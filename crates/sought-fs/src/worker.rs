@@ -141,7 +141,12 @@ pub fn spawn_worker(
     static STREAM: OnceLock<Result<Arc<Pool>, WorkerError>> = OnceLock::new();
 
     let (pool, name, threads, capacity) = match lane {
-        WorkerLane::Interactive => (&INTERACTIVE, "worker", 2, 64),
+        WorkerLane::Interactive => {
+            let interactive_threads = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 8))
+                .unwrap_or(4);
+            (&INTERACTIVE, "worker", interactive_threads, 64)
+        }
         WorkerLane::SlowIo => (&SLOW_IO, "slow-io", SLOW_THREADS, SLOW_QUEUE_CAPACITY),
         WorkerLane::Persistence => (&PERSISTENCE, "persist", 1, 16),
         WorkerLane::Stream => (&STREAM, "stream", 2, 64),

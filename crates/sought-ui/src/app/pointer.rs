@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 const TOUCHPAD_SCROLL_MULTIPLIER: f32 = 3.0;
 pub(super) const RIGHT_HOLD_TICK: Duration = Duration::from_millis(33);
+pub(super) const LAUNCH_CURSOR_GRACE: Duration = Duration::from_millis(1200);
+pub(super) const LAUNCH_CURSOR_TICK: Duration = Duration::from_millis(100);
 
 fn double_click_window() -> Duration {
     #[cfg(windows)]
@@ -70,6 +72,8 @@ pub(super) struct PointerState {
     pub(super) last_cursor_pos: Point,
     pub(super) last_cursor_seq: u64,
     pub(super) hover_suppressed_at: Option<Point>,
+    pending_launches: usize,
+    launch_cursor_until: Option<Instant>,
 }
 
 impl PointerState {
@@ -82,6 +86,44 @@ impl PointerState {
             last_cursor_pos: Point::ORIGIN,
             last_cursor_seq: 0,
             hover_suppressed_at: None,
+            pending_launches: 0,
+            launch_cursor_until: None,
+        }
+    }
+
+    pub(super) fn is_opening_file(&self) -> bool {
+        self.pending_launches > 0
+            || self
+                .launch_cursor_until
+                .is_some_and(|until| Instant::now() < until)
+    }
+
+    pub(super) fn begin_launch(&mut self) {
+        self.pending_launches = self.pending_launches.saturating_add(1);
+        self.launch_cursor_until = None;
+    }
+
+    pub(super) fn finish_launch(&mut self, succeeded: bool) {
+        self.pending_launches = self.pending_launches.saturating_sub(1);
+        if self.pending_launches == 0 {
+            self.launch_cursor_until = succeeded.then(|| Instant::now() + LAUNCH_CURSOR_GRACE);
+        }
+    }
+
+    pub(super) fn clear_launch_cursor_grace(&mut self) {
+        self.launch_cursor_until = None;
+    }
+
+    pub(super) fn has_launch_cursor_grace(&self) -> bool {
+        self.launch_cursor_until.is_some()
+    }
+
+    pub(super) fn tick_launch_cursor(&mut self) {
+        if self
+            .launch_cursor_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.launch_cursor_until = None;
         }
     }
 
@@ -105,18 +147,15 @@ impl Sought {
         self.active = side;
         self.dismiss_transient_ui();
 
-        let is_dir_like = {
+        let has_entry = {
             let panel = self.active_panel_mut();
             if idx < panel.entry_count() {
                 panel.cursor = idx;
             }
-            panel
-                .cursor_entry()
-                .map(|e| e.kind.is_dir_like())
-                .unwrap_or(false)
+            panel.cursor_entry().is_some()
         };
 
-        if self.config.file_browsing.open_folder_on_single_click && is_dir_like {
+        if self.config.file_browsing.open_on_single_click && has_entry {
             self.pointer.last_click = None;
             return self.enter_selected();
         }
@@ -230,7 +269,7 @@ impl Sought {
             return Task::none();
         }
 
-        if self.config.file_browsing.open_folder_on_single_click
+        if self.config.file_browsing.open_on_single_click
             && side == self.active
             && self.menus.open.is_none()
             && self.menus.context.is_none()

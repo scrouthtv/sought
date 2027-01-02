@@ -1,5 +1,5 @@
 use super::message::{LoadMode, Message, Side};
-use super::tasks::{spawn_blocking, spawn_blocking_with_failure};
+use super::tasks::{spawn_blocking, worker_task};
 use super::Sought;
 use iced::futures::channel::mpsc;
 use iced::futures::StreamExt;
@@ -235,7 +235,8 @@ impl Sought {
             self.drives.busy.insert(id.clone());
             let manager = Arc::clone(&self.drives.manager);
             let failed_id = id.clone();
-            return spawn_blocking_with_failure(
+            return worker_task(
+                sought_fs::WorkerLane::SlowIo,
                 move || Message::DriveMountFinished {
                     side,
                     id: id.clone(),
@@ -299,7 +300,8 @@ impl Sought {
         let manager = Arc::clone(&self.drives.manager);
         let failed_id = id.clone();
         let failed_mount_point = mount_point.clone();
-        spawn_blocking_with_failure(
+        worker_task(
+            sought_fs::WorkerLane::SlowIo,
             move || Message::DriveUnmountFinished {
                 id: id.clone(),
                 mount_point,
@@ -346,7 +348,8 @@ impl Sought {
         let manager = Arc::clone(&self.drives.manager);
         let failed_id = id.clone();
         let failed_mount_point = mount_point.clone();
-        spawn_blocking_with_failure(
+        worker_task(
+            sought_fs::WorkerLane::SlowIo,
             move || Message::DriveEjectFinished {
                 id: id.clone(),
                 mount_point,
