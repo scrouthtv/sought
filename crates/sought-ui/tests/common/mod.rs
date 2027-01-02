@@ -110,6 +110,7 @@ impl TestHarness {
         let fs_dyn: Arc<dyn FileSystem> = Arc::clone(&fs) as Arc<dyn FileSystem>;
         let (app, init_task) = Sought::with_deps(AppDeps {
             mounts: Arc::new(sought_fs::mounts::MountRegistry::new(Arc::clone(&fs_dyn))),
+            credentials: Arc::new(sought_fs::auth::MemoryCredentialStore::default()),
             left_fs: Arc::clone(&fs_dyn),
             right_fs: fs_dyn,
             left_start,

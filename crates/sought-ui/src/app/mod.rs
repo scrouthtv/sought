@@ -6,6 +6,8 @@ mod dnd;
 mod drives;
 mod keyboard;
 mod message;
+mod authentication;
+pub use authentication::ProviderAuthentication;
 mod panel;
 mod pointer;
 mod preview;
@@ -89,6 +91,7 @@ pub struct Sought {
     pub drives: DriveState,
     pub menus: MenuState,
     pub watch: WatchState,
+    pub authentication: ProviderAuthentication,
     pointer: PointerState,
     appearance: Appearance,
     config_writer: CoalescedWriter<dyn ConfigStore>,
@@ -113,6 +116,7 @@ pub struct Sought {
 /// or headless screenshot generation without touching the local filesystem or OS.
 pub struct AppDeps {
     pub mounts: Arc<MountRegistry>,
+    pub credentials: Arc<dyn sought_fs::auth::CredentialStore>,
     pub left_fs: Arc<dyn FileSystem>,
     pub right_fs: Arc<dyn FileSystem>,
     pub left_start: PathBuf,
@@ -187,6 +191,7 @@ impl Sought {
             session_writer: CoalescedWriter::new(deps.session_store),
             launcher: deps.launcher,
             mounts: deps.mounts,
+            authentication: ProviderAuthentication::new(deps.credentials),
             config,
             config_warnings,
             config_error,
@@ -255,6 +260,7 @@ impl Sought {
         let (app, initial_loads) = Self::from_deps(
             AppDeps {
                 mounts,
+                credentials: Arc::new(sought_fs::auth::MemoryCredentialStore::default()),
                 left_fs,
                 right_fs,
                 left_start,

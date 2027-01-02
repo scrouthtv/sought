@@ -51,6 +51,7 @@ pub enum MountErrorKind {
 pub struct MountError {
     pub kind: MountErrorKind,
     pub detail: String,
+    pub challenge: Option<Box<crate::auth::AuthChallenge>>,
 }
 
 impl MountError {
@@ -58,13 +59,18 @@ impl MountError {
         Self {
             kind,
             detail: detail.into(),
+            challenge: None,
         }
     }
 }
 
 impl From<LookupError> for MountError {
     fn from(error: LookupError) -> Self {
-        Self::new(MountErrorKind::Lookup(error.kind), error.detail)
+        Self {
+            kind: MountErrorKind::Lookup(error.kind),
+            detail: error.detail,
+            challenge: error.challenge,
+        }
     }
 }
 

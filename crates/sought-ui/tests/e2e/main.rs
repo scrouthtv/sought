@@ -2,6 +2,7 @@
 mod common;
 
 mod async_fs;
+mod authentication;
 mod clipboard;
 mod console;
 mod dnd;
