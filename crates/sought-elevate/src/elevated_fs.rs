@@ -24,6 +24,7 @@ impl ElevatedFs {
     fn unexpected(resp: Response) -> FsError {
         match resp {
             Response::Err(err) => err,
+            Response::LookupError(err) => FsError::Other(err.detail),
             other => FsError::Other(format!("Unexpected elevated IPC response: {other:?}")),
         }
     }
@@ -371,7 +372,7 @@ impl FileSystem for ElevatedFs {
         }).map_err(|error| sought_fs::LookupError::new(sought_fs::LookupErrorKind::Offline, error.to_string()))?;
         match response {
             Response::Bool(value) => Ok(value),
-            other => Err(Self::unexpected(other).into()),
+            other => Err(lookup_response(other)),
         }
     }
 

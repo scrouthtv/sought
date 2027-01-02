@@ -184,6 +184,8 @@ impl FileOperation {
     pub fn progress(&self) -> FileOpProgress {
         let mut snapshot = self.progress.lock().unwrap().clone();
         snapshot.bytes_done = self.bytes_done.load(Ordering::Relaxed);
+        snapshot.bytes_total = snapshot.bytes_total.max(snapshot.bytes_done);
+        snapshot.files_total = snapshot.files_total.max(snapshot.files_done);
         snapshot
     }
 
@@ -885,7 +887,12 @@ fn run_operation(
     };
     if let Some(parent) = target_parent {
         let Some(entry) = run_authorized(ctx, dst_fs.as_ref(), Endpoint::Destination, parent,
-            |provider| provider.stat_entry(parent))? else { return Ok(()) };
+            |provider| provider.stat_entry(parent))? else {
+                if ctx.kind == FileOpKind::Move {
+                    ctx.skipped_move_sources.extend(sources);
+                }
+                return Ok(());
+            };
         if !entry.kind.is_dir_like() {
             return Err(format!("Destination is not a directory: '{}'", parent.display()).into());
         }
@@ -997,7 +1004,9 @@ fn run_operation(
             };
             match rename {
                 Ok(true) => {
-                    ctx.progress.lock().unwrap().files_done += 1;
+                    let mut guard = ctx.progress.lock().unwrap();
+                guard.files_done += 1;
+                guard.files_total = guard.files_total.max(guard.files_done);
                     continue;
                 }
                 Ok(false) => {}
@@ -1028,8 +1037,11 @@ fn run_operation(
     let mut files_total = ctx.progress.lock().unwrap().files_done;
     let mut bytes_total = 0u64;
     let cancelled = || ctx.cancelled.load(Ordering::SeqCst);
+    let scan_fs = ctx.elevation[Endpoint::Source as usize]
+        .as_deref()
+        .unwrap_or(src_fs.as_ref());
     for (src, _, _) in &streaming_sources {
-        match src_fs.scan_totals_cancellable(src, &cancelled) {
+        match scan_fs.scan_totals_cancellable(src, &cancelled) {
             Ok(Some((files, bytes))) => {
                 files_total += files;
                 bytes_total += bytes;
@@ -1321,7 +1333,12 @@ fn copy_single_file(
             ctx, dst_fs, Endpoint::Destination, target,
             |provider| {
                 if let Some(error) = &publication_denial && std::ptr::eq(provider, dst_fs) {
-                    return Err(FsError::from_lookup(FsAction::Overwrite, target, error.clone()));
+                    let action = if matches!(expected, ExpectedDestination::Absent) {
+                        FsAction::CreateWrite
+                    } else {
+                        FsAction::Overwrite
+                    };
+                    return Err(FsError::from_lookup(action, target, error.clone()));
                 }
                 provider.begin_staged_write(target, &request)
                 .inspect(|_| ordinary_destination = std::ptr::eq(provider, dst_fs))
@@ -1398,7 +1415,9 @@ fn copy_single_file(
 
         let failure = match writer.commit(expected, &ctx.request) {
             CommitOutcome::Committed { .. } => {
-                ctx.progress.lock().unwrap().files_done += 1;
+                let mut guard = ctx.progress.lock().unwrap();
+                guard.files_done += 1;
+                guard.files_total = guard.files_total.max(guard.files_done);
                 return Ok(true);
             }
             CommitOutcome::Aborted => TransferError::Cancelled,

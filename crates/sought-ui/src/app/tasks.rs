@@ -702,6 +702,9 @@ impl Sought {
         }
         match result {
             Ok(()) => {
+                if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) {
+                    tab.error = None;
+                }
                 let tab = self.panel_tabs(side).find_tab(tab_id);
                 let local_target = tab.and_then(|t| t.fs.local_path(&target));
                 let edit_task = if let Some(local_path) = local_target {

@@ -13,7 +13,7 @@
     <key>shared</key>
     <false/>
     <key>timeout</key>
-    <integer>0</integer>
+    <integer>30</integer>
     <key>tries</key>
     <integer>3</integer>
 </dict>

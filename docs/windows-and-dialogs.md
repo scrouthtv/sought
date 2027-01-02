@@ -90,7 +90,7 @@ All keyboard shortcuts are handled in `Sought::handle_key` (`crates/sought-ui/sr
 | `Dialog::Delete` | `view_dialog_window` (`ui/chrome.rs`) | `460×150` (fixed) | Cancel (`dialog_button_style`), Delete (`dialog_primary_button_style`) | Confirms | Closes |
 | `Dialog::ElevationConfirm` | `view_dialog_window` (`ui/chrome.rs`) | `540×230` (fixed) | Cancel (`dialog_button_style`), Elevate & Retry (`dialog_primary_button_style`) | Confirms (starts auth) | Closes (clears pending elevation) |
 | File conflict | `view_conflict_window` (`ui/chrome.rs`) | `620×290` (fixed) | Selected action (`dialog_primary_button_style`, default **Overwrite**), other 6 actions (`dialog_button_style`); underlined shortcuts `w`/`o`/`r`/`s`/`a` | Activates selected (`Tab`/`Shift+Tab`/arrow keys move; `w`/`o`/`r`/`s`/`a` act directly) | Cancels op |
-| Permission denied (mid-op) | `view_permission_prompt_window` (`ui/chrome.rs`) | `620×260` (fixed) | Elevate This File / Elevate Entire Operation / Skip / Cancel (`dialog_button_style`) | No-op | Cancels op |
+| Permission denied (mid-op) | `view_permission_prompt_window` (`ui/chrome.rs`) | `620×260` (fixed) | Elevate This Item / Elevate Entire Operation / Skip / Cancel (`dialog_button_style`) | No-op | Cancels op |
 | Progress | `view_progress_window` (`ui/chrome.rs`) | `440×160` (fixed) | Cancel (`dialog_button_style`) | No-op | No-op (close window or click Cancel) |
 | About | `view_about_window` (`ui/chrome.rs`) | `400×190` (fixed) | Close (`dialog_button_style`) | Closes | Closes |
 | Properties | `view_properties_window` (`ui/context_menu.rs`) | `480×390` (fixed) | Apply (`dialog_primary_button_style`), Close (`dialog_button_style`) | Applies | Closes (even when octal `text_input` is focused) |

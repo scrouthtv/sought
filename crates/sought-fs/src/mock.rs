@@ -689,7 +689,11 @@ impl FileSystem for MockFs {
             });
         metadata.revision = state.revisions.get(path).copied().map(mock_revision);
         metadata.modified = mock.and_then(|meta| meta.modified);
-        metadata.open_cost = crate::AccessCost::Cheap;
+        metadata.open_cost = if !self.elevated && state.denied_read.contains(path) {
+            crate::AccessCost::Expensive
+        } else {
+            crate::AccessCost::Cheap
+        };
         metadata.residency = crate::Residency::Resident;
         if let Some(&(cost, residency, special)) = state.preview_access.get(path) {
             metadata.open_cost = cost;
@@ -1082,7 +1086,12 @@ impl FileSystem for MockFs {
         let mut state = self.state.lock().unwrap();
         if !self.elevated && (state.denied_delete.contains(path)
             || path.parent().is_some_and(|parent| state.denied_write.contains(parent))) {
-            return Err(Self::denied(&state, FsAction::RemoveFile, path, None));
+            let action = if expected.directory {
+                FsAction::RemoveDir
+            } else {
+                FsAction::RemoveFile
+            };
+            return Err(Self::denied(&state, action, path, None));
         }
         if state.stamp(path).as_ref() != Some(expected) {
             return Err(format!("Source changed: '{}'", path.display()).into());

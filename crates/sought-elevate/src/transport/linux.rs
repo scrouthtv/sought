@@ -209,6 +209,7 @@ pub(crate) fn should_fallback_to_pkexec(err: &PolkitAttemptError) -> bool {
 }
 
 const MAX_SESSIONS: usize = 16;
+const MAX_PENDING_PER_SENDER: usize = 4;
 const POLKIT_AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 
 struct SessionPermit(Arc<std::sync::atomic::AtomicUsize>);
@@ -219,10 +220,28 @@ impl Drop for SessionPermit {
     }
 }
 
+struct SenderPendingPermit {
+    counts: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    sender: String,
+}
+
+impl Drop for SenderPendingPermit {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = counts.get_mut(&self.sender) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.sender);
+            }
+        }
+    }
+}
+
 struct PolkitHelperService {
     conn: zbus::Connection,
     sessions: Arc<std::sync::atomic::AtomicUsize>,
     pending_authorization: Arc<std::sync::atomic::AtomicUsize>,
+    pending_by_sender: Arc<std::sync::Mutex<HashMap<String, usize>>>,
 }
 
 #[zbus::interface(name = "org.sought.Helper")]
@@ -238,6 +257,20 @@ impl PolkitHelperService {
         let sender = header
             .sender()
             .ok_or_else(|| zbus::fdo::Error::AuthFailed("Missing D-Bus sender".into()))?;
+
+        let sender_key = sender.as_str().to_owned();
+        {
+            let mut by_sender = self.pending_by_sender.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = by_sender.entry(sender_key.clone()).or_insert(0);
+            if *entry >= MAX_PENDING_PER_SENDER {
+                return Err(zbus::fdo::Error::LimitsExceeded("Too many pending elevation requests for caller".into()));
+            }
+            *entry += 1;
+        }
+        let _sender_permit = SenderPendingPermit {
+            counts: Arc::clone(&self.pending_by_sender),
+            sender: sender_key,
+        };
 
         use std::sync::atomic::Ordering;
         self.pending_authorization.try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
@@ -317,7 +350,12 @@ pub fn run_polkit_dbus_service() -> Result<(), String> {
     let conn = zbus::blocking::connection::Builder::system()
         .and_then(|builder| builder.method_timeout(POLKIT_AUTH_TIMEOUT).build())
         .map_err(|e| format!("Failed to connect to system D-Bus: {e}"))?;
-    let service = PolkitHelperService { conn: conn.inner().clone(), sessions: Default::default(), pending_authorization: Default::default() };
+    let service = PolkitHelperService {
+        conn: conn.inner().clone(),
+        sessions: Default::default(),
+        pending_authorization: Default::default(),
+        pending_by_sender: Default::default(),
+    };
     conn.object_server()
         .at(HELPER_OBJECT_PATH, service)
         .map_err(|e| format!("Failed to export {HELPER_OBJECT_PATH}: {e}"))?;
@@ -536,8 +574,8 @@ fn spawn_via_pkexec(
             })
         },
     );
-    super::reap_child(child)?;
     let stream = stream?;
+    super::reap_child(child)?;
     verify_accepted_helper_peer(&stream, 0)?;
     Ok(Box::new(stream))
 }

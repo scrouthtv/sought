@@ -817,8 +817,9 @@ impl Sought {
                 Task::none()
             }
             Message::CloseProperties => self.close_properties(),
-            Message::PropertiesOwnerReady { path, owner } => {
-                if let Some((_, prop_entry)) = &self.windows.properties
+            Message::PropertiesOwnerReady { window, path, owner } => {
+                if let Some((id, prop_entry)) = &self.windows.properties
+                    && *id == window
                     && prop_entry.path == path
                 {
                     self.elevation.properties_meta.owner = owner;

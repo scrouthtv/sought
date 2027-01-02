@@ -263,8 +263,13 @@ pub fn serve_connection<S: ByteStream>(
         }
         let slice = remaining.min(IDLE_POLL_SLICE).max(Duration::from_millis(1));
         let _ = stream.set_read_timeout(Some(slice));
+        let frame_timeout = if one_shot {
+            Duration::from_secs(30).min(ONE_SHOT_MAX_LIFETIME.saturating_sub(started.elapsed()))
+        } else {
+            Duration::from_secs(30)
+        };
 
-        let frame = match read_frame_idle_aware(&mut stream, remaining) {
+        let frame = match read_frame_idle_aware(&mut stream, frame_timeout) {
             Ok(Some(f)) => f,
             Ok(None) => {
                 // Clean read timeout before any bytes of the next frame arrived.
@@ -327,11 +332,16 @@ fn dispatch_request(
     last_activity: Instant,
 ) -> Response {
     const MAX_OPEN_HANDLES: usize = 256;
-    if handles.len() >= MAX_OPEN_HANDLES && matches!(req,
-        Request::OpenDir { .. } | Request::OpenRead { .. } | Request::OpenReadSeek { .. }
-            | Request::CreateWrite { .. } | Request::BeginStage { .. })
-    {
-        return Response::LookupError(sought_fs::LookupError::new(sought_fs::LookupErrorKind::LimitExceeded, "Too many elevated handles"));
+    if handles.len() >= MAX_OPEN_HANDLES {
+        if matches!(req, Request::OpenDir { .. } | Request::BeginStage { .. }) {
+            return Response::LookupError(sought_fs::LookupError::new(
+                sought_fs::LookupErrorKind::LimitExceeded,
+                "Too many elevated handles",
+            ));
+        }
+        if matches!(req, Request::OpenRead { .. } | Request::OpenReadSeek { .. } | Request::CreateWrite { .. }) {
+            return Response::Err(FsError::Other("Too many elevated handles".into()));
+        }
     }
     match req {
         Request::OpenDir { path } => match fs.open_directory(&path, sought_fs::ListingFields::Panel, &Default::default()) {
@@ -384,7 +394,7 @@ fn dispatch_request(
         },
         Request::RenameNoReplace { src, dest } => match fs.try_rename_noreplace(&src, &dest) {
             Ok(value) => Response::Bool(value),
-            Err(error) => Response::Err(FsError::from_lookup(sought_fs::FsAction::Rename, &src, error)),
+            Err(error) => Response::LookupError(error),
         },
         Request::TryRename { src, dest } => match fs.try_rename(&src, &dest) {
             Ok(b) => Response::Bool(b),

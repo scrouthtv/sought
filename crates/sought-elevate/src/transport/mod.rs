@@ -182,6 +182,9 @@ pub(crate) fn accept_with_child_wait(
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(err) => {
+                if child.kill().is_ok() {
+                    let _ = child.wait();
+                }
                 return Err(ElevationError::IpcError(format!("Accept failed: {err}")));
             }
         }

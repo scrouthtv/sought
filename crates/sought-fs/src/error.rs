@@ -292,7 +292,7 @@ pub(crate) fn diagnose_permission_denied_with(
                 path.display(),
                 p.display(),
                 meta_note(p)
-            ),
+            ) + ".",
             None => format!(
                 "No delete permission on '{}'{}.",
                 path.display(),

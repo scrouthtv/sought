@@ -383,6 +383,9 @@ impl Sought {
             return Task::none();
         };
         let generation = tab.begin_load();
+        if !matches!(mode, LoadMode::Reload { .. }) {
+            tab.nav_generation = tab.nav_generation.wrapping_add(1);
+        }
         let (fs, navigation, elevated) = match provider {
             DirectoryProvider::Current => (Arc::clone(&tab.fs), None, false),
             DirectoryProvider::Explicit(fs) => (fs, None, false),
@@ -636,7 +639,7 @@ impl Sought {
             {
                 let err = sought_fs::FsError::from_lookup(sought_fs::FsAction::ReadDir, &target, error.clone());
                 retry = Some((super::elevation::PendingElevation::BrowseDir {
-                    side, tab_id, generation, target: target.clone(), mode: load.mode.clone(),
+                    side, tab_id, generation: tab.nav_generation, target: target.clone(), mode: load.mode.clone(),
                 }, err));
             }
             tab.error = Some(error.to_string());

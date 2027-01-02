@@ -470,13 +470,6 @@ impl Sought {
         };
         self.elevation.properties_fs = Some(base_fs);
         let owner_path = entry.path.clone();
-        let owner_task = spawn_blocking(move || {
-            let owner = owner_fs.stat_owner(&owner_path);
-            Message::PropertiesOwnerReady {
-                path: owner_path,
-                owner,
-            }
-        });
         let sniff_task = if !entry.kind.is_dir_like() && entry.mime_type.is_none() {
             let fs = Arc::clone(&self.panel_tabs(side).active_tab().fs);
             let path = entry.path.clone();
@@ -490,31 +483,25 @@ impl Sought {
             Task::none()
         };
 
-        if let Some((old_id, _)) = self.windows.properties.take() {
-            let (id, open_task) = window::open(window::Settings {
-                size: Size::new(480.0, 390.0),
-                resizable: false,
-                position: window::Position::Centered,
-                ..base_window_settings()
-            });
-            self.windows.properties = Some((id, entry));
-            self.windows.focused = Some(id);
-            return Task::batch([
-                window::close(old_id),
-                open_task.then(window::gain_focus),
-                sniff_task,
-                owner_task,
-            ]);
-        }
+        let old_id = self.windows.properties.take().map(|(id, _)| id);
         let (id, open_task) = window::open(window::Settings {
             size: Size::new(480.0, 390.0),
             resizable: false,
             position: window::Position::Centered,
             ..base_window_settings()
         });
+        let owner_task = spawn_blocking(move || {
+            let owner = owner_fs.stat_owner(&owner_path);
+            Message::PropertiesOwnerReady {
+                window: id,
+                path: owner_path,
+                owner,
+            }
+        });
         self.windows.properties = Some((id, entry));
         self.windows.focused = Some(id);
-        Task::batch([open_task.then(window::gain_focus), sniff_task, owner_task])
+        let close_old = old_id.map(window::close).unwrap_or_else(Task::none);
+        Task::batch([close_old, open_task.then(window::gain_focus), sniff_task, owner_task])
     }
 
     pub(super) fn close_properties(&mut self) -> Task<Message> {

@@ -388,7 +388,7 @@ impl Sought {
                 let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) else {
                     return Task::none();
                 };
-                if tab.generation != generation || tab.fs.local_path(&target).as_deref() != Some(target.as_path()) {
+                if tab.nav_generation != generation || tab.fs.local_path(&target).as_deref() != Some(target.as_path()) {
                     return Task::none();
                 }
                 if warm {
@@ -398,7 +398,7 @@ impl Sought {
             }
             PendingElevation::PreviewFile { side, tab_id, generation, entry } => {
                 if self.panel_tabs(side).find_tab(tab_id).is_some_and(|tab| {
-                    tab.generation == generation && tab.fs.local_path(&entry.path).as_deref() == Some(entry.path.as_path())
+                    tab.nav_generation == generation && tab.fs.local_path(&entry.path).as_deref() == Some(entry.path.as_path())
                 }) {
                     self.open_preview_entry(entry, elev_fs)
                 } else {
@@ -437,11 +437,16 @@ impl Sought {
 
     pub(super) fn handle_drop_elevated_privileges(&mut self) -> Task<Message> {
         let close = self.clear_all_elevated_read_roots();
+        let close_confirm = if matches!(self.dialog, Some((_, super::Dialog::ElevationConfirm { .. }))) {
+            self.close_dialog()
+        } else {
+            Task::none()
+        };
         self.elevation.apply_status(ElevationStatus::default());
         let epoch = self.elevation.status_epoch;
         self.elevation.invalidate_all();
         let mgr = Arc::clone(&self.elevation.manager);
-        Task::batch([close, spawn_blocking(move || {
+        Task::batch([close, close_confirm, spawn_blocking(move || {
             mgr.drop_privileges();
             Message::ElevationStatusRefreshed(epoch, mgr.status())
         })])
@@ -470,10 +475,10 @@ impl Sought {
         if self.elevation.status_epoch != epoch {
             return Task::none();
         }
-        let was_active = self.elevation.status.active;
+        let was_cached = self.elevation.status.has_cached_session();
         self.elevation.apply_status(status);
-        if was_active && !status.active {
-            // Helper exited (idle timeout or external termination): revoke tab-scoped read grants.
+        if was_cached && !status.has_cached_session() {
+            // Cached helper exited (idle timeout or external termination): revoke tab-scoped read grants.
             return self.clear_all_elevated_read_roots();
         }
         Task::none()

@@ -77,7 +77,7 @@ impl Sought {
         {
             return self.open_preview_entry(entry, provider);
         }
-        let candidate = local.then(|| (side, panel.id, panel.generation, entry.clone()));
+        let candidate = local.then(|| (side, panel.id, panel.nav_generation, entry.clone()));
         self.open_preview(entry, fs, candidate, false)
     }
 
@@ -218,7 +218,7 @@ impl Sought {
             && error.kind == sought_fs::LookupErrorKind::PermissionDenied
             && let Some((side, tab_id, generation, entry)) = self.preview.elevation_candidates.remove(&id)
             && self.panel_tabs(side).find_tab(tab_id).is_some_and(|tab| {
-                tab.generation == generation && tab.fs.local_path(&entry.path).as_deref() == Some(entry.path.as_path())
+                tab.nav_generation == generation && tab.fs.local_path(&entry.path).as_deref() == Some(entry.path.as_path())
             })
         {
             let error = sought_fs::FsError::from_lookup(sought_fs::FsAction::OpenRead, &entry.path, error.clone());

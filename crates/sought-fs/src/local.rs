@@ -472,7 +472,7 @@ impl FileSystem for LocalFs {
             // Finish scanning this directory before opening a child so deep trees need one handle.
             let mut entries = match fs::read_dir(&dir) {
                 Ok(entries) => entries,
-                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => continue,
+                Err(error) if crate::error::is_io_permission_denied(&error) => continue,
                 Err(error) => return Err(format!("Cannot open '{}': {error}", dir.display())),
             };
             loop {
@@ -602,9 +602,32 @@ impl FileSystem for LocalFs {
     fn try_rename_noreplace(&self, src: &Path, dest: &Path) -> Result<bool, crate::LookupError> {
         crate::local_staged_write::rename_noreplace(src, dest)
             .map_err(crate::local_staged_write::publication_error)
+            .map_err(|error| {
+                if error.kind == crate::LookupErrorKind::PermissionDenied {
+                    crate::LookupError::new(
+                        error.kind,
+                        crate::error::diagnose_permission_denied(FsAction::Rename, src, Some(dest)),
+                    )
+                } else {
+                    error
+                }
+            })
     }
 
     fn remove_file(&self, path: &Path) -> Result<(), FsError> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            if let Ok(meta) = fs::symlink_metadata(path)
+                && (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0
+                && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                return fs::remove_dir(path)
+                    .map_err(|err| FsError::from_io(FsAction::RemoveFile, path, None, err));
+            }
+        }
         fs::remove_file(path)
             .map_err(|err| FsError::from_io(FsAction::RemoveFile, path, None, err))
     }
@@ -768,7 +791,9 @@ impl FileSystem for LocalFs {
             ));
         }
         context.check_cancelled()?;
-        let file = File::open(path).map_err(crate::LookupError::from_io)?;
+        let file = File::open(path)
+            .map_err(crate::LookupError::from_io)
+            .map_err(|error| local_permission_detail(FsAction::OpenRead, path, error))?;
         let mut hints = metadata.map_or_else(
             crate::ByteSourceHints::default,
             crate::ByteSourceHints::from,

@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, LocalFree, SetHandleInformation, ERROR_CANCELLED, ERROR_IO_PENDING,
-    ERROR_PIPE_CONNECTED, FILETIME, GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    CloseHandle, LocalFree, SetHandleInformation, ERROR_ACCESS_DENIED, ERROR_CANCELLED,
+    ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, FILETIME, GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE, LUID, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
@@ -22,9 +22,11 @@ use windows_sys::Win32::Security::Cryptography::{
     BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
 };
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
-    IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid, OWNER_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION,
+    EqualSid, GetAce, IsWellKnownSid, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
@@ -43,7 +45,8 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, GetProcessId, GetProcessTimes, OpenProcess, SetEvent, WaitForMultipleObjects, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateEventW, GetCurrentProcess, GetProcessId, GetProcessTimes, OpenProcess, OpenProcessToken,
+    SetEvent, WaitForMultipleObjects, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
@@ -117,6 +120,9 @@ fn verify_protected_path(path: &Path, leaf_directory: Option<bool>, private_stag
     }
     if !path.is_absolute() {
         return Err(format!("Helper binary path must be absolute: '{}'", path.display()));
+    }
+    if path.components().any(|c| matches!(c, Component::CurDir | Component::ParentDir)) {
+        return Err("The helper path must have canonical components".into());
     }
     let installer_name = to_wide("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464");
     let mut installer = LocalAllocation(std::ptr::null_mut());
@@ -361,18 +367,23 @@ impl Read for WindowsPipeStream {
         let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
         overlapped.hEvent = self.io_event.raw();
         let to_read = buf.len().min(u32::MAX as usize) as u32;
-        let mut bytes_read: u32 = 0;
-
         let ok = unsafe {
             ReadFile(
                 self.pipe.raw(),
                 buf.as_mut_ptr(),
                 to_read,
-                &mut bytes_read,
+                std::ptr::null_mut(),
                 &mut overlapped,
             )
         };
         if ok != 0 {
+            let mut bytes_read: u32 = 0;
+            let got = unsafe {
+                GetOverlappedResult(self.pipe.raw(), &overlapped, &mut bytes_read, 0)
+            };
+            if got == 0 {
+                return Err(io::Error::last_os_error());
+            }
             return Ok(bytes_read as usize);
         }
         let err = io::Error::last_os_error();
@@ -392,18 +403,23 @@ impl Write for WindowsPipeStream {
         let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
         overlapped.hEvent = self.io_event.raw();
         let to_write = buf.len().min(u32::MAX as usize) as u32;
-        let mut bytes_written: u32 = 0;
-
         let ok = unsafe {
             WriteFile(
                 self.pipe.raw(),
                 buf.as_ptr(),
                 to_write,
-                &mut bytes_written,
+                std::ptr::null_mut(),
                 &mut overlapped,
             )
         };
         if ok != 0 {
+            let mut bytes_written: u32 = 0;
+            let got = unsafe {
+                GetOverlappedResult(self.pipe.raw(), &overlapped, &mut bytes_written, 0)
+            };
+            if got == 0 {
+                return Err(io::Error::last_os_error());
+            }
             return Ok(bytes_written as usize);
         }
         let err = io::Error::last_os_error();
@@ -454,6 +470,57 @@ fn process_starttime(process: HANDLE) -> io::Result<u64> {
     Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
+/// Temporarily toggle `SeDebugPrivilege` on the current process token so an elevated
+/// administrator helper can open a standard-user parent process under Over-the-Shoulder UAC.
+fn set_debug_privilege(enable: bool) -> bool {
+    let mut token: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) } == 0 {
+        return false;
+    }
+    let _token = OwnedHandle(token);
+    let mut luid = LUID { LowPart: 0, HighPart: 0 };
+    let name = to_wide("SeDebugPrivilege");
+    if unsafe { LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) } == 0 {
+        return false;
+    }
+    let tp = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: if enable { SE_PRIVILEGE_ENABLED } else { 0 },
+        }],
+    };
+    unsafe {
+        AdjustTokenPrivileges(
+            token,
+            0,
+            &tp,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ) != 0 && io::Error::last_os_error().raw_os_error() == Some(0)
+    }
+}
+
+fn open_parent_process(parent_pid: u32) -> Result<OwnedHandle, String> {
+    let access = SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+    let raw = unsafe { OpenProcess(access, 0, parent_pid) };
+    if !raw.is_null() && raw != INVALID_HANDLE_VALUE {
+        return Ok(OwnedHandle(raw));
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) && set_debug_privilege(true) {
+        let retry = unsafe { OpenProcess(access, 0, parent_pid) };
+        let retry_err = io::Error::last_os_error();
+        set_debug_privilege(false);
+        if !retry.is_null() && retry != INVALID_HANDLE_VALUE {
+            return Ok(OwnedHandle(retry));
+        }
+        return Err(format!("OpenProcess({parent_pid}) failed: {retry_err}"));
+    }
+    Err(format!("OpenProcess({parent_pid}) failed: {err}"))
+}
+
 pub fn connect_as_helper(endpoint: &str, parent_pid: u32, parent_starttime: Option<u64>) -> Result<Box<dyn ByteStream>, String> {
     if parent_pid == 0 {
         return Err("Refusing to connect without a valid parent PID".into());
@@ -465,14 +532,7 @@ pub fn connect_as_helper(endpoint: &str, parent_pid: u32, parent_starttime: Opti
         return Err("Invalid local helper pipe name".into());
     }
 
-    let parent_raw = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, parent_pid) };
-    if parent_raw.is_null() || parent_raw == INVALID_HANDLE_VALUE {
-        return Err(format!(
-            "OpenProcess({parent_pid}) failed: {}",
-            io::Error::last_os_error()
-        ));
-    }
-    let parent_process = OwnedHandle(parent_raw);
+    let parent_process = open_parent_process(parent_pid)?;
     let expected = parent_starttime.ok_or_else(|| "Missing parent process creation time".to_string())?;
     let actual = process_starttime(parent_process.raw()).map_err(|error| error.to_string())?;
     if expected != actual {

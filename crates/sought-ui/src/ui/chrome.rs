@@ -1122,7 +1122,7 @@ pub fn view_permission_prompt_window<'a>(
     body = body.push(Space::new().height(Length::Fill));
     body = body.push(
         row![
-            button(text("Elevate This File").size(13))
+            button(text("Elevate This Item").size(13))
                 .padding(Padding::from([6, 12]))
                 .style(dialog_button_style(palette))
                 .on_press_maybe((!authorizing).then_some(Message::ResolvePermissionSingle)),

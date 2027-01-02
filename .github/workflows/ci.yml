@@ -56,6 +56,9 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --no-deps -- -D warnings
 
+      - name: Check release build
+        run: cargo check --workspace --release
+
       - name: Verify screenshots are up to date
         if: runner.os == 'Linux'
         run: python3 docs/screenshots/verify.py

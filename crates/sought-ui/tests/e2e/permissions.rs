@@ -819,3 +819,75 @@ fn properties_window_handles_captured_escape_while_octal_input_focused() {
     assert!(h.app.windows.properties_window().is_none());
     assert!(!h.app.listens_for_captured_escape());
 }
+
+#[test]
+fn one_shot_browse_dir_listing_survives_status_refresh_completion() {
+    let fs = Arc::new(build_fixture_fs().with_local_paths(true));
+    fs.add_dir("/root");
+    fs.add_file("/root/secret.txt", b"top-secret".as_slice());
+    fs.deny_read("/root");
+
+    let mut cfg = sought_config::Config::default();
+    cfg.elevation.idle_timeout_secs = 0;
+    let config_store = MemoryConfigStore::default();
+    sought_config::ConfigStore::save(&config_store, &cfg).unwrap();
+
+    let mut h = TestHarness::with_fs_and_stores(
+        Arc::clone(&fs),
+        PathBuf::from("/"),
+        PathBuf::from("/home/alex/Documents"),
+        config_store,
+        MemorySessionStore::default(),
+    );
+
+    // Navigate into /root -> permission denied -> Dialog::ElevationConfirm
+    h.update(Message::BreadcrumbClicked(Side::Left, PathBuf::from("/root")));
+    assert!(matches!(h.app.dialog(), Some((_, Dialog::ElevationConfirm { .. }))));
+
+    // Confirm elevation (one-shot mode) -> /root loads
+    h.update(Message::DialogConfirm);
+    assert_eq!(h.app.active_panel().cwd, PathBuf::from("/root"));
+    assert!(h.active_entry_names().iter().any(|name| name == "secret.txt"));
+
+    // Simulate SystemElevationManager one-shot lifecycle: active=true (idle_remaining=None)
+    // followed by natural one-shot completion active=false (idle_remaining=None).
+    h.update(Message::ElevationStatusRefreshed(
+        0,
+        sought_elevate::ElevationStatus { active: true, idle_remaining: None },
+    ));
+    h.update(Message::ElevationStatusRefreshed(
+        0,
+        sought_elevate::ElevationStatus { active: false, idle_remaining: None },
+    ));
+
+    // Listing must remain intact after one-shot completion.
+    assert_eq!(h.app.active_panel().cwd, PathBuf::from("/root"));
+    assert!(h.active_entry_names().iter().any(|name| name == "secret.txt"));
+}
+
+#[test]
+fn background_reload_during_auth_does_not_drop_browse_dir() {
+    let fs = Arc::new(build_fixture_fs().with_local_paths(true));
+    fs.add_dir("/root");
+    fs.add_file("/root/secret.txt", b"top-secret".as_slice());
+    fs.deny_read("/root");
+
+    let mut h = TestHarness::with_fs_and_stores(
+        Arc::clone(&fs),
+        PathBuf::from("/"),
+        PathBuf::from("/home/alex/Documents"),
+        MemoryConfigStore::default(),
+        MemorySessionStore::default(),
+    );
+
+    h.update(Message::BreadcrumbClicked(Side::Left, PathBuf::from("/root")));
+    assert!(matches!(h.app.dialog(), Some((_, Dialog::ElevationConfirm { .. }))));
+
+    // Simulate a background directory reload (as triggered by FsWatchTick) while elevation is pending.
+    h.update(Message::ReloadActive);
+
+    // Confirming elevation must still open /root despite the reload bump to tab.generation.
+    h.update(Message::DialogConfirm);
+    assert_eq!(h.app.active_panel().cwd, PathBuf::from("/root"));
+    assert!(h.active_entry_names().iter().any(|name| name == "secret.txt"));
+}

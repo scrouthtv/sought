@@ -48,6 +48,13 @@ pub struct ElevationStatus {
     pub idle_remaining: Option<Duration>,
 }
 
+impl ElevationStatus {
+    /// Whether a cached (reusable, non-one-shot) elevated session is active.
+    pub fn has_cached_session(&self) -> bool {
+        self.active && self.idle_remaining.is_some()
+    }
+}
+
 /// Abstract manager for obtaining, monitoring, and dropping an elevated `FileSystem` session.
 ///
 /// Injected via `AppDeps` so UI tests remain 100% hermetic (never invoking `pkexec`, UAC, or `osascript`).
@@ -285,18 +292,23 @@ impl ElevationManager for SystemElevationManager {
     }
 
     fn active_elevated_fs(&self) -> Option<Arc<dyn FileSystem>> {
-        let session = self.session.lock().unwrap();
+        let session = self.session.lock().ok()?;
         session.active.as_ref().and_then(|(client, fs)| client.is_usable_cached().then(|| Arc::clone(fs)))
     }
 
     fn status(&self) -> ElevationStatus {
-        self.session.lock().unwrap().status
+        self.session.lock().map(|session| session.status).unwrap_or_default()
     }
 
     fn refresh_status(&self) -> ElevationStatus {
-        let existing = self.session.lock().unwrap().active.as_ref().map(|(client, _)| Arc::clone(client));
+        let existing = match self.session.lock() {
+            Ok(session) => session.active.as_ref().map(|(client, _)| Arc::clone(client)),
+            Err(_) => return ElevationStatus::default(),
+        };
         let idle_remaining = existing.as_ref().and_then(|client| client.idle_remaining());
-        let mut session = self.session.lock().unwrap();
+        let Ok(mut session) = self.session.lock() else {
+            return ElevationStatus::default();
+        };
         let same_cached_session = match (&existing, &session.active) {
             (Some(old), Some((current, _))) => Arc::ptr_eq(old, current),
             (None, None) => true,
@@ -316,7 +328,7 @@ impl ElevationManager for SystemElevationManager {
     }
 
     fn drop_privileges(&self) {
-        let mut session = self.session.lock().unwrap();
+        let mut session = self.session.lock().unwrap_or_else(|err| err.into_inner());
         session.generation = session.generation.wrapping_add(1);
         session.status = ElevationStatus::default();
         if let Some((client, _)) = session.active.take() {

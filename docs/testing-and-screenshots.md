@@ -125,7 +125,7 @@ fn my_new_workflow() {
 - **`preview.rs`** (5 tests): standalone `F3` preview window & inline Quick View shortcuts, Rust code viewer default, image-to-text viewer switching, hover-driven Quick View in single-click mode, and native pinch-to-zoom routing
 - **`clipboard.rs`** (5 tests): copy/paste (same-dir duplicate & conflict), cut dimming & clear-on-paste, non-local FS virtual path safety & copy paths, create file from PNG/text clipboard data, and edit/context menu rendering with text-input isolation
 - **`async_fs.rs`** (2 tests): stale async directory-load / MIME-update cancellation and async local MIME sniffing
-- **`permissions.rs`**: interactive elevation confirmation, mid-op Copy/Move/Delete permission prompts, stale auth-completion binding, tab-scoped elevated read grants & revocation on drop/expiry, `F3` preview preflight & grant reuse, inaccessible indicator (`!`), Properties owner & chmod apply, and Properties single-`Escape` dismissal
+- **`permissions.rs`**: interactive elevation confirmation, mid-op Delete permission prompts (Skip/Cancel), stale auth-completion binding, one-shot `BrowseDir` persistence, background reload during auth, tab-scoped elevated read grants & revocation on drop/expiry, `F3` preview preflight & grant reuse, Properties owner & chmod apply, and Properties single-`Escape` dismissal
 
 ### Common Pitfalls
 

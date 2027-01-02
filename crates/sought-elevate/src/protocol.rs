@@ -809,7 +809,7 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
 /// Read the next length-prefixed frame, returning `Ok(None)` if the read timed out
 /// cleanly *before* any byte of the frame arrived (so idle timeouts can be enforced
 /// without corrupting frame boundaries).
-pub fn read_frame_idle_aware<R: crate::client::ByteStream>(r: &mut R, remaining: Duration) -> io::Result<Option<Vec<u8>>> {
+pub fn read_frame_idle_aware<R: crate::client::ByteStream>(r: &mut R, frame_timeout: Duration) -> io::Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 4];
     loop {
         match r.read(&mut len_buf[..1]) {
@@ -821,7 +821,7 @@ pub fn read_frame_idle_aware<R: crate::client::ByteStream>(r: &mut R, remaining:
         }
     }
 
-    let deadline = std::time::Instant::now() + remaining.min(Duration::from_secs(30));
+    let deadline = std::time::Instant::now() + frame_timeout.max(Duration::from_millis(1));
     let resume = |buffer: &mut [u8]| loop {
         if std::time::Instant::now() >= deadline {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "IPC frame deadline exceeded"));

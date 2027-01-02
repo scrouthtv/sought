@@ -300,6 +300,7 @@ pub struct PanelState {
     pub loading: bool,
     pub locked: bool,
     pub(crate) generation: u64,
+    pub(crate) nav_generation: u64,
     pub(super) icon_work: PanelIconWork,
     pub(super) elevated_read_roots: Vec<PathBuf>,
     pub(super) protected_listing: bool,
@@ -350,6 +351,7 @@ impl PanelState {
             loading: false,
             locked: false,
             generation: 0,
+            nav_generation: 0,
             icon_work: PanelIconWork::default(),
             elevated_read_roots: Vec::new(),
             protected_listing: false,
@@ -395,6 +397,7 @@ impl PanelState {
             loading: false,
             locked: false,
             generation: 0,
+            nav_generation: 0,
             icon_work: PanelIconWork {
                 sniffed_paths: other.icon_work.sniffed_paths.clone(),
                 ..PanelIconWork::default()
@@ -544,6 +547,7 @@ impl PanelState {
     pub(super) fn clear_protected_listing(&mut self) {
         self.protected_listing = false;
         self.generation = self.generation.wrapping_add(1);
+        self.nav_generation = self.nav_generation.wrapping_add(1);
         self.listing_revision = self.listing_revision.wrapping_add(1);
         self.cancel_background_mime();
         self.icon_work = PanelIconWork::default();

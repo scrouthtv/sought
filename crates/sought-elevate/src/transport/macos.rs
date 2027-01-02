@@ -732,8 +732,18 @@ mod dev_osascript {
         }
         std::thread::Builder::new().name("sought-parent-watchdog".into()).spawn(move || {
             let mut out: libc::kevent = unsafe { std::mem::zeroed() };
-            let _ = unsafe { libc::kevent(kq.as_raw_fd(), std::ptr::null(), 0, &mut out, 1, std::ptr::null()) };
-            std::process::exit(0);
+            loop {
+                let rc = unsafe {
+                    libc::kevent(kq.as_raw_fd(), std::ptr::null(), 0, &mut out, 1, std::ptr::null())
+                };
+                if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                if rc > 0 {
+                    std::process::exit(0);
+                }
+                break;
+            }
         }).map_err(|error| error.to_string())?;
         Ok(())
     }
@@ -811,8 +821,8 @@ mod dev_osascript {
             Duration::from_secs(120),
             |status| (!status.success()).then_some(ElevationError::Cancelled),
         );
-        crate::transport::reap_child(child)?;
         let stream = stream?;
+        crate::transport::reap_child(child)?;
         let uid = peer_uid(&stream).map_err(ElevationError::IpcError)?;
         if uid != 0 {
             return Err(ElevationError::AuthFailed(format!(

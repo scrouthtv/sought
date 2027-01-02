@@ -638,6 +638,18 @@ mod unix_impl {
             let error = io::Error::last_os_error();
             match error.raw_os_error() {
                 Some(libc::EXDEV | libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL) => Ok(false),
+                #[cfg(target_os = "macos")]
+                Some(libc::ENOTSUP) => Ok(false),
+                #[cfg(target_os = "linux")]
+                Some(libc::EIO | libc::ESTALE | libc::EREMOTEIO) => Err(sought_fs::LookupError::new(
+                    sought_fs::LookupErrorKind::Offline,
+                    error.to_string(),
+                )),
+                #[cfg(target_os = "macos")]
+                Some(libc::EIO | libc::ESTALE) => Err(sought_fs::LookupError::new(
+                    sought_fs::LookupErrorKind::Offline,
+                    error.to_string(),
+                )),
                 _ => Err(FsError::from_io(FsAction::Rename, src, Some(dest), error).into()),
             }
         }
@@ -797,7 +809,7 @@ fn trusted_path(path: &std::path::Path, may_be_missing: bool) -> Result<(), soug
             let data_device = None;
             for component in parents.into_iter().rev() {
                 let info = std::fs::symlink_metadata(component).map_err(|error| error.to_string())?;
-                let sticky_parent = component == parent && info.mode() & 0o1000 != 0;
+                let sticky_parent = !may_be_missing && component == parent && info.mode() & 0o1000 != 0;
                 if !info.is_dir() || info.uid() != 0 || (info.mode() & 0o022 != 0 && !sticky_parent)
                     || device.is_some_and(|previous| previous != info.dev() && data_device != Some(info.dev())) {
                     return Err(format!("Directory '{}' is not administrator-protected", component.display()));

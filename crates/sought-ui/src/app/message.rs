@@ -119,6 +119,7 @@ pub enum Message {
     ContextNewFromClipboard,
     CloseProperties,
     PropertiesOwnerReady {
+        window: window::Id,
         path: PathBuf,
         owner: Option<(String, String)>,
     },

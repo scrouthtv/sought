@@ -1636,6 +1636,10 @@ size = 16
         assert_eq!(parsed.config.elevation.idle_timeout_secs, 0);
         assert!(!parsed.config.elevation.show_inaccessible_indicator);
 
+        let clamped = parse_config_toml("[elevation]\nidle_timeout_secs = 99999\n")
+            .expect("valid toml");
+        assert_eq!(clamped.config.elevation.clamped_idle_timeout_secs(), 3600);
+
         let unknown = parse_config_toml("[elevation]\nbogus = 123\n").expect("valid toml");
         assert!(unknown.warnings.iter().any(|w| w.contains("elevation.bogus")));
     }
