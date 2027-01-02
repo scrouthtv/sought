@@ -6,11 +6,12 @@ use crate::registry::{
 };
 use crate::stream::{load_document_task, run_preview_worker, search_utf8_stream};
 use crate::styles::{centered_message, to_color, too_large_view};
+use iced::advanced::widget::{self as adv_widget, Operation};
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::widget::{column, container, markdown, row, scrollable, text, Id, Space};
-use iced::{Element, Font, Length, Padding, Task};
+use iced::{Color, Element, Font, Length, Padding, Rectangle, Task, Vector};
 use sought_config::PreviewViewerState;
 use sought_fs::{format_size, FileEntry};
 use sought_theme::AppPalette;
@@ -77,6 +78,13 @@ pub(crate) enum LocalImageHandle {
     Svg(iced::widget::svg::Handle),
 }
 
+/// Target location of a heading inside a parsed Markdown document for `#slug` navigation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct HeadingAnchor {
+    pub(crate) block_idx: usize,
+    pub(crate) est_y: f32,
+}
+
 /// Pre-parsed, worker-thread-built Markdown representation with precomputed block lengths and
 /// per-top-level-item offsets/heights so `view()` can virtualize O(visible) items without
 /// blocking the UI thread.
@@ -86,6 +94,7 @@ pub(crate) struct ParsedMarkdownDoc {
     pub(crate) block_lens: Vec<usize>,
     pub(crate) item_start_block: Vec<usize>,
     pub(crate) item_est_height: Vec<f32>,
+    pub(crate) heading_anchors: std::collections::HashMap<String, HeadingAnchor>,
     #[cfg(feature = "code")]
     pub(crate) code_highlights:
         std::collections::HashMap<usize, Vec<Vec<crate::viewers::code::HighlightedSpan>>>,
@@ -682,6 +691,217 @@ fn match_br_tag(s: &str) -> Option<usize> {
     }
 }
 
+/// Compute a GitHub-compatible heading anchor slug (`github-slugger` rules):
+/// lowercase, keep Unicode alphanumerics + `-` + `_`, convert spaces to `-`, and strip other
+/// punctuation without collapsing consecutive hyphens.
+fn github_slug(heading: &str) -> String {
+    let mut out = String::with_capacity(heading.len());
+    for ch in heading.trim().chars() {
+        if ch == ' ' {
+            out.push('-');
+        } else if ch == '-' || ch == '_' {
+            out.push(ch);
+        } else if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
+}
+
+/// Percent-decode a `#fragment` (e.g. `#my%20heading` or UTF-8 `%C3%A9`) for anchor lookup.
+fn percent_decode_fragment(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Split a plain-text (non-code, non-link) [`StyledRun`] into prose and bare `http://`/`https://`
+/// autolink runs using GFM trailing-punctuation and balanced-bracket rules.
+fn autolink_plain_run(run: StyledRun, link_color: Color) -> Vec<StyledRun> {
+    let text = &run.text;
+    if !text.contains("://") {
+        return vec![run];
+    }
+
+    let bytes = text.as_bytes();
+    let mut out: Vec<StyledRun> = Vec::new();
+    let mut cursor = 0usize;
+    let mut scan = 0usize;
+
+    while scan + 7 <= bytes.len() {
+        let scheme_len = if bytes[scan..].len() >= 8
+            && bytes[scan..scan + 8].eq_ignore_ascii_case(b"https://")
+        {
+            8
+        } else if bytes[scan..scan + 7].eq_ignore_ascii_case(b"http://") {
+            7
+        } else {
+            let ch = text[scan..].chars().next().unwrap();
+            scan += ch.len_utf8();
+            continue;
+        };
+
+        // Left boundary: start of run, whitespace, or opening punctuation.
+        let left_ok = scan == 0
+            || text[..scan].chars().next_back().is_some_and(|c| {
+                c.is_whitespace() || matches!(c, '(' | '[' | '{' | '<' | '"' | '\'' | '*' | '_' | '~')
+            });
+        if !left_ok {
+            scan += scheme_len;
+            continue;
+        }
+
+        // Advance to end of URL token (stop on whitespace, control chars, or angle/quote delimiters).
+        let mut end = scan + scheme_len;
+        while end < bytes.len() {
+            let ch = text[end..].chars().next().unwrap();
+            if ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>' | '"' | '\u{FFFD}') {
+                break;
+            }
+            end += ch.len_utf8();
+        }
+
+        // Trim GFM-style trailing punctuation and unmatched closing brackets.
+        let trimmed_end = trim_autolink_trailing(text, scan, end);
+        let host_part = &text[scan + scheme_len..trimmed_end];
+        let valid_host = !host_part.is_empty()
+            && !host_part.starts_with(['.', '/'])
+            && host_part.bytes().any(|b| b.is_ascii_alphanumeric());
+
+        if !valid_host {
+            scan = end.max(scan + scheme_len);
+            continue;
+        }
+
+        if scan > cursor {
+            out.push(StyledRun {
+                text: text[cursor..scan].to_string(),
+                font: run.font,
+                size: run.size,
+                color: run.color,
+                link: None,
+            });
+        }
+        let url = text[scan..trimmed_end].to_string();
+        out.push(StyledRun {
+            text: url.clone(),
+            font: run.font,
+            size: run.size,
+            color: link_color,
+            link: Some(url),
+        });
+        cursor = trimmed_end;
+        scan = trimmed_end;
+    }
+
+    if out.is_empty() {
+        return vec![run];
+    }
+    if cursor < text.len() {
+        out.push(StyledRun {
+            text: text[cursor..].to_string(),
+            font: run.font,
+            size: run.size,
+            color: run.color,
+            link: None,
+        });
+    }
+    out
+}
+
+fn trim_autolink_trailing(text: &str, start: usize, mut end: usize) -> usize {
+    loop {
+        let slice = &text[start..end];
+        let Some(last) = slice.chars().next_back() else {
+            break;
+        };
+        let strip = match last {
+            '.' | ',' | '!' | '?' | ':' | ';' | '\'' | '"' | '*' | '_' | '~' => true,
+            ')' => slice.bytes().filter(|&b| b == b')').count() > slice.bytes().filter(|&b| b == b'(').count(),
+            ']' => slice.bytes().filter(|&b| b == b']').count() > slice.bytes().filter(|&b| b == b'[').count(),
+            '}' => slice.bytes().filter(|&b| b == b'}').count() > slice.bytes().filter(|&b| b == b'{').count(),
+            _ => false,
+        };
+        if strip {
+            end -= last.len_utf8();
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+fn heading_widget_id(scroll_id: &str, block_idx: usize) -> Id {
+    Id::from(format!("{scroll_id}#h-{block_idx}"))
+}
+
+/// Widget-tree operation that locates a heading container's exact Y offset inside its scrollable
+/// content, falling back to the precomputed estimated Y when the heading is virtualized out.
+struct FindHeadingOffsetOp {
+    scroll_id: Id,
+    heading_id: Id,
+    content_top_y: Option<f32>,
+    heading_top_y: Option<f32>,
+    fallback_y: f32,
+}
+
+impl Operation<f32> for FindHeadingOffsetOp {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<f32>)) {
+        operate(self);
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        _bounds: Rectangle,
+        content_bounds: Rectangle,
+        _translation: Vector,
+        _state: &mut dyn adv_widget::operation::Scrollable,
+    ) {
+        if id == Some(&self.scroll_id) {
+            self.content_top_y = Some(content_bounds.y);
+        }
+    }
+
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        if id == Some(&self.heading_id) {
+            self.heading_top_y = Some(bounds.y);
+        }
+    }
+
+    fn finish(&self) -> adv_widget::operation::Outcome<f32> {
+        let y = match (self.content_top_y, self.heading_top_y) {
+            (Some(top), Some(hy)) => (hy - top - 8.0).max(0.0),
+            _ => self.fallback_y,
+        };
+        adv_widget::operation::Outcome::Some(y)
+    }
+}
+
 /// Parse Markdown source and build precomputed virtualization/cursor metadata off the UI thread.
 pub(crate) fn parse_markdown_off_ui(source: &str) -> ParsedMarkdownDoc {
     let normalized = preprocess_markdown(source);
@@ -691,6 +911,9 @@ pub(crate) fn parse_markdown_off_ui(source: &str) -> ParsedMarkdownDoc {
     let mut block_lens = Vec::new();
     let mut item_start_block = Vec::with_capacity(items.len());
     let mut item_est_height = Vec::with_capacity(items.len());
+    let mut heading_anchors = std::collections::HashMap::new();
+    let mut slug_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut running_est_y = 0.0f32;
     #[cfg(feature = "code")]
     let mut code_highlights = std::collections::HashMap::new();
 
@@ -704,7 +927,37 @@ pub(crate) fn parse_markdown_off_ui(source: &str) -> ParsedMarkdownDoc {
             #[cfg(feature = "code")]
             &mut code_highlights,
         );
-        item_est_height.push(estimate_item_height(item, &sub));
+        let est_h = estimate_item_height(item, &sub);
+        if matches!(item, markdown::Item::Heading(_, _))
+            && let Some(heading_text) = sub.first()
+        {
+            let base_slug = github_slug(heading_text);
+            if !base_slug.is_empty() {
+                let count = slug_counts.entry(base_slug.clone()).or_insert(0);
+                let slug = if *count == 0 {
+                    *count = 1;
+                    base_slug
+                } else {
+                    let mut n = *count;
+                    let mut candidate = format!("{base_slug}-{n}");
+                    while heading_anchors.contains_key(&candidate) {
+                        n += 1;
+                        candidate = format!("{base_slug}-{n}");
+                    }
+                    *count = n + 1;
+                    candidate
+                };
+                heading_anchors.insert(
+                    slug,
+                    HeadingAnchor {
+                        block_idx: base_idx,
+                        est_y: running_est_y,
+                    },
+                );
+            }
+        }
+        item_est_height.push(est_h);
+        running_est_y += est_h + 12.0;
         for b in sub {
             block_lens.push(b.chars().count());
             blocks.push(b);
@@ -717,6 +970,7 @@ pub(crate) fn parse_markdown_off_ui(source: &str) -> ParsedMarkdownDoc {
         block_lens,
         item_start_block,
         item_est_height,
+        heading_anchors,
         #[cfg(feature = "code")]
         code_highlights,
     }
@@ -776,6 +1030,7 @@ fn visible_item_range(
 }
 
 pub(crate) struct SelectableMarkdownViewer<'b> {
+    pub(crate) scroll_id: &'b str,
     pub(crate) palette: AppPalette,
     pub(crate) prose_font: Font,
     pub(crate) code_font: Font,
@@ -800,6 +1055,7 @@ impl<'b> SelectableMarkdownViewer<'b> {
         default_size: f32,
         default_font: Font,
         bold: bool,
+        allow_autolink: bool,
     ) -> Element<'a, PreviewEvent> {
         let idx = self.next_idx.get();
         self.next_idx.set(idx + 1);
@@ -815,13 +1071,18 @@ impl<'b> SelectableMarkdownViewer<'b> {
             let color = sp.color.unwrap_or_else(|| to_color(self.palette.view_fg));
             let link = sp.link.as_ref().map(|u| u.to_string());
             plain_chars += sp.text.chars().count();
-            runs.push(StyledRun {
+            let run = StyledRun {
                 text: sp.text.as_ref().to_string(),
                 font,
                 size,
                 color,
                 link,
-            });
+            };
+            if allow_autolink && run.link.is_none() && sp.highlight.is_none() {
+                runs.extend(autolink_plain_run(run, settings.style.link_color));
+            } else {
+                runs.push(run);
+            }
         }
         let line_len = self.block_lens.get(idx).copied().unwrap_or(plain_chars);
         let is_current = idx == self.cursor.cursor.line;
@@ -903,6 +1164,7 @@ impl<'a> markdown::Viewer<'a, PreviewEvent> for SelectableMarkdownViewer<'a> {
         md_text: &'a markdown::Text,
         _index: usize,
     ) -> Element<'a, PreviewEvent> {
+        let block_idx = self.next_idx.get();
         let base = settings.text_size.0;
         let size = match level {
             markdown::HeadingLevel::H1 => base * 2.0,
@@ -911,7 +1173,11 @@ impl<'a> markdown::Viewer<'a, PreviewEvent> for SelectableMarkdownViewer<'a> {
             markdown::HeadingLevel::H4 => base * 1.15,
             _ => base * 1.05,
         };
-        self.render_block(md_text, settings, size, self.prose_font, true)
+        let inner = self.render_block(md_text, settings, size, self.prose_font, true, true);
+        container(inner)
+            .id(heading_widget_id(self.scroll_id, block_idx))
+            .width(Length::Fill)
+            .into()
     }
 
     fn paragraph(
@@ -925,6 +1191,7 @@ impl<'a> markdown::Viewer<'a, PreviewEvent> for SelectableMarkdownViewer<'a> {
             settings.text_size.0,
             self.prose_font,
             false,
+            true,
         )
     }
 
@@ -1055,7 +1322,7 @@ impl<'a> markdown::Viewer<'a, PreviewEvent> for SelectableMarkdownViewer<'a> {
             }
             #[cfg(not(feature = "code"))]
             let _ = (line_idx, block_start_idx);
-            col = col.push(self.render_block(line, settings, code_size, self.code_font, false));
+            col = col.push(self.render_block(line, settings, code_size, self.code_font, false, false));
         }
         let body: Element<'a, PreviewEvent> = if let Some(pill) = lang_pill {
             iced::widget::stack![
@@ -1258,12 +1525,69 @@ impl MarkdownDocView {
         crate::stream::deferred_scroll_to(&self.scroll_id, generation, 0.0, self.scroll_y)
     }
 
+    pub(crate) fn scroll_to_anchor(
+        &mut self,
+        doc: &ParsedMarkdownDoc,
+        raw_fragment: &str,
+    ) -> Task<PreviewEvent> {
+        let frag = raw_fragment.trim().trim_start_matches('#');
+        if frag.is_empty() {
+            return Task::none();
+        }
+        let decoded = percent_decode_fragment(frag);
+        let lower = decoded.to_lowercase();
+        let anchor = doc
+            .heading_anchors
+            .get(&lower)
+            .or_else(|| doc.heading_anchors.get(&github_slug(&decoded)))
+            .copied();
+        let Some(anchor) = anchor else {
+            return Task::none();
+        };
+
+        let count = doc.blocks.len();
+        if count > 0 {
+            let lens = &doc.block_lens;
+            self.cursor.preferred_col = None;
+            self.cursor.move_to(
+                TextPos {
+                    line: anchor.block_idx,
+                    col: 0,
+                },
+                false,
+                count,
+                |i| lens.get(i).copied().unwrap_or(0),
+            );
+        }
+
+        let scroll_id_str = self.scroll_id.clone();
+        let op = FindHeadingOffsetOp {
+            scroll_id: Id::from(scroll_id_str.clone()),
+            heading_id: heading_widget_id(&scroll_id_str, anchor.block_idx),
+            content_top_y: None,
+            heading_top_y: None,
+            fallback_y: anchor.est_y,
+        };
+        iced::advanced::widget::operate(op).then(move |y| {
+            operation::scroll_to(
+                Id::from(scroll_id_str.clone()),
+                AbsoluteOffset { x: 0.0, y },
+            )
+        })
+    }
+
     pub(crate) fn handle_cursor_event(
         &mut self,
         doc: Option<&ParsedMarkdownDoc>,
         event: &PreviewEvent,
-    ) -> bool {
+    ) -> Task<PreviewEvent> {
         match event {
+            PreviewEvent::OpenUrl(url) if url.trim().starts_with('#') => {
+                if let Some(d) = doc {
+                    return self.scroll_to_anchor(d, url);
+                }
+                Task::none()
+            }
             PreviewEvent::TextCursorPress { line, col, extend } => {
                 if let Some(d) = doc {
                     let lens = &d.block_lens;
@@ -1271,7 +1595,7 @@ impl MarkdownDocView {
                         lens.get(i).copied().unwrap_or(0)
                     });
                 }
-                true
+                Task::none()
             }
             PreviewEvent::TextCursorMultiClick { line, col, clicks } => {
                 if let Some(d) = doc
@@ -1280,7 +1604,7 @@ impl MarkdownDocView {
                     self.cursor
                         .select_multi_click(*line, *col, *clicks, d.blocks.len(), block_text);
                 }
-                true
+                Task::none()
             }
             PreviewEvent::TextCursorDrag { line, col } => {
                 if let Some(d) = doc {
@@ -1289,20 +1613,20 @@ impl MarkdownDocView {
                         lens.get(i).copied().unwrap_or(0)
                     });
                 }
-                true
+                Task::none()
             }
             PreviewEvent::CursorDragEnd => {
                 self.cursor.drag_end();
-                true
+                Task::none()
             }
             PreviewEvent::Scrolled(vp) => {
                 self.scroll_y = vp.absolute_offset().y;
                 self.scroll_rel_y = vp.relative_offset().y;
                 self.viewport_height = vp.bounds().height;
                 self.content_height = vp.content_bounds().height;
-                true
+                Task::none()
             }
-            _ => false,
+            _ => Task::none(),
         }
     }
 
@@ -1615,6 +1939,7 @@ impl MarkdownDocView {
         let start_block = doc.item_start_block.get(first).copied().unwrap_or(0);
 
         let viewer = SelectableMarkdownViewer {
+            scroll_id: &self.scroll_id,
             palette,
             prose_font,
             code_font,
@@ -1829,8 +2154,7 @@ impl PreviewInstance for MarkdownInstance {
                     MarkdownState::Ready(d) => Some(d),
                     _ => None,
                 };
-                self.doc_view.handle_cursor_event(doc, &other);
-                Task::none()
+                self.doc_view.handle_cursor_event(doc, &other)
             }
         }
     }
@@ -2156,5 +2480,145 @@ plain text
         assert!(rust_hl[1]
             .iter()
             .any(|s| s.role == crate::viewers::code::SyntaxRole::String));
+    }
+
+    #[test]
+    fn autolink_plain_run_detects_bare_urls_and_trims_punctuation() {
+        let fg = Color::WHITE;
+        let link_color = Color::from_rgb(0.2, 0.5, 1.0);
+        let make = |s: &str| StyledRun {
+            text: s.to_string(),
+            font: Font::DEFAULT,
+            size: 14.0,
+            color: fg,
+            link: None,
+        };
+
+        // Trailing punctuation is kept outside the link.
+        let runs = autolink_plain_run(
+            make("See https://example.com/docs., and http://localhost:8080/api!"),
+            link_color,
+        );
+        let joined: String = runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(
+            joined,
+            "See https://example.com/docs., and http://localhost:8080/api!"
+        );
+        let links: Vec<&str> = runs.iter().filter_map(|r| r.link.as_deref()).collect();
+        assert_eq!(
+            links,
+            vec!["https://example.com/docs", "http://localhost:8080/api"]
+        );
+        assert!(runs
+            .iter()
+            .filter(|r| r.link.is_some())
+            .all(|r| r.color == link_color));
+
+        // Balanced parentheses stay inside the URL; outer wrapper paren is stripped.
+        let paren_runs = autolink_plain_run(
+            make("(https://en.wikipedia.org/wiki/Rust_(programming_language))."),
+            link_color,
+        );
+        let paren_links: Vec<&str> = paren_runs.iter().filter_map(|r| r.link.as_deref()).collect();
+        assert_eq!(
+            paren_links,
+            vec!["https://en.wikipedia.org/wiki/Rust_(programming_language)"]
+        );
+
+        // Non-boundary prefix or empty host is ignored.
+        let ignored = autolink_plain_run(make("foohttps://example.com and https://."), link_color);
+        assert!(ignored.iter().all(|r| r.link.is_none()));
+    }
+
+    #[test]
+    fn heading_slugs_and_anchor_navigation_work() {
+        let src = "\
+# Intro & Overview
+
+Paragraph text.
+
+## Café Menu
+
+More text.
+
+## Section
+
+First body.
+
+## Section
+
+Second body.
+";
+        let doc = parse_markdown_off_ui(src);
+        assert!(doc.heading_anchors.contains_key("intro--overview"));
+        assert!(doc.heading_anchors.contains_key("café-menu"));
+        assert!(doc.heading_anchors.contains_key("section"));
+        assert!(doc.heading_anchors.contains_key("section-1"));
+        let sec1_block = doc.heading_anchors["section-1"].block_idx;
+        let cafe_block = doc.heading_anchors["café-menu"].block_idx;
+        assert!(sec1_block > cafe_block);
+
+        let mut inst = MarkdownInstance::default();
+        let ctx = test_ctx();
+        let _ = inst.update(
+            &ctx,
+            PreviewEvent::Opaque {
+                generation: 1,
+                payload: Arc::new(MarkdownParsedPayload(Mutex::new(Some(doc)))),
+            },
+        );
+
+        // Clicking a duplicate-heading anchor moves cursor to that heading and clears selection.
+        let _ = inst.handle_key(&ctx, &Key::Named(Named::End), Modifiers::SHIFT);
+        assert!(inst.has_selection());
+        let _ = inst.update(&ctx, PreviewEvent::OpenUrl("#section-1".to_string()));
+        assert!(!inst.has_selection());
+        assert_eq!(inst.doc_view.cursor.cursor.line, sec1_block);
+        assert_eq!(inst.doc_view.cursor.cursor.col, 0);
+
+        // Percent-encoded Unicode fragment resolves properly.
+        let _ = inst.update(&ctx, PreviewEvent::OpenUrl("#caf%C3%A9-menu".to_string()));
+        assert_eq!(inst.doc_view.cursor.cursor.line, cafe_block);
+
+        // Unknown anchor is a safe no-op.
+        let _ = inst.update(&ctx, PreviewEvent::OpenUrl("#nonexistent".to_string()));
+        assert_eq!(inst.doc_view.cursor.cursor.line, cafe_block);
+    }
+
+    #[test]
+    fn previewer_intercepts_fragment_links_and_forwards_external_urls() {
+        let registry = Arc::new(crate::default_registry());
+        let fs = sought_fs::MockFs::new(true);
+        fs.add_file("/README.md", b"# Section\n\nBody\n".to_vec());
+        let fs: Arc<dyn sought_fs::FileSystem> = Arc::new(fs);
+        let entry = FileEntry {
+            name: "README".into(),
+            ext: "md".into(),
+            path: std::path::PathBuf::from("/README.md"),
+            kind: sought_fs::EntryKind::File,
+            flags: sought_fs::EntryFlags::default(),
+            size_bytes: Some(16),
+            size_text: "16 B".into(),
+            date_text: String::new(),
+            attr_text: String::new(),
+            modified: None,
+            mime_type: Some("text/markdown".into()),
+        };
+        let (mut previewer, _) =
+            crate::Previewer::open(registry, fs, entry, sought_config::PreviewConfig::default());
+
+        // Fragment links stay inside the previewer (never emitted as PreviewAction::OpenUrl).
+        let frag_action = previewer.update(crate::PreviewMessage::Event(
+            PreviewEvent::OpenUrl("#section".to_string()),
+        ));
+        assert!(matches!(frag_action, crate::PreviewAction::Task(_)));
+
+        // External links still bubble up to the host launcher.
+        let ext_action = previewer.update(crate::PreviewMessage::Event(
+            PreviewEvent::OpenUrl("https://example.com".to_string()),
+        ));
+        assert!(
+            matches!(ext_action, crate::PreviewAction::OpenUrl(ref u) if u == "https://example.com")
+        );
     }
 }

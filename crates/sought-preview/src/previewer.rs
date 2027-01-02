@@ -516,7 +516,16 @@ impl Previewer {
                 }
                 PreviewAction::Task(self.activate_module(idx))
             }
-            PreviewMessage::Event(PreviewEvent::OpenUrl(url)) => PreviewAction::OpenUrl(url),
+            PreviewMessage::Event(PreviewEvent::OpenUrl(url)) => {
+                if url.trim().starts_with('#') {
+                    if let Some(inst) = &mut self.instance {
+                        let task = inst.update(&self.ctx, PreviewEvent::OpenUrl(url));
+                        return PreviewAction::Task(task.map(PreviewMessage::Event));
+                    }
+                    return PreviewAction::None;
+                }
+                PreviewAction::OpenUrl(url)
+            }
             PreviewMessage::Event(PreviewEvent::CopyText(text)) => {
                 self.copied_feedback =
                     Some(("Copied".to_string(), Instant::now() + COPIED_TOAST_DURATION));

@@ -75,7 +75,7 @@ Both standalone `F3` windows and a focused inline Quick View share the same shor
 - **`ArrowLeft` / `ArrowRight` / `ArrowUp` / `ArrowDown`**: move the read-only cursor (Text & Code: per char/line with sticky column; Markdown: per char/block; Hex: per byte/16-byte row); or previous/next PDF page.
 - **`Shift` + movement keys / `Shift` + click / left-click drag**: select text (Text, Code, Markdown, HTML, PDF mouse-only) or bytes (Hex — in **both** the Hex column and the ASCII column, with horizontal drag clamping across rows). **Double-click** selects a word and **triple-click** selects a full line/block in Text, Code, Markdown, and HTML.
 - **`Tab` (standalone Hex window)**: toggles the active Hex column between **Hex** and **ASCII**.
-- **Markdown / HTML links**: `Ctrl+Click` (`Cmd+Click` on macOS) on a link opens the URL (enforcing a strict `http://`, `https://`, `mailto:` allowlist on the host side as well); hovering displays the URL tooltip, and plain clicking or dragging places the cursor or selects text without opening the link.
+- **Markdown / HTML links**: `Ctrl+Click` (`Cmd+Click` on macOS) on an external link opens the URL (enforcing a strict `http://`, `https://`, `mailto:` allowlist on the host side as well); bare `http://`/`https://` URLs in Markdown prose are automatically linked (ignoring code spans and code blocks). In-document heading anchors (`#heading-slug`, GitHub slug rules with `-1`/`-2` deduplication) are intercepted inside the previewer to scroll directly to the target heading and move the cursor there. Hovering displays the URL tooltip, and plain clicking or dragging places the cursor or selects text without opening the link.
 - **`Ctrl+ArrowLeft` / `Ctrl+ArrowRight`**: jump by word (Text, Code, Markdown, HTML) or half-row `±8` bytes (Hex).
 - **`Ctrl+Home` / `Ctrl+End`**: jump to start/end of loaded file (Text, Code, Markdown, HTML, Hex).
 - **`Ctrl+A` / `Ctrl+C`**: select all loaded content (Text, Code, Markdown, HTML, Hex) / copy selection to clipboard (Text, Code, Markdown, HTML, Hex, PDF, Image) and display a transient `"Copied"` / `"Copied image"` toast pill in the previewer header. In inline **Quick View (`Ctrl+Q`)**, drag-selecting inside the preview pane keeps keyboard focus on the file list (`ArrowUp`/`ArrowDown` keep navigating files), while `Ctrl+C` automatically copies the active preview selection (and copies the file(s) when no preview selection is active; `Escape` clears the preview selection). In **Hex**, `Ctrl+C` copies uppercase space-separated hex bytes when the Hex column is active, or decoded ASCII/UTF-8 text when the ASCII column is active (non-whitespace control bytes sanitized to `.`). In **Image**, `Ctrl+C` copies the cropped PNG image to the native clipboard on Linux (Wayland & X11), Windows (`PNG` + `CF_DIB`), and macOS (`NSPasteboardTypePNG`).
@@ -214,3 +214,27 @@ cargo test -p sought-preview --test markdown_visual
 # Regenerate / bless golden PNGs after intentional rendering changes
 UPDATE_SNAPSHOTS=1 cargo test -p sought-preview --test markdown_visual
 ```
+
+---
+
+## 9. Markdown Parser Limitations & Future Extensions
+
+`sought-preview` does not depend on a Markdown parser directly. Its `markdown` feature enables `iced/markdown` (`iced_widget 0.14.2`), which wraps **`pulldown-cmark 0.12.2`** with a **hardcoded set of `Options`** and a **closed AST**:
+
+- Enabled flags in `iced_widget-0.14.2`: `ENABLE_TABLES`, `ENABLE_STRIKETHROUGH`, `ENABLE_TASKLISTS`, `ENABLE_YAML_STYLE_METADATA_BLOCKS`, `ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS`.
+- No public API exists in `iced 0.14` to pass extra `pulldown_cmark::Options` flags.
+- `markdown::Item` / `markdown::Span` drop `Tag::Heading { id, .. }`, ignore `Event::Html` / `Event::InlineHtml`, and ignore `CodeBlockKind::Indented`.
+
+As a result, `sought-preview` only adds lightweight, robust extensions outside the parser (bare-URL autolinking at the post-parse span layer, GitHub-compatible `#heading-slug` TOC navigation, and targeted `preprocess_markdown` normalization for `<br>`, indented code blocks, and HTML placeholders), and intentionally leaves out features that cannot be implemented cleanly on top of `iced::widget::markdown::parse`:
+
+| Feature | Why It Is Currently Unsupported | How It Could Be Implemented |
+| --- | --- | --- |
+| **Footnotes (`[^1]` / `[^1]:`)** | Supported by `pulldown-cmark 0.12` (`ENABLE_FOOTNOTES`), but not enabled or exposed by `iced_widget::markdown`. Emulating multi-paragraph footnotes in `preprocess_markdown` would be fragile. | Replace `iced::widget::markdown::parse` with a direct `pulldown-cmark` adapter enabling `ENABLE_FOOTNOTES` and rendering footnote definitions/backlinks. |
+| **Custom heading IDs (`{#id}`)** | Supported by `pulldown-cmark 0.12` (`ENABLE_HEADING_ATTRIBUTES`), but `iced_widget::markdown` drops `Tag::Heading { id, .. }`. (Also not part of the GitHub.com GFM spec.) | Enable `ENABLE_HEADING_ATTRIBUTES` in a direct `pulldown-cmark` adapter and register the explicit ID in `heading_anchors` (or strip `{#id}` in `preprocess_markdown`). |
+| **GFM alerts (`[!NOTE]`, `[!WARNING]`, ...)** | Supported by `pulldown-cmark 0.12` (`ENABLE_GFM`), but not enabled by `iced_widget::markdown`. | Enable `ENABLE_GFM` in a direct `pulldown-cmark` adapter and style matching blockquotes. |
+| **Subscript (`~sub~`) & superscript (`^sup^`)** | Not in GFM or `pulldown-cmark 0.12` (added in `0.13`), and `iced` / `cosmic-text` has no baseline-shift span attribute. Unicode glyph substitution is incomplete and breaks `Ctrl+C` copy. | Upgrade to `pulldown-cmark 0.13+` (or direct parser) and wait for / contribute baseline-shift support in `iced` / `cosmic-text`. |
+| **Emoji shortcodes (`:rocket:`)** | Non-standard GitHub web filter, not in `pulldown-cmark` or `iced`. | Add an optional shortcode lookup crate (e.g. `emojis`) behind a feature flag, paired with color-emoji font fallback handling. |
+
+### Recommended Future Path
+
+`pulldown-cmark 0.12.2` is already present in `Cargo.lock` (via `iced_widget`). If native **footnotes**, **heading attributes**, or **GFM alerts** become a priority, the cleanest approach is to replace `iced::widget::markdown::parse` with a small direct `pulldown-cmark` → `ParsedMarkdownDoc` adapter (~300–400 LOC) rather than adding more regex/string preprocessing. Doing so would also allow removing the `preprocess_markdown` workarounds for `<br>` tags and indented code blocks.

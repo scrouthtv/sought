@@ -716,8 +716,7 @@ impl PreviewInstance for HtmlInstance {
                     HtmlState::Ready { doc, .. } => Some(doc.as_ref()),
                     _ => None,
                 };
-                self.doc_view.handle_cursor_event(doc, &other);
-                Task::none()
+                self.doc_view.handle_cursor_event(doc, &other)
             }
         }
     }
