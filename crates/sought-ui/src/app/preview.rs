@@ -138,7 +138,7 @@ impl Sought {
         let Some(entry) = entry else {
             return Task::none();
         };
-        let (previewer, load_task) = Previewer::open(
+        let (previewer, load_task) = Previewer::open_quick_view(
             Arc::clone(&self.preview.registry),
             fs,
             entry,

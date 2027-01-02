@@ -434,11 +434,16 @@ impl Sought {
             let mut phase2_mime_names = Vec::new();
             let mut phase2_sniffed = Vec::new();
             let mut last_flush = Instant::now();
+            let context = sought_fs::RequestContext::new(
+                sought_fs::RequestIntent::Background,
+                sought_fs::ResourceLimits::default(),
+            )
+            .with_cancellation(Arc::clone(&cancel));
             for (path, name, executable) in sniff_candidates {
                 if cancel.load(Ordering::Relaxed) || tx.is_closed() {
                     return;
                 }
-                if let Some(mime) = fs.detect_mime(&path, &name, false, executable)
+                if let Some(mime) = fs.detect_mime_background(&path, &name, executable, &context)
                     && !(executable && mime == "application/x-executable")
                 {
                     phase2_mime_names.push(mime.clone());
