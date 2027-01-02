@@ -915,26 +915,62 @@ impl SelectableSpansWidget {
         self
     }
 
-    fn build_adv_spans(&self) -> Vec<adv_text::Span<'_, String, Font>> {
+    fn build_adv_spans(&self) -> (Vec<adv_text::Span<'_, String, Font>>, Vec<usize>) {
         if self.runs.is_empty() {
-            return vec![adv_text::Span::new(" ")
-                .font(self.default_font)
-                .size(self.default_size)
-                .color(to_color(self.palette.view_fg))];
+            return (
+                vec![adv_text::Span::new(" ")
+                    .font(self.default_font)
+                    .size(self.default_size)
+                    .color(to_color(self.palette.view_fg))],
+                vec![0],
+            );
         }
-        self.runs
-            .iter()
-            .map(|r| {
-                let mut sp = adv_text::Span::new(r.text.as_str())
-                    .font(r.font)
-                    .size(r.size)
-                    .color(r.color);
-                if let Some(link) = &r.link {
-                    sp = sp.link(link.clone());
+        let mut out = Vec::with_capacity(self.runs.len() * 2);
+        let mut map = Vec::with_capacity(self.runs.len() * 2);
+        for (i, r) in self.runs.iter().enumerate() {
+            // `cosmic-text` shapes whole words using the first glyph's font attributes, which
+            // silently drops mid-word bold/italic (e.g. `Love**is**bold.`). Inserting a zero-width
+            // space between adjacent non-whitespace runs with different font weight/style forces a
+            // separate shaping run without altering `self.plain_text` (so copied text stays clean).
+            if i > 0 {
+                let prev = &self.runs[i - 1];
+                let style_changed =
+                    prev.font.weight != r.font.weight || prev.font.style != r.font.style;
+                let mid_word = prev.text.chars().next_back().is_some_and(|c| !c.is_whitespace())
+                    && r.text.chars().next().is_some_and(|c| !c.is_whitespace());
+                if style_changed && mid_word {
+                    out.push(
+                        adv_text::Span::new("\u{200B}")
+                            .font(r.font)
+                            .size(r.size)
+                            .color(r.color),
+                    );
+                    map.push(i);
                 }
-                sp
-            })
-            .collect()
+            }
+            let mut sp = adv_text::Span::new(r.text.as_str())
+                .font(r.font)
+                .size(r.size)
+                .color(r.color);
+            if let Some(link) = &r.link {
+                sp = sp.link(link.clone());
+            }
+            out.push(sp);
+            map.push(i);
+        }
+        (out, map)
+    }
+
+    fn link_at(
+        &self,
+        state: &SelectableSpansState,
+        bounds: Rectangle,
+        pos: Point,
+    ) -> Option<String> {
+        let local = Point::new(pos.x - bounds.x, pos.y - bounds.y);
+        let span_idx = state.paragraph.hit_span(local)?;
+        let run_idx = state.span_to_run.get(span_idx).copied().unwrap_or(span_idx);
+        self.runs.get(run_idx).and_then(|r| r.link.clone())
     }
 }
 
@@ -942,11 +978,13 @@ impl SelectableSpansWidget {
 struct SelectableSpansState {
     paragraph: <iced::Renderer as adv_text::Renderer>::Paragraph,
     para_key: Option<ParagraphCacheKey>,
+    span_to_run: Vec<usize>,
     min_bounds: Size,
     overlay_key: Option<OverlayCacheKey>,
     sel_rects: Vec<Rectangle>,
     caret_offset: Option<Point>,
     pressed_link: Option<(String, Point)>,
+    hovered_link: Option<(String, Point)>,
     last_click: Option<(Instant, Point, u8)>,
 }
 
@@ -1029,7 +1067,8 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for SelectableSpansWidget
             Size::new(limits.max().width, f32::INFINITY)
         };
         if state.para_key != Some(key) {
-            let spans = self.build_adv_spans();
+            let (spans, span_to_run) = self.build_adv_spans();
+            state.span_to_run = span_to_run;
             state.paragraph = <iced::Renderer as adv_text::Renderer>::Paragraph::with_spans(
                 AdvText {
                     content: spans.as_slice(),
@@ -1130,17 +1169,15 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for SelectableSpansWidget
                         return;
                     }
 
-                    let local = Point::new(pos.x - bounds.x, pos.y - bounds.y);
-                    state.pressed_link = if self.modifiers.is_empty() {
-                        state
-                            .paragraph
-                            .hit_span(local)
-                            .and_then(|idx| self.runs.get(idx))
-                            .and_then(|r| r.link.clone())
-                            .map(|url| (url, pos))
+                    state.pressed_link = if self.modifiers == primary_modifier() {
+                        self.link_at(state, bounds, pos).map(|url| (url, pos))
                     } else {
                         None
                     };
+                    if state.pressed_link.is_some() {
+                        shell.capture_event();
+                        return;
+                    }
                     shell.publish(PreviewEvent::TextCursorPress {
                         line: self.line_idx,
                         col,
@@ -1150,6 +1187,18 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for SelectableSpansWidget
                 }
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                if !self.dragging && bounds.contains(*position) {
+                    let next_hover = self
+                        .link_at(state, bounds, *position)
+                        .map(|url| (url, *position));
+                    if state.hovered_link != next_hover {
+                        state.hovered_link = next_hover;
+                        shell.request_redraw();
+                    }
+                } else if state.hovered_link.is_some() {
+                    state.hovered_link = None;
+                    shell.request_redraw();
+                }
                 if let Some((_, press_pos)) = &state.pressed_link {
                     let dx = position.x - press_pos.x;
                     let dy = position.y - press_pos.y;
@@ -1210,12 +1259,8 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for SelectableSpansWidget
         let bounds = layout.bounds();
         if let Some(pos) = cursor.position_over(bounds) {
             let state = tree.state.downcast_ref::<SelectableSpansState>();
-            let local = Point::new(pos.x - bounds.x, pos.y - bounds.y);
-            if state
-                .paragraph
-                .hit_span(local)
-                .and_then(|idx| self.runs.get(idx))
-                .is_some_and(|r| r.link.is_some())
+            if self.modifiers == primary_modifier()
+                && self.link_at(state, bounds, pos).is_some()
             {
                 return mouse::Interaction::Pointer;
             }
@@ -1294,6 +1339,110 @@ impl Widget<PreviewEvent, iced::Theme, iced::Renderer> for SelectableSpansWidget
                 Background::Color(to_color(self.palette.accent)),
             );
         }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut widget::Tree,
+        _layout: Layout<'b>,
+        _renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: iced::Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, PreviewEvent, iced::Theme, iced::Renderer>> {
+        let state = tree.state.downcast_ref::<SelectableSpansState>();
+        let (url, cursor_pos) = state.hovered_link.as_ref()?;
+        Some(iced::advanced::overlay::Element::new(Box::new(
+            LinkTooltipOverlay {
+                url: url.clone(),
+                anchor: *cursor_pos + translation,
+                viewport: *viewport,
+                palette: self.palette,
+                font: self.default_font,
+            },
+        )))
+    }
+}
+
+struct LinkTooltipOverlay {
+    url: String,
+    anchor: Point,
+    viewport: Rectangle,
+    palette: AppPalette,
+    font: Font,
+}
+
+impl iced::advanced::Overlay<PreviewEvent, iced::Theme, iced::Renderer> for LinkTooltipOverlay {
+    fn layout(&mut self, _renderer: &iced::Renderer, _bounds: Size) -> layout::Node {
+        let max_w = (self.viewport.width - 16.0).clamp(80.0, 520.0);
+        let font_size = 11.5f32;
+        let pad_x = 8.0f32;
+        let pad_y = 4.0f32;
+        let est_w = (self.url.chars().count() as f32 * (font_size * 0.62) + pad_x * 2.0)
+            .min(max_w);
+        let h = font_size * 1.4 + pad_y * 2.0;
+
+        let mut x = self.anchor.x + 8.0;
+        let mut y = self.anchor.y + 18.0;
+        if x + est_w > self.viewport.x + self.viewport.width - 8.0 {
+            x = (self.viewport.x + self.viewport.width - est_w - 8.0)
+                .max(self.viewport.x + 8.0);
+        }
+        if y + h > self.viewport.y + self.viewport.height - 8.0 {
+            y = (self.anchor.y - h - 6.0).max(self.viewport.y + 8.0);
+        }
+
+        layout::Node::new(Size::new(est_w, h)).move_to(Point::new(x, y))
+    }
+
+    fn draw(
+        &self,
+        renderer: &mut iced::Renderer,
+        _theme: &iced::Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+    ) {
+        use iced::advanced::Renderer as _;
+        let bounds = layout.bounds();
+        let bg = to_color(self.palette.window_bg);
+        let border_color = to_color(self.palette.border);
+        let fg = to_color(self.palette.view_fg);
+
+        renderer.fill_quad(
+            Quad {
+                bounds,
+                border: Border {
+                    color: border_color,
+                    width: 1.0,
+                    radius: 4.0.into(),
+                },
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.28),
+                    offset: iced::Vector::new(0.0, 2.0),
+                    blur_radius: 6.0,
+                },
+                snap: true,
+            },
+            Background::Color(bg),
+        );
+
+        adv_text::Renderer::fill_text(
+            renderer,
+            AdvText {
+                content: self.url.clone(),
+                bounds: Size::new((bounds.width - 16.0).max(1.0), bounds.height - 8.0),
+                size: 11.5.into(),
+                line_height: adv_text::LineHeight::Relative(1.4),
+                font: self.font,
+                align_x: adv_text::Alignment::Default,
+                align_y: Vertical::Center,
+                shaping: adv_text::Shaping::Basic,
+                wrapping: text::Wrapping::None,
+            },
+            Point::new(bounds.x + 8.0, bounds.y + bounds.height * 0.5),
+            fg,
+            bounds,
+        );
     }
 }
 

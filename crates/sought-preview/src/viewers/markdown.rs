@@ -9,7 +9,7 @@ use crate::styles::{centered_message, to_color, too_large_view};
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::operation::{self, AbsoluteOffset};
-use iced::widget::{column, container, markdown, scrollable, text, Id, Space};
+use iced::widget::{column, container, markdown, row, scrollable, text, Id, Space};
 use iced::{Element, Font, Length, Padding, Task};
 use sought_config::PreviewViewerState;
 use sought_fs::{format_size, FileEntry};
@@ -179,9 +179,349 @@ fn estimate_item_height(item: &markdown::Item, item_blocks: &[String]) -> f32 {
     }
 }
 
+/// Preprocess raw Markdown before passing it to `iced::widget::markdown::parse`:
+///
+/// 1. Converts `<br>` / `<br/>` / `<br />` HTML break tags (outside code) into Markdown hard
+///    line breaks (`  \n`), because `iced_widget::markdown` ignores `Event::Html`/`InlineHtml`.
+/// 2. Converts CommonMark indented code blocks (both top-level and inside list items / blockquotes)
+///    into fenced code blocks, because `iced_widget-0.14.2::markdown::parse` only handles
+///    `CodeBlockKind::Fenced` and leaks indented code text into subsequent headings.
+fn preprocess_markdown(source: &str) -> String {
+    let raw_lines: Vec<&str> = source.split('\n').collect();
+    let mut out: Vec<String> = Vec::with_capacity(raw_lines.len() + 8);
+    let mut i = 0usize;
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut prev_blank = true;
+    // Active list-item content indentation (in columns) when inside a list item, if any.
+    let mut active_list_indent: Option<usize> = None;
+
+    while i < raw_lines.len() {
+        let raw = raw_lines[i].strip_suffix('\r').unwrap_or(raw_lines[i]);
+
+        // Inside an existing fenced code block: pass through verbatim until its closing fence.
+        if let Some((fence_ch, fence_len)) = in_fence {
+            out.push(raw.to_string());
+            let trimmed = raw.trim_start();
+            if is_closing_fence(trimmed, fence_ch, fence_len) {
+                in_fence = None;
+                prev_blank = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Split leading blockquote prefix (`> `), preserving it if present.
+        let (bq_prefix, rest) = split_blockquote_prefix(raw);
+
+        // Opening fenced code block?
+        let trimmed_rest = rest.trim_start();
+        if let Some((fence_ch, fence_len)) = parse_opening_fence(trimmed_rest) {
+            in_fence = Some((fence_ch, fence_len));
+            out.push(raw.to_string());
+            prev_blank = false;
+            i += 1;
+            continue;
+        }
+
+        if rest.trim().is_empty() {
+            out.push(raw.to_string());
+            prev_blank = true;
+            i += 1;
+            continue;
+        }
+
+        // Determine the indentation threshold for an indented code block:
+        // - Top-level (or inside blockquote without list): >= 4 columns after a blank line.
+        // - Inside a list item: >= list_content_indent + 4 columns after a blank line.
+        let lead_cols = leading_columns(rest);
+        let code_indent_threshold = match active_list_indent {
+            Some(list_indent) => list_indent + 4,
+            None => 4,
+        };
+
+        if prev_blank && lead_cols >= code_indent_threshold && bq_prefix.is_empty() {
+            let strip_cols = code_indent_threshold;
+            let fence_indent = active_list_indent.unwrap_or(0);
+            let mut block_lines: Vec<String> = Vec::new();
+            let mut j = i;
+            let mut trailing_blanks = 0usize;
+
+            while j < raw_lines.len() {
+                let lraw = raw_lines[j].strip_suffix('\r').unwrap_or(raw_lines[j]);
+                if lraw.trim().is_empty() {
+                    block_lines.push(String::new());
+                    trailing_blanks += 1;
+                    j += 1;
+                    continue;
+                }
+                if leading_columns(lraw) >= strip_cols {
+                    block_lines.push(strip_columns(lraw, strip_cols).to_string());
+                    trailing_blanks = 0;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+
+            // Keep trailing blank lines outside the fence.
+            let keep_len = block_lines.len().saturating_sub(trailing_blanks);
+            let blanks = block_lines.len() - keep_len;
+            block_lines.truncate(keep_len);
+
+            let max_ticks = block_lines
+                .iter()
+                .map(|l| longest_backtick_run(l))
+                .max()
+                .unwrap_or(0);
+            let fence = "`".repeat(max_ticks.max(2) + 1);
+            let pad = " ".repeat(fence_indent);
+            out.push(format!("{pad}{fence}"));
+            for bl in &block_lines {
+                if bl.is_empty() {
+                    out.push(String::new());
+                } else {
+                    out.push(format!("{pad}{bl}"));
+                }
+            }
+            out.push(format!("{pad}{fence}"));
+            for _ in 0..blanks {
+                out.push(String::new());
+            }
+
+            prev_blank = blanks > 0;
+            i = j;
+            continue;
+        }
+
+        // Update active list-item content indentation when seeing list markers or dedented lines.
+        if bq_prefix.is_empty() {
+            if let Some(content_indent) = parse_list_marker_indent(rest) {
+                active_list_indent = Some(content_indent);
+            } else if let Some(list_indent) = active_list_indent
+                && lead_cols < list_indent
+            {
+                active_list_indent = None;
+            }
+        }
+
+        out.push(format!("{bq_prefix}{}", replace_html_br(rest)));
+        prev_blank = false;
+        i += 1;
+    }
+
+    out.join("\n")
+}
+
+fn split_blockquote_prefix(line: &str) -> (&str, &str) {
+    let bytes = line.as_bytes();
+    let mut pos = 0usize;
+    loop {
+        let mut p = pos;
+        let mut spaces = 0usize;
+        while p < bytes.len() && bytes[p] == b' ' && spaces < 3 {
+            p += 1;
+            spaces += 1;
+        }
+        if p < bytes.len() && bytes[p] == b'>' {
+            p += 1;
+            if p < bytes.len() && bytes[p] == b' ' {
+                p += 1;
+            }
+            pos = p;
+        } else {
+            break;
+        }
+    }
+    (&line[..pos], &line[pos..])
+}
+
+fn leading_columns(s: &str) -> usize {
+    let mut cols = 0usize;
+    for ch in s.chars() {
+        match ch {
+            ' ' => cols += 1,
+            '\t' => cols += 4 - (cols % 4),
+            _ => break,
+        }
+    }
+    cols
+}
+
+fn strip_columns(s: &str, target: usize) -> &str {
+    let mut cols = 0usize;
+    let mut idx = 0usize;
+    for ch in s.chars() {
+        if cols >= target {
+            break;
+        }
+        match ch {
+            ' ' => {
+                cols += 1;
+                idx += ch.len_utf8();
+            }
+            '\t' => {
+                let step = 4 - (cols % 4);
+                cols += step;
+                idx += ch.len_utf8();
+            }
+            _ => break,
+        }
+    }
+    &s[idx..]
+}
+
+fn longest_backtick_run(s: &str) -> usize {
+    let mut best = 0usize;
+    let mut cur = 0usize;
+    for b in s.bytes() {
+        if b == b'`' {
+            cur += 1;
+            if cur > best {
+                best = cur;
+            }
+        } else {
+            cur = 0;
+        }
+    }
+    best
+}
+
+fn parse_opening_fence(trimmed: &str) -> Option<(char, usize)> {
+    let mut chars = trimmed.chars();
+    let ch = chars.next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let mut count = 1usize;
+    for c in chars {
+        if c == ch {
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    if count >= 3 {
+        Some((ch, count))
+    } else {
+        None
+    }
+}
+
+fn is_closing_fence(trimmed: &str, fence_ch: char, min_len: usize) -> bool {
+    let mut count = 0usize;
+    for c in trimmed.chars() {
+        if c == fence_ch {
+            count += 1;
+        } else if !c.is_whitespace() {
+            return false;
+        }
+    }
+    count >= min_len
+}
+
+fn parse_list_marker_indent(line: &str) -> Option<usize> {
+    let lead = leading_columns(line);
+    let trimmed = line.trim_start();
+    // Unordered marker: `- `, `* `, `+ `
+    let mut chars = trimmed.chars();
+    let first = chars.next()?;
+    if matches!(first, '-' | '*' | '+') {
+        let rest = &trimmed[first.len_utf8()..];
+        let ws = rest.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+        if ws >= 1 {
+            return Some(lead + 1 + ws);
+        }
+    }
+    // Ordered marker: `<digits>. ` or `<digits>) `
+    let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len >= 1 && digit_len < trimmed.len() {
+        let delim = trimmed.as_bytes()[digit_len];
+        if delim == b'.' || delim == b')' {
+            let rest = &trimmed[digit_len + 1..];
+            let ws = rest.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+            if ws >= 1 {
+                return Some(lead + digit_len + 1 + ws);
+            }
+        }
+    }
+    None
+}
+
+/// Replace HTML `<br>`, `<br/>`, `<br />` tags (outside inline backtick code spans) with
+/// CommonMark hard line breaks (`  ` at end of line, or `  \n` mid-line).
+fn replace_html_br(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut in_code_ticks = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let mut ticks = 0usize;
+            while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            if in_code_ticks == 0 {
+                in_code_ticks = ticks;
+            } else if ticks == in_code_ticks {
+                in_code_ticks = 0;
+            }
+            out.push_str(&line[i..i + ticks]);
+            i += ticks;
+            continue;
+        }
+
+        if in_code_ticks == 0
+            && bytes[i] == b'<'
+            && let Some(tag_len) = match_br_tag(&line[i..])
+        {
+            let after = &line[i + tag_len..];
+            if after.trim().is_empty() {
+                out.push_str("  ");
+            } else {
+                out.push_str("  \n");
+            }
+            i += tag_len;
+            continue;
+        }
+
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn match_br_tag(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.len() < 4 || b[0] != b'<' {
+        return None;
+    }
+    if !b[1].eq_ignore_ascii_case(&b'b') || !b[2].eq_ignore_ascii_case(&b'r') {
+        return None;
+    }
+    let mut i = 3usize;
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i < b.len() && b[i] == b'/' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+    }
+    if i < b.len() && b[i] == b'>' {
+        Some(i + 1)
+    } else {
+        None
+    }
+}
+
 /// Parse Markdown source and build precomputed virtualization/cursor metadata off the UI thread.
 pub(crate) fn parse_markdown_off_ui(source: &str) -> ParsedMarkdownDoc {
-    let items: Vec<markdown::Item> = markdown::parse(source).collect();
+    let normalized = preprocess_markdown(source);
+    let items: Vec<markdown::Item> = markdown::parse(&normalized).collect();
     let style = markdown::Style::from_palette(iced::Theme::Dark.palette());
     let mut blocks = Vec::new();
     let mut block_lens = Vec::new();
@@ -268,6 +608,7 @@ pub(crate) struct SelectableMarkdownViewer<'b> {
     pub(crate) block_lens: &'b [usize],
     pub(crate) next_idx: Cell<usize>,
     pub(crate) in_table: Cell<bool>,
+    pub(crate) list_depth: Cell<usize>,
     #[cfg(feature = "image")]
     pub(crate) local_images: Option<&'b std::collections::HashMap<String, LocalImageHandle>>,
 }
@@ -429,6 +770,106 @@ impl<'a> markdown::Viewer<'a, PreviewEvent> for SelectableMarkdownViewer<'a> {
             .width(Length::Fill)
             .padding(Padding::from([8, 12]))
             .style(iced::widget::container::rounded_box)
+            .into()
+    }
+
+    fn unordered_list(
+        &self,
+        settings: markdown::Settings,
+        bullets: &'a [markdown::Bullet],
+    ) -> Element<'a, PreviewEvent> {
+        let depth = self.list_depth.get();
+        let marker = match depth {
+            0 => "•",
+            1 => "◦",
+            2 => "–",
+            _ => "▪",
+        };
+        self.list_depth.set(depth + 1);
+        let el = column(bullets.iter().map(|bullet| {
+            let prefix: Element<'a, PreviewEvent> = match bullet {
+                markdown::Bullet::Point { .. } => text(marker)
+                    .font(self.prose_font)
+                    .size(settings.text_size)
+                    .into(),
+                markdown::Bullet::Task { done, .. } => {
+                    container(iced::widget::checkbox(*done).size(settings.text_size))
+                        .center_y(text::LineHeight::default().to_absolute(settings.text_size))
+                        .into()
+                }
+            };
+            let items = match bullet {
+                markdown::Bullet::Point { items } | markdown::Bullet::Task { items, .. } => {
+                    items.as_slice()
+                }
+            };
+            row![
+                prefix,
+                markdown::view_with(
+                    items,
+                    markdown::Settings {
+                        spacing: settings.spacing * 0.6,
+                        ..settings
+                    },
+                    self,
+                )
+            ]
+            .spacing(settings.spacing)
+            .into()
+        }))
+        .spacing(settings.spacing * 0.75)
+        .padding([0.0, settings.spacing.0])
+        .into();
+        self.list_depth.set(depth);
+        el
+    }
+
+    fn ordered_list(
+        &self,
+        settings: markdown::Settings,
+        start: u64,
+        bullets: &'a [markdown::Bullet],
+    ) -> Element<'a, PreviewEvent> {
+        let depth = self.list_depth.get();
+        self.list_depth.set(depth + 1);
+        let el = markdown::ordered_list(self, settings, start, bullets);
+        self.list_depth.set(depth);
+        el
+    }
+
+    fn quote(
+        &self,
+        settings: markdown::Settings,
+        contents: &'a [markdown::Item],
+    ) -> Element<'a, PreviewEvent> {
+        let bg = if self.palette.is_dark {
+            iced::Color::from_rgba(1.0, 1.0, 1.0, 0.05)
+        } else {
+            iced::Color::from_rgba(0.0, 0.0, 0.0, 0.04)
+        };
+        let bar_color = to_color(self.palette.accent).scale_alpha(0.55);
+        let inner = row![
+            iced::widget::rule::vertical(3).style(move |_| iced::widget::rule::Style {
+                color: bar_color,
+                radius: 2.0.into(),
+                fill_mode: iced::widget::rule::FillMode::Full,
+                snap: true,
+            }),
+            markdown::items(self, settings, contents),
+        ]
+        .height(Length::Shrink)
+        .spacing(settings.spacing.0);
+        container(inner)
+            .width(Length::Fill)
+            .padding(Padding::from([6, 10]))
+            .style(move |_| container::Style {
+                background: Some(iced::Background::Color(bg)),
+                border: iced::Border {
+                    radius: 4.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
             .into()
     }
 
@@ -878,6 +1319,7 @@ impl MarkdownDocView {
             block_lens: &doc.block_lens,
             next_idx: Cell::new(start_block),
             in_table: Cell::new(false),
+            list_depth: Cell::new(0),
             #[cfg(feature = "image")]
             local_images,
         };
@@ -1213,6 +1655,41 @@ mod tests {
         assert!(!inst.doc_view.cursor.has_selection());
         let (handled, _) = inst.handle_key(&ctx, &Key::Named(Named::Escape), Modifiers::empty());
         assert!(!handled);
+    }
+
+    #[test]
+    fn preprocess_converts_br_tags_and_indented_code_blocks() {
+        let src = "First<br>Second<br />Third\n`keep <br> inside code`\n\n    <html>\n      <head/>\n    </html>\n\n---\n";
+        let out = preprocess_markdown(src);
+        assert!(out.contains("First  \nSecond  \nThird"), "unexpected br output: {out:?}");
+        assert!(out.contains("`keep <br> inside code`"), "code span should stay verbatim: {out:?}");
+        assert!(out.contains("```\n<html>\n  <head/>\n</html>\n```"), "indented code should be fenced: {out:?}");
+
+        let doc = parse_markdown_off_ui(src);
+        let has_code_block = doc.items.iter().any(|it| matches!(it, markdown::Item::CodeBlock { lines, .. } if lines.len() == 3));
+        assert!(has_code_block, "expected parsed 3-line Item::CodeBlock");
+    }
+
+    #[test]
+    fn mid_word_emphasis_preserves_font_weight_and_style() {
+        let style = markdown::Style::from_palette(iced::Theme::Dark.palette());
+        for (src, target, expected_weight, expected_style) in [
+            ("Love**is**bold.", "is", iced::font::Weight::Bold, iced::font::Style::Normal),
+            ("A*cat*meow.", "cat", iced::font::Weight::Normal, iced::font::Style::Italic),
+            ("really***very***important", "very", iced::font::Weight::Bold, iced::font::Style::Italic),
+        ] {
+            let items: Vec<markdown::Item> = markdown::parse(src).collect();
+            let found = items.iter().any(|item| match item {
+                markdown::Item::Paragraph(t) => t.spans(style).iter().any(|s| {
+                    s.text.as_ref() == target
+                        && s.font.is_some_and(|f| {
+                            f.weight == expected_weight && f.style == expected_style
+                        })
+                }),
+                _ => false,
+            });
+            assert!(found, "expected styled mid-word span '{target}' in '{src}'");
+        }
     }
 
     #[test]
