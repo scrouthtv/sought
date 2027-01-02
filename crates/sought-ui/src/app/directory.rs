@@ -104,7 +104,7 @@ impl Drop for DirectoryLoad {
 enum DirectoryProvider {
     Current,
     Explicit(Arc<dyn FileSystem>),
-    Resolved(ResolvedNavigation),
+    Resolved(Box<ResolvedNavigation>),
     Elevated(Arc<dyn FileSystem>),
 }
 
@@ -357,7 +357,7 @@ impl Sought {
     pub(super) fn start_resolved_directory(
         &mut self, side: Side, tab_id: u64, location: ResolvedNavigation, mode: LoadMode,
     ) -> Task<Message> {
-        self.start_directory_on(side, tab_id, location.path.clone(), mode, DirectoryProvider::Resolved(location))
+        self.start_directory_on(side, tab_id, location.path.clone(), mode, DirectoryProvider::Resolved(Box::new(location)))
     }
 
     pub(super) fn start_elevated_directory(
@@ -386,7 +386,7 @@ impl Sought {
         let (fs, navigation, elevated) = match provider {
             DirectoryProvider::Current => (Arc::clone(&tab.fs), None, false),
             DirectoryProvider::Explicit(fs) => (fs, None, false),
-            DirectoryProvider::Resolved(location) => (Arc::clone(&location.fs), Some(location), false),
+            DirectoryProvider::Resolved(location) => (Arc::clone(&location.fs), Some(*location), false),
             DirectoryProvider::Elevated(fs) => (fs, None, true),
         };
         let lane = if fs.local_path(&target).is_some() {
