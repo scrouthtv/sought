@@ -462,7 +462,7 @@ pub enum SyntaxRole {
 }
 
 impl SyntaxRole {
-    fn color(self, p: SyntaxPalette) -> Rgb {
+    pub(crate) fn color(self, p: SyntaxPalette) -> Rgb {
         match self {
             Self::Plain => p.plain,
             Self::Comment => p.comment,
@@ -664,6 +664,50 @@ fn classify_scope(stack: &ScopeStack) -> (SyntaxRole, bool, bool) {
 /// Call only on background worker threads (or tests) to avoid `SYNTAX_SET` init on the UI thread.
 pub fn detect_syntax(path: &Path, ext: &str, mime: Option<&str>) -> Option<&'static SyntaxReference> {
     detect_syntax_in(syntax_set(), path, ext, mime)
+}
+
+/// Resolve a syntax grammar from a Markdown code-fence info string (e.g. `"rust"`, `"rs"`,
+/// `"python"`, `"js,ignore"`, `"shell"`), returning `None` for plain text or unknown tokens.
+pub(crate) fn detect_syntax_by_token(info: &str) -> Option<&'static SyntaxReference> {
+    let token = info
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .next()?
+        .trim();
+    if token.is_empty() {
+        return None;
+    }
+    let ss = syntax_set();
+    let plain_name = ss.find_syntax_plain_text().name.as_str();
+    let lower = token.to_ascii_lowercase();
+    let alias = match lower.as_str() {
+        "jsx" => Some("js"),
+        "tsx" => Some("ts"),
+        "shell" | "zsh" | "ksh" => Some("bash"),
+        "yml" => Some("yaml"),
+        "py3" => Some("python"),
+        _ => None,
+    };
+    ss.find_syntax_by_token(token)
+        .or_else(|| ss.find_syntax_by_token(&lower))
+        .or_else(|| alias.and_then(|a| ss.find_syntax_by_token(a)))
+        .filter(|s| s.name != plain_name)
+}
+
+/// Highlight a sequence of pre-split code block lines using the shared `two-face`/`syntect`
+/// lexer, preserving multi-line state (comments, raw strings) across lines.
+/// Returns semantic [`HighlightedSpan`]s so dark/light theme switches re-color instantaneously.
+pub(crate) fn highlight_code_snippet(
+    language: &str,
+    lines: &[&str],
+) -> Option<Vec<Vec<HighlightedSpan>>> {
+    let syntax = detect_syntax_by_token(language)?;
+    let mut lexer = LexerState::new(syntax);
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let char_count = line.chars().count();
+        out.push(lexer.highlight_sanitized_line(line, char_count));
+    }
+    Some(out)
 }
 
 fn detect_syntax_in(
@@ -2825,5 +2869,23 @@ mod tests {
         };
         cache.insert(key2.clone(), huge);
         assert!(cache.get(&key2).is_none());
+    }
+
+    #[test]
+    fn detect_syntax_by_token_and_highlight_snippet() {
+        assert!(detect_syntax_by_token("rust").is_some());
+        assert!(detect_syntax_by_token("rs").is_some());
+        assert!(detect_syntax_by_token("js,ignore").is_some());
+        assert!(detect_syntax_by_token("TOML").is_some());
+        assert!(detect_syntax_by_token("").is_none());
+        assert!(detect_syntax_by_token("not_a_real_language_xyz").is_none());
+
+        let lines = ["/* multi-line", "   comment */", "let x = \"hi\";"];
+        let highlighted = highlight_code_snippet("rust", &lines).expect("rust highlights");
+        assert_eq!(highlighted.len(), 3);
+        assert!(highlighted[0].iter().any(|s| s.role == SyntaxRole::Comment));
+        assert!(highlighted[1].iter().any(|s| s.role == SyntaxRole::Comment));
+        assert!(highlighted[2].iter().any(|s| s.role == SyntaxRole::Keyword));
+        assert!(highlighted[2].iter().any(|s| s.role == SyntaxRole::String));
     }
 }

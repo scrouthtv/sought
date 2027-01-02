@@ -1,5 +1,3 @@
-#![cfg(feature = "markdown")]
-
 use iced::futures::StreamExt;
 use iced::widget::container;
 use iced::{mouse, Background, Element, Event, Font, Length, Point, Settings, Size, Task};
@@ -14,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
-const VIEWPORT_WIDTH: f32 = 860.0;
+pub(crate) const VIEWPORT_WIDTH: f32 = 860.0;
 const FONT_FILES: &[&str] = &[
     "DejaVuSans.ttf",
     "DejaVuSans-Bold.ttf",
@@ -26,7 +24,7 @@ const FONT_FILES: &[&str] = &[
     "DejaVuSansMono-BoldOblique.ttf",
 ];
 
-fn fixtures_dir() -> PathBuf {
+pub(crate) fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
 
@@ -51,7 +49,7 @@ fn load_test_fonts() -> Vec<Cow<'static, [u8]>> {
     data.iter().map(|v| Cow::Owned(v.clone())).collect()
 }
 
-fn test_settings() -> Settings {
+pub(crate) fn test_settings() -> Settings {
     Settings {
         fonts: load_test_fonts(),
         default_font: Font::with_name("DejaVu Sans"),
@@ -59,7 +57,7 @@ fn test_settings() -> Settings {
     }
 }
 
-fn test_font_specs() -> (FontSpec, FontSpec, FontSpec, FontSpec) {
+pub(crate) fn test_font_specs() -> (FontSpec, FontSpec, FontSpec, FontSpec) {
     let toolbar = FontSpec {
         family: Some("DejaVu Sans".to_string()),
         size: 13,
@@ -104,7 +102,7 @@ fn drain_preview_tasks(
     }
 }
 
-fn load_markdown_instance(fixture_bytes: &[u8]) -> (Box<dyn PreviewInstance>, PreviewContext) {
+pub(crate) fn load_markdown_instance(fixture_bytes: &[u8]) -> (Box<dyn PreviewInstance>, PreviewContext) {
     let fs = MockFs::new(true);
     let path = PathBuf::from("/fixture.md");
     fs.add_file(&path, fixture_bytes.to_vec());
@@ -128,7 +126,7 @@ fn load_markdown_instance(fixture_bytes: &[u8]) -> (Box<dyn PreviewInstance>, Pr
     (instance, ctx)
 }
 
-fn wrap_with_background<'a>(
+pub(crate) fn wrap_with_background<'a>(
     inner: Element<'a, PreviewEvent>,
     palette: AppPalette,
 ) -> Element<'a, PreviewEvent> {
@@ -141,6 +139,24 @@ fn wrap_with_background<'a>(
             ..Default::default()
         })
         .into()
+}
+
+pub(crate) fn find_staged_png(dir: &Path, prefix: &str) -> PathBuf {
+    std::fs::read_dir(dir)
+        .unwrap_or_else(|err| panic!("read temp capture dir '{}': {err}", dir.display()))
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().starts_with(prefix))
+                .unwrap_or(false)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "staged PNG with prefix '{prefix}' should exist in '{}'",
+                dir.display()
+            )
+        })
 }
 
 fn measure_content_height(
@@ -177,7 +193,7 @@ fn measure_content_height(
     measured.ceil()
 }
 
-fn render_markdown_rgba(
+pub(crate) fn render_markdown_rgba(
     instance: &dyn PreviewInstance,
     palette: AppPalette,
     fonts: PreviewFonts<'_>,
@@ -208,17 +224,7 @@ fn render_markdown_rgba(
         .matches_image(&tmp_base)
         .expect("write staged snapshot PNG");
 
-    let generated = std::fs::read_dir(&tmp_dir)
-        .expect("read temp capture dir")
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| {
-            p.file_name()
-                .map(|n| n.to_string_lossy().starts_with(&format!("{unique}-")))
-                .unwrap_or(false)
-        })
-        .expect("staged PNG file should exist");
-
+    let generated = find_staged_png(&tmp_dir, &format!("{unique}-"));
     let img = image::open(&generated)
         .expect("decode staged PNG")
         .to_rgba8();
@@ -235,20 +241,30 @@ fn save_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) {
         .unwrap_or_else(|err| panic!("failed to write '{}': {err}", path.display()));
 }
 
-fn assert_rgba_matches(label: &str, golden_path: &Path, width: u32, height: u32, actual: &[u8]) {
+pub(crate) fn check_rgba_matches(
+    label: &str,
+    golden_path: &Path,
+    width: u32,
+    height: u32,
+    actual: &[u8],
+) -> Result<(), String> {
     let update = std::env::var("UPDATE_SNAPSHOTS").ok().as_deref() == Some("1");
     if update {
         save_rgba_png(golden_path, width, height, actual);
-        eprintln!("  updated golden snapshot: {} ({width}x{height})", golden_path.display());
-        return;
+        eprintln!(
+            "  updated golden snapshot: {} ({width}x{height})",
+            golden_path.display()
+        );
+        return Ok(());
     }
 
-    assert!(
-        golden_path.is_file(),
-        "Missing golden snapshot '{}' for {label}.\n\
-         Run `UPDATE_SNAPSHOTS=1 cargo test -p sought-preview --test markdown_visual` to create it.",
-        golden_path.display()
-    );
+    if !golden_path.is_file() {
+        return Err(format!(
+            "Missing golden snapshot '{}' for {label}.\n\
+             Run `UPDATE_SNAPSHOTS=1 cargo test -p sought-preview --test markdown_visual` to create it.",
+            golden_path.display()
+        ));
+    }
 
     let expected_img = image::open(golden_path)
         .unwrap_or_else(|err| panic!("failed to decode '{}': {err}", golden_path.display()))
@@ -259,12 +275,13 @@ fn assert_rgba_matches(label: &str, golden_path: &Path, width: u32, height: u32,
     if (width, height) != (ew, eh) {
         let diff_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/visual-diffs/markdown");
-        save_rgba_png(&diff_dir.join(format!("{label}-actual.png")), width, height, actual);
-        panic!(
+        let actual_path = diff_dir.join(format!("{label}-actual.png"));
+        save_rgba_png(&actual_path, width, height, actual);
+        return Err(format!(
             "{label}: dimension mismatch (expected {ew}x{eh}, actual {width}x{height}).\n\
              Actual PNG saved to {}",
-            diff_dir.join(format!("{label}-actual.png")).display()
-        );
+            actual_path.display()
+        ));
     }
 
     if actual != expected.as_slice() {
@@ -275,7 +292,12 @@ fn assert_rgba_matches(label: &str, golden_path: &Path, width: u32, height: u32,
 
         for idx in 0..total_pixels {
             let off = idx * 4;
-            let a = [actual[off], actual[off + 1], actual[off + 2], actual[off + 3]];
+            let a = [
+                actual[off],
+                actual[off + 1],
+                actual[off + 2],
+                actual[off + 3],
+            ];
             let e = [
                 expected[off],
                 expected[off + 1],
@@ -285,7 +307,12 @@ fn assert_rgba_matches(label: &str, golden_path: &Path, width: u32, height: u32,
             if a != e {
                 diff_pixels += 1;
                 if first_diff.is_none() {
-                    first_diff = Some(((idx % width as usize) as u32, (idx / width as usize) as u32, e, a));
+                    first_diff = Some((
+                        (idx % width as usize) as u32,
+                        (idx / width as usize) as u32,
+                        e,
+                        a,
+                    ));
                 }
                 // Highlight mismatch in opaque magenta.
                 diff_buf[off] = 255;
@@ -310,18 +337,20 @@ fn assert_rgba_matches(label: &str, golden_path: &Path, width: u32, height: u32,
 
         let pct = (diff_pixels as f64 / total_pixels.max(1) as f64) * 100.0;
         let (x, y, e, a) = first_diff.unwrap();
-        panic!(
+        return Err(format!(
             "{label}: pixel mismatch — {diff_pixels}/{total_pixels} pixels differ ({pct:.4}%).\n\
              First difference at ({x}, {y}): expected RGBA {e:?}, actual RGBA {a:?}.\n\
              Actual PNG: {}\n\
              Diff PNG:   {}",
             actual_path.display(),
             diff_path.display()
-        );
+        ));
     }
+
+    Ok(())
 }
 
-fn assert_markdown_visual(fixture_stem: &str) {
+pub(crate) fn check_markdown_visual(fixture_stem: &str) -> Result<(), String> {
     let md_path = fixtures_dir().join(format!("{fixture_stem}.md"));
     let md_bytes = std::fs::read(&md_path)
         .unwrap_or_else(|err| panic!("failed to read fixture '{}': {err}", md_path.display()));
@@ -333,6 +362,7 @@ fn assert_markdown_visual(fixture_stem: &str) {
         prose: &prose,
     };
 
+    let mut errors = Vec::new();
     for (theme_name, palette) in [
         ("dark", AppPalette::default_dark()),
         ("light", AppPalette::default_light()),
@@ -352,78 +382,14 @@ fn assert_markdown_visual(fixture_stem: &str) {
 
         let label = format!("{fixture_stem}-{theme_name}");
         let golden_path = fixtures_dir().join(format!("{label}.png"));
-        assert_rgba_matches(&label, &golden_path, w, h, &rgba);
+        if let Err(err) = check_rgba_matches(&label, &golden_path, w, h, &rgba) {
+            errors.push(err);
+        }
     }
-}
 
-#[test]
-fn markdown_basic_syntax_visual_regression() {
-    assert_markdown_visual("markdown_basic_syntax_test");
-}
-
-#[test]
-fn markdown_link_hover_renders_tooltip_overlay() {
-    let md = b"Visit [Example Site](https://example.com/docs) for details.\n";
-    let (toolbar, mono, code, prose) = test_font_specs();
-    let fonts = PreviewFonts {
-        toolbar: &toolbar,
-        mono: &mono,
-        code: &code,
-        prose: &prose,
-    };
-    let palette = AppPalette::default_dark();
-    let theme = iced::Theme::Dark;
-    let size = Size::new(500.0, 120.0);
-
-    let (instance, _ctx) = load_markdown_instance(md);
-    let root = wrap_with_background(instance.view(palette, fonts), palette);
-    let mut ui = Simulator::with_size(test_settings(), size, root);
-
-    // Baseline frame with no hover.
-    let base_snap = ui.snapshot(&theme).expect("baseline snapshot");
-    let base_path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("md-tooltip-base.png");
-    let _ = base_snap.matches_image(&base_path);
-
-    // Hover over "Example Site" (after "Visit " at ~x=80, y=22).
-    let hover_pos = Point::new(85.0, 22.0);
-    ui.point_at(hover_pos);
-    let _ = ui.simulate([Event::Mouse(mouse::Event::CursorMoved {
-        position: hover_pos,
-    })]);
-    let hover_snap = ui.snapshot(&theme).expect("hover snapshot");
-    let hover_path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("md-tooltip-hover.png");
-    let _ = hover_snap.matches_image(&hover_path);
-
-    let find_png = |stem: &str| {
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-        std::fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .map(|e| e.path())
-            .find(|p| {
-                p.file_name()
-                    .map(|n| n.to_string_lossy().starts_with(stem))
-                    .unwrap_or(false)
-            })
-            .expect("staged PNG should exist")
-    };
-    let base_png = find_png("md-tooltip-base-");
-    let hover_png = find_png("md-tooltip-hover-");
-    let base_img = image::open(&base_png).unwrap().to_rgba8();
-    let hover_img = image::open(&hover_png).unwrap().to_rgba8();
-    let _ = std::fs::remove_file(&base_png);
-    let _ = std::fs::remove_file(&hover_png);
-
-    let diff_count = base_img
-        .as_raw()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(hover_img.as_raw().as_chunks::<4>().0.iter())
-        .filter(|(a, b)| a != b)
-        .count();
-    assert!(
-        diff_count > 100,
-        "Expected link hover tooltip overlay to change rendered pixels, got {diff_count} differing pixels"
-    );
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n\n"))
+    }
 }

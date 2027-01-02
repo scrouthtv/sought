@@ -509,7 +509,7 @@ enum HtmlState {
         limit_bytes: u64,
     },
     Ready {
-        doc: ParsedMarkdownDoc,
+        doc: Box<ParsedMarkdownDoc>,
         title: Option<String>,
         #[cfg(feature = "image")]
         local_images: HashMap<String, LocalImageHandle>,
@@ -527,7 +527,7 @@ struct HtmlInstance {
 impl HtmlInstance {
     fn doc(&self) -> Option<&ParsedMarkdownDoc> {
         match &self.state {
-            HtmlState::Ready { doc, .. } => Some(doc),
+            HtmlState::Ready { doc, .. } => Some(doc.as_ref()),
             _ => None,
         }
     }
@@ -562,7 +562,7 @@ impl PreviewInstance for HtmlInstance {
         state: PreviewViewerState,
     ) -> Task<PreviewEvent> {
         let doc = match &self.state {
-            HtmlState::Ready { doc, .. } => Some(doc),
+            HtmlState::Ready { doc, .. } => Some(doc.as_ref()),
             _ => None,
         };
         match doc {
@@ -689,7 +689,7 @@ impl PreviewInstance for HtmlInstance {
                         .map(|st| self.doc_view.apply_saved_state(&parsed.doc, generation, st))
                         .unwrap_or_else(Task::none);
                     self.state = HtmlState::Ready {
-                        doc: parsed.doc,
+                        doc: Box::new(parsed.doc),
                         title: parsed.title,
                         #[cfg(feature = "image")]
                         local_images: parsed.local_images,
@@ -713,7 +713,7 @@ impl PreviewInstance for HtmlInstance {
             }
             other => {
                 let doc = match &self.state {
-                    HtmlState::Ready { doc, .. } => Some(doc),
+                    HtmlState::Ready { doc, .. } => Some(doc.as_ref()),
                     _ => None,
                 };
                 self.doc_view.handle_cursor_event(doc, &other);
@@ -733,7 +733,7 @@ impl PreviewInstance for HtmlInstance {
         modifiers: Modifiers,
     ) -> (bool, Task<PreviewEvent>) {
         let doc = match &self.state {
-            HtmlState::Ready { doc, .. } => Some(doc),
+            HtmlState::Ready { doc, .. } => Some(doc.as_ref()),
             _ => None,
         };
         self.doc_view.handle_key(doc, key, modifiers)

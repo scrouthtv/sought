@@ -32,7 +32,7 @@ The crate exposes a self-contained `struct Previewer` backed by an open `Preview
 | **Text** | `*/*` | `10` | *(always enabled)* | Virtualized monospace lines, contiguous buffer + worker-thread decoding, control/bidi sanitization |
 | **Hex** | `*/*` | `10` (`prefers_binary`) | *(always enabled)* | Virtualized 16-byte offset/hex/ASCII view, dual-column Hex & ASCII selection, Data Inspector with `"Copied"` toast, seekable offset jump |
 | **Code** | `*/*` (recognized source/config files) | `50` | `code` (default on) | Pure-Rust `two-face` / `syntect` (`fancy-regex`) syntax highlighting, O(1) static file matcher, line numbers, theme-adaptive `SyntaxPalette` |
-| **Markdown** | `text/markdown`, `text/x-markdown`, `.md`/`.markdown`/`.mdown`/`.mkd` | `70` | `markdown` (default on) | Off-UI-thread parsing + virtualized block rendering via `MarkdownDocView` (`iced::widget::markdown`) |
+| **Markdown** | `text/markdown`, `text/x-markdown`, `.md`/`.markdown`/`.mdown`/`.mkd` | `70` | `markdown` (default on) | Off-UI-thread parsing + virtualized block rendering via `MarkdownDocView` (`iced::widget::markdown`); fenced code blocks show a language label pill and reuse `code.rs` highlighting when `code` is enabled |
 | **Image** | `image/*` | `80` | `image` (default on) | Single-pass worker-thread raster decode (`Handle::from_rgba`) + SVG (`iced::widget::svg`) with pan/zoom & rectangular selection copy |
 | **PDF** | `application/pdf` | `90` | `pdf` (default on) | Pure-Rust `hayro 0.10` + `RenderCache`, two-tier low-res pre-render + full-res LRU cache & ±1 prefetch, selectable text layer |
 | **HTML** | `text/html`, `application/xhtml+xml`, `.html`/`.htm`/`.xhtml` | `90` | `html` (default on, enables `markdown`) | Safe non-interactive HTML via `htmd` (`html5ever`) → off-UI-thread `MarkdownDocView`; base-dir-contained local media & `<iframe>` via `FileSystem`, zero scripts/remote fetches |
@@ -191,9 +191,13 @@ To support future file discovery by contents without instantiating GUI widgets o
 
 ## 8. Visual Regression Tests (Markdown)
 
-`crates/sought-preview/tests/markdown_visual.rs` provides isolated, pixel-perfect visual regression tests for `MarkdownInstance::view()` (without `Previewer` chrome or `sought-ui`).
+`crates/sought-preview/tests/markdown_visual/` provides isolated, pixel-perfect visual regression tests for `MarkdownInstance::view()` (without `Previewer` chrome or `sought-ui`):
 
-- **Fixtures & golden PNGs**: Sample `.md` files and their committed reference images live in `crates/sought-preview/tests/fixtures/` (for example, `markdown_basic_syntax_test.md` with `-dark.png` and `-light.png`).
+- `main.rs` — declares the `FIXTURES` list and runs each fixture in a loop (collecting failures across all fixtures).
+- `harness.rs` — shared font loading, `MockFs`/`MarkdownModule` setup, task draining, height measurement, RGBA capture, and golden diff/update helpers.
+- `interactions.rs` — interactive visual tests (e.g. link-hover tooltip overlay).
+
+- **Fixtures & golden PNGs**: Sample `.md` files and their committed reference images live in `crates/sought-preview/tests/fixtures/` (`markdown_basic_syntax_test.md`, `markdown_extended_syntax_test.md`, and `TEST.md`, each with `-dark.png` and `-light.png`).
 - **Both themes, full document**: Each fixture is rendered with `AppPalette::default_dark()` and `AppPalette::default_light()` at a fixed logical width (`860 px`) and dynamically measured full-document height (`set_viewport_height` disables virtualization so every item is rendered).
 - **Cross-OS deterministic fonts**: CI (Linux, macOS, Windows) and local runs use pinned **DejaVu 2.37** fonts (`DejaVu Sans` / `DejaVu Sans Mono`, all 4 faces each), fetched into the gitignored `crates/sought-preview/tests/fixtures/fonts/` directory and verified by SHA-256:
 

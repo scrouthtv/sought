@@ -86,6 +86,9 @@ pub(crate) struct ParsedMarkdownDoc {
     pub(crate) block_lens: Vec<usize>,
     pub(crate) item_start_block: Vec<usize>,
     pub(crate) item_est_height: Vec<f32>,
+    #[cfg(feature = "code")]
+    pub(crate) code_highlights:
+        std::collections::HashMap<usize, Vec<Vec<crate::viewers::code::HighlightedSpan>>>,
 }
 
 fn spans_to_plain(md_text: &markdown::Text, style: markdown::Style) -> String {
@@ -96,9 +99,22 @@ fn spans_to_plain(md_text: &markdown::Text, style: markdown::Style) -> String {
         .collect()
 }
 
-fn collect_blocks_for_slice(items: &[markdown::Item], style: markdown::Style) -> Vec<String> {
+fn collect_blocks_for_slice(
+    items: &[markdown::Item],
+    style: markdown::Style,
+    base_block_idx: usize,
+    #[cfg(feature = "code")] code_highlights: &mut std::collections::HashMap<
+        usize,
+        Vec<Vec<crate::viewers::code::HighlightedSpan>>,
+    >,
+) -> Vec<String> {
     struct BlockCollector {
         blocks: RefCell<Vec<String>>,
+        base_block_idx: usize,
+        #[cfg(feature = "code")]
+        code_highlights: RefCell<
+            std::collections::HashMap<usize, Vec<Vec<crate::viewers::code::HighlightedSpan>>>,
+        >,
     }
 
     impl<'a> markdown::Viewer<'a, PreviewEvent> for BlockCollector {
@@ -133,14 +149,29 @@ fn collect_blocks_for_slice(items: &[markdown::Item], style: markdown::Style) ->
         fn code_block(
             &self,
             settings: markdown::Settings,
-            _language: Option<&'a str>,
+            language: Option<&'a str>,
             _code: &'a str,
             lines: &'a [markdown::Text],
         ) -> Element<'a, PreviewEvent> {
             let mut blocks = self.blocks.borrow_mut();
+            let block_start = self.base_block_idx + blocks.len();
+            let first_push = blocks.len();
             for line in lines {
                 blocks.push(spans_to_plain(line, settings.style));
             }
+            #[cfg(feature = "code")]
+            if let Some(lang) = language {
+                let line_refs: Vec<&str> = blocks[first_push..].iter().map(|s| s.as_str()).collect();
+                if let Some(highlighted) =
+                    crate::viewers::code::highlight_code_snippet(lang, &line_refs)
+                {
+                    self.code_highlights
+                        .borrow_mut()
+                        .insert(block_start, highlighted);
+                }
+            }
+            #[cfg(not(feature = "code"))]
+            let _ = (language, block_start, first_push);
             Space::new().into()
         }
     }
@@ -148,8 +179,13 @@ fn collect_blocks_for_slice(items: &[markdown::Item], style: markdown::Style) ->
     let settings = markdown::Settings::with_text_size(14, style);
     let collector = BlockCollector {
         blocks: RefCell::new(Vec::new()),
+        base_block_idx,
+        #[cfg(feature = "code")]
+        code_highlights: RefCell::new(std::collections::HashMap::new()),
     };
     let _ = markdown::view_with(items, settings, &collector);
+    #[cfg(feature = "code")]
+    code_highlights.extend(collector.code_highlights.into_inner());
     collector.blocks.into_inner()
 }
 
@@ -646,10 +682,19 @@ pub(crate) fn parse_markdown_off_ui(source: &str) -> ParsedMarkdownDoc {
     let mut block_lens = Vec::new();
     let mut item_start_block = Vec::with_capacity(items.len());
     let mut item_est_height = Vec::with_capacity(items.len());
+    #[cfg(feature = "code")]
+    let mut code_highlights = std::collections::HashMap::new();
 
     for item in &items {
-        item_start_block.push(blocks.len());
-        let sub = collect_blocks_for_slice(std::slice::from_ref(item), style);
+        let base_idx = blocks.len();
+        item_start_block.push(base_idx);
+        let sub = collect_blocks_for_slice(
+            std::slice::from_ref(item),
+            style,
+            base_idx,
+            #[cfg(feature = "code")]
+            &mut code_highlights,
+        );
         item_est_height.push(estimate_item_height(item, &sub));
         for b in sub {
             block_lens.push(b.chars().count());
@@ -663,6 +708,8 @@ pub(crate) fn parse_markdown_off_ui(source: &str) -> ParsedMarkdownDoc {
         block_lens,
         item_start_block,
         item_est_height,
+        #[cfg(feature = "code")]
+        code_highlights,
     }
 }
 
@@ -728,6 +775,10 @@ pub(crate) struct SelectableMarkdownViewer<'b> {
     pub(crate) next_idx: Cell<usize>,
     pub(crate) in_table: Cell<bool>,
     pub(crate) list_depth: Cell<usize>,
+    #[cfg(feature = "code")]
+    pub(crate) code_highlights: Option<
+        &'b std::collections::HashMap<usize, Vec<Vec<crate::viewers::code::HighlightedSpan>>>,
+    >,
     #[cfg(feature = "image")]
     pub(crate) local_images: Option<&'b std::collections::HashMap<String, LocalImageHandle>>,
 }
@@ -871,21 +922,145 @@ impl<'a> markdown::Viewer<'a, PreviewEvent> for SelectableMarkdownViewer<'a> {
     fn code_block(
         &self,
         settings: markdown::Settings,
-        _language: Option<&'a str>,
+        language: Option<&'a str>,
         _code: &'a str,
         lines: &'a [markdown::Text],
     ) -> Element<'a, PreviewEvent> {
+        let block_start_idx = self.next_idx.get();
+        let code_size = settings.text_size.0 * 0.92;
+        #[cfg(feature = "code")]
+        let line_h = (code_size * 1.45).max(18.0);
+        #[cfg(feature = "code")]
+        let highlighted = self
+            .code_highlights
+            .and_then(|map| map.get(&block_start_idx));
+        #[cfg(feature = "code")]
+        let syntax_palette = sought_theme::SyntaxPalette::from_palette(self.palette);
+
         let mut col = column![].spacing(1).width(Length::Fill);
-        for line in lines {
-            col = col.push(self.render_block(
-                line,
-                settings,
-                settings.text_size.0 * 0.92,
-                self.code_font,
-                false,
-            ));
+        let lang_pill: Option<Element<'a, PreviewEvent>> = language
+            .and_then(|raw| raw.split(|c: char| c.is_whitespace() || c == ',').next())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|lang_token| {
+                let pill_bg = if self.palette.is_dark {
+                    iced::Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+                } else {
+                    iced::Color::from_rgba(0.0, 0.0, 0.0, 0.06)
+                };
+                let pill_fg = to_color(self.palette.muted_fg);
+                container(
+                    text(lang_token.to_string())
+                        .font(self.code_font)
+                        .size((settings.text_size.0 * 0.72).max(9.0))
+                        .color(pill_fg),
+                )
+                .padding(Padding::from([1, 6]))
+                .style(move |_| container::Style {
+                    background: Some(iced::Background::Color(pill_bg)),
+                    border: iced::Border {
+                        radius: 8.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .into()
+            });
+
+        for (line_idx, line) in lines.iter().enumerate() {
+            #[cfg(feature = "code")]
+            if let Some(spans) = highlighted.and_then(|h| h.get(line_idx))
+                && !spans.is_empty()
+            {
+                let idx = self.next_idx.get();
+                self.next_idx.set(idx + 1);
+                let plain = spans_to_plain(line, settings.style);
+                let mut runs = Vec::with_capacity(spans.len());
+                let mut plain_chars = 0usize;
+                for sp in spans {
+                    let slice = sp.slice(&plain);
+                    if slice.is_empty() {
+                        continue;
+                    }
+                    let mut font = self.code_font;
+                    if sp.bold {
+                        font.weight = iced::font::Weight::Bold;
+                    }
+                    if sp.italic {
+                        font.style = iced::font::Style::Italic;
+                    }
+                    plain_chars += slice.chars().count();
+                    runs.push(StyledRun {
+                        text: slice.to_string(),
+                        font,
+                        size: code_size,
+                        color: to_color(sp.role.color(syntax_palette)),
+                        link: None,
+                    });
+                }
+                if !runs.is_empty() {
+                    let line_len = self.block_lens.get(idx).copied().unwrap_or(plain_chars);
+                    let is_current = idx == self.cursor.cursor.line;
+                    let cursor_col = is_current.then_some(self.cursor.cursor.col);
+                    let sel_range = self.cursor.selection_char_range_for_line(idx, line_len);
+                    let mut widget = SelectableSpansWidget::new(
+                        idx,
+                        runs,
+                        self.code_font,
+                        code_size,
+                        line_h,
+                        text::Wrapping::WordOrGlyph,
+                        self.palette,
+                        cursor_col,
+                        sel_range,
+                        is_current,
+                        self.cursor.dragging,
+                        self.cursor.modifiers,
+                    );
+                    if self.in_table.get() {
+                        widget = widget.shrink_width(true).vertical_band_drag(false);
+                    }
+                    col = col.push(widget);
+                    continue;
+                }
+                // Fall back to empty/plain line if every span sliced empty.
+                let line_len = self.block_lens.get(idx).copied().unwrap_or(0);
+                let is_current = idx == self.cursor.cursor.line;
+                let cursor_col = is_current.then_some(self.cursor.cursor.col);
+                let sel_range = self.cursor.selection_char_range_for_line(idx, line_len);
+                col = col.push(SelectableSpansWidget::new(
+                    idx,
+                    Vec::new(),
+                    self.code_font,
+                    code_size,
+                    line_h,
+                    text::Wrapping::WordOrGlyph,
+                    self.palette,
+                    cursor_col,
+                    sel_range,
+                    is_current,
+                    self.cursor.dragging,
+                    self.cursor.modifiers,
+                ));
+                continue;
+            }
+            #[cfg(not(feature = "code"))]
+            let _ = (line_idx, block_start_idx);
+            col = col.push(self.render_block(line, settings, code_size, self.code_font, false));
         }
-        container(col)
+        let body: Element<'a, PreviewEvent> = if let Some(pill) = lang_pill {
+            iced::widget::stack![
+                col,
+                container(pill)
+                    .width(Length::Fill)
+                    .align_x(iced::alignment::Horizontal::Right),
+            ]
+            .width(Length::Fill)
+            .into()
+        } else {
+            col.into()
+        };
+        container(body)
             .width(Length::Fill)
             .padding(Padding::from([8, 12]))
             .style(iced::widget::container::rounded_box)
@@ -1439,6 +1614,8 @@ impl MarkdownDocView {
             next_idx: Cell::new(start_block),
             in_table: Cell::new(false),
             list_depth: Cell::new(0),
+            #[cfg(feature = "code")]
+            code_highlights: Some(&doc.code_highlights),
             #[cfg(feature = "image")]
             local_images,
         };
@@ -1903,5 +2080,45 @@ mod tests {
         assert_eq!(def_style.inline_code_font, Font::MONOSPACE);
         assert_eq!(def_style.code_block_font, Font::MONOSPACE);
         assert_eq!(def_size, 13.0);
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn markdown_highlights_fenced_code_blocks_including_nested() {
+        let src = "\
+# Demo
+
+```rust
+fn greet() {
+    let msg = \"hi\";
+}
+```
+
+- List item
+
+  ```json
+  {\"ok\": true}
+  ```
+
+```unknownlangxyz
+plain text
+```
+";
+        let doc = parse_markdown_off_ui(src);
+        assert_eq!(
+            doc.code_highlights.len(),
+            2,
+            "expected highlights for rust and json only, got keys {:?}",
+            doc.code_highlights.keys().collect::<Vec<_>>()
+        );
+        // Rust block starts immediately after "# Demo" (block 0).
+        let rust_hl = doc.code_highlights.get(&1).expect("rust highlight at block 1");
+        assert_eq!(rust_hl.len(), 3);
+        assert!(rust_hl[0]
+            .iter()
+            .any(|s| s.role == crate::viewers::code::SyntaxRole::Keyword));
+        assert!(rust_hl[1]
+            .iter()
+            .any(|s| s.role == crate::viewers::code::SyntaxRole::String));
     }
 }
