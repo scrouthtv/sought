@@ -61,7 +61,7 @@ impl ByteStream for std::os::unix::net::UnixStream {
 
 /// Shared thread-safe RPC client connected to an elevated helper session.
 pub struct IpcClient {
-    stream: Mutex<Box<dyn ByteStream>>,
+    stream: Mutex<Option<Box<dyn ByteStream>>>,
     last_activity: Mutex<Instant>,
     idle_timeout: Duration,
     alive: Mutex<bool>,
@@ -70,7 +70,7 @@ pub struct IpcClient {
 impl IpcClient {
     pub fn new(stream: Box<dyn ByteStream>, idle_timeout: Duration) -> Self {
         Self {
-            stream: Mutex::new(stream),
+            stream: Mutex::new(Some(stream)),
             last_activity: Mutex::new(Instant::now()),
             idle_timeout,
             alive: Mutex::new(true),
@@ -78,37 +78,43 @@ impl IpcClient {
     }
 
     pub fn call(&self, req: &Request) -> Result<Response, FsError> {
-        let mut guard = self
-            .stream
-            .lock()
+        let mut guard = self.stream.lock()
             .map_err(|_| FsError::Other("Elevated IPC lock poisoned".into()))?;
-        let payload = encode_request(req);
-        if let Err(err) = write_frame(&mut *guard, &payload) {
-            if let Ok(mut a) = self.alive.lock() {
-                *a = false;
-            }
-            return Err(FsError::Other(format!("Elevated IPC write failed: {err}")));
+        if !self.alive.lock().map(|alive| *alive).unwrap_or(false) {
+            guard.take();
+            return Err(FsError::Other("Elevated session ended".into()));
         }
-        let resp_bytes = match read_frame(&mut *guard) {
-            Ok(b) => b,
-            Err(err) => {
-                if let Ok(mut a) = self.alive.lock() {
-                    *a = false;
-                }
-                return Err(FsError::Other(format!("Elevated IPC read failed: {err}")));
-            }
-        };
+        let stream = guard.as_mut()
+            .ok_or_else(|| FsError::Other("Elevated session ended".into()))?;
+        let response = (|| {
+            write_frame(stream, &encode_request(req))
+                .map_err(|error| FsError::Other(format!("Elevated IPC write failed: {error}")))?;
+            let bytes = read_frame(stream)
+                .map_err(|error| FsError::Other(format!("Elevated IPC read failed: {error}")))?;
+            decode_response(&bytes)
+                .map_err(|error| FsError::Other(format!("Elevated IPC decode failed: {error}")))
+        })();
         if let Ok(mut last) = self.last_activity.lock() {
             *last = Instant::now();
         }
-        let resp = decode_response(&resp_bytes)
-            .map_err(|err| FsError::Other(format!("Elevated IPC decode failed: {err}")))?;
-        if matches!(resp, Response::Bye)
-            && let Ok(mut a) = self.alive.lock()
+        if let Ok(mut alive) = self.alive.lock()
+            && (!*alive || response.is_err() || matches!(response, Ok(Response::Bye)))
         {
-            *a = false;
+            *alive = false;
+            guard.take();
         }
-        Ok(resp)
+        response
+    }
+
+    pub fn close_handle(self: &Arc<Self>, handle: u64) {
+        let client = Arc::clone(self);
+        match sought_fs::spawn_worker(sought_fs::WorkerLane::SlowIo, move || {
+            let _ = client.call(&Request::CloseHandle { handle });
+        }) {
+            Ok(job) => job.detach(),
+            // Closing the session also closes its handles if the cleanup queue is full.
+            Err(_) => self.revoke(),
+        }
     }
 
     pub fn is_alive(&self) -> bool {
@@ -116,12 +122,16 @@ impl IpcClient {
         if !alive {
             return false;
         }
-        if let Ok(guard) = self.stream.try_lock()
-            && !guard.is_peer_alive()
-        {
-            if let Ok(mut a) = self.alive.lock() {
-                *a = false;
+        let mut guard = match self.stream.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return true,
+            Err(std::sync::TryLockError::Poisoned(_)) => return false,
+        };
+        if guard.as_ref().is_none_or(|stream| !stream.is_peer_alive()) {
+            if let Ok(mut alive) = self.alive.lock() {
+                *alive = false;
             }
+            guard.take();
             return false;
         }
         if !self.idle_timeout.is_zero()
@@ -131,6 +141,7 @@ impl IpcClient {
             if let Ok(mut a) = self.alive.lock() {
                 *a = false;
             }
+            guard.take();
             return false;
         }
         true
@@ -143,32 +154,24 @@ impl IpcClient {
         if self.idle_timeout.is_zero() {
             return Some(Duration::ZERO);
         }
+        if matches!(self.stream.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+            return Some(self.idle_timeout);
+        }
         let last = self.last_activity.lock().ok()?;
         let elapsed = last.elapsed();
         Some(self.idle_timeout.saturating_sub(elapsed))
     }
 
-    pub fn shutdown(&self) {
-        let _ = self.call(&Request::Shutdown);
-        if let Ok(mut a) = self.alive.lock() {
-            *a = false;
+    pub fn revoke(&self) {
+        if let Ok(mut alive) = self.alive.lock() {
+            *alive = false;
+        }
+        if let Ok(mut stream) = self.stream.try_lock() {
+            stream.take();
         }
     }
 
     pub fn into_arc(self) -> Arc<Self> {
         Arc::new(self)
-    }
-}
-
-impl Drop for IpcClient {
-    fn drop(&mut self) {
-        if self.idle_timeout.is_zero()
-            && self.alive.lock().map(|g| *g).unwrap_or(false)
-        {
-            let _ = self.call(&Request::Shutdown);
-            if let Ok(mut a) = self.alive.lock() {
-                *a = false;
-            }
-        }
     }
 }

@@ -89,8 +89,20 @@ impl FsError {
         secondary_path: Option<&Path>,
         err: io::Error,
     ) -> Self {
+        Self::from_io_with(action, path, secondary_path, err, |action, path, secondary| {
+            diagnose_permission_denied(action, path, secondary)
+        })
+    }
+
+    fn from_io_with(
+        action: FsAction,
+        path: &Path,
+        secondary_path: Option<&Path>,
+        err: io::Error,
+        diagnose: impl FnOnce(FsAction, &Path, Option<&Path>) -> String,
+    ) -> Self {
         if is_io_permission_denied(&err) {
-            let detail = diagnose_permission_denied(action, path, secondary_path);
+            let detail = diagnose(action, path, secondary_path);
             return Self::PermissionDenied {
                 path: path.to_path_buf(),
                 secondary_path: secondary_path.map(Path::to_path_buf),
@@ -136,6 +148,39 @@ impl fmt::Display for FsError {
 }
 
 impl std::error::Error for FsError {}
+
+impl From<String> for FsError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for FsError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.into())
+    }
+}
+
+impl From<FsError> for crate::LookupError {
+    fn from(error: FsError) -> Self {
+        let kind = if error.is_permission_denied() {
+            crate::LookupErrorKind::PermissionDenied
+        } else {
+            crate::LookupErrorKind::Other
+        };
+        Self::new(kind, error.to_string())
+    }
+}
+
+impl FsError {
+    pub fn from_lookup(action: FsAction, path: &Path, error: crate::LookupError) -> Self {
+        if error.kind == crate::LookupErrorKind::PermissionDenied {
+            Self::permission_denied(action, path, None, error.detail, "Permission denied")
+        } else {
+            Self::Other(error.detail)
+        }
+    }
+}
 
 impl From<FsError> for String {
     fn from(err: FsError) -> Self {
@@ -293,13 +338,18 @@ pub(crate) fn diagnose_permission_denied_with(
 mod tests {
     use super::*;
 
+    fn diagnose_in_memory(action: FsAction, path: &Path, secondary: Option<&Path>) -> String {
+        diagnose_permission_denied_with(action, path, secondary, |_| String::new())
+    }
+
     #[test]
     fn from_io_classifies_permission_denied_with_detail() {
-        let err = FsError::from_io(
+        let err = FsError::from_io_with(
             FsAction::OpenRead,
             Path::new("/nonexistent/secret.key"),
             None,
             io::Error::from(ErrorKind::PermissionDenied),
+            diagnose_in_memory,
         );
         assert!(err.is_permission_denied());
         let msg = err.to_string();
@@ -311,39 +361,43 @@ mod tests {
 
     #[test]
     fn from_io_classifies_overwrite_and_create_write() {
-        let ow = FsError::from_io(
+        let ow = FsError::from_io_with(
             FsAction::Overwrite,
             Path::new("/etc/hosts"),
             None,
             io::Error::from(ErrorKind::PermissionDenied),
+            diagnose_in_memory,
         );
         assert!(ow.to_string().contains("overwrite"));
 
-        let cw = FsError::from_io(
+        let cw = FsError::from_io_with(
             FsAction::CreateWrite,
             Path::new("/etc/new.conf"),
             None,
             io::Error::from(ErrorKind::PermissionDenied),
+            diagnose_in_memory,
         );
         assert!(cw.to_string().contains("destination folder"));
     }
 
     #[test]
     fn from_io_classifies_not_found_and_already_exists() {
-        let nf = FsError::from_io(
+        let nf = FsError::from_io_with(
             FsAction::OpenRead,
             Path::new("/missing"),
             None,
             io::Error::from(ErrorKind::NotFound),
+            diagnose_in_memory,
         );
         assert!(matches!(nf, FsError::NotFound { .. }));
         assert!(!nf.is_permission_denied());
 
-        let ae = FsError::from_io(
+        let ae = FsError::from_io_with(
             FsAction::CreateDir,
             Path::new("/existing"),
             None,
             io::Error::from(ErrorKind::AlreadyExists),
+            diagnose_in_memory,
         );
         assert!(matches!(ae, FsError::AlreadyExists { .. }));
     }

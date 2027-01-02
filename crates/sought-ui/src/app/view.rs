@@ -249,9 +249,14 @@ impl Sought {
             Some(TopMenu::Edit) => {
                 stack![content, view_edit_dropdown(self.appearance.palette)].into()
             }
-            Some(TopMenu::Mark) => {
-                stack![content, view_mark_dropdown(self.appearance.palette)].into()
-            }
+            Some(TopMenu::Mark) => stack![
+                content,
+                view_mark_dropdown(
+                    self.appearance.palette,
+                    self.config.file_browsing.quick_filter_hide_non_matching
+                )
+            ]
+            .into(),
             Some(TopMenu::Configuration) => {
                 stack![content, view_configuration_dropdown(self.appearance.palette)].into()
             }
@@ -268,7 +273,7 @@ impl Sought {
             .into();
 
         if let Some(menu) = &self.menus.context {
-            stack![with_menu, view_context_menu(menu, win_size, self.appearance.palette)].into()
+            stack![with_menu, view_context_menu(menu, win_size, self.appearance.palette, self.mounts.has_providers())].into()
         } else if let Some(menu) = &self.menus.tab_context {
             stack![
                 with_menu,

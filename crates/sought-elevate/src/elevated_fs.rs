@@ -31,7 +31,6 @@ impl ElevatedFs {
 struct RemoteReader {
     client: Arc<IpcClient>,
     handle: u64,
-    pos: u64,
 }
 
 impl Read for RemoteReader {
@@ -47,7 +46,6 @@ impl Read for RemoteReader {
             Ok(Response::Bytes(data)) => {
                 let n = data.len().min(buf.len());
                 buf[..n].copy_from_slice(&data[..n]);
-                self.pos = self.pos.saturating_add(n as u64);
                 Ok(n)
             }
             Ok(Response::Err(err)) => Err(io::Error::other(err.to_string())),
@@ -59,30 +57,11 @@ impl Read for RemoteReader {
 
 impl Seek for RemoteReader {
     fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
-        let target = match style {
-            SeekFrom::Start(n) => n,
-            SeekFrom::Current(delta) => {
-                if delta >= 0 {
-                    self.pos.saturating_add(delta as u64)
-                } else {
-                    self.pos.saturating_sub(delta.unsigned_abs())
-                }
-            }
-            SeekFrom::End(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "SeekFrom::End not supported over elevated IPC",
-                ));
-            }
-        };
         match self.client.call(&Request::SeekRead {
             handle: self.handle,
-            pos: target,
+            position: style,
         }) {
-            Ok(Response::U64(new_pos)) => {
-                self.pos = new_pos;
-                Ok(new_pos)
-            }
+            Ok(Response::U64(new_pos)) => Ok(new_pos),
             Ok(Response::Err(err)) => Err(io::Error::other(err.to_string())),
             Ok(other) => Err(io::Error::other(format!("Unexpected seek response: {other:?}"))),
             Err(err) => Err(io::Error::other(err.to_string())),
@@ -92,7 +71,7 @@ impl Seek for RemoteReader {
 
 impl Drop for RemoteReader {
     fn drop(&mut self) {
-        let _ = self.client.call(&Request::CloseHandle { handle: self.handle });
+        self.client.close_handle(self.handle);
     }
 }
 
@@ -127,7 +106,7 @@ impl Write for RemoteWriter {
 
 impl Drop for RemoteWriter {
     fn drop(&mut self) {
-        let _ = self.client.call(&Request::CloseHandle { handle: self.handle });
+        self.client.close_handle(self.handle);
     }
 }
 
@@ -159,6 +138,30 @@ impl FileSystem for ElevatedFs {
         )
     }
 
+    fn lookup_metadata(
+        &self,
+        path: &Path,
+        context: &sought_fs::RequestContext,
+    ) -> Result<Option<sought_fs::EntryMetadata>, sought_fs::LookupError> {
+        context.check_cancelled()?;
+        let entry = match self.stat_entry(path) {
+            Ok(entry) => entry,
+            Err(FsError::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        context.check_cancelled()?;
+        let mut metadata = sought_fs::EntryMetadata::new(entry.kind);
+        metadata.flags = entry.flags;
+        metadata.flags.readonly = entry.readonly;
+        metadata.modified = entry.modified;
+        metadata.size = match entry.size_bytes {
+            Some(0) => sought_fs::SizeHint::Estimated(0),
+            Some(bytes) => sought_fs::SizeHint::Exact(bytes),
+            None => sought_fs::SizeHint::Unknown,
+        };
+        Ok(Some(metadata))
+    }
+
     fn file_size(&self, path: &Path) -> Result<u64, FsError> {
         match self.client.call(&Request::FileSize { path: path.to_path_buf() })? {
             Response::U64(n) => Ok(n),
@@ -185,7 +188,6 @@ impl FileSystem for ElevatedFs {
             Response::Handle(handle) => Ok(Box::new(RemoteReader {
                 client: Arc::clone(&self.client),
                 handle,
-                pos: 0,
             })),
             other => Err(Self::unexpected(other)),
         }
@@ -196,7 +198,6 @@ impl FileSystem for ElevatedFs {
             Response::OptHandle(Some(handle)) => Ok(Some(Box::new(RemoteReader {
                 client: Arc::clone(&self.client),
                 handle,
-                pos: 0,
             }))),
             Response::OptHandle(None) => Ok(None),
             other => Err(Self::unexpected(other)),

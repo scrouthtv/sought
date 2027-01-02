@@ -394,3 +394,150 @@ fn fs_watch_debounces_listener_creation_and_reloads_active_panel() {
     assert!(left_names.contains(&"shared_update.txt".to_string()));
     assert!(right_names.contains(&"shared_update.txt".to_string()));
 }
+
+#[test]
+fn f6_keeps_source_tree_when_move_listing_fails() {
+    let fs = std::sync::Arc::new(sought_fs::MockFs::new(false));
+    fs.add_file("/left/selected/shown", b"shown".to_vec());
+    fs.add_file("/left/selected/sub/missing", b"must survive".to_vec());
+    fs.add_dir("/right");
+    fs.fail_move_listing("/left/selected/sub");
+    let mut h = TestHarness::with_fs_and_stores(
+        fs,
+        PathBuf::from("/left"),
+        PathBuf::from("/right"),
+        sought_config::MemoryConfigStore::new(),
+        sought_config::MemorySessionStore::new(),
+    );
+    let row = h.cursor_index_of(Side::Left, "selected");
+    h.update(Message::RowClicked(Side::Left, row));
+    h.press_named(Named::F6);
+    h.update(Message::DialogConfirm);
+    h.wait_for_active_op();
+    assert!(h.fs_exists("/left/selected/shown"));
+    assert!(h.fs_exists("/left/selected/sub/missing"));
+    assert!(h.app.active_panel().error.as_deref().is_some_and(|error| error.contains("Source retained")));
+}
+
+#[test]
+fn f6_skipped_descendant_retains_source_and_reports_skip() {
+    check_f6_conflict_keeps_sources(sought_fs::ConflictResolution::Skip, true);
+}
+
+#[test]
+fn f6_cancelled_descendant_retains_source() {
+    check_f6_conflict_keeps_sources(sought_fs::ConflictResolution::Cancel, false);
+}
+
+fn check_f6_conflict_keeps_sources(resolution: sought_fs::ConflictResolution, expect_notice: bool) {
+    let fs = std::sync::Arc::new(sought_fs::MockFs::new(false));
+    fs.add_file("/left/selected/conflict", b"source".to_vec());
+    fs.add_file("/left/selected/another", b"another".to_vec());
+    fs.add_file("/right/selected/conflict", b"destination".to_vec());
+    let mut h = TestHarness::with_fs_and_stores(
+        fs,
+        PathBuf::from("/left"),
+        PathBuf::from("/right"),
+        sought_config::MemoryConfigStore::new(),
+        sought_config::MemorySessionStore::new(),
+    );
+    let row = h.cursor_index_of(Side::Left, "selected");
+    h.update(Message::RowClicked(Side::Left, row));
+    h.press_named(Named::F6);
+    h.update(Message::DialogConfirm);
+    for _ in 0..200 {
+        h.update(Message::PollActiveOp);
+        if h.app.selected_conflict_resolution().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(h.app.selected_conflict_resolution().is_some());
+    h.update(Message::ResolveConflict(resolution));
+    h.wait_for_active_op();
+
+    assert!(h.fs_exists("/left/selected/conflict"));
+    assert!(h.fs_exists("/left/selected/another"));
+    assert_eq!(
+        h.fs.read_file_bytes(Path::new("/right/selected/conflict")).unwrap(),
+        b"destination"
+    );
+    assert_eq!(
+        h.app.active_panel().error.as_deref().is_some_and(|error| error.contains("skipped items")),
+        expect_notice,
+    );
+}
+
+#[test]
+fn approved_overwrite_reports_denial_and_preserves_both_files() {
+    check_f6_publication_failure(
+        sought_fs::MockWriteFault::Fail(sought_fs::LookupError::new(
+            sought_fs::LookupErrorKind::PermissionDenied,
+            "Replacement authorization expired",
+        )),
+        b"old",
+        "Replacement authorization expired",
+    );
+}
+
+#[test]
+fn unconfirmed_move_publication_preserves_source_and_reports_uncertainty() {
+    check_f6_publication_failure(
+        sought_fs::MockWriteFault::LoseCommitReply,
+        b"incoming",
+        "Check the destination before retrying",
+    );
+}
+
+fn check_f6_publication_failure(
+    fault: sought_fs::MockWriteFault,
+    expected_dest: &[u8],
+    notice: &str,
+) {
+    let destination = PathBuf::from("/right/file");
+    let fs = sought_fs::MockFs::new(true).with_staged_write_hook({
+        let destination = destination.clone();
+        move |path, phase| {
+            (path == destination && phase == sought_fs::MockWritePhase::Commit)
+                .then(|| fault.clone())
+        }
+    });
+    fs.add_file("/left/file", b"incoming");
+    fs.add_file(&destination, b"old");
+    let mut h = TestHarness::with_fs_and_stores(
+        std::sync::Arc::new(fs),
+        PathBuf::from("/left"),
+        PathBuf::from("/right"),
+        sought_config::MemoryConfigStore::new(),
+        sought_config::MemorySessionStore::new(),
+    );
+    let row = h.cursor_index_of(Side::Left, "file");
+    h.update(Message::RowClicked(Side::Left, row));
+    h.press_named(Named::F6);
+    h.update(Message::DialogConfirm);
+    for _ in 0..200 {
+        h.update(Message::PollActiveOp);
+        if h.app.selected_conflict_resolution().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(h.app.selected_conflict_resolution().is_some());
+    h.update(Message::ResolveConflict(
+        sought_fs::ConflictResolution::Overwrite,
+    ));
+    h.wait_for_active_op();
+
+    assert_eq!(
+        h.fs.read_file_bytes(Path::new("/left/file")).unwrap(),
+        b"incoming"
+    );
+    assert_eq!(h.fs.read_file_bytes(&destination).unwrap(), expected_dest);
+    assert!(
+        h.app
+            .active_panel()
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains(notice))
+    );
+}

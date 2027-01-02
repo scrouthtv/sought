@@ -1,6 +1,6 @@
-use super::dialogs::base_window_settings;
-use super::message::Message;
 use super::tasks::spawn_blocking;
+use super::dialogs::base_window_settings;
+use super::message::{Message, Side};
 use super::Sought;
 use crate::gestures::GesturePlatform;
 use iced::{window, Size, Task};
@@ -24,6 +24,8 @@ pub struct PreviewState {
     pub gestures: Arc<dyn GesturePlatform>,
     pub windows: HashMap<window::Id, Previewer>,
     pub quick_view: Option<QuickViewState>,
+    pub(super) elevated_windows: std::collections::HashSet<window::Id>,
+    pub(super) elevation_candidates: HashMap<window::Id, (Side, u64, u64, sought_fs::FileEntry)>,
 }
 
 impl PreviewState {
@@ -33,6 +35,8 @@ impl PreviewState {
             gestures,
             windows: HashMap::new(),
             quick_view: None,
+            elevated_windows: std::collections::HashSet::new(),
+            elevation_candidates: HashMap::new(),
         }
     }
 
@@ -58,64 +62,39 @@ impl PreviewState {
 impl Sought {
     /// Open a new standalone `F3` preview window for the highlighted entry in the active panel.
     pub(super) fn open_preview_selected(&mut self) -> Task<Message> {
-        let (entry, fs, has_grant) = {
-            let panel = self.active_panel();
-            let entry = panel.cursor_entry().cloned();
-            let has_grant = entry
-                .as_ref()
-                .is_some_and(|e| panel.has_elevated_read_for(&e.path));
-            (entry, Arc::clone(&panel.fs), has_grant)
-        };
-        let Some(entry) = entry else {
+        let side = self.active;
+        let panel = self.active_panel();
+        let Some(entry) = panel.cursor_entry().cloned() else {
             return Task::none();
         };
         if entry.kind.is_dir_like() {
             return Task::none();
         }
-        if fs.local_path(&entry.path).is_some() {
-            // Always honor an existing elevated read grant first, even when elevated
-            // listings report `entry.accessible == true`.
-            if has_grant && let Some(elev_fs) = self.elevation.manager.active_elevated_fs() {
-                return self.open_preview_entry(entry, elev_fs);
-            }
-            // Otherwise probe `open_read` off the UI thread so the actual read error
-            // decides whether to prompt for elevation.
-            let fs_ref = super::message::FsRef(Arc::clone(&fs));
-            return spawn_blocking(move || {
-                let error = fs.open_read(&entry.path).err();
-                Message::PreviewPreflightFinished {
-                    fs: fs_ref,
-                    entry,
-                    error,
-                }
-            });
-        }
-        self.open_preview_entry(entry, fs)
-    }
-
-    pub(super) fn handle_preview_preflight_finished(
-        &mut self,
-        fs: Arc<dyn sought_fs::FileSystem>,
-        entry: sought_fs::FileEntry,
-        error: Option<sought_fs::FsError>,
-    ) -> Task<Message> {
-        if let Some(err) = error
-            && err.is_permission_denied()
+        let fs = Arc::clone(&panel.fs);
+        let local = fs.local_path(&entry.path).as_deref() == Some(entry.path.as_path());
+        if local && panel.has_elevated_read_for(&entry.path)
+            && let Some(provider) = self.elevation.manager.active_elevated_fs()
         {
-            let summary = format!("Opening '{}' requires elevated privileges.", entry.path.display());
-            return self.prompt_elevation(
-                super::elevation::PendingElevation::PreviewFile { entry },
-                summary,
-                &err,
-            );
+            return self.open_preview_entry(entry, provider);
         }
-        self.open_preview_entry(entry, fs)
+        let candidate = local.then(|| (side, panel.id, panel.generation, entry.clone()));
+        self.open_preview(entry, fs, candidate, false)
     }
 
     pub(super) fn open_preview_entry(
         &mut self,
         entry: sought_fs::FileEntry,
         fs: Arc<dyn sought_fs::FileSystem>,
+    ) -> Task<Message> {
+        self.open_preview(entry, fs, None, true)
+    }
+
+    fn open_preview(
+        &mut self,
+        entry: sought_fs::FileEntry,
+        fs: Arc<dyn sought_fs::FileSystem>,
+        candidate: Option<(Side, u64, u64, sought_fs::FileEntry)>,
+        elevated: bool,
     ) -> Task<Message> {
         let (previewer, load_task) = Previewer::open(
             Arc::clone(&self.preview.registry),
@@ -132,6 +111,12 @@ impl Sought {
         let (id, open_task) = window::open(settings);
         self.windows.focused = Some(id);
         self.preview.windows.insert(id, previewer);
+        if elevated {
+            self.preview.elevated_windows.insert(id);
+        }
+        if let Some(candidate) = candidate {
+            self.preview.elevation_candidates.insert(id, candidate);
+        }
         let gestures_attach = Arc::clone(&self.preview.gestures);
         let focus_and_attach = open_task.then(move |opened_id| {
             let gain = window::gain_focus(opened_id);
@@ -163,6 +148,8 @@ impl Sought {
 
     /// Close a standalone `F3` preview window and cancel its in-flight reads.
     pub(super) fn close_preview_window(&mut self, id: window::Id) -> Task<Message> {
+        self.preview.elevation_candidates.remove(&id);
+        self.preview.elevated_windows.remove(&id);
         if let Some(previewer) = self.preview.windows.remove(&id) {
             previewer.cancel();
             self.preview.gestures.detach_window(id);
@@ -187,7 +174,7 @@ impl Sought {
         let Some(entry) = entry else {
             return Task::none();
         };
-        let (previewer, load_task) = Previewer::open(
+        let (previewer, load_task) = Previewer::open_quick_view(
             Arc::clone(&self.preview.registry),
             fs,
             entry,
@@ -227,6 +214,20 @@ impl Sought {
         id: window::Id,
         msg: PreviewMessage,
     ) -> Task<Message> {
+        if let PreviewMessage::SniffReady { result: Err(error), .. } = &msg
+            && error.kind == sought_fs::LookupErrorKind::PermissionDenied
+            && let Some((side, tab_id, generation, entry)) = self.preview.elevation_candidates.remove(&id)
+            && self.panel_tabs(side).find_tab(tab_id).is_some_and(|tab| {
+                tab.generation == generation && tab.fs.local_path(&entry.path).as_deref() == Some(entry.path.as_path())
+            })
+        {
+            let error = sought_fs::FsError::from_lookup(sought_fs::FsAction::OpenRead, &entry.path, error.clone());
+            let summary = format!("Opening '{}' requires elevated privileges.", entry.path.display());
+            return Task::batch([
+                self.close_preview_window(id),
+                self.prompt_elevation(super::elevation::PendingElevation::PreviewFile { side, tab_id, generation, entry }, summary, &error),
+            ]);
+        }
         let Some(previewer) = self.preview.windows.get_mut(&id) else {
             return Task::none();
         };

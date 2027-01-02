@@ -1,11 +1,13 @@
 mod clipboard;
 mod command;
 mod dialogs;
+mod directory;
 mod dnd;
 mod drives;
 mod elevation;
 mod keyboard;
 mod message;
+mod navigation;
 mod panel;
 mod pointer;
 mod preview;
@@ -16,13 +18,16 @@ mod watch;
 
 pub use clipboard::ClipboardState;
 pub use dialogs::{ActiveOp, Dialog};
+pub use directory::{DirectorySort, DirectoryUpdate, ListingStatus};
 pub use dnd::{ActiveDrag, DndState, DragCandidate, DropTarget, DropZones, ExternalHoverState};
 pub use drives::{DriveContextMenuState, DriveState};
 pub use elevation::{ElevationState, PendingElevation, PropertiesMetaState};
 pub use message::{
-    CONSOLE_INPUT_ID, DIALOG_INPUT_ID, FILTER_INPUT_ID, LoadMode, Message, Side, TopMenu,
+    CONSOLE_INPUT_ID, DIALOG_INPUT_ID, FILTER_INPUT_ID, FsRef, LoadMode, Message, Side, TopMenu,
 };
-pub use panel::{DirHistory, LoadedDirectory, MAX_TAB_HISTORY, PanelState, TabGroup};
+pub use panel::{
+    DirHistory, LoadedDirectory, MAX_TAB_HISTORY, PanelState, QuickFilterMode, TabGroup,
+};
 pub use pointer::{ContextMenuState, TabContextMenuState};
 pub use preview::{PreviewState, QuickViewState};
 pub use state::{Appearance, MenuState, OptionsState, WindowState};
@@ -49,6 +54,7 @@ use sought_config::{
 use sought_console::Console;
 use sought_drives::{DriveManager, SystemDriveManager};
 use sought_elevate::{ElevationManager, SystemElevationManager};
+use sought_fs::mounts::MountRegistry;
 use sought_fs::{FileOpKind, FileSystem, LocalFs};
 use sought_theme::{detect_theme, AppPalette, Rgb};
 use std::collections::HashMap;
@@ -93,6 +99,7 @@ pub struct Sought {
     config_writer: CoalescedWriter<dyn ConfigStore>,
     session_writer: CoalescedWriter<dyn SessionStore>,
     launcher: Arc<dyn Launcher>,
+    mounts: Arc<MountRegistry>,
     config: Config,
     config_warnings: Vec<String>,
     config_error: Option<String>,
@@ -110,6 +117,7 @@ pub struct Sought {
 /// Injected dependencies for constructing [`Sought`] in production, E2E tests,
 /// or headless screenshot generation without touching the local filesystem or OS.
 pub struct AppDeps {
+    pub mounts: Arc<MountRegistry>,
     pub left_fs: Arc<dyn FileSystem>,
     pub right_fs: Arc<dyn FileSystem>,
     pub left_start: PathBuf,
@@ -185,6 +193,7 @@ impl Sought {
             config_writer: CoalescedWriter::new(deps.config_store),
             session_writer: CoalescedWriter::new(deps.session_store),
             launcher: deps.launcher,
+            mounts: deps.mounts,
             config,
             config_warnings,
             config_error,
@@ -229,8 +238,9 @@ impl Sought {
             None => Arc::new(NullSessionStore),
         };
 
-        let left_fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
-        let right_fs: Arc<dyn FileSystem> = Arc::clone(&left_fs);
+        let mounts = Arc::new(MountRegistry::new(Arc::new(LocalFs)).with_scratch_store(Arc::new(LocalFs)));
+        let left_fs = Arc::clone(mounts.local_fs());
+        let right_fs = Arc::clone(mounts.local_fs());
         let fallback_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let left_start = dirs::home_dir().unwrap_or_else(|| fallback_cwd.clone());
         let right_start = root_dir().unwrap_or(fallback_cwd);
@@ -251,6 +261,7 @@ impl Sought {
         let clipboard_attach = Arc::clone(&clipboard);
         let (app, initial_loads) = Self::from_deps(
             AppDeps {
+                mounts,
                 left_fs,
                 right_fs,
                 left_start,
@@ -570,11 +581,11 @@ impl Sought {
         }
         if self.config.file_browsing.auto_refresh {
             subs.push(self.watch.subscription());
-            if self.watch.has_pending_events() {
-                subs.push(time::every(WATCH_EVENT_TICK).map(|_| Message::FsWatchTick));
-            } else if self.watch.has_pending_creates() {
-                subs.push(time::every(WATCH_CREATE_TICK).map(|_| Message::FsWatchTick));
-            }
+        }
+        if self.watch.has_pending_events() {
+            subs.push(time::every(WATCH_EVENT_TICK).map(|_| Message::FsWatchTick));
+        } else if self.config.file_browsing.auto_refresh && self.watch.has_pending_creates() {
+            subs.push(time::every(WATCH_CREATE_TICK).map(|_| Message::FsWatchTick));
         }
         subs.push(self.drives.subscription());
         Subscription::batch(subs)
@@ -654,6 +665,11 @@ impl Sought {
 
     fn update_message(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::BackgroundTaskFailed(error) => {
+                self.active_panel_mut().error = Some(error.to_string());
+                Task::none()
+            }
+
             Message::PanelFocused(side) => {
                 self.set_active_side(side);
                 self.dismiss_transient_ui();
@@ -833,13 +849,23 @@ impl Sought {
                 Task::none()
             }
             Message::ApplyPropertiesPermissions => {
-                let Some((_, entry)) = &self.windows.properties else {
+                let (Some((window, entry)), Some(fs)) = (&self.windows.properties, &self.elevation.properties_fs) else {
                     return Task::none();
                 };
                 let path = entry.path.clone();
-                let mode = self.elevation.properties_meta.mode;
+                let window = *window;
+                let mode = if entry.mode.is_some() {
+                    let parsed = u32::from_str_radix(self.elevation.properties_meta.octal_input.trim(), 8);
+                    let Some(mode) = parsed.ok().filter(|mode| *mode <= 0o7777) else {
+                        self.elevation.properties_meta.status_message = Some("Enter an octal mode between 0000 and 7777.".into());
+                        return Task::none();
+                    };
+                    Some(mode)
+                } else {
+                    None
+                };
                 let readonly = self.elevation.properties_meta.readonly;
-                let fs = Arc::clone(&self.active_panel().fs);
+                let fs = Arc::clone(fs);
                 tasks::spawn_blocking(move || {
                     let res = if let Some(m) = mode {
                         fs.set_permissions(&path, m)
@@ -847,6 +873,8 @@ impl Sought {
                         fs.set_readonly(&path, readonly)
                     };
                     Message::ApplyPropertiesPermissionsFinished {
+                        window,
+                        elevated: false,
                         path,
                         mode,
                         readonly,
@@ -855,19 +883,30 @@ impl Sought {
                 })
             }
             Message::ApplyPropertiesPermissionsFinished {
+                window,
+                elevated,
                 path,
                 mode,
                 readonly,
                 error,
             } => {
+                let Some((id, entry)) = self.windows.properties.as_mut() else {
+                    return Task::none();
+                };
+                if *id != window || entry.path != path {
+                    return Task::none();
+                }
                 if let Some(err) = error {
-                    if err.is_permission_denied() {
+                    if !elevated && err.is_permission_denied()
+                        && self.elevation.properties_fs.as_ref().is_some_and(|fs| fs.local_path(&path).as_deref() == Some(path.as_path()))
+                    {
                         let summary = format!(
                             "Changing permissions on '{}' requires elevated privileges.",
                             path.display()
                         );
                         return self.prompt_elevation(
                             PendingElevation::SetPermissions {
+                                window,
                                 path,
                                 mode,
                                 readonly,
@@ -879,6 +918,9 @@ impl Sought {
                     self.elevation.properties_meta.status_message = Some(err.to_string());
                     return Task::none();
                 }
+                entry.mode = mode;
+                entry.readonly = mode.map_or(readonly, |mode| mode & 0o222 == 0);
+                entry.flags.readonly = entry.readonly;
                 self.elevation.properties_meta.status_message =
                     Some("Permissions updated.".to_string());
                 self.reload_all_tabs(false, None)
@@ -889,32 +931,33 @@ impl Sought {
                 status,
             } => self.handle_elevation_auth_finished(request_id, result.map(|r| r.0), status),
             Message::ElevationStatusTick => self.handle_elevation_status_tick(),
-            Message::ElevationStatusRefreshed(status) => {
-                self.handle_elevation_status_refreshed(status)
+            Message::ElevationStatusRefreshed(epoch, status) => {
+                self.handle_elevation_status_refreshed(epoch, status)
             }
             Message::DropElevatedPrivileges => self.handle_drop_elevated_privileges(),
             Message::ResolvePermissionSingle => self.start_active_op_elevation(false),
             Message::ResolvePermissionAllForOp => self.start_active_op_elevation(true),
             Message::ResolvePermissionSkip => self.handle_resolve_permission_skip(),
             Message::ResolvePermissionCancel => self.handle_resolve_permission_cancel(),
-            Message::SetElevationIdleTimeout(secs) => {
-                self.config.elevation.idle_timeout_secs = secs;
-                self.persist_config()
-            }
-            Message::SetShowInaccessibleIndicator(val) => {
-                self.config.elevation.show_inaccessible_indicator = val;
-                self.persist_config()
-            }
             Message::SortColumnClicked(side, key) => {
                 self.active = side;
                 self.dismiss_transient_ui();
-                let fallback_h = self.fallback_viewport_height();
-                let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
-                let panel = self.active_panel_mut();
-                panel.set_sort(key, case_mode);
-                let scroll_task = panel.scroll_cursor_into_view(fallback_h);
+                let scroll_task = self.sort_directory(side, key);
                 let save_task = self.persist_session();
                 Task::batch([scroll_task, save_task])
+            }
+            Message::NavigationResolved { side, tab_id, generation, mode, outcome } => {
+                self.handle_navigation_resolved(side, tab_id, generation, mode, outcome)
+            }
+            Message::MountedBreadcrumbClicked(side, saved) => {
+                self.active = side;
+                self.dismiss_transient_ui();
+                self.start_saved_navigation(side, saved, LoadMode::Navigate)
+            }
+            Message::OpenAsArchive => {
+                let Some(menu) = self.menus.context.take() else { return Task::none() };
+                self.active = menu.side;
+                menu.target_entry.map_or_else(Task::none, |entry| self.open_entry_layer(entry.path, true))
             }
             Message::BreadcrumbClicked(side, target) => {
                 self.active = side;
@@ -1108,12 +1151,45 @@ impl Sought {
                 in_terminal,
             ),
             Message::CloseCommandHelp => self.close_command_help(),
+            Message::OpenQuickFilter(mode) => {
+                self.menus.open = None;
+                self.open_quick_filter(mode)
+            }
             Message::FilterChanged(value) => {
                 self.filter_focused = true;
                 let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
+                let fallback_h = self.fallback_viewport_height();
                 let panel = self.active_panel_mut();
                 panel.set_filter(value, case_mode);
-                panel.scroll_to_top()
+                let scroll = match panel.filter_mode {
+                    QuickFilterMode::Filter => panel.scroll_to_top(),
+                    QuickFilterMode::Search => panel.scroll_cursor_into_view(fallback_h),
+                };
+                let qv = self.sync_quick_view();
+                Task::batch([scroll, qv])
+            }
+            Message::FilterToggleMode => self.toggle_quick_filter_mode(),
+            Message::FilterToggleRegex => {
+                self.filter_focused = true;
+                let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
+                let fallback_h = self.fallback_viewport_height();
+                let panel = self.active_panel_mut();
+                panel.filter_regex = !panel.filter_regex;
+                panel.apply_filter(case_mode);
+                let scroll = panel.scroll_cursor_into_view(fallback_h);
+                let qv = self.sync_quick_view();
+                Task::batch([scroll, qv, operation::focus(Id::new(FILTER_INPUT_ID))])
+            }
+            Message::FilterCycleCase => {
+                self.filter_focused = true;
+                let default_case = self.config.file_browsing.quick_filter_case_sensitivity;
+                let fallback_h = self.fallback_viewport_height();
+                let panel = self.active_panel_mut();
+                panel.filter_case_mode = panel.filter_case_mode.cycle();
+                panel.apply_filter(default_case);
+                let scroll = panel.scroll_cursor_into_view(fallback_h);
+                let qv = self.sync_quick_view();
+                Task::batch([scroll, qv, operation::focus(Id::new(FILTER_INPUT_ID))])
             }
             Message::FilterClose => {
                 self.filter_focused = false;
@@ -1355,6 +1431,10 @@ impl Sought {
                 self.sync_watches();
                 self.persist_config()
             }
+            Message::SetQuickFilterHideNonMatching(hide) => {
+                self.config.file_browsing.quick_filter_hide_non_matching = hide;
+                self.persist_config()
+            }
             Message::SetQuickFilterCase(mode) => {
                 self.windows.options.open_dropdown_count = 0;
                 self.config.file_browsing.quick_filter_case_sensitivity = mode;
@@ -1436,9 +1516,6 @@ impl Sought {
             }
             Message::QuickView(msg) => self.handle_quick_view_message(msg),
             Message::PreviewWindow(id, msg) => self.handle_preview_window_message(id, msg),
-            Message::PreviewPreflightFinished { fs, entry, error } => {
-                self.handle_preview_preflight_finished(fs.0, entry, error)
-            }
             Message::PinchZoom { window_id, factor } => {
                 if let Some(previewer) = self.preview.windows.get_mut(&window_id) {
                     return previewer
@@ -1475,6 +1552,9 @@ impl Sought {
             Message::ReloadActive => {
                 self.menus.open = None;
                 let side = self.active;
+                if self.active_panel().has_unavailable_location() {
+                    return self.start_saved_navigation(side, self.active_panel().saved_location(), LoadMode::History { index: self.active_panel().history.index });
+                }
                 let target = self.active_panel().cwd.clone();
                 self.start_load_active(
                     side,
@@ -1490,31 +1570,10 @@ impl Sought {
                 self.suppress_hover_cursor();
                 self.handle_key(key, physical_key, location, modifiers)
             }
-            Message::DirectoryLoaded {
-                side,
-                tab_id,
-                generation,
-                target,
-                mode,
-                result,
-            } => {
-                let is_local = result.is_ok()
-                    && self
-                        .panel_tabs(side)
-                        .find_tab(tab_id)
-                        .is_some_and(|t| t.fs.local_path(&target).is_some());
-                let target_for_drive = target.clone();
-                let load_task = self.handle_directory_loaded(side, tab_id, generation, target, mode, result);
-                if is_local {
-                    self.drives.record_visited(side, &target_for_drive, true);
-                }
-                if side == self.active && self.preview.is_quick_view_active() {
-                    let qv_task = self.sync_quick_view();
-                    Task::batch([load_task, qv_task])
-                } else {
-                    load_task
-                }
+            Message::DirectoryPage { side, tab_id, generation, update } => {
+                self.handle_directory_page(side, tab_id, generation, update)
             }
+            Message::DirectorySorted(request, result) => self.apply_directory_sort(request, result),
             Message::MimeAndIconsReady {
                 side,
                 tab_id,
@@ -1551,15 +1610,29 @@ impl Sought {
                     Task::none()
                 }
             }
+            Message::ViewportIconsFailed { side, tab_id, generation, error } => {
+                if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id)
+                    && tab.generation == generation
+                {
+                    tab.icon_work.in_flight = false;
+                    tab.icon_work.checked_viewport = None;
+                    eprintln!("Viewport icon work failed: {error}");
+                }
+                Task::none()
+            }
             Message::ViewportIconsFinished {
                 side,
                 tab_id,
                 generation,
             } => {
+                let active = self.panel_tabs(side).active_tab().id == tab_id;
                 if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id)
                     && tab.generation == generation
                 {
                     tab.icon_work.in_flight = false;
+                    if active && tab.icon_work.checked_viewport.is_none() {
+                        return self.update_viewport_icons(side);
+                    }
                 }
                 Task::none()
             }
@@ -1590,19 +1663,16 @@ impl Sought {
                 }
                 Task::none()
             }
-            Message::CreateDirFinished {
-                side,
-                tab_id,
-                name,
-                result,
-            } => self.handle_create_dir_finished(side, tab_id, name, result),
+            Message::CreateDirFinished { origin, elevated, side, tab_id, target, name, result } => self.handle_create_dir_finished(side, tab_id, target, name, (origin, elevated, result)),
             Message::CreateFileFinished {
+                origin,
+                elevated,
                 side,
                 tab_id,
                 target,
                 name,
                 result,
-            } => self.handle_create_file_finished(side, tab_id, target, name, result),
+            } => self.handle_create_file_finished(side, tab_id, target, name, (origin, elevated, result)),
             Message::ConfigSaved(result) => {
                 if result.is_ok() {
                     self.config_warnings.clear();

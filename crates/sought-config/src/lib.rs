@@ -1,3 +1,6 @@
+mod mount_resolution;
+mod saved_location;
+pub use saved_location::{NativePath, SavedLayer, SavedLocation, SavedPath, SavedRoot, UnavailableLocation};
 pub mod session;
 pub use session::{
     MemorySessionStore, NullSessionStore, PanelSession, SessionState, SessionStore,
@@ -494,6 +497,15 @@ impl QuickFilterCase {
     /// All selectable modes in display order.
     pub const ALL: &'static [Self] = &[Self::Insensitive, Self::Sensitive, Self::Smart];
 
+    /// Cycle through `Insensitive -> Smart -> Sensitive -> Insensitive`.
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Insensitive => Self::Smart,
+            Self::Smart => Self::Sensitive,
+            Self::Sensitive => Self::Insensitive,
+        }
+    }
+
     /// Resolve whether `pattern` should be matched case-sensitively under this mode.
     pub fn is_case_sensitive(self, pattern: &str) -> bool {
         match self {
@@ -723,6 +735,8 @@ pub struct FileBrowsingConfig {
     pub advance_cursor_on_select: bool,
     pub auto_refresh: bool,
     pub direct_typing_action: DirectTypingAction,
+    /// Hide non-matching entries in the quick search/filter bar (`false` = Quick Search, `true` = Quick Filter).
+    pub quick_filter_hide_non_matching: bool,
     pub quick_filter_case_sensitivity: QuickFilterCase,
     pub quick_filter_shortcut: QuickFilterShortcut,
     pub sort_ignore_leading_dot: bool,
@@ -748,6 +762,7 @@ impl Default for FileBrowsingConfig {
             advance_cursor_on_select: false,
             auto_refresh: true,
             direct_typing_action: DirectTypingAction::default(),
+            quick_filter_hide_non_matching: false,
             quick_filter_case_sensitivity: QuickFilterCase::default(),
             quick_filter_shortcut: QuickFilterShortcut::default(),
             sort_ignore_leading_dot: false,
@@ -1057,6 +1072,7 @@ fn collect_unknown_keys(root: &toml::Table) -> Vec<String> {
                         "advance_cursor_on_select",
                         "auto_refresh",
                         "direct_typing_action",
+                        "quick_filter_hide_non_matching",
                         "quick_filter_case_sensitivity",
                         "quick_filter_shortcut",
                         "sort_ignore_leading_dot",
@@ -1204,6 +1220,7 @@ mod tests {
         config.file_browsing.open_folder_on_single_click = true;
         config.file_browsing.advance_cursor_on_select = true;
         config.file_browsing.direct_typing_action = DirectTypingAction::QuickSearchFilter;
+        config.file_browsing.quick_filter_hide_non_matching = true;
         config.file_browsing.quick_filter_case_sensitivity = QuickFilterCase::Smart;
         config.file_browsing.quick_filter_shortcut = QuickFilterShortcut::Alt;
         config.file_browsing.sort_ignore_leading_dot = true;
@@ -1223,6 +1240,7 @@ mod tests {
         assert!(toml_text.contains("open_folder_on_single_click = true"));
         assert!(toml_text.contains("advance_cursor_on_select = true"));
         assert!(toml_text.contains("direct_typing_action = \"quick_search_filter\""));
+        assert!(toml_text.contains("quick_filter_hide_non_matching = true"));
         assert!(toml_text.contains("quick_filter_case_sensitivity = \"smart\""));
         assert!(toml_text.contains("quick_filter_shortcut = \"alt\""));
         assert!(toml_text.contains("sort_ignore_leading_dot = true"));
@@ -1254,6 +1272,7 @@ mod tests {
             loaded.config.file_browsing.direct_typing_action,
             DirectTypingAction::None
         );
+        assert!(!loaded.config.file_browsing.quick_filter_hide_non_matching);
         assert_eq!(
             loaded.config.file_browsing.quick_filter_case_sensitivity,
             QuickFilterCase::Insensitive

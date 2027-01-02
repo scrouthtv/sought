@@ -163,7 +163,7 @@ fn tab_directory_history_keyboard_dropdown_and_session_persistence() {
 
     let mut h = TestHarness::new_with_fixture();
     let start = h.app.active_panel().cwd.clone();
-    assert_eq!(h.app.active_panel().history.entries, vec![start.clone()]);
+    assert_eq!(h.app.active_panel().history.entries, vec![sought_config::SavedLocation::from(start.clone())]);
     assert_eq!(h.app.active_panel().history.index, 0);
 
     // Navigate via breadcrumb up to parent, then to root.
@@ -174,7 +174,7 @@ fn tab_directory_history_keyboard_dropdown_and_session_persistence() {
     assert_eq!(h.app.active_panel().cwd, root);
     assert_eq!(
         h.app.active_panel().history.entries,
-        vec![start.clone(), parent.clone(), root.clone()]
+        [start.clone(), parent.clone(), root.clone()].map(sought_config::SavedLocation::from)
     );
     assert_eq!(h.app.active_panel().history.index, 2);
 
@@ -231,14 +231,14 @@ fn tab_directory_history_keyboard_dropdown_and_session_persistence() {
     assert_eq!(
         saved.left.history[0],
         TabHistorySession {
-            entries: vec![start.clone(), parent.clone(), root.clone()],
+            entries: [start.clone(), parent.clone(), root.clone()].map(sought_config::SavedLocation::from).to_vec(),
             index: 2,
         }
     );
 
     // Restoring from a session store preserves each tab's history and index.
     let mut saved_mid = saved.clone();
-    saved_mid.left.tabs[0] = parent.clone();
+    saved_mid.left.tabs[0] = parent.clone().into();
     saved_mid.left.history[0].index = 1;
     let restored = TestHarness::with_fs_and_stores(
         h.fs.clone(),
@@ -251,7 +251,7 @@ fn tab_directory_history_keyboard_dropdown_and_session_persistence() {
     assert_eq!(restored.app.active_panel().history.index, 1);
     assert_eq!(
         restored.app.active_panel().history.entries,
-        vec![start, parent, root]
+        [start, parent, root].map(sought_config::SavedLocation::from)
     );
 }
 
@@ -369,4 +369,122 @@ fn prevent_locked_tab_navigation_option_blocks_dir_changes() {
 
     h.update(Message::BreadcrumbClicked(Side::Left, start_dir.clone()));
     assert_eq!(h.app.active_panel().cwd, start_dir);
+}
+
+fn unavailable_tab_fixture() -> (TestHarness, sought_config::SavedLocation) {
+    use sought_config::{SavedLocation, SavedPath, SavedRoot};
+    let fixture = TestHarness::new_with_fixture();
+    let local = fixture.app.active_panel().cwd.clone();
+    let mut session = sought_config::SessionState::default();
+    let mounted = SavedLocation::Mounted {
+        root: SavedRoot::Device {
+            provider: "mtp".into(),
+            device_id: "device".into(),
+        },
+        layers: Vec::new(),
+        path: SavedPath::default(),
+    };
+    session.left.tabs = vec![mounted.clone(), SavedLocation::local(&local)];
+    session.left.history = vec![sought_config::TabHistorySession {
+        entries: vec![
+            SavedLocation::local(&local),
+            PathBuf::from("/missing").into(),
+            mounted.clone(),
+        ],
+        index: 2,
+    }];
+    let h = TestHarness::with_fs_and_stores(
+        fixture.fs.clone(),
+        local.clone(),
+        local,
+        MemoryConfigStore::new(),
+        MemorySessionStore::with_session(session),
+    );
+    (h, mounted)
+}
+
+#[test]
+fn unavailable_tab_can_open_a_local_drive_without_losing_its_locator() {
+    let (mut h, mounted) = unavailable_tab_fixture();
+    let panel = h.app.active_panel();
+    assert!(panel.fs.local_path(&panel.cwd).is_none());
+    assert!(panel.error.is_some());
+
+    h.update(Message::DriveMiddleClicked(Side::Left, sought_drives::DriveId("home".into())));
+    assert_eq!(h.app.active_panel().cwd, PathBuf::from("/home/alex"));
+    assert!(h.app.active_panel().error.is_none());
+    assert_eq!(h.app.left_tabs().tabs.len(), 3);
+    assert_eq!(h.app.left_tabs().to_session().tabs[0], mounted);
+
+    h.update(Message::TabSelected(Side::Left, 2));
+    assert!(h.app.active_panel().error.is_none());
+    assert!(h.app.active_panel().entry_count() > 0);
+
+    h.update(Message::TabSelected(Side::Left, 0));
+    h.update(Message::DriveClicked(Side::Left, sought_drives::DriveId("home".into())));
+    assert_eq!(h.app.active_panel().cwd, PathBuf::from("/home/alex"));
+    assert!(h.app.active_panel().error.is_none());
+    let saved = h.session_store.current().unwrap();
+    assert_eq!(saved.left.tabs[0].local_path(), Some(PathBuf::from("/home/alex")));
+    assert!(saved.left.history[0].entries.contains(&mounted));
+}
+
+#[test]
+fn unavailable_tab_uses_a_local_history_entry_only_when_loading_succeeds() {
+    let (mut h, mounted) = unavailable_tab_fixture();
+    let local = h.app.left_tabs().tabs[1].cwd.clone();
+
+    h.update(Message::HistoryEntryClicked(Side::Left, 1));
+    assert!(h.app.active_panel().error.is_some());
+    assert_eq!(h.app.left_tabs().to_session().tabs[0], mounted);
+
+    h.update(Message::ToggleHistoryDropdown(Side::Left));
+    let mut ui = iced_test::Simulator::with_size(
+        iced::Settings::default(),
+        TEST_WINDOW_SIZE,
+        h.app.view(h.app.windows.main_window_id()),
+    );
+    assert!(ui.find(local.to_string_lossy().as_ref()).is_ok());
+    drop(ui);
+
+    h.update(Message::HistoryEntryClicked(Side::Left, 0));
+    assert_eq!(h.app.active_panel().cwd, local);
+    assert!(h.app.active_panel().error.is_none());
+    assert_eq!(h.app.active_panel().history.index, 0);
+    assert_eq!(h.session_store.current().unwrap().left.tabs[0].local_path(), Some(local));
+}
+
+#[test]
+fn console_cd_distinguishes_unavailable_history_from_an_invalid_offset() {
+    let (mut h, _) = unavailable_tab_fixture();
+    h.update(Message::HistoryEntryClicked(Side::Left, 0));
+    h.update(Message::DriveClicked(Side::Left, sought_drives::DriveId("home".into())));
+    // Restore a local tab with a non-local location between it and a previous local entry.
+    let mut session = h.session_store.current().unwrap();
+    let local = session.left.tabs[0].clone();
+    session.left.history[0].entries = vec![
+        local.clone(),
+        sought_config::SavedLocation::Mounted {
+            root: sought_config::SavedRoot::Device {
+                provider: "mtp".into(),
+                device_id: "remembered".into(),
+            },
+            layers: Vec::new(),
+            path: sought_config::SavedPath::default(),
+        },
+        local,
+    ];
+    session.left.history[0].index = 2;
+    let fallback = h.app.active_panel().cwd.clone();
+    let mut restored = TestHarness::with_fs_and_stores(
+        h.fs,
+        fallback.clone(),
+        fallback,
+        MemoryConfigStore::new(),
+        MemorySessionStore::with_session(session),
+    );
+    restored.update(Message::ConsoleChanged("cd -1".into()));
+    restored.update(Message::ConsoleSubmit);
+    let output = restored.app.console().output.as_ref().unwrap();
+    assert!(output.error.as_deref().is_some_and(|error| error.contains("history entry -1 is unavailable")));
 }

@@ -15,6 +15,7 @@ path = "src/bin/sought-helper.rs"
 sought-fs = { path = "../sought-fs" }
 
 [target.'cfg(unix)'.dependencies]
+tempfile = "3"
 libc = "0.2"
 unix_mode = "0.1"
 

@@ -1,5 +1,5 @@
 use super::message::{LoadMode, Message, Side};
-use super::Sought;
+use super::{ListingStatus, Sought};
 use iced::futures::channel::mpsc;
 use iced::futures::StreamExt;
 use iced::{Subscription, Task};
@@ -52,6 +52,10 @@ impl WatchKey {
             fs_addr: Arc::as_ptr(fs) as *const () as usize,
             path,
         }
+    }
+
+    fn matches(&self, fs: &Arc<dyn FileSystem>, path: &std::path::Path) -> bool {
+        self.fs_addr == Arc::as_ptr(fs) as *const () as usize && self.path == path
     }
 }
 
@@ -108,8 +112,11 @@ struct InFlightCreate {
 }
 
 struct PendingEvent {
+    // Keep the filesystem address in WatchKey valid through the debounce.
+    _fs: Arc<dyn FileSystem>,
     first_event: Instant,
     last_event: Instant,
+    restart_load: bool,
 }
 
 struct WatchStreamData {
@@ -207,12 +214,12 @@ impl WatchState {
         let had_any = !self.active.is_empty()
             || !self.pending_create.is_empty()
             || !self.in_flight_creates.is_empty()
-            || !self.pending_events.is_empty();
+            || self.pending_events.values().any(|event| !event.restart_load);
         self.active.clear();
         self.pending_create.clear();
         self.in_flight_creates.clear();
         self.unsupported.clear();
-        self.pending_events.clear();
+        self.pending_events.retain(|_, event| event.restart_load);
         if had_any {
             self.reset_channel();
         }
@@ -253,7 +260,7 @@ impl Sought {
             .retain(|k, _| desired.contains_key(k));
         self.watch
             .pending_events
-            .retain(|k, _| desired.contains_key(k));
+            .retain(|k, event| event.restart_load || desired.contains_key(k));
         self.watch
             .unsupported
             .retain(|k| desired.contains_key(k));
@@ -284,7 +291,7 @@ impl Sought {
     pub fn flush_watches_at(&mut self, now: Instant) -> Task<Message> {
         if !self.config.file_browsing.auto_refresh {
             self.watch.drop_all();
-            return Task::none();
+            return self.flush_due_watch_events(now);
         }
         let mut tasks = Vec::new();
         let create_task = self.flush_due_watch_creates(now);
@@ -317,6 +324,7 @@ impl Sought {
             let path = key.path.clone();
             let tx = self.watch.event_tx.clone();
             let key_for_task = key.clone();
+            let failed_key = key.clone();
 
             self.watch.in_flight_creates.insert(
                 key,
@@ -326,7 +334,7 @@ impl Sought {
                 },
             );
 
-            tasks.push(super::tasks::spawn_blocking(move || {
+            tasks.push(super::tasks::spawn_blocking_with_failure(move || {
                 let result = fs
                     .watch_directory(
                         &path,
@@ -340,6 +348,10 @@ impl Sought {
                     key: key_for_task,
                     result,
                 }
+            }, move |error| Message::FsWatchStarted {
+                watch_id,
+                key: failed_key,
+                result: Err(error.to_string()),
             }));
         }
 
@@ -409,7 +421,7 @@ impl Sought {
         if !self.config.file_browsing.auto_refresh {
             return Task::none();
         }
-        let Some((key, _)) = self
+        let Some((key, watch)) = self
             .watch
             .active
             .iter()
@@ -418,32 +430,42 @@ impl Sought {
             return Task::none();
         };
         let key = key.clone();
+        let fs = Arc::clone(&watch.fs);
 
-        match event {
-            DirWatchEvent::Changed(_) | DirWatchEvent::Rescan => {
-                self.watch
-                    .pending_events
-                    .entry(key)
-                    .and_modify(|p| p.last_event = now)
-                    .or_insert(PendingEvent {
-                        first_event: now,
-                        last_event: now,
-                    });
-            }
-            DirWatchEvent::Error(_) => {
-                // Directory may have been removed or unmounted; drop the broken watch and
-                // schedule one reload so the panel surfaces the normal error state.
-                self.watch.active.remove(&key);
-                self.watch
-                    .pending_events
-                    .entry(key)
-                    .and_modify(|p| p.last_event = now)
-                    .or_insert(PendingEvent {
-                        first_event: now,
-                        last_event: now,
-                    });
+        // Watch events have no listing revision to order against. Invalidate the
+        // matching generation immediately, then wait for the usual debounce
+        // before starting a replacement. A request to another directory can continue.
+        let mut restart_load = false;
+        for side in [Side::Left, Side::Right] {
+            for tab in &mut self.panel_tabs_mut(side).tabs {
+                if key.matches(&tab.fs, &tab.cwd) {
+                    if tab.listing_status != ListingStatus::Unavailable {
+                        tab.listing_status = ListingStatus::Stale;
+                    }
+                    tab.stale = true;
+                }
+                if tab.directory_load.as_ref().is_some_and(|load| key.matches(load.fs(), load.path())) {
+                    tab.invalidate_directory_load();
+                    restart_load = true;
+                }
             }
         }
+
+        if matches!(event, DirWatchEvent::Error(_)) {
+            // Drop the broken watch and let the next listing surface the provider error.
+            self.watch.active.remove(&key);
+        }
+        self.watch.pending_events.entry(key)
+            .and_modify(|pending| {
+                pending.last_event = now;
+                pending.restart_load |= restart_load;
+            })
+            .or_insert(PendingEvent {
+                _fs: fs,
+                first_event: now,
+                last_event: now,
+                restart_load,
+            });
         Task::none()
     }
 
@@ -465,49 +487,40 @@ impl Sought {
 
         let mut tasks = Vec::new();
         for key in due_keys {
-            self.watch.pending_events.remove(&key);
-            let fs_opt = self
-                .watch
-                .active
-                .get(&key)
-                .map(|w| Arc::clone(&w.fs));
-
+            let _event = self.watch.pending_events.remove(&key);
+            let auto_refresh = self.config.file_browsing.auto_refresh;
             for side in [Side::Left, Side::Right] {
                 let active_idx = self.panel_tabs(side).active;
-                let mut active_reload = None;
-
-                for (idx, tab) in self.panel_tabs_mut(side).tabs.iter_mut().enumerate() {
-                    let tab_matches = if let Some(ref fs) = fs_opt {
-                        Arc::ptr_eq(&tab.fs, fs) && tab.cwd == key.path
-                    } else {
-                        WatchKey::new(&tab.fs, tab.cwd.clone()) == key
-                    };
-                    if !tab_matches {
+                let mut requests = Vec::new();
+                for (idx, tab) in self.panel_tabs(side).tabs.iter().enumerate() {
+                    if let Some(load) = &tab.directory_load {
+                        if key.matches(load.fs(), load.path())
+                            && let Some((target, mode, provider)) = load.restart()
+                        {
+                            requests.push((tab.id, target, mode, Some(provider), load.pending_navigation()));
+                        }
                         continue;
                     }
-                    if idx == active_idx {
-                        if tab.loading {
-                            // Coalesce into one follow-up reload once the in-flight load finishes.
-                            tab.reload_pending = true;
-                        } else {
-                            active_reload = Some((tab.id, tab.cwd.clone()));
-                        }
-                    } else {
-                        tab.stale = true;
+                    if auto_refresh && idx == active_idx && key.matches(&tab.fs, &tab.cwd) {
+                        requests.push((
+                            tab.id,
+                            tab.cwd.clone(),
+                            LoadMode::Reload {
+                                select_name: None,
+                                scroll_into_view: false,
+                                preserve_error: true,
+                            },
+                            None,
+                            None,
+                        ));
                     }
                 }
-
-                if let Some((tab_id, target)) = active_reload {
-                    tasks.push(self.start_load_tab(
-                        side,
-                        tab_id,
-                        target,
-                        LoadMode::Reload {
-                            select_name: None,
-                            scroll_into_view: false,
-                            preserve_error: true,
-                        },
-                    ));
+                for (tab_id, target, mode, provider, navigation) in requests {
+                    tasks.push(if let Some(navigation) = navigation {
+                        self.start_resolved_directory(side, tab_id, navigation, mode)
+                    } else {
+                        self.start_load_tab_on(side, tab_id, target, mode, provider)
+                    });
                 }
             }
         }

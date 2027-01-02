@@ -2,11 +2,10 @@ use sought_fs::mock::MockMeta;
 use sought_fs::{
     auto_rename_path, start_copy, start_copy_interactive, start_copy_to, start_copy_to_interactive,
     start_delete_interactive, start_move, start_move_interactive, start_move_to,
-    start_paste_copy_interactive, ConflictResolution, EntryKind, FileConflict, FileEntry,
-    FileOpKind, FileOpState, FileOperation, FileSystem, FsAction, FsError, LocalFs, MockFs,
+    start_paste_copy_interactive, ConflictResolution, EntryKind, FileConflict,
+    FileOpKind, FileOpState, FileOperation, FileSystem, FsAction, LocalFs, MockFs,
     PermissionPrompt, PermissionResolution,
 };
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
@@ -590,7 +589,7 @@ fn wait_for_permission_prompt(op: &FileOperation) -> PermissionPrompt {
 
 #[test]
 fn copy_permission_elevate_single_prompts_again_for_next_file() {
-    let fs = Arc::new(MockFs::new(true));
+    let fs = Arc::new(MockFs::new(true).with_local_paths(true));
     fs.add_file("/src/a.txt", b"aaa".as_slice());
     fs.add_file("/src/b.txt", b"bbb".as_slice());
     fs.add_dir("/dst");
@@ -623,7 +622,7 @@ fn copy_permission_elevate_single_prompts_again_for_next_file() {
 
 #[test]
 fn copy_permission_elevate_all_for_op_completes_without_reprompt() {
-    let fs = Arc::new(MockFs::new(true));
+    let fs = Arc::new(MockFs::new(true).with_local_paths(true));
     fs.add_file("/src/a.txt", b"aaa".as_slice());
     fs.add_file("/src/b.txt", b"bbb".as_slice());
     fs.add_dir("/dst");
@@ -652,8 +651,71 @@ fn copy_permission_elevate_all_for_op_completes_without_reprompt() {
 }
 
 #[test]
+fn transfer_elevation_is_scoped_to_the_failing_endpoint() {
+    let source = Arc::new(MockFs::new(false).with_local_paths(true));
+    let destination = Arc::new(MockFs::new(false).with_local_paths(true));
+    source.add_file("/src/item", b"source");
+    source.deny_read("/src/item");
+    destination.add_dir("/dst");
+    destination.deny_write("/dst");
+
+    let op = start_copy_interactive(
+        source.clone(),
+        destination.clone(),
+        vec![PathBuf::from("/src/item")],
+        PathBuf::from("/dst"),
+    );
+    let read = wait_for_permission_prompt(&op);
+    assert_eq!(read.action, FsAction::OpenRead);
+    assert!(op.resolve_permission_for(
+        read.id,
+        PermissionResolution::ElevateAllForOp(source.bypass_permissions_clone()),
+    ));
+    let write = wait_for_permission_prompt(&op);
+    assert_eq!(write.action, FsAction::CreateWrite);
+    assert!(op.resolve_permission_for(
+        write.id,
+        PermissionResolution::ElevateSingle(destination.bypass_permissions_clone()),
+    ));
+    assert_eq!(op.wait().state, FileOpState::Completed);
+    assert_eq!(destination.read_file_bytes(Path::new("/dst/item")).unwrap(), b"source");
+    assert!(!source.exists(Path::new("/dst/item")));
+}
+
+#[test]
+fn virtual_destination_denial_is_reported_without_elevation() {
+    let source = Arc::new(MockFs::new(false).with_local_paths(true));
+    let destination = Arc::new(MockFs::new(false));
+    source.add_file("/src/item", b"source");
+    destination.add_dir("/dst");
+    destination.deny_write("/dst");
+
+    let op = start_copy_interactive(
+        source,
+        destination.clone(),
+        vec![PathBuf::from("/src/item")],
+        PathBuf::from("/dst"),
+    );
+    for _ in 0..200 {
+        let progress = op.progress();
+        if progress.permission_prompt.is_some() {
+            op.cancel();
+            panic!("virtual path offered OS elevation");
+        }
+        if progress.is_finished() {
+            assert!(matches!(progress.state, FileOpState::Failed(_)));
+            assert!(!destination.exists(Path::new("/dst/item")));
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    op.cancel();
+    panic!("transfer did not finish");
+}
+
+#[test]
 fn move_permission_skip_preserves_source() {
-    let fs = Arc::new(MockFs::new(false));
+    let fs = Arc::new(MockFs::new(false).with_local_paths(true));
     fs.add_file("/src/keep.txt", b"keep".as_slice());
     fs.add_dir("/dst");
     fs.deny_write("/dst");
@@ -668,14 +730,14 @@ fn move_permission_skip_preserves_source() {
     let p = wait_for_permission_prompt(&op);
     assert!(op.resolve_permission_for(p.id, PermissionResolution::Skip));
 
-    assert_eq!(op.wait().state, FileOpState::Completed);
+    assert_eq!(op.wait().state, FileOpState::CompletedWithRetainedSources(vec![PathBuf::from("/src/keep.txt")]));
     assert!(fs.exists(Path::new("/src/keep.txt")));
     assert!(!fs.exists(Path::new("/dst/keep.txt")));
 }
 
 #[test]
 fn delete_interactive_pauses_and_elevates() {
-    let fs = Arc::new(MockFs::new(true));
+    let fs = Arc::new(MockFs::new(true).with_local_paths(true));
     fs.add_file("/protected/a.txt", b"a".as_slice());
     fs.add_file("/protected/b.txt", b"b".as_slice());
     fs.deny_delete("/protected/a.txt");
@@ -701,7 +763,7 @@ fn delete_interactive_pauses_and_elevates() {
 
 #[test]
 fn streaming_copy_preserves_unix_mode_bits() {
-    let fs = Arc::new(MockFs::new(true));
+    let fs = Arc::new(MockFs::new(true).with_local_paths(true));
     fs.add_file("/src/script.sh", b"#!/bin/sh\necho hi\n".as_slice());
     fs.set_mock_mode("/src/script.sh", 0o755);
     fs.add_dir("/dst");
@@ -717,89 +779,6 @@ fn streaming_copy_preserves_unix_mode_bits() {
     assert_eq!(fs.get_mode(Path::new("/dst/script.sh")), Some(0o755));
 }
 
-struct FailingWriteFs {
-    inner: Arc<MockFs>,
-    on_write: Option<Arc<dyn Fn() + Send + Sync>>,
-    fail_write: bool,
-}
-
-struct FailingWriter {
-    on_write: Option<Arc<dyn Fn() + Send + Sync>>,
-    fail_write: bool,
-}
-
-impl Write for FailingWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if let Some(cb) = &self.on_write {
-            cb();
-        }
-        if self.fail_write {
-            Err(std::io::Error::other("simulated disk full"))
-        } else {
-            Ok(buf.len())
-        }
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl FileSystem for FailingWriteFs {
-    fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
-        self.inner.read_directory(path)
-    }
-    fn read_directory_unsorted(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
-        self.inner.read_directory_unsorted(path)
-    }
-    fn exists(&self, path: &Path) -> bool {
-        self.inner.exists(path)
-    }
-    fn is_dir(&self, path: &Path) -> bool {
-        self.inner.is_dir(path)
-    }
-    fn stat_entry(&self, path: &Path) -> Result<FileEntry, FsError> {
-        self.inner.stat_entry(path)
-    }
-    fn file_size(&self, path: &Path) -> Result<u64, FsError> {
-        self.inner.file_size(path)
-    }
-    fn create_dir(&self, path: &Path) -> Result<(), FsError> {
-        self.inner.create_dir(path)
-    }
-    fn create_file(&self, path: &Path) -> Result<(), FsError> {
-        self.inner.create_file(path)
-    }
-    fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, FsError> {
-        self.inner.open_read(path)
-    }
-    fn create_write(&self, path: &Path) -> Result<Box<dyn Write + Send>, FsError> {
-        let _ = self.inner.create_write(path)?;
-        Ok(Box::new(FailingWriter {
-            on_write: self.on_write.clone(),
-            fail_write: self.fail_write,
-        }))
-    }
-    fn remove_file(&self, path: &Path) -> Result<(), FsError> {
-        self.inner.remove_file(path)
-    }
-    fn remove_dir_all(&self, path: &Path) -> Result<(), FsError> {
-        self.inner.remove_dir_all(path)
-    }
-    fn try_rename(&self, src: &Path, dest: &Path) -> Result<bool, FsError> {
-        self.inner.try_rename(src, dest)
-    }
-    fn set_permissions(&self, path: &Path, mode: u32) -> Result<(), FsError> {
-        self.inner.set_permissions(path, mode)
-    }
-    fn get_mode(&self, path: &Path) -> Option<u32> {
-        self.inner.get_mode(path)
-    }
-    fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
-        self.inner.canonicalize(path)
-    }
-}
-
 fn dst_file_names(fs: &MockFs, dir: &str) -> Vec<String> {
     fs.read_directory(Path::new(dir))
         .unwrap()
@@ -811,7 +790,7 @@ fn dst_file_names(fs: &MockFs, dir: &str) -> Vec<String> {
 
 #[test]
 fn overwrite_source_read_denied_skip_preserves_destination() {
-    let fs = Arc::new(MockFs::new(true));
+    let fs = Arc::new(MockFs::new(true).with_local_paths(true));
     fs.add_file("/src/a.txt", b"new-content".as_slice());
     fs.add_file("/dst/a.txt", b"original".as_slice());
     fs.deny_read("/src/a.txt");
@@ -845,7 +824,7 @@ fn overwrite_source_read_denied_skip_preserves_destination() {
 
 #[test]
 fn overwrite_source_read_denied_cancel_preserves_destination() {
-    let fs = Arc::new(MockFs::new(true));
+    let fs = Arc::new(MockFs::new(true).with_local_paths(true));
     fs.add_file("/src/a.txt", b"new-content".as_slice());
     fs.add_file("/dst/a.txt", b"original".as_slice());
     fs.deny_read("/src/a.txt");
@@ -879,16 +858,16 @@ fn overwrite_source_read_denied_cancel_preserves_destination() {
 
 #[test]
 fn elevated_overwrite_write_failure_preserves_destination_and_cleans_stage() {
-    let fs = Arc::new(MockFs::new(true));
+    let fs = Arc::new(MockFs::new(true).with_local_paths(true));
     fs.add_file("/src/a.txt", b"new-content".as_slice());
     fs.add_file("/dst/a.txt", b"original".as_slice());
     fs.deny_write("/dst");
     fs.deny_delete("/dst/a.txt");
-    let failing_elev = Arc::new(FailingWriteFs {
-        inner: fs.bypass_permissions_clone(),
-        on_write: None,
-        fail_write: true,
-    });
+    let failing_elev = Arc::new(fs.bypass_permissions_clone().as_ref().clone().with_staged_write_hook(|_, phase| {
+        (phase == sought_fs::mock::MockWritePhase::Write).then(|| sought_fs::mock::MockWriteFault::Fail(
+            sought_fs::LookupError::new(sought_fs::LookupErrorKind::Other, "simulated disk full")
+        ))
+    }));
 
     let op = start_copy_interactive(
         fs.clone(),
@@ -921,7 +900,7 @@ fn elevated_overwrite_write_failure_preserves_destination_and_cleans_stage() {
 
 #[test]
 fn elevated_overwrite_cancel_after_approval_preserves_destination_and_cleans_stage() {
-    let fs = Arc::new(MockFs::new(true));
+    let fs = Arc::new(MockFs::new(true).with_local_paths(true));
     // Larger than CHUNK_SIZE so cancellation triggers on the next loop iteration.
     fs.add_file("/src/a.txt", vec![b'x'; OVER_CHUNK_SIZE]);
     fs.add_file("/dst/a.txt", b"original".as_slice());
@@ -936,13 +915,12 @@ fn elevated_overwrite_cancel_after_approval_preserves_destination_and_cleans_sta
     );
 
     let op_for_cb = op.clone();
-    let cancelling_elev = Arc::new(FailingWriteFs {
-        inner: fs.bypass_permissions_clone(),
-        on_write: Some(Arc::new(move || {
+    let cancelling_elev = Arc::new(fs.bypass_permissions_clone().as_ref().clone().with_staged_write_hook(move |_, phase| {
+        if phase == sought_fs::mock::MockWritePhase::Write {
             op_for_cb.cancel();
-        })),
-        fail_write: false,
-    });
+        }
+        None
+    }));
 
     let _conflict = wait_for_conflict(&op);
     op.resolve_conflict(ConflictResolution::Overwrite);
@@ -964,7 +942,7 @@ fn elevated_overwrite_cancel_after_approval_preserves_destination_and_cleans_sta
 
 #[test]
 fn elevated_overwrite_single_commits_staged_replacement() {
-    let fs = Arc::new(MockFs::new(true));
+    let fs = Arc::new(MockFs::new(true).with_local_paths(true));
     fs.add_file("/src/a.txt", b"new-content".as_slice());
     fs.set_mock_mode("/src/a.txt", 0o755);
     fs.add_file("/dst/a.txt", b"original".as_slice());
@@ -999,8 +977,8 @@ fn elevated_overwrite_single_commits_staged_replacement() {
 }
 
 #[test]
-fn move_overwrite_rename_denied_skip_preserves_destination() {
-    let fs = Arc::new(MockFs::new(true));
+fn move_overwrite_with_denied_cleanup_retains_the_source() {
+    let fs = Arc::new(MockFs::new(true).with_local_paths(true));
     fs.add_file("/src/a.txt", b"new-content".as_slice());
     fs.add_file("/dst/a.txt", b"original".as_slice());
     fs.deny_delete("/src/a.txt");
@@ -1015,26 +993,22 @@ fn move_overwrite_rename_denied_skip_preserves_destination() {
     let _conflict = wait_for_conflict(&op);
     op.resolve_conflict(ConflictResolution::Overwrite);
 
-    let prompt = wait_for_permission_prompt(&op);
-    assert_eq!(prompt.action, FsAction::Rename);
-    assert!(op.resolve_permission_for(prompt.id, PermissionResolution::Skip));
-
     let prog = op.wait();
-    assert_eq!(prog.state, FileOpState::Completed);
-    assert_eq!(prog.files_done, 0);
+    assert!(matches!(prog.state, FileOpState::Failed(ref message) if message.contains("source entries retained")));
+    assert_eq!(prog.files_done, 1);
     assert_eq!(
         fs.read_file_bytes(Path::new("/src/a.txt")).as_deref(),
         Some(b"new-content".as_slice())
     );
     assert_eq!(
         fs.read_file_bytes(Path::new("/dst/a.txt")).as_deref(),
-        Some(b"original".as_slice())
+        Some(b"new-content".as_slice())
     );
 }
 
 #[test]
-fn move_overwrite_file_over_file_replaces_via_rename() {
-    let fs = Arc::new(MockFs::new(true));
+fn move_overwrite_file_over_file_uses_staged_write() {
+    let fs = Arc::new(MockFs::new(true).with_local_paths(true));
     fs.add_file("/src/a.txt", b"new-content".as_slice());
     fs.add_file("/dst/a.txt", b"original".as_slice());
 
@@ -1051,7 +1025,7 @@ fn move_overwrite_file_over_file_replaces_via_rename() {
     let prog = op.wait();
     assert_eq!(prog.state, FileOpState::Completed);
     assert_eq!(prog.files_done, 1);
-    assert_eq!(fs.rename_calls(), 1);
+    assert_eq!(fs.rename_calls(), 0);
     assert!(!fs.exists(Path::new("/src/a.txt")));
     assert_eq!(
         fs.read_file_bytes(Path::new("/dst/a.txt")).as_deref(),
@@ -1059,91 +1033,14 @@ fn move_overwrite_file_over_file_replaces_via_rename() {
     );
 }
 
-struct RollbackFaultFs {
-    inner: Arc<MockFs>,
-    fail_rename_to: Option<PathBuf>,
-    fail_create_dir: Option<PathBuf>,
-}
-
-impl FileSystem for RollbackFaultFs {
-    fn read_directory(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
-        self.inner.read_directory(path)
-    }
-    fn read_directory_unsorted(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
-        self.inner.read_directory_unsorted(path)
-    }
-    fn exists(&self, path: &Path) -> bool {
-        self.inner.exists(path)
-    }
-    fn is_dir(&self, path: &Path) -> bool {
-        self.inner.is_dir(path)
-    }
-    fn stat_entry(&self, path: &Path) -> Result<FileEntry, FsError> {
-        self.inner.stat_entry(path)
-    }
-    fn file_size(&self, path: &Path) -> Result<u64, FsError> {
-        self.inner.file_size(path)
-    }
-    fn create_dir(&self, path: &Path) -> Result<(), FsError> {
-        if self.fail_create_dir.as_deref() == Some(path) {
-            return Err(FsError::Other("simulated mkdir failure".into()));
-        }
-        self.inner.create_dir(path)
-    }
-    fn create_file(&self, path: &Path) -> Result<(), FsError> {
-        self.inner.create_file(path)
-    }
-    fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, FsError> {
-        self.inner.open_read(path)
-    }
-    fn create_write(&self, path: &Path) -> Result<Box<dyn Write + Send>, FsError> {
-        self.inner.create_write(path)
-    }
-    fn remove_file(&self, path: &Path) -> Result<(), FsError> {
-        self.inner.remove_file(path)
-    }
-    fn remove_dir_all(&self, path: &Path) -> Result<(), FsError> {
-        self.inner.remove_dir_all(path)
-    }
-    fn try_rename(&self, src: &Path, dest: &Path) -> Result<bool, FsError> {
-        if self.fail_rename_to.as_deref() == Some(dest)
-            && !src
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().contains(".sought-tmp-"))
-        {
-            return Err(FsError::Other("unexpected non-staging rename failure".into()));
-        }
-        if self.fail_rename_to.as_deref() == Some(dest)
-            && self.inner.exists(src)
-            && !self.inner.is_dir(src)
-        {
-            return Err(FsError::Other("simulated commit rename failure".into()));
-        }
-        self.inner.try_rename(src, dest)
-    }
-    fn set_permissions(&self, path: &Path, mode: u32) -> Result<(), FsError> {
-        self.inner.set_permissions(path, mode)
-    }
-    fn get_mode(&self, path: &Path) -> Option<u32> {
-        self.inner.get_mode(path)
-    }
-    fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
-        self.inner.canonicalize(path)
-    }
-}
-
 #[test]
-fn copy_file_over_dir_rollback_on_commit_rename_failure() {
-    let inner = Arc::new(MockFs::new(true));
+fn copy_file_over_directory_rejects_type_mismatch() {
+    let inner = Arc::new(MockFs::new(true).with_local_paths(true));
     inner.add_file("/src/item", b"new-file".as_slice());
     inner.add_dir("/dst/item");
     inner.add_file("/dst/item/keep.txt", b"keep-me".as_slice());
 
-    let fs = Arc::new(RollbackFaultFs {
-        inner: inner.clone(),
-        fail_rename_to: Some(PathBuf::from("/dst/item")),
-        fail_create_dir: None,
-    });
+    let fs = Arc::clone(&inner);
 
     let op = start_copy_interactive(
         fs.clone(),
@@ -1157,8 +1054,8 @@ fn copy_file_over_dir_rollback_on_commit_rename_failure() {
 
     let prog = op.wait();
     assert!(
-        matches!(prog.state, FileOpState::Failed(ref msg) if msg.contains("simulated commit rename failure")),
-        "expected commit rename failure, got {:?}",
+        matches!(prog.state, FileOpState::Failed(ref msg) if msg.contains("different entry type")),
+        "expected type mismatch refusal, got {:?}",
         prog.state
     );
     assert!(inner.is_dir(Path::new("/dst/item")));
@@ -1172,17 +1069,13 @@ fn copy_file_over_dir_rollback_on_commit_rename_failure() {
 }
 
 #[test]
-fn copy_dir_over_file_rollback_on_create_dir_failure() {
-    let inner = Arc::new(MockFs::new(true));
+fn copy_directory_over_file_rejects_type_mismatch() {
+    let inner = Arc::new(MockFs::new(true).with_local_paths(true));
     inner.add_dir("/src/item");
     inner.add_file("/src/item/child.txt", b"child".as_slice());
     inner.add_file("/dst/item", b"original-file".as_slice());
 
-    let fs = Arc::new(RollbackFaultFs {
-        inner: inner.clone(),
-        fail_rename_to: None,
-        fail_create_dir: Some(PathBuf::from("/dst/item")),
-    });
+    let fs = Arc::clone(&inner);
 
     let op = start_copy_interactive(
         fs.clone(),
@@ -1196,8 +1089,8 @@ fn copy_dir_over_file_rollback_on_create_dir_failure() {
 
     let prog = op.wait();
     assert!(
-        matches!(prog.state, FileOpState::Failed(ref msg) if msg.contains("simulated mkdir failure")),
-        "expected mkdir failure, got {:?}",
+        matches!(prog.state, FileOpState::Failed(ref msg) if msg.contains("different entry type")),
+        "expected type mismatch refusal, got {:?}",
         prog.state
     );
     assert!(!inner.is_dir(Path::new("/dst/item")));
@@ -1210,7 +1103,7 @@ fn copy_dir_over_file_rollback_on_create_dir_failure() {
 
 #[test]
 fn resolve_permission_for_rejects_stale_prompt_id() {
-    let fs = Arc::new(MockFs::new(true));
+    let fs = Arc::new(MockFs::new(true).with_local_paths(true));
     fs.add_file("/protected/a.txt", b"a".as_slice());
     fs.add_file("/protected/b.txt", b"b".as_slice());
     fs.deny_delete("/protected/a.txt");
@@ -1248,7 +1141,7 @@ fn resolve_permission_for_rejects_stale_prompt_id() {
 
 #[test]
 fn copy_folder_with_unreadable_child_dir_prompts_and_elevates() {
-    let fs = Arc::new(MockFs::new(true));
+    let fs = Arc::new(MockFs::new(true).with_local_paths(true));
     fs.add_file("/src/readable.txt", b"hello".as_slice());
     fs.add_file("/src/secret/hidden.txt", b"secret".as_slice());
     fs.add_dir("/dst");
@@ -1284,7 +1177,7 @@ fn copy_folder_with_unreadable_child_dir_prompts_and_elevates() {
 
 #[test]
 fn copy_folder_with_unreadable_child_dir_skip_copies_readable_files() {
-    let fs = Arc::new(MockFs::new(true));
+    let fs = Arc::new(MockFs::new(true).with_local_paths(true));
     fs.add_file("/src/readable.txt", b"hello".as_slice());
     fs.add_file("/src/secret/hidden.txt", b"secret".as_slice());
     fs.add_dir("/dst");

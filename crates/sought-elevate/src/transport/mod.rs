@@ -103,24 +103,16 @@ pub fn set_cloexec(fd: std::os::unix::io::RawFd) -> Result<(), String> {
 }
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", debug_assertions)))]
-pub(crate) struct SocketCleanup(pub(crate) std::path::PathBuf);
-
-#[cfg(any(target_os = "linux", all(target_os = "macos", debug_assertions)))]
-impl Drop for SocketCleanup {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
+pub(crate) fn private_socket_dir() -> Result<tempfile::TempDir, ElevationError> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .prefix("sought-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .map_err(|error| ElevationError::IpcError(format!("Create private socket directory: {error}")))
 }
 
-#[cfg(any(target_os = "linux", all(target_os = "macos", debug_assertions)))]
-pub(crate) fn random_socket_path(base_dir: std::path::PathBuf) -> std::path::PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NONCE: AtomicU64 = AtomicU64::new(1);
-    let n = NONCE.fetch_add(1, Ordering::Relaxed);
-    base_dir.join(format!("sought-elev-{}-{n}.sock", std::process::id()))
-}
-
-/// Bind a `0600` non-inheritable (`FD_CLOEXEC`) Unix listener at `sock_path`.
+/// Bind a non-inheritable Unix listener in a caller-owned private directory.
 #[cfg(any(target_os = "linux", all(target_os = "macos", debug_assertions)))]
 pub fn bind_private_listener(
     sock_path: &std::path::Path,
@@ -128,7 +120,6 @@ pub fn bind_private_listener(
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::io::AsRawFd;
 
-    let _ = std::fs::remove_file(sock_path);
     let listener = std::os::unix::net::UnixListener::bind(sock_path)
         .map_err(|e| ElevationError::IpcError(format!("Failed to bind socket: {e}")))?;
     set_cloexec(listener.as_raw_fd()).map_err(ElevationError::IpcError)?;

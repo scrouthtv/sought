@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 #[test]
 fn create_dir_permission_denied_prompts_and_elevates() {
-    let fs = Arc::new(build_fixture_fs());
+    let fs = Arc::new(build_fixture_fs().with_local_paths(true));
     fs.add_dir("/locked");
     fs.deny_write("/locked");
 
@@ -49,7 +49,7 @@ fn create_dir_permission_denied_prompts_and_elevates() {
 
 #[test]
 fn restricted_dir_browse_grants_tab_scoped_read_and_drop_revokes() {
-    let fs = Arc::new(build_fixture_fs());
+    let fs = Arc::new(build_fixture_fs().with_local_paths(true));
     fs.add_dir("/root");
     fs.add_dir("/root/sub");
     fs.add_file("/root/sub/notes.txt", b"secret".as_slice());
@@ -91,7 +91,7 @@ fn restricted_dir_browse_grants_tab_scoped_read_and_drop_revokes() {
 
 #[test]
 fn properties_chmod_permission_denied_prompts_and_elevates() {
-    let fs = Arc::new(build_fixture_fs());
+    let fs = Arc::new(build_fixture_fs().with_local_paths(true));
     fs.add_file("/etc/app.conf", b"key=val".as_slice());
     fs.set_mock_mode("/etc/app.conf", 0o600);
     fs.set_mock_owner("/etc/app.conf", "root", "root");
@@ -241,6 +241,7 @@ fn build_controllable_app(
     let (elev_mgr, started_rx) = ControllableElevationManager::new(fs.bypass_permissions_clone());
     let fs_dyn: Arc<dyn FileSystem> = Arc::clone(&fs) as Arc<dyn FileSystem>;
     let (mut app, init_task) = sought_ui::app::Sought::with_deps(sought_ui::app::AppDeps {
+        mounts: Arc::new(sought_fs::mounts::MountRegistry::new(Arc::clone(&fs_dyn))),
         left_fs: Arc::clone(&fs_dyn),
         right_fs: fs_dyn,
         left_start,
@@ -279,7 +280,7 @@ fn wait_for_active_op_prompt(
 
 #[test]
 fn late_elevation_auth_after_skip_does_not_apply_to_next_prompt() {
-    let fs = Arc::new(build_fixture_fs());
+    let fs = Arc::new(build_fixture_fs().with_local_paths(true));
     fs.add_dir("/protected");
     fs.add_file("/protected/a.txt", b"aaa".as_slice());
     fs.add_file("/protected/b.txt", b"bbb".as_slice());
@@ -340,7 +341,7 @@ fn late_elevation_auth_after_skip_does_not_apply_to_next_prompt() {
 
 #[test]
 fn late_elevation_auth_after_cancel_is_ignored() {
-    let fs = Arc::new(build_fixture_fs());
+    let fs = Arc::new(build_fixture_fs().with_local_paths(true));
     fs.add_dir("/protected");
     fs.add_file("/protected/a.txt", b"aaa".as_slice());
     fs.deny_delete("/protected/a.txt");
@@ -393,7 +394,7 @@ fn late_elevation_auth_after_cancel_is_ignored() {
 
 #[test]
 fn late_elevation_auth_after_drop_does_not_execute_stale_request() {
-    let fs = Arc::new(build_fixture_fs());
+    let fs = Arc::new(build_fixture_fs().with_local_paths(true));
     fs.add_dir("/locked");
     fs.deny_write("/locked");
 
@@ -443,7 +444,7 @@ fn late_elevation_auth_after_drop_does_not_execute_stale_request() {
 
 #[test]
 fn late_elevation_auth_does_not_hijack_newer_pending_dialog() {
-    let fs = Arc::new(build_fixture_fs());
+    let fs = Arc::new(build_fixture_fs().with_local_paths(true));
     fs.add_dir("/locked");
     fs.deny_write("/locked");
 
@@ -636,13 +637,14 @@ impl sought_elevate::ElevationManager for CountingElevationManager {
 
 #[test]
 fn elevation_status_tick_refreshes_async_and_revokes_grants() {
-    let fs = Arc::new(sought_fs::MockFs::new(true));
+    let fs = Arc::new(sought_fs::MockFs::new(true).with_local_paths(true));
     fs.add_dir("/secret");
     fs.add_file("/secret/file.txt", b"data".as_slice());
     fs.deny_read("/secret");
     let mgr = Arc::new(CountingElevationManager::new(fs.bypass_permissions_clone()));
     let fs_dyn: Arc<dyn FileSystem> = Arc::clone(&fs) as Arc<dyn FileSystem>;
     let (mut app, init_task) = sought_ui::app::Sought::with_deps(sought_ui::app::AppDeps {
+        mounts: Arc::new(sought_fs::mounts::MountRegistry::new(Arc::clone(&fs_dyn))),
         left_fs: Arc::clone(&fs_dyn),
         right_fs: fs_dyn,
         left_start: PathBuf::from("/"),
@@ -688,7 +690,7 @@ fn elevation_status_tick_refreshes_async_and_revokes_grants() {
     let rx = spawn_task_messages(app.update(Message::ElevationStatusTick));
     assert!(app.elevation.is_active(), "tick must not block synchronously");
     let refreshed_msg = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
-    assert!(matches!(refreshed_msg, Message::ElevationStatusRefreshed(_)));
+    assert!(matches!(refreshed_msg, Message::ElevationStatusRefreshed(_, _)));
     assert_eq!(mgr.refresh_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     let _ = app.update(refreshed_msg);
@@ -711,7 +713,7 @@ fn elevation_status_tick_refreshes_async_and_revokes_grants() {
 }
 
 #[test]
-fn f3_inaccessible_file_diagnoses_off_thread_before_prompting() {
+fn f3_inaccessible_file_prompts_after_the_byte_source_open_fails() {
     let fs = Arc::new(sought_fs::MockFs::new(true).with_local_paths(true));
     fs.add_file("/dir/locked.txt", b"secret".as_slice());
     fs.deny_read("/dir/locked.txt");
@@ -737,10 +739,10 @@ fn f3_inaccessible_file_diagnoses_off_thread_before_prompting() {
     let msg = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
     assert!(matches!(
         msg,
-        Message::PreviewPreflightFinished {
-            error: Some(ref err),
+        Message::PreviewWindow(_, sought_preview::PreviewMessage::SniffReady {
+            result: Err(ref err),
             ..
-        } if err.is_permission_denied()
+        }) if err.kind == sought_fs::LookupErrorKind::PermissionDenied
     ));
     let _ = app.update(msg);
     assert!(matches!(
@@ -751,7 +753,7 @@ fn f3_inaccessible_file_diagnoses_off_thread_before_prompting() {
 
 #[test]
 fn properties_window_handles_captured_escape_while_octal_input_focused() {
-    let fs = Arc::new(build_fixture_fs());
+    let fs = Arc::new(build_fixture_fs().with_local_paths(true));
     fs.add_file("/etc/app.conf", b"key=val".as_slice());
     fs.set_mock_mode("/etc/app.conf", 0o600);
 

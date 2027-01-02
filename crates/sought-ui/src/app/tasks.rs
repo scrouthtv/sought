@@ -1,14 +1,14 @@
 use super::dialogs::Dialog;
 use super::message::{LoadMode, Message, Side};
-use super::{LoadedDirectory, Sought};
+use super::Sought;
 use crate::icons::ResolvedIcons;
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::Task;
 use sought_config::SessionState;
-use sought_fs::{EntryKind, FsError, detect_mime_from_bytes, sort_entries_by};
+use sought_fs::{EntryKind, FsError, detect_mime_from_bytes};
 use std::collections::HashSet;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,18 +17,26 @@ const PHASE2_SNIFF_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 const ICON_OVERSCAN_ROWS: usize = 16;
 const NATIVE_ICON_BATCH_SIZE: usize = 16;
 
+type SaveRequest<S> = Box<dyn FnOnce(&S) -> Message + Send>;
+
+struct SaveQueue<S: ?Sized> {
+    pending: Option<SaveRequest<S>>,
+    scheduled: bool,
+}
+
 pub(super) struct CoalescedWriter<S: ?Sized> {
     store: Arc<S>,
-    lock: Arc<Mutex<()>>,
-    seq: Arc<AtomicU64>,
+    queue: Arc<Mutex<SaveQueue<S>>>,
 }
 
 impl<S: ?Sized + Send + Sync + 'static> CoalescedWriter<S> {
     pub(super) fn new(store: Arc<S>) -> Self {
         Self {
             store,
-            lock: Arc::new(Mutex::new(())),
-            seq: Arc::new(AtomicU64::new(0)),
+            queue: Arc::new(Mutex::new(SaveQueue {
+                pending: None,
+                scheduled: false,
+            })),
         }
     }
 
@@ -36,54 +44,127 @@ impl<S: ?Sized + Send + Sync + 'static> CoalescedWriter<S> {
         Arc::clone(&self.store)
     }
 
-    pub(super) fn enqueue<M, F>(&self, superseded: M, save: F) -> Task<M>
-    where
-        M: Send + 'static,
-        F: FnOnce(&S) -> M + Send + 'static,
-    {
+    pub(super) fn enqueue(
+        &self,
+        save: impl FnOnce(&S) -> Message + Send + 'static,
+        on_error: impl Fn(sought_fs::WorkerError) -> Message + Copy + Send + 'static,
+    ) -> Task<Message> {
+        let mut state = self.queue.lock().unwrap();
+        state.pending = Some(Box::new(save));
+        if state.scheduled {
+            return Task::none();
+        }
+
+        let (tx, rx) = iced::futures::channel::oneshot::channel();
+        let queue = Arc::clone(&self.queue);
         let store = Arc::clone(&self.store);
-        let lock = Arc::clone(&self.lock);
-        let seq_counter = Arc::clone(&self.seq);
-        let my_seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
-        spawn_blocking(move || {
-            let _guard = lock.lock().unwrap();
-            if seq_counter.load(Ordering::Acquire) > my_seq {
-                return superseded;
+        let admitted = sought_fs::spawn_worker(sought_fs::WorkerLane::Persistence, move || {
+            let mut result = None;
+            loop {
+                let next = {
+                    let mut state = queue.lock().unwrap();
+                    let next = state.pending.take();
+                    if next.is_none() {
+                        state.scheduled = false;
+                    }
+                    next
+                };
+                let Some(next) = next else {
+                    break;
+                };
+                result = Some(sought_fs::run_worker_job(|| next(&store)).unwrap_or_else(on_error));
             }
-            save(&store)
-        })
+            if let Some(result) = result {
+                let _ = tx.send(result);
+            }
+        });
+        match admitted {
+            Ok(job) => {
+                state.scheduled = true;
+                // Persistence must continue if the screen that requested it goes away.
+                job.detach();
+                Task::future(await_worker_response(rx, on_error))
+            }
+            // The pending snapshot is still present. A later enqueue can submit work again.
+            Err(error) => Task::done(on_error(error)),
+        }
     }
 }
 
-pub(super) fn spawn_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Task<T> {
+async fn await_worker_response<T>(
+    rx: iced::futures::channel::oneshot::Receiver<T>,
+    on_error: impl FnOnce(sought_fs::WorkerError) -> T,
+) -> T {
+    rx.await.unwrap_or_else(|_| on_error(sought_fs::WorkerError::NoResponse))
+}
+
+pub(super) fn worker_task<T: Send + 'static>(
+    lane: sought_fs::WorkerLane,
+    work: impl FnOnce() -> T + Send + 'static,
+    on_error: impl FnOnce(sought_fs::WorkerError) -> T + Send + 'static,
+) -> Task<T> {
     Task::future(async move {
         let (tx, rx) = iced::futures::channel::oneshot::channel();
-        sought_fs::spawn_worker(move || {
-            let _ = tx.send(f());
-        });
-        rx.await.expect("background task panicked")
+        let result = match sought_fs::spawn_worker(lane, move || {
+            let _ = tx.send(sought_fs::run_worker_job(work));
+        }) {
+            Ok(_job) => await_worker_response(rx, Err).await,
+            Err(error) => Err(error),
+        };
+        result.unwrap_or_else(on_error)
     })
 }
 
-pub(super) fn spawn_blocking_stream<T: Send + 'static>(
-    f: impl FnOnce(iced::futures::channel::mpsc::UnboundedSender<T>) + Send + 'static,
-) -> Task<T> {
-    let (tx, rx) = iced::futures::channel::mpsc::unbounded();
-    std::thread::spawn(move || {
-        f(tx);
-    });
-    Task::stream(rx)
+pub(super) fn spawn_blocking(f: impl FnOnce() -> Message + Send + 'static) -> Task<Message> {
+    spawn_blocking_with_failure(f, Message::BackgroundTaskFailed)
+}
+
+pub(super) fn spawn_blocking_with_failure(
+    f: impl FnOnce() -> Message + Send + 'static,
+    failed: impl FnOnce(sought_fs::WorkerError) -> Message + Send + 'static,
+) -> Task<Message> {
+    worker_task(sought_fs::WorkerLane::Interactive, f, failed)
+}
+
+fn spawn_blocking_stream(
+    work: impl FnOnce(iced::futures::channel::mpsc::Sender<Message>) + Send + 'static,
+    finished: Message,
+    failed: impl Fn(sought_fs::WorkerError) -> Message + Copy + Send + 'static,
+) -> Task<Message> {
+    use iced::futures::{SinkExt, StreamExt, executor::block_on, stream};
+
+    Task::stream(stream::once(async move {
+        let (mut tx, rx) = iced::futures::channel::mpsc::channel(4);
+        match sought_fs::spawn_worker(sought_fs::WorkerLane::Stream, move || {
+            let sender = tx.clone();
+            let terminal = match sought_fs::run_worker_job(|| work(sender)) {
+                Ok(()) => finished,
+                Err(error) => failed(error),
+            };
+            let _ = block_on(tx.send(terminal));
+        }) {
+            Ok(job) => rx.map(move |message| {
+                let _keep_alive = &job;
+                message
+            }).left_stream(),
+            Err(error) => stream::iter([failed(error)]).right_stream(),
+        }
+    }).flatten())
 }
 
 impl Sought {
     pub(super) fn load_all_initial_tabs(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
         for side in [Side::Left, Side::Right] {
-            let tab_targets: Vec<(u64, PathBuf)> = self
-                .panel_tabs(side)
-                .tabs
-                .iter()
-                .map(|t| (t.id, t.cwd.clone()))
+            let group = self.panel_tabs(side);
+            let active = group.active_tab();
+            if active.has_unavailable_location() {
+                let mode = LoadMode::History { index: active.history.index };
+                tasks.push(self.start_saved_navigation(side, active.saved_location(), mode));
+            }
+            let tab_targets: Vec<(u64, PathBuf)> = self.panel_tabs(side).tabs.iter()
+                .filter(|tab| !tab.has_unavailable_location())
+                .map(|tab| (tab.id, tab.cwd.clone()))
                 .collect();
             for (tab_id, target) in tab_targets {
                 tasks.push(self.start_load_tab(side, tab_id, target, LoadMode::Navigate));
@@ -129,6 +210,13 @@ impl Sought {
     }
 
     pub(super) fn on_tab_activated(&mut self, side: Side) -> Task<Message> {
+        let tab = self.panel_tabs(side).active_tab();
+        if tab.has_unavailable_location() {
+            let mode = LoadMode::History { index: tab.history.index };
+            let task = self.start_saved_navigation(side, tab.saved_location(), mode);
+            self.sync_watches();
+            return task;
+        }
         let (tab_id, target, is_stale) = {
             let tab = self.panel_tabs(side).active_tab();
             (tab.id, tab.cwd.clone(), tab.stale)
@@ -155,61 +243,36 @@ impl Sought {
         task
     }
 
-    pub(super) fn start_load_tab(
-        &mut self,
-        side: Side,
-        tab_id: u64,
-        target: PathBuf,
-        mode: LoadMode,
-    ) -> Task<Message> {
-        let Some(tab) = self.panel_tabs(side).find_tab(tab_id) else {
-            return Task::none();
-        };
-        let fs = if tab.has_elevated_read_for(&target)
-            && let Some(elev_fs) = self.elevation.manager.active_elevated_fs()
-        {
-            elev_fs
-        } else {
-            Arc::clone(&tab.fs)
-        };
-        self.start_load_tab_with_fs(side, tab_id, fs, target, mode)
-    }
-
-    pub(super) fn start_load_tab_with_fs(
-        &mut self,
-        side: Side,
-        tab_id: u64,
-        fs: Arc<dyn sought_fs::FileSystem>,
-        target: PathBuf,
-        mode: LoadMode,
-    ) -> Task<Message> {
-        let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) else {
-            return Task::none();
-        };
-        let generation = tab.begin_load();
-        let sort = tab.sort;
-
-        spawn_blocking(move || {
-            let result = fs.read_directory_unsorted(&target).map(|mut entries| {
-                sort_entries_by(&mut entries, sort);
-                LoadedDirectory::from(entries)
-            });
-            Message::DirectoryLoaded {
-                side,
-                tab_id,
-                generation,
-                target,
-                mode,
-                result,
-            }
-        })
-    }
-
     pub(super) fn start_load_active(
         &mut self,
         side: Side,
         target: PathBuf,
         mode: LoadMode,
+    ) -> Task<Message> {
+        self.start_load_active_on(side, target, mode, None)
+    }
+
+    /// Drive targets and resolvable local history entries can leave a placeholder tab.
+    pub(super) fn start_load_local_active(
+        &mut self,
+        side: Side,
+        target: PathBuf,
+        mode: LoadMode,
+    ) -> Task<Message> {
+        if self.panel_tabs(side).active_tab().navigation.current.is_some() {
+            return self.start_saved_navigation(side, sought_config::SavedLocation::local(&target), mode);
+        }
+        let group = self.panel_tabs(side);
+        let provider = group.active_tab().has_unavailable_location().then(|| group.local_fs());
+        self.start_load_active_on(side, target, mode, provider)
+    }
+
+    fn start_load_active_on(
+        &mut self,
+        side: Side,
+        target: PathBuf,
+        mode: LoadMode,
+        provider: Option<Arc<dyn sought_fs::FileSystem>>,
     ) -> Task<Message> {
         let is_dir_change = matches!(
             mode,
@@ -226,13 +289,17 @@ impl Sought {
             self.console.clear_context();
         }
         let tab_id = self.panel_tabs(side).active_tab().id;
-        self.start_load_tab(side, tab_id, target, mode)
+        self.start_load_tab_on(side, tab_id, target, mode, provider)
     }
 
     /// Schedule one viewport at a time. When it finishes, update checks the latest viewport again.
     pub(super) fn update_viewport_icons(&mut self, side: Side) -> Task<Message> {
         let tab = self.panel_tabs(side).active_tab();
-        if tab.loading || tab.is_empty() {
+        use super::ListingStatus;
+        if tab.is_empty()
+            || matches!(tab.listing_status, ListingStatus::Stale | ListingStatus::Unavailable)
+            || (tab.loading && tab.listing_status != ListingStatus::Partial)
+        {
             return Task::none();
         }
 
@@ -303,7 +370,7 @@ impl Sought {
                 None | Some("application/x-executable")
             ) && !tab.icon_work.sniffed_paths.contains(&entry.path)
             {
-                let executable = entry.attr_text.starts_with('-') && entry.attr_text.contains('x');
+                let executable = entry.flags.executable;
                 pending_files.push((entry.path.clone(), entry.display_file_name(), executable));
             }
         }
@@ -319,12 +386,14 @@ impl Sought {
         work.in_flight = true;
 
         spawn_blocking_stream(move |tx| {
+            use iced::futures::{SinkExt, executor::block_on};
             let emit =
                 |mimes: Vec<(PathBuf, String)>, sniffed: Vec<PathBuf>, icons: ResolvedIcons| {
                     if !cancel.load(Ordering::Relaxed)
+                        && !tx.is_closed()
                         && (!icons.is_empty() || !mimes.is_empty() || !sniffed.is_empty())
                     {
-                        let _ = tx.unbounded_send(Message::MimeAndIconsReady {
+                        let _ = block_on(tx.clone().send(Message::MimeAndIconsReady {
                             side,
                             tab_id,
                             generation,
@@ -332,7 +401,7 @@ impl Sought {
                             sniffed,
                             icon_size,
                             icons,
-                        });
+                        }));
                     }
                 };
 
@@ -341,7 +410,7 @@ impl Sought {
             let mut sniff_candidates = Vec::new();
             let mut resolved_sniffed = Vec::new();
             for (path, name, executable) in pending_files {
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) || tx.is_closed() {
                     return;
                 }
                 if let Some(mime) = detect_mime_from_bytes(&name, None, false, false) {
@@ -365,7 +434,7 @@ impl Sought {
 
             // Keep each native call short, especially AppKit batches dispatched to the main thread.
             for entries in platform_entries.chunks(NATIVE_ICON_BATCH_SIZE) {
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) || tx.is_closed() {
                     return;
                 }
                 emit(
@@ -379,11 +448,16 @@ impl Sought {
             let mut phase2_mime_names = Vec::new();
             let mut phase2_sniffed = Vec::new();
             let mut last_flush = Instant::now();
+            let context = sought_fs::RequestContext::new(
+                sought_fs::RequestIntent::Background,
+                sought_fs::ResourceLimits::default(),
+            )
+            .with_cancellation(Arc::clone(&cancel));
             for (path, name, executable) in sniff_candidates {
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) || tx.is_closed() {
                     return;
                 }
-                if let Some(mime) = fs.detect_mime(&path, &name, false, executable)
+                if let Some(mime) = fs.detect_mime_background(&path, &name, executable, &context)
                     && !(executable && mime == "application/x-executable")
                 {
                     phase2_mime_names.push(mime.clone());
@@ -407,12 +481,16 @@ impl Sought {
                 phase2_sniffed,
                 resolver.resolve_mimes(&phase2_mime_names),
             );
-        })
-        .chain(Task::done(Message::ViewportIconsFinished {
+        }, Message::ViewportIconsFinished {
             side,
             tab_id,
             generation,
-        }))
+        }, move |error| Message::ViewportIconsFailed {
+            side,
+            tab_id,
+            generation,
+            error,
+        })
     }
 
     pub(super) fn apply_resolved_icons(&mut self, icons: ResolvedIcons) {
@@ -444,18 +522,18 @@ impl Sought {
             right: self.right.to_session(),
             command_history: self.console.history.clone(),
         };
-        self.session_writer
-            .enqueue(Message::SessionSaved(Ok(())), move |store| {
-                Message::SessionSaved(store.save(&session))
-            })
+        self.session_writer.enqueue(
+            move |store| Message::SessionSaved(store.save(&session)),
+            |error| Message::SessionSaved(Err(error.to_string())),
+        )
     }
 
     pub(super) fn persist_config(&self) -> Task<Message> {
         let config = self.config.clone();
-        self.config_writer
-            .enqueue(Message::ConfigSaved(Ok(())), move |store| {
-                Message::ConfigSaved(store.save(&config))
-            })
+        self.config_writer.enqueue(
+            move |store| Message::ConfigSaved(store.save(&config)),
+            |error| Message::ConfigSaved(Err(error.to_string())),
+        )
     }
 
     pub(super) fn refresh_config_warnings(&self) -> Task<Message> {
@@ -499,35 +577,33 @@ impl Sought {
     }
 
     pub(super) fn history_back(&mut self, side: Side) -> Task<Message> {
-        let target = self.panel_tabs(side).active_tab().history.back_target();
-        if let Some((index, path)) = target {
-            self.start_load_active(side, path, LoadMode::History { index })
-        } else {
-            Task::none()
-        }
+        let index = self.panel_tabs(side).active_tab().history.saved_back();
+        index.map_or_else(Task::none, |index| self.history_jump(side, index))
     }
 
     pub(super) fn history_forward(&mut self, side: Side) -> Task<Message> {
-        let target = self.panel_tabs(side).active_tab().history.forward_target();
-        if let Some((index, path)) = target {
-            self.start_load_active(side, path, LoadMode::History { index })
-        } else {
-            Task::none()
-        }
+        let index = self.panel_tabs(side).active_tab().history.saved_forward();
+        index.map_or_else(Task::none, |index| self.history_jump(side, index))
     }
 
     pub(super) fn history_jump(&mut self, side: Side, index: usize) -> Task<Message> {
-        let target = self.panel_tabs(side).active_tab().history.entry_target(index);
-        if let Some(path) = target {
-            self.start_load_active(side, path, LoadMode::History { index })
-        } else {
-            Task::none()
-        }
+        let target = self.panel_tabs(side).active_tab().history.saved_entry(index).cloned();
+        target.map_or_else(Task::none, |target| self.start_saved_navigation(side, target, LoadMode::History { index }))
     }
 
     pub(super) fn go_up_active(&mut self) -> Task<Message> {
         let side = self.active;
+        if let Some(task) = self.pop_mount(side) {
+            return task;
+        }
         let panel = self.active_panel();
+        if let Some(location) = &panel.navigation.current {
+            let Ok((parent, name)) = location.live.mount.split_parent_and_name(&panel.cwd) else {
+                return Task::none();
+            };
+            let select_name = Some(name.to_string_lossy().into_owned());
+            return self.start_load_active(side, parent.to_owned(), LoadMode::GoUp { select_name });
+        }
         let Some(parent) = panel.cwd.parent().map(PathBuf::from) else {
             return Task::none();
         };
@@ -540,154 +616,48 @@ impl Sought {
 
     pub(super) fn enter_selected(&mut self) -> Task<Message> {
         let side = self.active;
-        let (entry, fs) = {
-            let panel = self.active_panel();
-            (panel.cursor_entry().cloned(), Arc::clone(&panel.fs))
-        };
-
-        let Some(entry) = entry else {
+        let Some(entry) = self.active_panel().cursor_entry().cloned() else {
             return Task::none();
         };
-
         if entry.kind == EntryKind::Parent {
             return self.go_up_active();
         } else if entry.kind.is_dir_like() {
             return self.start_load_active(side, entry.path, LoadMode::Navigate);
         }
 
-        if let Some(local_path) = fs.local_path(&entry.path) {
-            let launcher = Arc::clone(&self.launcher);
-            return spawn_blocking(move || Message::LaunchFinished(launcher.view_file(&local_path)));
-        }
-
-        self.active_panel_mut().error =
-            Some("Opening files on a non-local filesystem is not supported yet".into());
-        Task::none()
+        self.open_entry_layer(entry.path, false)
     }
 
-    pub(super) fn handle_directory_loaded(
-        &mut self,
-        side: Side,
-        tab_id: u64,
-        generation: u64,
-        target: PathBuf,
-        mode: LoadMode,
-        result: Result<LoadedDirectory, FsError>,
-    ) -> Task<Message> {
-        let case_mode = self.config.file_browsing.quick_filter_case_sensitivity;
-        let fallback_h = self.fallback_viewport_height();
-        let is_active_tab = self.panel_tabs(side).active_tab().id == tab_id;
-
-        let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) else {
-            return Task::none();
-        };
-        if tab.generation != generation {
-            return Task::none();
-        }
-
-        match result {
-            Ok(entries) => {
-                let session_dirty = match &mode {
-                    LoadMode::Navigate | LoadMode::GoUp { .. } => tab.cwd != target,
-                    LoadMode::History { index } => tab.cwd != target || tab.history.index != *index,
-                    LoadMode::Reload { .. } => false,
-                };
-                let scroll_kind = match &mode {
-                    LoadMode::Navigate | LoadMode::History { .. } => 1u8,
-                    LoadMode::GoUp { .. } => 2u8,
-                    LoadMode::Reload {
-                        scroll_into_view: true,
-                        ..
-                    } => 2u8,
-                    LoadMode::Reload {
-                        scroll_into_view: false,
-                        ..
-                    } => 0u8,
-                };
-                tab.apply_loaded(target, entries, mode, case_mode);
-                let needs_follow_up_reload = tab.reload_pending;
-                tab.reload_pending = false;
-                let follow_up_target = needs_follow_up_reload.then(|| tab.cwd.clone());
-                let scroll_task = if is_active_tab {
-                    if scroll_kind != 0 {
-                        self.suppress_hover_cursor();
-                    }
-                    let tab = self.panel_tabs_mut(side).find_tab_mut(tab_id).unwrap();
-                    match scroll_kind {
-                        1 => tab.scroll_to_top(),
-                        2 => tab.scroll_cursor_into_view(fallback_h),
-                        _ => Task::none(),
-                    }
-                } else {
-                    Task::none()
-                };
-
-                let mut tasks = vec![scroll_task];
-                if session_dirty {
-                    tasks.push(self.persist_session());
-                }
-                if is_active_tab {
-                    self.sync_watches();
-                }
-                if let Some(reload_target) = follow_up_target {
-                    tasks.push(self.start_load_tab(
-                        side,
-                        tab_id,
-                        reload_target,
-                        LoadMode::Reload {
-                            select_name: None,
-                            scroll_into_view: false,
-                            preserve_error: true,
-                        },
-                    ));
-                }
-                Task::batch(tasks)
-            }
-            Err(err) => {
-                tab.loading = false;
-                tab.error = Some(err.to_string());
-                let is_user_nav = !matches!(mode, LoadMode::Reload { .. });
-                if err.is_permission_denied() && is_user_nav && is_active_tab {
-                    let summary = format!(
-                        "Opening '{}' requires elevated privileges (read access will be granted for this folder subtree in this tab).",
-                        target.display()
-                    );
-                    return self.prompt_elevation(
-                        super::elevation::PendingElevation::BrowseDir {
-                            side,
-                            tab_id,
-                            target,
-                            mode,
-                        },
-                        summary,
-                        &err,
-                    );
-                }
-                Task::none()
-            }
-        }
+    pub(super) fn can_retry_local_create(&self, side: Side, tab_id: u64, origin: &Arc<dyn sought_fs::FileSystem>, target: &Path) -> bool {
+        self.panel_tabs(side).find_tab(tab_id).is_some_and(|tab| {
+            Arc::ptr_eq(&tab.fs, origin) && target.parent() == Some(tab.cwd.as_path())
+                && origin.local_path(target).as_deref() == Some(target)
+        })
     }
 
     pub(super) fn handle_create_dir_finished(
         &mut self,
         side: Side,
         tab_id: u64,
+        target: PathBuf,
         name: String,
-        result: Result<(), FsError>,
+        outcome: (super::message::FsRef, bool, Result<(), FsError>),
     ) -> Task<Message> {
+        let (origin, elevated, result) = outcome;
+        if self.panel_tabs(side).find_tab(tab_id).is_none_or(|tab| !Arc::ptr_eq(&tab.fs, &origin.0)) {
+            return Task::none();
+        }
         match result {
             Ok(()) => {
-                let Some(target) = self
-                    .panel_tabs(side)
-                    .find_tab(tab_id)
-                    .map(|t| t.cwd.clone())
-                else {
+                let Some(parent) = target.parent().filter(|parent| {
+                    self.panel_tabs(side).find_tab(tab_id).is_some_and(|tab| tab.cwd == *parent)
+                }) else {
                     return Task::none();
                 };
                 self.start_load_tab(
                     side,
                     tab_id,
-                    target,
+                    parent.to_path_buf(),
                     LoadMode::Reload {
                         select_name: Some(name),
                         scroll_into_view: true,
@@ -696,17 +666,14 @@ impl Sought {
                 )
             }
             Err(err) => {
-                let cwd = self.panel_tabs(side).find_tab(tab_id).map(|t| t.cwd.clone());
                 if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) {
                     tab.error = Some(err.to_string());
                 }
-                if err.is_permission_denied()
-                    && let Some(cwd) = cwd
-                {
-                    let target = cwd.join(&name);
+                if !elevated && err.is_permission_denied() && self.can_retry_local_create(side, tab_id, &origin.0, &target) {
                     let summary = format!("Creating folder '{}' requires elevated privileges.", target.display());
                     return self.prompt_elevation(
                         super::elevation::PendingElevation::CreateDir {
+                            origin,
                             side,
                             tab_id,
                             target,
@@ -727,8 +694,12 @@ impl Sought {
         tab_id: u64,
         target: PathBuf,
         name: String,
-        result: Result<(), FsError>,
+        outcome: (super::message::FsRef, bool, Result<(), FsError>),
     ) -> Task<Message> {
+        let (origin, elevated, result) = outcome;
+        if self.panel_tabs(side).find_tab(tab_id).is_none_or(|tab| !Arc::ptr_eq(&tab.fs, &origin.0)) {
+            return Task::none();
+        }
         match result {
             Ok(()) => {
                 let tab = self.panel_tabs(side).find_tab(tab_id);
@@ -759,10 +730,11 @@ impl Sought {
                 if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) {
                     tab.error = Some(err.to_string());
                 }
-                if err.is_permission_denied() {
+                if !elevated && err.is_permission_denied() && self.can_retry_local_create(side, tab_id, &origin.0, &target) {
                     let summary = format!("Creating file '{}' requires elevated privileges.", target.display());
                     return self.prompt_elevation(
                         super::elevation::PendingElevation::CreateFile {
+                            origin,
                             side,
                             tab_id,
                             target,
@@ -775,5 +747,88 @@ impl Sought {
                 Task::none()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+    use iced::futures::{executor::block_on, StreamExt};
+    use std::sync::mpsc;
+
+    #[test]
+    fn dropped_worker_response_becomes_a_typed_error() {
+        let (tx, rx) = iced::futures::channel::oneshot::channel::<Result<(), sought_fs::WorkerError>>();
+        drop(tx);
+        assert_eq!(
+            block_on(await_worker_response(rx, Err)),
+            Err(sought_fs::WorkerError::NoResponse)
+        );
+    }
+
+    #[test]
+    fn a_slow_persistence_job_retains_the_latest_snapshot() {
+        let timeout = Duration::from_secs(5);
+        let store = Arc::new(Mutex::new(Vec::new()));
+        let writer = CoalescedWriter::new(Arc::clone(&store));
+        let (writing_tx, writing_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (saved_tx, saved_rx) = mpsc::channel();
+        let on_error = |error: sought_fs::WorkerError| Message::SessionSaved(Err(error.to_string()));
+        let first = writer.enqueue(move |store| {
+            writing_tx.send(()).unwrap();
+            release_rx.recv_timeout(timeout).unwrap();
+            store.lock().unwrap().push(0);
+            Message::SessionSaved(Ok(()))
+        }, on_error);
+        writing_rx.recv_timeout(timeout).unwrap();
+
+        // More submissions than the persistence lane could have queued separately.
+        for value in 1..64 {
+            drop(writer.enqueue(move |store| {
+                store.lock().unwrap().push(value);
+                Message::SessionSaved(Ok(()))
+            }, on_error));
+        }
+        drop(writer.enqueue(move |store| {
+            store.lock().unwrap().push(64);
+            saved_tx.send(()).unwrap();
+            Message::SessionSaved(Ok(()))
+        }, on_error));
+
+        drop(first);
+        release_tx.send(()).unwrap();
+        saved_rx.recv_timeout(timeout).unwrap();
+        assert_eq!(*store.lock().unwrap(), vec![0, 64]);
+    }
+
+    #[test]
+    fn dropping_a_full_stream_wakes_its_producer() {
+        use iced::futures::SinkExt;
+
+        let (begin_tx, begin_rx) = mpsc::channel();
+        let (filled_tx, filled_rx) = mpsc::channel();
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let message = || Message::SessionSaved(Ok(()));
+        let task = spawn_blocking_stream(move |mut tx| {
+            block_on(tx.send(message())).unwrap();
+            begin_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            loop {
+                match tx.try_send(message()) {
+                    Ok(()) => {}
+                    Err(err) if err.is_full() => break,
+                    Err(_) => panic!("receiver closed before backpressure"),
+                }
+            }
+            filled_tx.send(()).unwrap();
+            let closed = block_on(tx.send(message())).is_err();
+            closed_tx.send(closed).unwrap();
+        }, message(), Message::BackgroundTaskFailed);
+        let mut stream = iced_runtime::task::into_stream(task).unwrap();
+        assert!(block_on(stream.next()).is_some());
+        begin_tx.send(()).unwrap();
+        filled_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(stream);
+        assert!(closed_rx.recv_timeout(Duration::from_secs(5)).unwrap());
     }
 }

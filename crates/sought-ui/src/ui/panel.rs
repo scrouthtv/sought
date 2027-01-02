@@ -1,9 +1,9 @@
-use crate::app::{DriveState, Message, Side, TabGroup, FILTER_INPUT_ID};
+use crate::app::{DriveState, Message, QuickFilterMode, Side, TabGroup, FILTER_INPUT_ID};
 use crate::icons::IconSet;
 use crate::theme::{
-    col_header_style, console_input_style, divider_style, drive_bar_style, drive_button_style,
-    flat_button_style, menu_dropdown_style, panel_frame_style, panel_header_style,
-    row_container_style, tab_bar_style, tab_item_style, to_color,
+    col_header_style, divider_style, drive_bar_style, drive_button_style, filter_input_style,
+    filter_toggle_button_style, flat_button_style, menu_dropdown_style, panel_frame_style,
+    panel_header_style, row_container_style, tab_bar_style, tab_item_style, to_color,
 };
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
@@ -12,8 +12,8 @@ use iced::widget::{
 };
 use iced::{font, mouse, Element, Font, Length, Padding};
 use sought_config::{
-    BreadcrumbSeparator, FileBrowsingConfig, FontSpec, ResizableColumn, MAX_FONT_SIZE,
-    MIN_FONT_SIZE,
+    BreadcrumbSeparator, FileBrowsingConfig, FontSpec, QuickFilterCase, ResizableColumn,
+    MAX_FONT_SIZE, MIN_FONT_SIZE,
 };
 use sought_drives::format_drive_tooltip;
 use sought_fs::{EntryKind, SortKey, SortOrder, SortSpec};
@@ -323,13 +323,28 @@ pub fn view_panel<'a>(
         BreadcrumbSeparator::OsSpecific => panel.fs.path_separator(),
     };
     let mut crumb_row = row![].spacing(1).align_y(Vertical::Center);
-    for (idx, (label, target)) in crumbs.iter().enumerate() {
-        if idx > 1 {
+    let mut mounted_segment = false;
+    let separator = || text(sep).size(FONT_SIZE - 1.0).color(to_color(palette.muted_fg));
+    if let Some(location) = &panel.navigation.current {
+        for (label, target) in location.breadcrumbs() {
+            if mounted_segment {
+                crumb_row = crumb_row.push(separator());
+            }
             crumb_row = crumb_row.push(
-                text(sep)
-                    .size(FONT_SIZE - 1.0)
-                    .color(to_color(palette.muted_fg)),
+                button(text(label).size(FONT_SIZE).wrapping(text::Wrapping::None))
+                    .padding(Padding::from([2, 4]))
+                    .style(flat_button_style(palette))
+                    .on_press(Message::MountedBreadcrumbClicked(side, target)),
             );
+            mounted_segment = true;
+        }
+    }
+    for (idx, (label, target)) in crumbs.iter().enumerate() {
+        if panel.navigation.current.as_ref().is_some_and(|location| location.live.mount.root().path == *target) {
+            continue;
+        }
+        if mounted_segment || idx > 1 {
+            crumb_row = crumb_row.push(separator());
         }
         crumb_row = crumb_row.push(
             button(
@@ -495,8 +510,14 @@ pub fn view_panel<'a>(
         let is_selected = idx == panel.cursor;
         let is_marked = panel.marked.contains(&entry.path);
         let is_cut = cut_paths.is_some_and(|set| set.contains(&entry.path));
+        let is_search_dimmed = active
+            && panel.filter_active
+            && panel.filter_mode == QuickFilterMode::Search
+            && !panel.filter.is_empty()
+            && entry.kind != EntryKind::Parent
+            && !panel.is_search_match(idx);
         let is_alt = idx % 2 == 1;
-        let row_fg = if is_cut {
+        let row_fg = if is_cut || is_search_dimmed {
             Some(to_color(palette.muted_fg))
         } else {
             None
@@ -653,47 +674,158 @@ pub fn view_panel<'a>(
     .on_enter(Message::PanelBodyHovered(side))
     .on_exit(Message::PanelBodyHoverLeft(side));
 
-    let list_area: Element<'a, Message> = if active && panel.filter_active {
-        let count_label = format!("{}/{}", panel.filtered_count(), panel.total_count());
-        let filter_bar = container(
+    let filter_bar: Option<Element<'a, Message>> = if active && panel.filter_active {
+        let is_search = panel.filter_mode == QuickFilterMode::Search;
+        let placeholder = if panel.filter_regex {
+            if is_search {
+                "Search regex..."
+            } else {
+                "Filter regex..."
+            }
+        } else if is_search {
+            "Type to search (*, ?)..."
+        } else {
+            "Type to filter (*, ?)..."
+        };
+
+        let raw_input = text_input(placeholder, &panel.filter)
+            .id(FILTER_INPUT_ID)
+            .on_input(Message::FilterChanged)
+            .size(FONT_SIZE)
+            .padding(Padding::from([3, 6]))
+            .style(filter_input_style(palette, panel.filter_regex_error.is_some()));
+
+        let input_widget: Element<'a, Message> = if let Some(err) = &panel.filter_regex_error {
+            tooltip(
+                raw_input,
+                container(
+                    text(format!("Invalid regex: {err}"))
+                        .size(FONT_SIZE - 1.5)
+                        .color(to_color(palette.danger_fg)),
+                )
+                .padding(Padding::from([4, 8]))
+                .style(menu_dropdown_style(palette)),
+                tooltip::Position::Top,
+            )
+            .into()
+        } else {
+            raw_input.into()
+        };
+
+        let shortcut_label = if cfg!(target_os = "macos") {
+            "⌘S"
+        } else {
+            "Ctrl+S"
+        };
+        let (mode_label, mode_tip) = if is_search {
+            ("Search", format!("Switch to Filter ({shortcut_label})"))
+        } else {
+            ("Filter", format!("Switch to Search ({shortcut_label})"))
+        };
+        let mode_btn = tooltip(
+            button(text(mode_label).size(FONT_SIZE - 1.5))
+                .padding(Padding::from([2, 6]))
+                .style(filter_toggle_button_style(palette, !is_search))
+                .on_press(Message::FilterToggleMode),
+            container(text(mode_tip).size(FONT_SIZE - 1.5))
+                .padding(Padding::from([4, 8]))
+                .style(menu_dropdown_style(palette)),
+            tooltip::Position::Top,
+        );
+
+        let regex_btn = tooltip(
+            button(text(".*").size(FONT_SIZE - 1.5))
+                .padding(Padding::from([2, 6]))
+                .style(filter_toggle_button_style(palette, panel.filter_regex))
+                .on_press(Message::FilterToggleRegex),
+            container(
+                text(if panel.filter_regex {
+                    "Regular expression: On"
+                } else {
+                    "Regular expression: Off"
+                })
+                .size(FONT_SIZE - 1.5),
+            )
+            .padding(Padding::from([4, 8]))
+            .style(menu_dropdown_style(palette)),
+            tooltip::Position::Top,
+        );
+
+        let (case_label, case_tip, case_active) = match panel.filter_case_mode {
+            QuickFilterCase::Insensitive => ("aa", "Case: Insensitive (click to cycle)", false),
+            QuickFilterCase::Smart => ("Aa", "Case: Smart (click to cycle)", true),
+            QuickFilterCase::Sensitive => ("AA", "Case: Sensitive (click to cycle)", true),
+        };
+        let case_btn = tooltip(
+            button(text(case_label).size(FONT_SIZE - 1.5))
+                .padding(Padding::from([2, 6]))
+                .style(filter_toggle_button_style(palette, case_active))
+                .on_press(Message::FilterCycleCase),
+            container(text(case_tip).size(FONT_SIZE - 1.5))
+                .padding(Padding::from([4, 8]))
+                .style(menu_dropdown_style(palette)),
+            tooltip::Position::Top,
+        );
+
+        let (count_label, no_matches) = if is_search {
+            if panel.filter.is_empty() {
+                (format!("{}", panel.total_count()), false)
+            } else {
+                let (cur, total) = panel.search_match_position();
+                (format!("{cur}/{total}"), total == 0)
+            }
+        } else {
+            let count = panel.filtered_count();
+            (
+                format!("{count}/{}", panel.total_count()),
+                !panel.filter.is_empty() && count == 0,
+            )
+        };
+        let count_color = if no_matches {
+            to_color(palette.danger_fg)
+        } else {
+            to_color(palette.muted_fg)
+        };
+
+        let bar = container(
             row![
-                text("Filter:")
-                    .size(FONT_SIZE - 1.0)
-                    .color(to_color(palette.muted_fg)),
-                text_input("Type to filter (* wildcard)...", &panel.filter)
-                    .id(FILTER_INPUT_ID)
-                    .on_input(Message::FilterChanged)
-                    .size(FONT_SIZE)
-                    .padding(Padding::from([3, 6]))
-                    .style(console_input_style(palette)),
+                input_widget,
+                mode_btn,
+                regex_btn,
+                case_btn,
                 text(count_label)
                     .size(FONT_SIZE - 1.5)
-                    .color(to_color(palette.muted_fg)),
+                    .color(count_color),
                 button(text("×").size(FONT_SIZE))
                     .padding(Padding::from([2, 6]))
                     .style(flat_button_style(palette))
                     .on_press(Message::FilterClose),
             ]
-            .spacing(6)
+            .spacing(5)
             .align_y(Vertical::Center),
         )
         .width(Length::Fill)
         .padding(Padding::from([4, 6]))
-        .style(menu_dropdown_style(palette));
+        .style(col_header_style(palette));
 
-        let overlay = container(filter_bar)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_y(Vertical::Bottom)
-            .padding(Padding::from([0, 6]));
-
-        stack![list, overlay].into()
+        Some(bar.into())
     } else {
-        list.into()
+        None
     };
 
     let status_text = if panel.loading {
-        "Loading...".to_string()
+        if panel.listing_status == crate::app::ListingStatus::Partial {
+            format!("Loading… {} items so far", panel.entry_count())
+        } else {
+            "Loading…".to_string()
+        }
+    } else if panel.listing_status != crate::app::ListingStatus::Complete {
+        let status = match panel.listing_status {
+            crate::app::ListingStatus::Unavailable => "Unavailable",
+            crate::app::ListingStatus::Stale => "Stale",
+            _ => "Incomplete",
+        };
+        format!("{status} · {} items", panel.entry_count())
     } else if panel.marked.is_empty() {
         format!("{} items", panel.entry_count())
     } else {
@@ -725,7 +857,15 @@ pub fn view_panel<'a>(
         .push(divider)
         .push(col_headers)
         .push(container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)))
-        .push(list_area)
+        .push(list);
+    if let Some(fbar) = filter_bar {
+        body = body
+            .push(
+                container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)),
+            )
+            .push(fbar);
+    }
+    body = body
         .push(container(Space::new().width(Length::Fill).height(1)).style(divider_style(palette)))
         .push(footer);
 

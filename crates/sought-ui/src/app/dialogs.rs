@@ -105,12 +105,15 @@ impl Sought {
             Task::none()
         } else if self.windows.properties.as_ref().map(|(w, _)| *w) == Some(id) {
             self.windows.properties = None;
+            self.elevation.properties_fs = None;
             Task::none()
         } else if Some(id) == self.windows.options.window {
             self.windows.options.window = None;
             self.windows.options.open_dropdown_count = 0;
             Task::none()
         } else if let Some(previewer) = self.preview.windows.remove(&id) {
+            self.preview.elevation_candidates.remove(&id);
+            self.preview.elevated_windows.remove(&id);
             previewer.cancel();
             self.preview.gestures.detach_window(id);
             Task::none()
@@ -122,11 +125,7 @@ impl Sought {
             }
             Task::none()
         } else if self.active_op.as_ref().map(|a| a.window_id) == Some(id) {
-            if let Some(active) = &self.active_op {
-                self.elevation.invalidate_op(active.op.id());
-                active.op.cancel();
-            }
-            Task::none()
+            self.cancel_active_op()
         } else if id == self.windows.main {
             iced::exit()
         } else {
@@ -248,10 +247,13 @@ impl Sought {
                     let fs = Arc::clone(&self.active_panel().fs);
                     let target = self.active_panel().cwd.join(&name);
                     let create_task = spawn_blocking(move || Message::CreateDirFinished {
+                        origin: super::message::FsRef(Arc::clone(&fs)),
+                        elevated: false,
                         side,
                         tab_id,
                         name,
                         result: fs.create_dir(&target),
+                        target,
                     });
                     return Task::batch([close_task, create_task]);
                 }
@@ -267,6 +269,8 @@ impl Sought {
                     let create_task = spawn_blocking(move || {
                         let result = fs.create_file(&target);
                         Message::CreateFileFinished {
+                            origin: super::message::FsRef(fs),
+                            elevated: false,
                             side,
                             tab_id,
                             target,
@@ -452,6 +456,7 @@ impl Sought {
     pub(super) fn open_properties(&mut self, side: Side, entry: FileEntry) -> Task<Message> {
         self.elevation.properties_meta = super::elevation::PropertiesMetaState::from_entry(&entry);
         let owner_fs = Arc::clone(&self.panel_tabs(side).active_tab().fs);
+        self.elevation.properties_fs = Some(Arc::clone(&owner_fs));
         let owner_path = entry.path.clone();
         let owner_task = spawn_blocking(move || {
             let owner = owner_fs.stat_owner(&owner_path);
@@ -464,7 +469,7 @@ impl Sought {
             let fs = Arc::clone(&self.panel_tabs(side).active_tab().fs);
             let path = entry.path.clone();
             let raw_name = entry.display_file_name();
-            let is_exec = entry.attr_text.starts_with('-') && entry.attr_text.contains('x');
+            let is_exec = entry.flags.executable;
             spawn_blocking(move || {
                 let mime = fs.detect_mime(&path, &raw_name, false, is_exec);
                 Message::PropertiesMimeReady { path, mime }
@@ -502,6 +507,7 @@ impl Sought {
 
     pub(super) fn close_properties(&mut self) -> Task<Message> {
         if let Some((id, _)) = self.windows.properties.take() {
+            self.elevation.properties_fs = None;
             if self.windows.focused == Some(id) {
                 self.windows.focused = Some(self.windows.main);
             }
@@ -622,7 +628,13 @@ impl Sought {
         if prog.is_finished() {
             self.elevation.invalidate_op(op_clone.id());
             self.active_op = None;
-            let has_err = matches!(prog.state, FileOpState::Failed(_));
+            let preserve_notice = matches!(
+                prog.state,
+                FileOpState::Failed(_)
+                    | FileOpState::CompletedWithRetainedSources(_)
+                    | FileOpState::PublicationUnknown { .. }
+                    | FileOpState::CancelledWithPublishedItems { .. }
+            );
             let mut clear_task = Task::none();
             let select_after = match prog.state {
                 FileOpState::Completed => {
@@ -637,13 +649,46 @@ impl Sought {
                     }
                     select_on_complete
                 }
+                FileOpState::CompletedWithRetainedSources(sources) => {
+                    let paths = sources.iter()
+                        .map(|source| format!("'{}'", source.display()))
+                        .collect::<Vec<_>>().join(", ");
+                    self.active_panel_mut().error = Some(format!(
+                        "Move finished with skipped items. Sources retained: {paths}"
+                    ));
+                    None
+                }
+                FileOpState::PublicationUnknown {
+                    destination,
+                    detail,
+                } => {
+                    self.active_panel_mut().error = Some(format!(
+                        "Could not confirm publication of '{}'. Check the destination before retrying. {detail}",
+                        destination.display()
+                    ));
+                    None
+                }
                 FileOpState::Failed(err) => {
                     self.active_panel_mut().error = Some(err);
                     None
                 }
+                FileOpState::CancelledWithPublishedItems { retained_sources } => {
+                    let mut notice =
+                        format!("Cancelled after publishing {} item(s).", prog.files_done);
+                    if !retained_sources.is_empty() {
+                        let paths = retained_sources
+                            .iter()
+                            .map(|source| format!("'{}'", source.display()))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        notice.push_str(&format!(" Move sources retained in {paths}."));
+                    }
+                    self.active_panel_mut().error = Some(notice);
+                    None
+                }
                 FileOpState::Cancelled | FileOpState::Running => None,
             };
-            let reload_task = self.reload_all_tabs(has_err, select_after);
+            let reload_task = self.reload_all_tabs(preserve_notice, select_after);
             return Task::batch([window::close(old_id), reload_task, clear_task]);
         }
 
@@ -662,8 +707,7 @@ impl Sought {
                             return entry.mime_type.clone();
                         }
                         let raw_name = entry.display_file_name();
-                        let is_exec =
-                            entry.attr_text.starts_with('-') && entry.attr_text.contains('x');
+                        let is_exec = entry.flags.executable;
                         fs.detect_mime(&entry.path, &raw_name, false, is_exec)
                     };
                     let src_mime = resolve_entry(&conflict.src, icon_src_fs.as_ref());

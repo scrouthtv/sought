@@ -4,7 +4,7 @@ use crate::protocol::{
 };
 use sought_fs::{FileSystem, FsError, ReadSeek};
 use std::collections::HashMap;
-use std::io::{Read, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -138,6 +138,10 @@ impl HelperArgs {
         let parent_pid =
             parent_pid.ok_or_else(|| "Missing required --parent-pid argument".to_string())?;
 
+        if parent_pid == 0 {
+            return Err("--parent-pid must be positive".into());
+        }
+
         Ok(Self {
             ipc_endpoint,
             parent_pid,
@@ -263,10 +267,6 @@ pub fn serve_connection<S: ByteStream>(
             Err(_) => break,
         };
 
-        if last_activity.elapsed() >= effective_timeout {
-            break;
-        }
-
         let req = match decode_request(&frame) {
             Ok(r) => r,
             Err(err) => {
@@ -278,8 +278,6 @@ pub fn serve_connection<S: ByteStream>(
             }
         };
 
-        last_activity = Instant::now();
-
         let is_shutdown = matches!(req, Request::Shutdown);
 
         let resp = dispatch_request(
@@ -288,13 +286,20 @@ pub fn serve_connection<S: ByteStream>(
             &mut handles,
             &mut next_handle,
             if one_shot { Duration::ZERO } else { effective_timeout },
-            last_activity,
+            Instant::now(),
         );
 
-        if write_frame(&mut stream, &encode_response(&resp)).is_err() {
+        let payload = encode_response(&resp);
+        let payload = if payload.len() > crate::protocol::MAX_FRAME_LEN {
+            encode_response(&Response::Err(FsError::Other("Elevated response exceeds the frame limit".into())))
+        } else {
+            payload
+        };
+        if write_frame(&mut stream, &payload).is_err() {
             break;
         }
 
+        last_activity = Instant::now();
         if is_shutdown {
             break;
         }
@@ -389,8 +394,8 @@ fn dispatch_request(
                 Err(e) => Response::Err(FsError::Other(e.to_string())),
             }
         }
-        Request::SeekRead { handle, pos } => match handles.get_mut(&handle) {
-            Some(OpenHandle::ReadSeek(r)) => match r.seek(SeekFrom::Start(pos)) {
+        Request::SeekRead { handle, position } => match handles.get_mut(&handle) {
+            Some(OpenHandle::ReadSeek(r)) => match r.seek(position) {
                 Ok(p) => Response::U64(p),
                 Err(e) => Response::Err(FsError::Other(e.to_string())),
             },

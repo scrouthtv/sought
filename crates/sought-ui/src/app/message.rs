@@ -1,5 +1,7 @@
 use super::dnd::DropZones;
+use super::directory::{DirectorySort, DirectoryUpdate};
 use super::panel::LoadedDirectory;
+use super::panel::QuickFilterMode;
 use super::watch::{WatchHandle, WatchKey};
 use crate::dnd::{ExternalDragOutcome, ExternalInboundEvent};
 use crate::icons::ResolvedIcons;
@@ -78,6 +80,7 @@ pub enum LoadMode {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    BackgroundTaskFailed(sought_fs::WorkerError),
     RowClicked(Side, usize),
     RowLeftPressed(Side, usize),
     LeftPointerReleased,
@@ -124,6 +127,8 @@ pub enum Message {
     PropertiesReadonlyToggled(bool),
     ApplyPropertiesPermissions,
     ApplyPropertiesPermissionsFinished {
+        window: window::Id,
+        elevated: bool,
         path: PathBuf,
         mode: Option<u32>,
         readonly: bool,
@@ -135,20 +140,22 @@ pub enum Message {
         status: sought_elevate::ElevationStatus,
     },
     ElevationStatusTick,
-    ElevationStatusRefreshed(sought_elevate::ElevationStatus),
-    PreviewPreflightFinished {
-        fs: FsRef,
-        entry: sought_fs::FileEntry,
-        error: Option<FsError>,
-    },
+    ElevationStatusRefreshed(u64, sought_elevate::ElevationStatus),
     DropElevatedPrivileges,
     ResolvePermissionSingle,
     ResolvePermissionAllForOp,
     ResolvePermissionSkip,
     ResolvePermissionCancel,
-    SetElevationIdleTimeout(u64),
-    SetShowInaccessibleIndicator(bool),
     SortColumnClicked(Side, SortKey),
+    NavigationResolved {
+        side: Side,
+        tab_id: u64,
+        generation: u64,
+        mode: LoadMode,
+        outcome: super::navigation::NavigationOutcome,
+    },
+    MountedBreadcrumbClicked(Side, sought_config::SavedLocation),
+    OpenAsArchive,
     BreadcrumbClicked(Side, PathBuf),
     ToggleHistoryDropdown(Side),
     CloseHistoryDropdown,
@@ -222,7 +229,11 @@ pub enum Message {
         in_terminal: bool,
     },
     CloseCommandHelp,
+    OpenQuickFilter(QuickFilterMode),
     FilterChanged(String),
+    FilterToggleMode,
+    FilterToggleRegex,
+    FilterCycleCase,
     FilterClose,
     CheckInputFocus(window::Id),
     FilterFocusChecked(bool),
@@ -270,6 +281,7 @@ pub enum Message {
     SetOpenFolderOnSingleClick(bool),
     SetAdvanceCursorOnSelect(bool),
     SetAutoRefresh(bool),
+    SetQuickFilterHideNonMatching(bool),
     SetQuickFilterCase(QuickFilterCase),
     SetQuickFilterShortcut(QuickFilterShortcut),
     SetSortIgnoreLeadingDot(bool),
@@ -307,14 +319,13 @@ pub enum Message {
     ReloadActive,
     KeyPressed(Key, Physical, Location, Modifiers),
     // Background task completion messages (never block the UI thread).
-    DirectoryLoaded {
+    DirectoryPage {
         side: Side,
         tab_id: u64,
         generation: u64,
-        target: PathBuf,
-        mode: LoadMode,
-        result: Result<LoadedDirectory, FsError>,
+        update: DirectoryUpdate,
     },
+    DirectorySorted(DirectorySort, Result<LoadedDirectory, sought_fs::WorkerError>),
     MimeAndIconsReady {
         side: Side,
         tab_id: u64,
@@ -323,6 +334,12 @@ pub enum Message {
         sniffed: Vec<PathBuf>,
         icon_size: u16,
         icons: ResolvedIcons,
+    },
+    ViewportIconsFailed {
+        side: Side,
+        tab_id: u64,
+        generation: u64,
+        error: sought_fs::WorkerError,
     },
     ViewportIconsFinished {
         side: Side,
@@ -341,12 +358,17 @@ pub enum Message {
         icons: ResolvedIcons,
     },
     CreateDirFinished {
+        origin: FsRef,
+        elevated: bool,
         side: Side,
         tab_id: u64,
+        target: PathBuf,
         name: String,
         result: Result<(), FsError>,
     },
     CreateFileFinished {
+        origin: FsRef,
+        elevated: bool,
         side: Side,
         tab_id: u64,
         target: PathBuf,

@@ -1,5 +1,5 @@
 use crate::registry::{PreviewContext, PreviewEvent, PreviewInstance, PreviewModule};
-use crate::stream::{read_chunk_sync, run_on_worker};
+use crate::stream::{read_chunk_sync, run_preview_worker};
 use crate::styles::{control_button_style, divider_style, to_color};
 use crate::viewers::text::is_unsafe_display_char;
 use iced::alignment::{Horizontal, Vertical};
@@ -7,12 +7,11 @@ use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::widget::text::Span;
-use iced::widget::{button, column, container, rich_text, row, scrollable, text, Id, Space};
+use iced::widget::{Id, Space, button, column, container, rich_text, row, scrollable, text};
 use iced::{Element, Font, Length, Padding, Task};
-use sought_fs::{format_size, FileEntry};
+use sought_fs::{FileEntry, format_size};
 use sought_theme::{AppPalette, Rgb, SyntaxPalette};
 use std::path::Path;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use two_face::re_exports::syntect::parsing::{
     ParseState, ScopeStack, ScopeStackOp, SyntaxReference, SyntaxSet,
@@ -379,7 +378,6 @@ fn read_and_highlight_task(
     offset: u64,
     mut existing_lexer: Option<LexerState>,
 ) -> Task<PreviewEvent> {
-    let fs = Arc::clone(&ctx.fs);
     let path = ctx.path.clone();
     let ext = ctx
         .path
@@ -390,25 +388,19 @@ fn read_and_highlight_task(
     let mime = ctx.mime.clone();
     let chunk_bytes = (ctx.config.clamped_chunk_size_kb() as usize) * 1024;
     let generation = ctx.generation;
-    let cancel = Arc::clone(&ctx.cancel);
-    run_on_worker(move || {
-        if cancel.load(Ordering::Acquire) {
-            return PreviewEvent::LoadError {
-                generation,
-                message: "Cancelled".to_string(),
-            };
-        }
-
-        let (buf, total_size, eof, _seekable) =
-            match read_chunk_sync(fs.as_ref(), &path, offset, chunk_bytes, &cancel) {
-                Ok(res) => res,
-                Err(message) => {
-                    return PreviewEvent::LoadError {
-                        generation,
-                        message,
-                    };
-                }
-            };
+    let ctx = ctx.clone();
+    run_preview_worker(generation, move || {
+        let crate::stream::Chunk {
+            bytes: buf,
+            total_size,
+            eof,
+            ..
+        } = match read_chunk_sync(&ctx, offset, chunk_bytes) {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                return PreviewEvent::SourceError { generation, error };
+            }
+        };
         let bytes_len = buf.len() as u64;
 
         if existing_lexer.is_none() {

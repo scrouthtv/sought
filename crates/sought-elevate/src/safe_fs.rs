@@ -31,7 +31,7 @@ mod unix_impl {
     use std::ffi::{CStr, CString, OsStr, OsString};
     use std::fs::File;
     use std::io::{self, Read, Write};
-    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::path::{Component, Path, PathBuf};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -300,6 +300,18 @@ mod unix_impl {
             attr_text,
             modified,
             mime_type: None,
+            flags: sought_fs::EntryFlags {
+                readonly,
+                executable: kind == EntryKind::File && mode_raw & 0o111 != 0,
+                hidden: raw_name.starts_with('.'),
+                special: match ft {
+                    libc::S_IFIFO => Some(sought_fs::SpecialKind::Fifo),
+                    libc::S_IFSOCK => Some(sought_fs::SpecialKind::Socket),
+                    libc::S_IFBLK => Some(sought_fs::SpecialKind::BlockDevice),
+                    libc::S_IFCHR => Some(sought_fs::SpecialKind::CharacterDevice),
+                    _ => None,
+                },
+            },
             mode: Some(mode_raw & 0o7777),
             readonly,
             accessible: true,
@@ -309,8 +321,11 @@ mod unix_impl {
     /// Recursively remove directory contents relative to `dir_fd` using `fstatat(AT_SYMLINK_NOFOLLOW)`
     /// and `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`. Symlinks are unlinked directly and
     /// NEVER traversed.
-    fn remove_dir_contents_nofollow(dir_fd: OwnedFd, path_for_err: &Path) -> Result<(), FsError> {
-        let dir_ptr = unsafe { libc::fdopendir(dir_fd.into_raw_fd()) };
+    fn remove_dir_contents_nofollow(dir_fd: OwnedFd, path_for_err: &Path, depth: usize) -> Result<(), FsError> {
+        if depth >= 128 {
+            return Err(FsError::Other(format!("Elevated directory removal depth exceeded at '{}'", path_for_err.display())));
+        }
+        let dir_ptr = unsafe { libc::fdopendir(dir_fd.as_raw_fd()) };
         if dir_ptr.is_null() {
             return Err(FsError::from_io(
                 FsAction::RemoveDir,
@@ -320,6 +335,7 @@ mod unix_impl {
             ));
         }
 
+        std::mem::forget(dir_fd); // fdopendir owns the descriptor only on success.
         let guard = DirGuard(dir_ptr);
         let raw_dir_fd = unsafe { libc::dirfd(guard.0) };
 
@@ -365,7 +381,7 @@ mod unix_impl {
                 }
                 let sub_owned = unsafe { OwnedFd::from_raw_fd(sub_fd) };
                 let sub_path = path_for_err.join(OsString::from_vec(child.as_bytes().to_vec()));
-                remove_dir_contents_nofollow(sub_owned, &sub_path)?;
+                remove_dir_contents_nofollow(sub_owned, &sub_path, depth + 1)?;
                 let rc = unsafe { libc::unlinkat(raw_dir_fd, child.as_ptr(), libc::AT_REMOVEDIR) };
                 if rc != 0 {
                     return Err(FsError::from_io(
@@ -401,7 +417,7 @@ mod unix_impl {
 
         fn read_directory_unsorted(&self, path: &Path) -> Result<Vec<FileEntry>, FsError> {
             let dir_fd = open_dir_nofollow(path, FsAction::ReadDir)?;
-            let dir_ptr = unsafe { libc::fdopendir(dir_fd.into_raw_fd()) };
+            let dir_ptr = unsafe { libc::fdopendir(dir_fd.as_raw_fd()) };
             if dir_ptr.is_null() {
                 return Err(FsError::from_io(
                     FsAction::ReadDir,
@@ -410,6 +426,7 @@ mod unix_impl {
                     io::Error::last_os_error(),
                 ));
             }
+            std::mem::forget(dir_fd);
             let guard = DirGuard(dir_ptr);
             let raw_dir_fd = unsafe { libc::dirfd(guard.0) };
 
@@ -532,7 +549,7 @@ mod unix_impl {
                 ));
             }
             let target_owned = unsafe { OwnedFd::from_raw_fd(target_fd) };
-            remove_dir_contents_nofollow(target_owned, path)?;
+            remove_dir_contents_nofollow(target_owned, path, 0)?;
             let rc = unsafe {
                 libc::unlinkat(parent_fd.as_raw_fd(), leaf.as_ptr(), libc::AT_REMOVEDIR)
             };
@@ -1160,6 +1177,11 @@ mod windows_impl {
             attr_text: win_attr_string(attrs),
             modified,
             mime_type: None,
+            flags: sought_fs::EntryFlags {
+                readonly,
+                hidden: attrs & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN != 0,
+                ..Default::default()
+            },
             mode: None,
             readonly,
             accessible: true,
@@ -1389,13 +1411,13 @@ mod windows_impl {
                 .and_then(|n| u32::try_from(n).ok())
                 .ok_or_else(|| FsError::Other("Destination filename too long".into()))?;
             let header_size = std::mem::offset_of!(RenameInfoLayout, file_name);
-            let total_bytes = header_size + name_bytes as usize;
+            let total_bytes = (header_size + name_bytes as usize).max(std::mem::size_of::<RenameInfoLayout>());
             let words = total_bytes.div_ceil(std::mem::size_of::<u64>());
             let mut buf = vec![0u64; words];
             let raw_ptr = buf.as_mut_ptr().cast::<u8>();
             unsafe {
                 let header = raw_ptr.cast::<RenameInfoLayout>();
-                (*header).replace_if_exists = 0;
+                (*header).replace_if_exists = 1;
                 (*header).root_directory = dst_parent.raw();
                 (*header).file_name_length = name_bytes;
                 std::ptr::copy_nonoverlapping(
@@ -1447,7 +1469,7 @@ mod windows_impl {
                 info.dwFileAttributes & !FILE_ATTRIBUTE_READONLY
             };
             let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
-            basic.FileAttributes = new_attrs;
+            basic.FileAttributes = if new_attrs == 0 { windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL } else { new_attrs };
             let ok = unsafe {
                 SetFileInformationByHandle(
                     h.raw(),

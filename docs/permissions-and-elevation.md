@@ -28,7 +28,7 @@ Background MIME magic sniffing (`LocalFs::detect_mime`) and directory watching (
 
 1. **Active Inactivity Expiration & Disconnect Termination**:
    - `server::serve_connection` enforces real read timeouts (`set_read_timeout` via `SO_RCVTIMEO` on Unix and overlapped `WaitForMultipleObjects([io_event, peer_process], timeout)` on Windows) so idle sessions actively expire and close even when the peer sends nothing.
-   - Server-side idle timeout is clamped to `MAX_IDLE_TIMEOUT_SECS = 3600`, and `--idle-timeout 0` runs in strict **one-shot mode**: the helper stays alive for the lifetime of a single user operation (allowing multi-RPC workflows such as preview `file_size` + `open_read` + `ReadChunk` or staged copy/move), is never cached or shared across operations, and exits immediately when the operation drops its handle (sending `Request::Shutdown`), disconnects, or hits `ONE_SHOT_STALL_TIMEOUT`.
+   - Server-side idle timeout is clamped to `MAX_IDLE_TIMEOUT_SECS = 3600`, and `--idle-timeout 0` runs in strict **one-shot mode**: the helper stays alive for the lifetime of a single user operation (allowing multi-RPC workflows such as preview `file_size` + `open_read` + `ReadChunk` or reading a protected source for a copy), is never cached or shared across operations, and exits when the final transport handle closes or the session reaches `ONE_SHOT_STALL_TIMEOUT`.
    - Sessions terminate immediately on peer EOF/disconnect and via OS parent-death watchdogs (`pidfd_open` + `/proc/<pid>/stat` starttime on Linux, `OpenProcess(SYNCHRONIZE)` on Windows, `kqueue(EVFILT_PROC, NOTE_EXIT)` on macOS).
 2. **No Downgrade Fallback on Authentication Failures**:
    - **Linux**: `org.sought.Helper` Polkit D-Bus errors only fall back to `pkexec` when the D-Bus service is genuinely uninstalled (`ServiceUnknown` / `NameHasNoOwner` / `Spawn.ServiceNotFound`) and (in release builds) no system service manifest exists on disk. `Cancelled`, `Denied`, `Failed`, `NoReply`, and `IpcError` never fall back.
@@ -38,7 +38,7 @@ Background MIME magic sniffing (`LocalFs::detect_mime`) and directory watching (
    - **Linux & macOS**: Every socketpair (`SOCK_CLOEXEC`), listener, accepted/connected stream, received FD, `pidfd`, and `kqueue` FD has `FD_CLOEXEC` explicitly enforced.
    - **Windows**: Every named pipe, overlapped event, and process handle is created with `bInheritHandle = 0` and explicitly cleared with `SetHandleInformation(..., HANDLE_FLAG_INHERIT, 0)`.
 4. **Administrator-Protected Installations & Dependencies**:
-   - Production builds (`!debug_assertions`) check system admin-installed helper locations first and require `verify_admin_protected_binary` on the binary and every ancestor directory up to the root (root-owned, non-symlink, `mode & 0o022 == 0` on Unix; owned by `BUILTIN\Administrators` or `NT AUTHORITY\SYSTEM` on Windows).
+   - Production builds (`!debug_assertions`) check system admin-installed helper locations first and require `verify_admin_protected_binary` on the binary and every ancestor directory up to the root (root-owned, non-symlink, `mode & 0o022 == 0` on Unix; owned by Administrators, SYSTEM, or TrustedInstaller with protected ACLs on Windows).
    - Linux strips `LD_PRELOAD`/`LD_LIBRARY_PATH`/`LD_AUDIT`/`GCONV_PATH`/`IFS` and invokes `/usr/bin/pkexec`; Windows calls `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` + `SetDllDirectoryW("")` and spawns with `lpDirectory = %SystemRoot%\System32`; macOS ships Hardened Runtime (`packaging/macos/entitlements.plist`) with mutual `xpc_connection_set_peer_code_signing_requirement` (Team ID + identifier).
    - Reference system manifests live under `packaging/polkit/org.sought.helper.policy`, `packaging/dbus/org.sought.Helper.service`, `packaging/dbus/org.sought.Helper.conf`, `packaging/macos/org.sought.helper.plist`, and `packaging/macos/entitlements.plist`.
 5. **Symlink, Junction, and TOCTOU Race Protection (`safe_fs::SafeElevatedFs`)**:
@@ -56,7 +56,7 @@ Background MIME magic sniffing (`LocalFs::detect_mime`) and directory watching (
 8. **Non-Blocking Session Management & Off-Thread Diagnostics**:
    - `ElevationManager::status()` always returns a cached `ElevationStatus` with zero I/O, IPC, or `shutdown()` RPCs; live liveness probes and stale-session eviction run only via `ElevationManager::refresh_status()` on background workers (coalesced by `status_refresh_in_flight`).
    - `SystemElevationManager` never holds its `session` mutex across helper path validation, OS authorization prompts, or `shutdown()` RPCs, and tracks a `generation` counter so an in-flight `ensure_elevated_fs()` never resurrects a session dropped by `drop_privileges()`.
-   - `F3` preview on local files (`open_preview_selected`) first honors any active tab-scoped elevated read grant, and otherwise probes `open_read` on a background worker (`Message::PreviewPreflightFinished`) so actual read errors drive `Dialog::ElevationConfirm`. `start_load_tab()` and `open_preview_selected()` perform at most one `active_elevated_fs()` lookup per action.
+   - Folder navigation, file creation, permissions changes, and standalone F3 previews can offer elevation for a permission denial from the originating local provider. The preview uses its byte-source open to detect denial. Background reads and Quick View keep using ordinary access.
 
 ---
 
@@ -67,23 +67,25 @@ All elevation state lives in `ElevationState` (`crates/sought-ui/src/app/elevati
 ### Single-Action Confirmation (`Dialog::ElevationConfirm`)
 - Triggered when a user-initiated action fails with `FsError::PermissionDenied`:
   - **Browsing a folder** (`PendingElevation::BrowseDir`): grants tab-scoped elevated read access to that directory subtree (`PanelState::elevated_read_roots`).
-  - **`F3` file preview** (`PendingElevation::PreviewFile`): opens the preview window backed by `ElevatedFs` when `open_read` preflight fails with permission denied.
+  - **`F3` file preview** (`PendingElevation::PreviewFile`): opens the preview window backed by `ElevatedFs` when the byte source fails to open with permission denied.
   - **Creating a folder or file** (`PendingElevation::CreateDir` / `PendingElevation::CreateFile`).
   - **Applying permissions in Properties** (`PendingElevation::SetPermissions`).
 - Displays the action summary, structured permission diagnosis, and raw OS error in a `540 × 230` modal window with **Cancel** and **Elevate & Retry**.
 
 ### Mid-Operation Permission Prompt (Copy, Move & Delete)
-- Copy (`start_copy_interactive`), move (`start_move_interactive`), and delete (`start_delete_interactive`) defer pre-scan permission denials (`scan_totals_best_effort`) to the transfer phase and pause on a `Condvar` when any item fails with `PermissionDenied`, reopening the `active_op` window at `620 × 260` (**Permission denied**):
+- Copy (`start_copy_interactive`), move (`start_move_interactive`), and delete (`start_delete_interactive`) defer pre-scan permission denials to the transfer phase and pause on a `Condvar` when any item fails with `PermissionDenied`, reopening the `active_op` window at `620 × 260` (**Permission denied**):
   - **Elevate this item** (`PermissionResolution::ElevateSingle`): elevates only the failing item.
-  - **Elevate entire operation** (`PermissionResolution::ElevateAllForOp`): reuses the elevated `FileSystem` for the remainder of the current operation without re-prompting.
+  - **Elevate entire operation** (`PermissionResolution::ElevateAllForOp`): reuses authorization for subsequent permission denials on the same source or destination endpoint. Other endpoints require their own approval.
   - **Skip** (`PermissionResolution::Skip`): leaves the item untouched (and preserves destinations on staged overwrites) and continues.
   - **Cancel** (`PermissionResolution::Cancel`): aborts the operation cleanly.
 - **Stale-completion binding**: In-flight authorization requests bind `(request_id, op_id, prompt_id, item_path)` and deliver results via `FileOperation::resolve_permission_for(prompt_id, ...)`. Cancelling, skipping, or finishing an operation invalidates pending/in-flight elevation requests so a late auth completion can never resolve a different prompt or operation.
 
+A transfer opens the source before preparing its destination stage. Production helpers currently support privileged reads, creates, deletes, and permission changes. A protected transfer destination also requires a helper-backed staged-write transaction. Transfers requiring that transaction fail before publication, preserving any existing target. A move whose source cannot be checked and removed retains the source and reports the cleanup failure.
+
 ### Tab-Scoped Read Grants & Toolbar Session Indicator
 - Confirming elevation to enter an unreadable directory records that path in `PanelState::elevated_read_roots` for **that tab only**. Subsequent navigation into child directories and `F3` previews within that subtree reuse the active elevated session without re-prompting.
 - While an elevated session is active, the toolbar (`view_icon_bar`) displays an **`Elevated (MM:SS)`** badge and a **Drop** button, updated once per second via `Message::ElevationStatusTick` (unsubscribed when inactive).
-- Clicking **Drop** (`Message::DropElevatedPrivileges`) — or helper exit/idle timeout detected by `ElevationStatusRefreshed` — immediately revokes all tab-scoped read roots across both panels, invalidates in-flight auth requests, and shuts down the helper.
+- Clicking **Drop** (`Message::DropElevatedPrivileges`) — or helper exit/idle timeout detected by `ElevationStatusRefreshed` — immediately revokes all tab-scoped read roots across both panels, invalidates in-flight auth requests, and closes elevated previews and listings. Revocation prevents further requests through retained handles.
 
 ### Inaccessible Entry Indicator & Properties Permissions Editor
 - When `[elevation].show_inaccessible_indicator = true`, panel rows with `FileEntry::accessible == false` prefix `!` to their attributes column in `palette.warning_fg`.
@@ -103,3 +105,8 @@ show_inaccessible_indicator = true
 | --- | --- | --- | --- |
 | `idle_timeout_secs` | `u64` | `300` | Inactivity timeout in seconds before the elevated helper exits automatically (clamped server-side to `3600`). Set to `0` for strict **one-shot mode** (helper lives only for a single user operation and is never cached across operations). |
 | `show_inaccessible_indicator` | `bool` | `true` | Prefix `!` in warning color on file-list entries that the un-elevated process cannot read or traverse. |
+
+
+### Native installation verification
+
+Verify the release helper on a clean Windows install under the actual installer directory, including UAC approval, cancellation, and session expiry. On macOS, sign both binaries with the release Team ID, install and approve the bundled daemon through `SMAppService`, and verify the configured authorization right and mutual XPC signing checks. Exercise approval, cancellation, and an expired session from the installed app.

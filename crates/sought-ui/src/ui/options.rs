@@ -427,6 +427,11 @@ pub fn view_options_window<'a>(state: OptionsViewState<'a>) -> Element<'a, Messa
                 .on_toggle(Message::SetPreventLockedTabNavigation)
                 .size(16)
                 .text_size(13),
+            checkbox(config.file_browsing.quick_filter_hide_non_matching)
+                .label("Hide non-matching entries in quick search/filter (Filter mode)")
+                .on_toggle(Message::SetQuickFilterHideNonMatching)
+                .size(16)
+                .text_size(13),
             Space::new().height(4),
             row![
                 text("Breadcrumb separator:").size(13).width(220),

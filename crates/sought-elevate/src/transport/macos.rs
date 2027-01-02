@@ -206,7 +206,7 @@ fn copy_helper_rights(auth_ref: AuthorizationRef, flags: AuthorizationFlags) -> 
 
 /// Client-side: interactively authorize `org.sought.helper.fs` and serialize into a 32-byte
 /// `AuthorizationExternalForm` via `AuthorizationMakeExternalForm`.
-fn create_external_authorization_form() -> Result<[u8; AUTHORIZATION_EXTERNAL_FORM_LEN], ElevationError> {
+fn create_external_authorization_form() -> Result<(AuthRefGuard, [u8; AUTHORIZATION_EXTERNAL_FORM_LEN]), ElevationError> {
     let mut auth_ref: AuthorizationRef = std::ptr::null_mut();
     let status = unsafe {
         AuthorizationCreate(
@@ -221,7 +221,7 @@ fn create_external_authorization_form() -> Result<[u8; AUTHORIZATION_EXTERNAL_FO
             "AuthorizationCreate failed (OSStatus {status})"
         )));
     }
-    let _guard = AuthRefGuard(auth_ref);
+    let guard = AuthRefGuard(auth_ref);
 
     let flags = K_AUTHORIZATION_FLAG_INTERACTION_ALLOWED
         | K_AUTHORIZATION_FLAG_EXTEND_RIGHTS
@@ -246,7 +246,7 @@ fn create_external_authorization_form() -> Result<[u8; AUTHORIZATION_EXTERNAL_FO
             "AuthorizationMakeExternalForm failed (OSStatus {ext_status})"
         )));
     }
-    Ok(ext_form.bytes)
+    Ok((guard, ext_form.bytes))
 }
 
 /// Helper-side: reconstruct `AuthorizationRef` from the 32-byte `AuthorizationExternalForm`
@@ -382,7 +382,7 @@ fn spawn_and_connect_xpc(idle_timeout: Duration) -> Result<Box<dyn ByteStream>, 
     }
 
     // Authorize dedicated right and serialize AuthorizationRef via AuthorizationMakeExternalForm.
-    let ext_form = match create_external_authorization_form() {
+    let (_authorization, ext_form) = match create_external_authorization_form() {
         Ok(f) => f,
         Err(err) => {
             unsafe {
@@ -674,7 +674,7 @@ mod dev_osascript {
             .map_err(|e| format!("Failed to connect to '{endpoint}': {e}"))?;
         set_cloexec(stream.as_raw_fd())?;
         let pid = peer_pid(&stream)?;
-        if parent_pid != 0 && pid != parent_pid {
+        if parent_pid == 0 || pid != parent_pid {
             return Err(format!("Peer PID mismatch (got {pid}, expected {parent_pid})"));
         }
         attach_parent_exit_watchdog(parent_pid)?;
@@ -695,8 +695,8 @@ mod dev_osascript {
         extra_args: &[&str],
         idle_timeout: Duration,
     ) -> Result<Box<dyn ByteStream>, ElevationError> {
-        let sock_path = crate::transport::random_socket_path(std::env::temp_dir());
-        let _cleanup = crate::transport::SocketCleanup(sock_path.clone());
+        let socket_dir = crate::transport::private_socket_dir()?;
+        let sock_path = socket_dir.path().join("ipc");
 
         let listener = crate::transport::bind_private_listener(&sock_path)?;
         listener.set_nonblocking(true).map_err(|e| {

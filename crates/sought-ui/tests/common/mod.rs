@@ -104,11 +104,26 @@ impl TestHarness {
         session_store: MemorySessionStore,
         dnd: Arc<dyn DndPlatform>,
     ) -> Self {
+        let local: Arc<dyn FileSystem> = fs.clone();
+        let mounts = Arc::new(sought_fs::mounts::MountRegistry::new(local));
+        Self::with_registry(fs, left_start, right_start, config_store, session_store, dnd, mounts)
+    }
+
+    pub fn with_registry(
+        fs: Arc<MockFs>,
+        left_start: PathBuf,
+        right_start: PathBuf,
+        config_store: MemoryConfigStore,
+        session_store: MemorySessionStore,
+        dnd: Arc<dyn DndPlatform>,
+        mounts: Arc<sought_fs::mounts::MountRegistry>,
+    ) -> Self {
         let launcher = MockLauncher::new();
         let clipboard = MockClipboard::new();
         let drives = Arc::new(MockDriveManager::new(build_fixture_drives()));
         let fs_dyn: Arc<dyn FileSystem> = Arc::clone(&fs) as Arc<dyn FileSystem>;
         let (app, init_task) = Sought::with_deps(AppDeps {
+            mounts,
             left_fs: Arc::clone(&fs_dyn),
             right_fs: fs_dyn,
             left_start,
@@ -368,7 +383,7 @@ pub fn build_fixture_fs() -> MockFs {
         modified: Some(base + Duration::from_secs(offset_secs)),
         is_symlink: false,
         is_executable: attr.contains('x'),
-        ..Default::default()
+        ..MockMeta::default()
     };
 
     // Left workspace: /home/alex/projects/sought

@@ -1,5 +1,5 @@
-use sought_fs::{EntryKind, FileEntry, FsAction, FsError};
-use std::io::{self, Read, Write};
+use sought_fs::{EntryFlags, EntryKind, FileEntry, FsAction, FsError, SpecialKind};
+use std::io::{self, Read, SeekFrom, Write};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -28,7 +28,7 @@ pub enum Request {
     OpenRead { path: PathBuf },
     OpenReadSeek { path: PathBuf },
     ReadChunk { handle: u64, max_bytes: u32 },
-    SeekRead { handle: u64, pos: u64 },
+    SeekRead { handle: u64, position: SeekFrom },
     CreateWrite { path: PathBuf },
     WriteChunk { handle: u64, data: Vec<u8> },
     FlushHandle { handle: u64 },
@@ -99,7 +99,13 @@ impl Enc {
             use std::os::unix::ffi::OsStrExt;
             self.bytes(p.as_os_str().as_bytes());
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            let bytes: Vec<_> = p.as_os_str().encode_wide().flat_map(u16::to_le_bytes).collect();
+            self.bytes(&bytes);
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             self.str(&p.to_string_lossy());
         }
@@ -162,6 +168,16 @@ impl Enc {
         self.opt_u32(e.mode);
         self.bool(e.readonly);
         self.bool(e.accessible);
+        self.bool(e.flags.executable);
+        self.bool(e.flags.hidden);
+        self.u8(match e.flags.special {
+            None => 0,
+            Some(SpecialKind::Fifo) => 1,
+            Some(SpecialKind::Socket) => 2,
+            Some(SpecialKind::BlockDevice) => 3,
+            Some(SpecialKind::CharacterDevice) => 4,
+            Some(SpecialKind::Other) => 5,
+        });
     }
     fn action(&mut self, a: FsAction) {
         let tag = match a {
@@ -271,7 +287,18 @@ impl<'a> Dec<'a> {
             use std::os::unix::ffi::OsStringExt;
             Ok(PathBuf::from(OsString::from_vec(self.bytes()?)))
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let bytes = self.bytes()?;
+            let pairs = bytes.chunks_exact(2);
+            if !pairs.remainder().is_empty() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Odd byte count in Windows path"));
+            }
+            let units: Vec<_> = pairs.map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
+            Ok(PathBuf::from(std::ffi::OsString::from_wide(&units)))
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             Ok(PathBuf::from(self.str()?))
         }
@@ -303,7 +330,7 @@ impl<'a> Dec<'a> {
         } else {
             let secs = self.u64()?;
             let nanos = self.u32()?;
-            Ok(Some(UNIX_EPOCH + Duration::new(secs, nanos)))
+            UNIX_EPOCH.checked_add(Duration::new(secs, nanos)).map(Some).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "timestamp out of range"))
         }
     }
     fn entry(&mut self) -> io::Result<FileEntry> {
@@ -323,7 +350,7 @@ impl<'a> Dec<'a> {
                 ));
             }
         };
-        Ok(FileEntry {
+        let mut entry = FileEntry {
             name,
             ext,
             path,
@@ -334,10 +361,26 @@ impl<'a> Dec<'a> {
             attr_text: self.str()?,
             modified: self.opt_time()?,
             mime_type: self.opt_str()?,
+            flags: Default::default(),
             mode: self.opt_u32()?,
             readonly: self.bool()?,
             accessible: self.bool()?,
-        })
+        };
+        entry.flags = EntryFlags {
+            executable: self.bool()?,
+            hidden: self.bool()?,
+            readonly: entry.readonly,
+            special: match self.u8()? {
+                0 => None,
+                1 => Some(SpecialKind::Fifo),
+                2 => Some(SpecialKind::Socket),
+                3 => Some(SpecialKind::BlockDevice),
+                4 => Some(SpecialKind::CharacterDevice),
+                5 => Some(SpecialKind::Other),
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Unknown special file kind")),
+            },
+        };
+        Ok(entry)
     }
     fn action(&mut self) -> io::Result<FsAction> {
         Ok(match self.u8()? {
@@ -409,7 +452,17 @@ pub fn encode_request(req: &Request) -> Vec<u8> {
         Request::OpenRead { path } => { e.u8(16); e.path(path); }
         Request::OpenReadSeek { path } => { e.u8(17); e.path(path); }
         Request::ReadChunk { handle, max_bytes } => { e.u8(18); e.u64(*handle); e.u32(*max_bytes); }
-        Request::SeekRead { handle, pos } => { e.u8(19); e.u64(*handle); e.u64(*pos); }
+        Request::SeekRead { handle, position } => {
+            e.u8(19);
+            e.u64(*handle);
+            let (origin, offset) = match *position {
+                SeekFrom::Start(offset) => (0, offset),
+                SeekFrom::Current(offset) => (1, offset as u64),
+                SeekFrom::End(offset) => (2, offset as u64),
+            };
+            e.u8(origin);
+            e.u64(offset);
+        }
         Request::CreateWrite { path } => { e.u8(20); e.path(path); }
         Request::WriteChunk { handle, data } => { e.u8(21); e.u64(*handle); e.bytes(data); }
         Request::FlushHandle { handle } => { e.u8(22); e.u64(*handle); }
@@ -440,7 +493,18 @@ pub fn decode_request(data: &[u8]) -> io::Result<Request> {
         16 => Request::OpenRead { path: d.path()? },
         17 => Request::OpenReadSeek { path: d.path()? },
         18 => Request::ReadChunk { handle: d.u64()?, max_bytes: d.u32()? },
-        19 => Request::SeekRead { handle: d.u64()?, pos: d.u64()? },
+        19 => {
+            let handle = d.u64()?;
+            let origin = d.u8()?;
+            let offset = d.u64()?;
+            let position = match origin {
+                0 => SeekFrom::Start(offset),
+                1 => SeekFrom::Current(offset as i64),
+                2 => SeekFrom::End(offset as i64),
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Unknown seek origin")),
+            };
+            Request::SeekRead { handle, position }
+        }
         20 => Request::CreateWrite { path: d.path()? },
         21 => Request::WriteChunk { handle: d.u64()?, data: d.bytes()? },
         22 => Request::FlushHandle { handle: d.u64()? },
@@ -527,6 +591,9 @@ pub fn decode_response(data: &[u8]) -> io::Result<Response> {
 }
 
 pub fn write_frame<W: Write>(w: &mut W, payload: &[u8]) -> io::Result<()> {
+    if payload.len() > MAX_FRAME_LEN {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "frame too large"));
+    }
     let len = u32::try_from(payload.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame too large"))?;
     w.write_all(&len.to_le_bytes())?;
@@ -558,26 +625,35 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
 /// without corrupting frame boundaries).
 pub fn read_frame_idle_aware<R: Read>(r: &mut R) -> io::Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 4];
-    match r.read(&mut len_buf[..1]) {
-        Ok(0) => {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "IPC peer disconnected",
-            ));
+    loop {
+        match r.read(&mut len_buf[..1]) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "IPC peer disconnected")),
+            Ok(_) => break,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => return Ok(None),
+            Err(err) => return Err(err),
         }
-        Ok(1) => {}
-        Ok(_) => unreachable!(),
-        Err(err)
-            if matches!(
-                err.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            ) =>
-        {
-            return Ok(None);
-        }
-        Err(err) => return Err(err),
     }
 
-    r.read_exact(&mut len_buf[1..])?;
-    read_frame_payload(r, len_buf).map(Some)
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let resume = |buffer: &mut [u8]| loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "IPC frame deadline exceeded"));
+        }
+        match r.read(buffer) {
+            Err(err) if matches!(err.kind(), io::ErrorKind::Interrupted | io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => continue,
+            result => return result,
+        }
+    };
+    let mut reader = ReaderFn(resume);
+    reader.read_exact(&mut len_buf[1..])?;
+    read_frame_payload(&mut reader, len_buf).map(Some)
+}
+
+struct ReaderFn<F>(F);
+
+impl<F: FnMut(&mut [u8]) -> io::Result<usize>> Read for ReaderFn<F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (self.0)(buf)
+    }
 }

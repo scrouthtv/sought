@@ -4090,6 +4090,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "regex-automata"
 version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4658,6 +4670,7 @@ dependencies = [
  "dirs 6.0.0",
  "libc",
  "notify",
+ "sought-config",
  "sought-fs",
  "windows-sys 0.59.0",
  "zbus 5.19.1",
@@ -4669,6 +4682,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "sought-fs",
+ "tempfile",
  "unix_mode",
  "windows-sys 0.59.0",
  "zbus 5.19.1",
@@ -4682,8 +4696,12 @@ dependencies = [
  "libc",
  "mime_guess",
  "notify",
+ "regex",
+ "rustix 1.1.7",
+ "tempfile",
  "timeago",
  "unix_mode",
+ "windows-sys 0.59.0",
  "xdg-mime",
 ]
 

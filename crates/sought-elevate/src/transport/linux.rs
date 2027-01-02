@@ -1,5 +1,5 @@
 pub use super::{bind_private_listener, set_cloexec};
-use super::{accept_with_child_wait, random_socket_path, SocketCleanup};
+use super::{accept_with_child_wait, private_socket_dir};
 use crate::client::ByteStream;
 use crate::safe_fs::SafeElevatedFs;
 use crate::server;
@@ -7,7 +7,7 @@ use crate::ElevationError;
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -208,8 +208,20 @@ pub(crate) fn should_fallback_to_pkexec(err: &PolkitAttemptError) -> bool {
     should_fallback_to_pkexec_with_installed(err, installed, cfg!(debug_assertions))
 }
 
+const MAX_SESSIONS: usize = 16;
+const POLKIT_AUTH_TIMEOUT: Duration = Duration::from_secs(120);
+
+struct SessionPermit(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for SessionPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 struct PolkitHelperService {
     conn: zbus::blocking::Connection,
+    sessions: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[zbus::interface(name = "org.sought.Helper")]
@@ -225,6 +237,14 @@ impl PolkitHelperService {
         let sender = header
             .sender()
             .ok_or_else(|| zbus::fdo::Error::AuthFailed("Missing D-Bus sender".into()))?;
+
+        use std::sync::atomic::Ordering;
+        self.sessions
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < MAX_SESSIONS).then_some(count + 1)
+            })
+            .map_err(|_| zbus::fdo::Error::LimitsExceeded("Too many elevation sessions".into()))?;
+        let permit = SessionPermit(Arc::clone(&self.sessions));
 
         // Call org.freedesktop.PolicyKit1.Authority.CheckAuthorization using the kernel-verified
         // D-Bus unique bus name (`system-bus-name`).
@@ -276,18 +296,20 @@ impl PolkitHelperService {
 
         let server_stream = unsafe { UnixStream::from_raw_fd(server_fd.into_raw_fd()) };
         let idle_timeout = server::clamp_idle_timeout(idle_timeout_secs);
-        std::thread::spawn(move || {
+        std::thread::Builder::new().name("sought-elevated-session".into()).spawn(move || {
+            let _permit = permit;
             server::serve_connection(server_stream, Arc::new(SafeElevatedFs), idle_timeout);
-        });
+        }).map_err(|error| zbus::fdo::Error::Failed(format!("Could not start elevation session: {error}")))?;
 
         Ok(zbus::zvariant::OwnedFd::from(client_fd))
     }
 }
 
 pub fn run_polkit_dbus_service() -> Result<(), String> {
-    let conn = zbus::blocking::Connection::system()
+    let conn = zbus::blocking::connection::Builder::system()
+        .and_then(|builder| builder.method_timeout(POLKIT_AUTH_TIMEOUT).build())
         .map_err(|e| format!("Failed to connect to system D-Bus: {e}"))?;
-    let service = PolkitHelperService { conn: conn.clone() };
+    let service = PolkitHelperService { conn: conn.clone(), sessions: Default::default() };
     conn.object_server()
         .at(HELPER_OBJECT_PATH, service)
         .map_err(|e| format!("Failed to export {HELPER_OBJECT_PATH}: {e}"))?;
@@ -301,7 +323,8 @@ pub fn run_polkit_dbus_service() -> Result<(), String> {
 }
 
 fn try_open_polkit_session(idle_timeout: Duration) -> Result<Box<dyn ByteStream>, PolkitAttemptError> {
-    let conn = zbus::blocking::Connection::system()
+    let conn = zbus::blocking::connection::Builder::system()
+        .and_then(|builder| builder.method_timeout(POLKIT_AUTH_TIMEOUT + Duration::from_secs(5)).build())
         .map_err(|e| PolkitAttemptError::ServiceUnavailable(format!("System D-Bus unavailable: {e}")))?;
 
     let reply = conn
@@ -361,34 +384,29 @@ fn classify_dbus_error(err: &zbus::Error) -> PolkitAttemptError {
 
 // --- Fallback path (portable / cargo run): `pkexec` + `SO_PEERCRED` + `pidfd_open` ---
 
-fn socket_path() -> PathBuf {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    random_socket_path(dir)
-}
-
 pub fn connect_as_helper(
     endpoint: &str,
     parent_pid: u32,
     parent_starttime: Option<u64>,
 ) -> Result<Box<dyn ByteStream>, String> {
+    let starttime = parent_starttime.filter(|time| *time > 0)
+        .ok_or_else(|| "Missing or invalid parent start time".to_string())?;
+    if parent_pid == 0 {
+        return Err("Missing parent PID".into());
+    }
     let stream = UnixStream::connect(endpoint)
         .map_err(|e| format!("Failed to connect to '{endpoint}': {e}"))?;
     set_cloexec(stream.as_raw_fd())?;
 
     let cred = peer_cred(&stream)?;
-    // Verify the server belongs to the original PKEXEC_UID (when set by pkexec).
-    if let Ok(pkexec_uid_raw) = std::env::var("PKEXEC_UID")
-        && let Ok(expected_uid) = pkexec_uid_raw.parse::<u32>()
-        && cred.uid != expected_uid
-    {
-        return Err(format!(
-            "Peer UID mismatch (got {}, expected {expected_uid})",
-            cred.uid
-        ));
+    if let Some(raw) = std::env::var_os("PKEXEC_UID") {
+        let expected = raw.to_str().and_then(|value| value.parse::<u32>().ok())
+            .ok_or_else(|| "Invalid PKEXEC_UID".to_string())?;
+        if cred.uid != expected {
+            return Err(format!("Peer UID mismatch (got {}, expected {expected})", cred.uid));
+        }
     }
-    if parent_pid != 0 && cred.pid > 0 && cred.pid as u32 != parent_pid {
+    if cred.pid <= 0 || cred.pid as u32 != parent_pid {
         return Err(format!(
             "Peer PID mismatch (got {}, expected {parent_pid})",
             cred.pid
@@ -397,7 +415,7 @@ pub fn connect_as_helper(
 
     // Pin the exact parent process lifetime via pidfd_open + /proc/<pid>/stat starttime check
     // so PID reuse cannot spoof the parent and the helper exits immediately if sought dies.
-    attach_parent_pidfd_watchdog(parent_pid, parent_starttime)?;
+    attach_parent_pidfd_watchdog(parent_pid, Some(starttime))?;
 
     Ok(Box::new(stream))
 }
@@ -447,8 +465,8 @@ fn spawn_via_pkexec(
     extra_args: &[&str],
     idle_timeout: Duration,
 ) -> Result<Box<dyn ByteStream>, ElevationError> {
-    let sock_path = socket_path();
-    let _cleanup = SocketCleanup(sock_path.clone());
+    let socket_dir = private_socket_dir()?;
+    let sock_path = socket_dir.path().join("ipc");
 
     let listener = bind_private_listener(&sock_path)?;
     listener
@@ -456,7 +474,8 @@ fn spawn_via_pkexec(
         .map_err(|e| ElevationError::IpcError(format!("Failed to set nonblocking socket: {e}")))?;
 
     let my_pid = std::process::id();
-    let my_starttime = read_proc_starttime(my_pid);
+    let my_starttime = read_proc_starttime(my_pid)
+        .ok_or_else(|| ElevationError::IpcError("Unable to identify the calling process".into()))?;
 
     let pkexec_bin = if Path::new("/usr/bin/pkexec").is_file() {
         "/usr/bin/pkexec"
@@ -483,9 +502,7 @@ fn spawn_via_pkexec(
         .arg(&sock_path)
         .arg("--parent-pid")
         .arg(my_pid.to_string());
-    if let Some(st) = my_starttime {
-        cmd.arg("--parent-starttime").arg(st.to_string());
-    }
+    cmd.arg("--parent-starttime").arg(my_starttime.to_string());
     cmd.arg("--idle-timeout")
         .arg(idle_timeout.as_secs().to_string())
         .stdin(Stdio::null())

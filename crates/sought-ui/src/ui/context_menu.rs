@@ -3,7 +3,7 @@ use crate::app::{
     TabContextMenuState,
 };
 use crate::theme::{
-    console_input_style, dialog_button_style, dialog_primary_button_style, divider_style,
+    console_input_style, dialog_button_style, divider_style,
     flat_button_style, menu_dropdown_style, to_color, toolbar_style,
 };
 use iced::alignment::{Horizontal, Vertical};
@@ -43,7 +43,19 @@ pub fn view_history_dropdown<'a>(
     let mut items = column![].spacing(1).width(Length::Fill);
     for (idx, path) in history.entries.iter().enumerate().rev() {
         let is_current = idx == history.index;
-        let label = path.to_string_lossy().into_owned();
+        let local_path = path.local_path();
+        let label = local_path.as_ref().map_or_else(
+            || match path {
+                sought_config::SavedLocation::Mounted { layers, path, .. } => {
+                    let mut names: Vec<_> = layers.iter().flat_map(|layer| layer.source.components.last())
+                        .map(|part| String::from_utf8_lossy(part)).collect();
+                    names.extend(path.components.iter().map(|part| String::from_utf8_lossy(part)));
+                    if names.is_empty() { "Mounted root".into() } else { names.join(" / ") }
+                }
+                _ => "Saved location unavailable".into(),
+            },
+            |path| path.to_string_lossy().into_owned(),
+        );
         let marker = if is_current { "●" } else { " " };
         let fg = if is_current {
             to_color(palette.accent)
@@ -70,7 +82,7 @@ pub fn view_history_dropdown<'a>(
         .width(Length::Fill)
         .padding(Padding::from([5, 10]))
         .style(flat_button_style(palette))
-        .on_press(Message::HistoryEntryClicked(side, idx));
+        .on_press_maybe((local_path.is_some() || matches!(path, sought_config::SavedLocation::Mounted { .. })).then_some(Message::HistoryEntryClicked(side, idx)));
 
         items = items.push(container(item).width(Length::Fill).clip(true));
     }
@@ -345,6 +357,7 @@ pub fn view_context_menu<'a>(
     menu: &'a ContextMenuState,
     window_size: Size,
     palette: AppPalette,
+    can_mount: bool,
 ) -> Element<'a, Message> {
     let has_target = menu.target_entry.is_some();
     let is_dir = menu
@@ -448,6 +461,9 @@ pub fn view_context_menu<'a>(
             palette,
             Message::ContextPreview,
         ));
+    }
+    if has_target && !is_dir && can_mount {
+        menu_items = menu_items.push(context_item("Open as archive", palette, Message::OpenAsArchive));
     }
     menu_items = menu_items
         .push(open_with_btn)
@@ -678,7 +694,7 @@ pub fn view_properties_window<'a>(
             Space::new().width(Length::Fill),
             button(text("Apply").size(13))
                 .padding(Padding::from([6, 16]))
-                .style(dialog_primary_button_style(palette))
+                .style(dialog_button_style(palette))
                 .on_press(Message::ApplyPropertiesPermissions),
             button(text("Close").size(13))
                 .padding(Padding::from([6, 16]))

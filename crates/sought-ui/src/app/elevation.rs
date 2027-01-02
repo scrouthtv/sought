@@ -1,5 +1,5 @@
 use super::message::{FsRef, LoadMode, Message, Side};
-use super::tasks::spawn_blocking;
+use super::tasks::{spawn_blocking, worker_task};
 use super::Sought;
 use iced::Task;
 use sought_elevate::{ElevationError, ElevationManager, ElevationStatus};
@@ -13,12 +13,14 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub enum PendingElevation {
     CreateDir {
+        origin: FsRef,
         side: Side,
         tab_id: u64,
         target: PathBuf,
         name: String,
     },
     CreateFile {
+        origin: FsRef,
         side: Side,
         tab_id: u64,
         target: PathBuf,
@@ -27,13 +29,18 @@ pub enum PendingElevation {
     BrowseDir {
         side: Side,
         tab_id: u64,
+        generation: u64,
         target: PathBuf,
         mode: LoadMode,
     },
     PreviewFile {
+        side: Side,
+        tab_id: u64,
+        generation: u64,
         entry: FileEntry,
     },
     SetPermissions {
+        window: iced::window::Id,
         path: PathBuf,
         mode: Option<u32>,
         readonly: bool,
@@ -116,7 +123,9 @@ pub struct ElevationState {
     next_request_id: u64,
     in_flight: HashMap<u64, PendingElevation>,
     status_refresh_in_flight: bool,
+    status_epoch: u64,
     pub properties_meta: PropertiesMetaState,
+    pub(super) properties_fs: Option<Arc<dyn FileSystem>>,
 }
 
 impl ElevationState {
@@ -129,7 +138,9 @@ impl ElevationState {
             next_request_id: 1,
             in_flight: HashMap::new(),
             status_refresh_in_flight: false,
+            status_epoch: 0,
             properties_meta: PropertiesMetaState::default(),
+            properties_fs: None,
         }
     }
 
@@ -143,6 +154,8 @@ impl ElevationState {
 
     pub fn apply_status(&mut self, status: ElevationStatus) {
         self.status = status;
+        self.status_epoch = self.status_epoch.wrapping_add(1);
+        self.status_refresh_in_flight = false;
     }
 
     pub(super) fn invalidate_op(&mut self, op_id: u64) {
@@ -181,7 +194,7 @@ impl ElevationState {
 
 impl Sought {
     pub(super) fn elevation_idle_timeout(&self) -> Duration {
-        Duration::from_secs(self.config.elevation.idle_timeout_secs)
+        sought_elevate::server::clamp_idle_timeout(self.config.elevation.idle_timeout_secs)
     }
 
     pub(super) fn prompt_elevation(
@@ -206,10 +219,12 @@ impl Sought {
         })
     }
 
-    pub(super) fn clear_all_elevated_read_roots(&mut self) {
+    pub(super) fn clear_all_elevated_read_roots(&mut self) -> Task<Message> {
         for side in [Side::Left, Side::Right] {
             self.panel_tabs_mut(side).clear_all_elevated_read_roots();
         }
+        let windows = std::mem::take(&mut self.preview.elevated_windows);
+        Task::batch(windows.into_iter().map(|id| self.close_preview_window(id)).collect::<Vec<_>>())
     }
 
     pub(super) fn start_active_op_elevation(&mut self, all_for_op: bool) -> Task<Message> {
@@ -236,15 +251,19 @@ impl Sought {
         self.elevation.in_flight.insert(request_id, pending);
         let mgr = Arc::clone(&self.elevation.manager);
         let timeout = self.elevation_idle_timeout();
-        spawn_blocking(move || {
-            let res = mgr.ensure_elevated_fs(timeout).map(FsRef);
-            let status = mgr.status();
-            Message::ElevationAuthFinished {
+        let cached_status = self.elevation.status;
+        worker_task(
+            sought_fs::WorkerLane::SlowIo,
+            move || {
+                let result = mgr.ensure_elevated_fs(timeout).map(FsRef);
+                Message::ElevationAuthFinished { request_id, result, status: mgr.status() }
+            },
+            move |error| Message::ElevationAuthFinished {
                 request_id,
-                result: res,
-                status,
-            }
-        })
+                result: Err(ElevationError::Unavailable(error.to_string())),
+                status: cached_status,
+            },
+        )
     }
 
     pub(super) fn handle_elevation_auth_finished(
@@ -253,14 +272,10 @@ impl Sought {
         result: Result<Arc<dyn FileSystem>, ElevationError>,
         status: ElevationStatus,
     ) -> Task<Message> {
-        let was_active = self.elevation.status.active;
-        self.elevation.apply_status(status);
-        if was_active && !status.active {
-            self.clear_all_elevated_read_roots();
-        }
         let Some(pending) = self.elevation.in_flight.remove(&request_id) else {
             return Task::none();
         };
+        self.elevation.apply_status(status);
 
         let elev_fs = match result {
             Ok(fs) => fs,
@@ -271,7 +286,7 @@ impl Sought {
             Err(err) => {
                 self.active_panel_mut().error = Some(err.to_string());
                 if let Some((op_id, prompt_id, item_path)) = pending.active_op_binding()
-                    && let Some(active) = &self.active_op
+                    && let Some(active) = &mut self.active_op
                     && active.op.id() == op_id
                     && active
                         .progress
@@ -279,9 +294,9 @@ impl Sought {
                         .as_ref()
                         .is_some_and(|p| p.id == prompt_id && p.path == item_path)
                 {
-                    active
-                        .op
-                        .resolve_permission_for(prompt_id, PermissionResolution::Cancel);
+                    active.op.resolve_permission_for(prompt_id, PermissionResolution::Cancel);
+                    active.progress.permission_prompt = None;
+                    return self.reopen_progress_window_after_prompt();
                 }
                 return Task::none();
             }
@@ -323,72 +338,92 @@ impl Sought {
                 }
             }
             PendingElevation::CreateDir {
+                origin,
                 side,
                 tab_id,
                 target,
                 name,
-            } => spawn_blocking(move || Message::CreateDirFinished {
-                side,
-                tab_id,
-                name,
-                result: elev_fs.create_dir(&target),
-            }),
+            } => {
+                if !self.can_retry_local_create(side, tab_id, &origin.0, &target) {
+                    return Task::none();
+                }
+                spawn_blocking(move || Message::CreateDirFinished { origin, elevated: true, side, tab_id, name, result: elev_fs.create_dir(&target), target })
+            }
             PendingElevation::CreateFile {
+                origin,
                 side,
                 tab_id,
                 target,
                 name,
-            } => spawn_blocking(move || Message::CreateFileFinished {
-                side,
-                tab_id,
-                target: target.clone(),
-                name,
-                result: elev_fs.create_file(&target),
-            }),
+            } => {
+                if !self.can_retry_local_create(side, tab_id, &origin.0, &target) {
+                    return Task::none();
+                }
+                spawn_blocking(move || Message::CreateFileFinished { origin, elevated: true, side, tab_id, name, result: elev_fs.create_file(&target), target })
+            }
             PendingElevation::BrowseDir {
                 side,
                 tab_id,
+                generation,
                 target,
                 mode,
             } => {
-                if let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) {
-                    tab.grant_elevated_read_root(target.clone());
+                let Some(tab) = self.panel_tabs_mut(side).find_tab_mut(tab_id) else {
+                    return Task::none();
+                };
+                if tab.generation != generation || tab.fs.local_path(&target).as_deref() != Some(target.as_path()) {
+                    return Task::none();
                 }
-                self.start_load_tab_with_fs(side, tab_id, elev_fs, target, mode)
+                tab.grant_elevated_read_root(target.clone());
+                self.start_elevated_directory(side, tab_id, target, mode, elev_fs)
             }
-            PendingElevation::PreviewFile { entry } => {
-                self.open_preview_entry(entry, elev_fs)
+            PendingElevation::PreviewFile { side, tab_id, generation, entry } => {
+                if self.panel_tabs(side).find_tab(tab_id).is_some_and(|tab| {
+                    tab.generation == generation && tab.fs.local_path(&entry.path).as_deref() == Some(entry.path.as_path())
+                }) {
+                    self.open_preview_entry(entry, elev_fs)
+                } else {
+                    Task::none()
+                }
             }
             PendingElevation::SetPermissions {
+                window,
                 path,
                 mode,
                 readonly,
-            } => spawn_blocking(move || {
+            } => {
+                if self.windows.properties.as_ref().is_none_or(|(id, entry)| *id != window || entry.path != path) {
+                    return Task::none();
+                }
+                spawn_blocking(move || {
                 let res = if let Some(m) = mode {
                     elev_fs.set_permissions(&path, m)
                 } else {
                     elev_fs.set_readonly(&path, readonly)
                 };
                 Message::ApplyPropertiesPermissionsFinished {
+                    window,
+                    elevated: true,
                     path,
                     mode,
                     readonly,
                     error: res.err(),
                 }
-            }),
+                })
+            }
         }
     }
 
     pub(super) fn handle_drop_elevated_privileges(&mut self) -> Task<Message> {
-        self.clear_all_elevated_read_roots();
-        self.elevation.status = ElevationStatus::default();
-        self.elevation.status_refresh_in_flight = false;
+        let close = self.clear_all_elevated_read_roots();
+        self.elevation.apply_status(ElevationStatus::default());
+        let epoch = self.elevation.status_epoch;
         self.elevation.invalidate_all();
         let mgr = Arc::clone(&self.elevation.manager);
-        spawn_blocking(move || {
+        Task::batch([close, spawn_blocking(move || {
             mgr.drop_privileges();
-            Message::ElevationStatusRefreshed(mgr.status())
-        })
+            Message::ElevationStatusRefreshed(epoch, mgr.status())
+        })])
     }
 
     pub(super) fn handle_elevation_status_tick(&mut self) -> Task<Message> {
@@ -397,19 +432,28 @@ impl Sought {
         }
         self.elevation.status_refresh_in_flight = true;
         let mgr = Arc::clone(&self.elevation.manager);
-        spawn_blocking(move || Message::ElevationStatusRefreshed(mgr.refresh_status()))
+        let epoch = self.elevation.status_epoch;
+        let cached_status = self.elevation.status;
+        worker_task(
+            sought_fs::WorkerLane::Interactive,
+            move || Message::ElevationStatusRefreshed(epoch, mgr.refresh_status()),
+            move |_| Message::ElevationStatusRefreshed(epoch, cached_status),
+        )
     }
 
     pub(super) fn handle_elevation_status_refreshed(
         &mut self,
+        epoch: u64,
         status: ElevationStatus,
     ) -> Task<Message> {
-        self.elevation.status_refresh_in_flight = false;
+        if self.elevation.status_epoch != epoch {
+            return Task::none();
+        }
         let was_active = self.elevation.status.active;
         self.elevation.apply_status(status);
         if was_active && !status.active {
             // Helper exited (idle timeout or external termination): revoke tab-scoped read grants.
-            self.clear_all_elevated_read_roots();
+            return self.clear_all_elevated_read_roots();
         }
         Task::none()
     }

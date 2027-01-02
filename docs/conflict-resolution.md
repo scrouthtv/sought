@@ -14,7 +14,8 @@ Conflict handling is split cleanly between the headless filesystem crate (`sough
 
 | File | Responsibility |
 | --- | --- |
-| `crates/sought-fs/src/lib.rs` | Defines `FileSystem::stat_entry(&self, path)` to fetch preview metadata for colliding entries. |
+| `crates/sought-fs/src/staged_write.rs` | Defines expected destination conditions and the staged writer’s publication outcomes. |
+| `crates/sought-fs/src/local_staged_write.rs` | Implements local staging, publication and cleanup. |
 | `crates/sought-fs/src/local.rs` | `LocalFs::stat_entry` using `symlink_metadata`/`metadata`. |
 | `crates/sought-fs/src/mock.rs` | `MockFs::stat_entry` using in-memory `MockState` for deterministic tests and screenshots. |
 | `crates/sought-fs/src/ops.rs` | Defines `ConflictResolution`, `FileConflict`, `auto_rename_path`, `start_copy_interactive`, `start_move_interactive`, and the `Condvar`-based pause/resume protocol. |
@@ -40,7 +41,7 @@ sequenceDiagram
 
     UI->>Worker: start_copy_interactive / start_move_interactive
     Note over UI: Opens 440×160 progress window<br/>Polls PollActiveOp every 50ms
-    Worker->>Worker: Detects dst_fs.exists(&dest)
+    Worker->>Worker: Records the destination type and revision
     Worker->>Worker: Calls stat_entry() on src & dst
     Worker-->>Worker: Stores FileConflict in progress.conflict<br/>Blocks on Condvar
     UI->>Worker: PollActiveOp sees conflict: Some(...)
@@ -59,19 +60,33 @@ sequenceDiagram
 
 | Action | `ConflictResolution` | Effect |
 | --- | --- | --- |
-| **Overwrite** | `Overwrite` | Stages the incoming file into a temporary sibling file first and atomically commits via `try_rename` (backing up a replaced directory until commit succeeds), preserving the existing destination on permission denial, write failure, skip, or cancel. |
+| **Overwrite** | `Overwrite` | Writes into a private stage and publishes the completed file if the destination still matches the recorded condition. |
 | **Overwrite Older** | `OverwriteOlder` | Replaces the existing destination entry only if its modification time is strictly older than the incoming entry; otherwise skips it. |
 | **Overwrite All** | `OverwriteAll` | Applies **Overwrite** to the current conflict and all remaining conflicts in this operation. |
 | **Skip** | `Skip` | Leaves the existing destination untouched and skips the incoming item (on move, the source file is preserved). |
 | **Skip All** | `SkipAll` | Applies **Skip** to the current conflict and all remaining conflicts in this operation. |
 | **Auto-Rename** | `AutoRename` | Computes a free destination name via `auto_rename_path` and copies/moves the incoming item under that name while keeping the existing file intact. |
-| **Cancel** | `Cancel` | Aborts the entire operation immediately (also triggered by `Escape` or closing the dialog window). |
+| **Cancel** | `Cancel` | Stops the next cancellable step and discards unpublished data. Previously published items remain. |
 
 ### Directories & Moves
 
 - **Folder-into-folder merging**: In interactive mode, when both source and destination are directories, `sought` merges them recursively instead of replacing the entire destination folder, so each conflicting child file goes through conflict resolution individually.
-- **Preserving skipped sources on move**: `copy_dir_recursive` tracks a `skipped_any` flag. If any file inside a moved folder is skipped, `src_fs.remove_dir_all(&src)` is not called so skipped source files are never deleted.
-- **File ↔ folder mismatch**: If a file collides with a directory (or vice versa), the conflict dialog is shown as usual and **Overwrite** removes the existing entry before creating the new one.
+- **Preserving skipped sources on move** retains the affected source tree when any child is skipped.
+- **File and folder mismatches** offer **Skip** or **Auto-Rename**. Selecting **Overwrite** reports an error and preserves the existing entry. Symbolic links and special files also require a provider-supported replacement path.
+
+---
+
+### Publication and cancellation
+
+Copy and streaming move open a destination-side stage using `begin_staged_write`. Flush checks buffered writes. Only `commit` publishes the data. Use `abort` for pre-publication cancellation and failures. The provider can return a confirmed commit with a new revision, an abort, a destination conflict, a definite failure, or an unknown outcome.
+
+An absent destination is an exclusive creation condition. If another process claims the name first, its item wins. Same-provider fast copies write into the stage. Native move uses an exclusive rename when available for a new target. If native rename is unavailable, the operation streams into a stage and checks the move source before cleanup.
+
+On local filesystems, the stage resides in a sibling temporary directory. Sought flushes and syncs the staged file, applies supported source mode bits before publication, and preserves the old bytes through failures that occur before the atomic rename. The local destination revision uses file identity and stat times. Sought rechecks it immediately before replacement. The operating system does not offer a portable compare-and-replace by file identity, so an external mutation can still race that final check. Providers offering stronger revision validators must compare them as part of the publication operation.
+
+The operation counts files as complete after confirmed publication. Progress during a write includes staged bytes and rolls those bytes back if publication is unconfirmed. Cancellation after publication retains any move source whose cleanup has yet to complete and reports the already published items. For a disconnected or ambiguous commit, including a transport failure reported by a mounted filesystem, Sought keeps the source and asks the user to check the destination before retrying. It does not replay the write automatically. These are per-file guarantees. A merged tree can have successfully published files even when a later file fails. A confirmed local publication describes visibility, with no promise that directory metadata has reached durable storage.
+
+For [#65](https://github.com/scrouthtv/sought/pull/65), elevated providers need to bind the stage, condition and commit to the exact authorized operation and destination. Staging and publication use the same provider instance. The staged-write default reports unsupported, so a provider must implement the validated helper transaction before it can publish via elevated access.
 
 ---
 
@@ -115,3 +130,7 @@ Only a space followed by digits in parentheses (`" (N)"`) at the end of the stem
     ```bash
     cargo run -p sought-ui --example screenshots --features papirus-icons --quiet
     ```
+
+### Source cleanup when a move falls back to copying
+
+The transfer verifies the source tree before copying and checks recorded identities and revisions before cleanup. An incomplete listing, skipped item, cancellation or unverifiable source retains the affected tree. Directories are removed from the leaves upward using an empty-only operation, so a newly arrived child survives. A skipped conflict reports retained sources separately from I/O and verification errors. Streaming moves skip symbolic links instead of copying their targets and then attempting cleanup. A successful native rename keeps its existing behavior. Explicit Delete still has its own recursive semantics.

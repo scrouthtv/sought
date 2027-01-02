@@ -2,12 +2,12 @@ use iced::keyboard::{Key, Modifiers};
 use iced::widget::scrollable;
 use iced::{Element, Task};
 use sought_config::{FontSpec, PreviewConfig};
-use sought_fs::{FileEntry, FileSystem};
+use sought_fs::{FileEntry, FileSystem, RequestIntent};
 use sought_theme::AppPalette;
 use std::any::Any;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// Message emitted by a [`PreviewInstance`] and routed back to it by [`crate::Previewer`].
 #[derive(Debug, Clone)]
@@ -38,7 +38,13 @@ pub enum PreviewEvent {
         file_size: u64,
         limit_bytes: u64,
     },
-    /// Error from a background I/O or decode job.
+    /// Typed failure while opening or using a byte source. Hosts can handle permission
+    /// denials on explicit preview without running a separate open preflight.
+    SourceError {
+        generation: u64,
+        error: sought_fs::LookupError,
+    },
+    /// Error from a background worker or decode job.
     LoadError {
         generation: u64,
         message: String,
@@ -89,6 +95,8 @@ pub struct PreviewContext {
     pub generation: u64,
     pub cancel: Arc<AtomicBool>,
     pub scroll_id: String,
+    pub(crate) intent: RequestIntent,
+    pub(crate) session: Arc<std::sync::Mutex<crate::stream::ReadSession>>,
 }
 
 /// Active stateful viewer instance created by a [`PreviewModule`].
@@ -278,6 +286,7 @@ mod tests {
                 format!("/{name}.{ext}")
             }),
             kind: EntryKind::File,
+            flags: sought_fs::EntryFlags::default(),
             size_bytes: Some(128),
             size_text: "128 B".to_string(),
             date_text: String::new(),

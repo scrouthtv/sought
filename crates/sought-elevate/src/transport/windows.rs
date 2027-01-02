@@ -3,7 +3,7 @@ use crate::ElevationError;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, IntoRawHandle};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -14,16 +14,21 @@ use windows_sys::Win32::Foundation::{
     WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+    GetSecurityInfo, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::Cryptography::{
     BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
 };
 use windows_sys::Win32::Security::{
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
     IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid, OWNER_SECURITY_INFORMATION,
     PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES,
+    FILE_WRITE_DATA, FILE_APPEND_DATA, FILE_WRITE_EA, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
     ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
     SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, SYNCHRONIZE,
 };
@@ -64,60 +69,102 @@ pub(crate) fn harden_dll_search_order() {
     }
 }
 
-/// Verify that `path` and every ancestor directory up to the volume root are owned by an
-/// administrator-level principal (`BUILTIN\Administrators` or `NT AUTHORITY\SYSTEM`).
+struct LocalAllocation(*mut std::ffi::c_void);
+
+impl Drop for LocalAllocation {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { LocalFree(self.0) };
+        }
+    }
+}
+
+fn trusted_sid(sid: PSID, installer: PSID) -> bool {
+    !sid.is_null()
+        && unsafe {
+            IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+                || IsWellKnownSid(sid, WinLocalSystemSid) != 0
+                || EqualSid(sid, installer) != 0
+        }
+}
+
+/// Check the installed executable and the directories that control its pathname.
 pub(crate) fn verify_admin_protected_binary(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
-        return Err(format!(
-            "Helper binary path must be absolute: '{}'",
-            path.display()
-        ));
+        return Err(format!("Helper binary path must be absolute: '{}'", path.display()));
+    }
+    let installer_name = to_wide("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464");
+    let mut installer = LocalAllocation(std::ptr::null_mut());
+    if unsafe { ConvertStringSidToSidW(installer_name.as_ptr(), &mut installer.0) } == 0 {
+        return Err(format!("Could not resolve TrustedInstaller SID: {}", io::Error::last_os_error()));
     }
 
-    let mut cur = Some(path);
-    while let Some(p) = cur {
-        let wide = to_wide(&p.to_string_lossy());
-        let mut owner_sid: PSID = std::ptr::null_mut();
-        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-        // SAFETY: valid path and output pointers; `sd` freed via LocalFree below.
-        let rc = unsafe {
-            GetNamedSecurityInfoW(
-                wide.as_ptr(),
+    let components: Vec<_> = path.ancestors().filter(|part| !part.as_os_str().is_empty()).collect();
+    let mut handles = Vec::with_capacity(components.len());
+    for part in components.into_iter().rev() {
+        let handle = OpenOptions::new()
+            .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(part)
+            .map_err(|error| format!("Open helper path component '{}': {error}", part.display()))?;
+        let info = handle.metadata().map_err(|error| error.to_string())?;
+        if info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.is_dir() == (part == path) {
+            return Err(format!("Unexpected helper path component '{}'", part.display()));
+        }
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut descriptor = LocalAllocation(std::ptr::null_mut());
+        // Owner and DACL point into the returned descriptor, which stays alive for the checks.
+        let result = unsafe {
+            GetSecurityInfo(
+                handle.as_raw_handle(),
                 SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION,
-                &mut owner_sid,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
                 std::ptr::null_mut(),
+                &mut dacl,
                 std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut sd,
+                &mut descriptor.0,
             )
         };
-        if rc != 0 {
-            return Err(format!(
-                "GetNamedSecurityInfoW failed for '{}' (error {rc})",
-                p.display()
-            ));
+        if result != 0 {
+            return Err(format!("Read security of '{}': Win32 error {result}", part.display()));
         }
-        let is_admin_owned = if owner_sid.is_null() {
-            false
-        } else {
-            unsafe {
-                IsWellKnownSid(owner_sid, WinBuiltinAdministratorsSid) != 0
-                    || IsWellKnownSid(owner_sid, WinLocalSystemSid) != 0
+        if !trusted_sid(owner, installer.0) || dacl.is_null() {
+            return Err(format!("Helper path component '{}' has an untrusted owner or unrestricted ACL", part.display()));
+        }
+        // Directory creation rights alone cannot alter an existing protected child.
+        // Delete-child, attribute changes and ACL/ownership changes can affect the path.
+        let mut mutation = DELETE | FILE_DELETE_CHILD | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA
+            | WRITE_DAC | WRITE_OWNER | 0x1000_0000 | 0x4000_0000; // GENERIC_ALL | GENERIC_WRITE
+        if part == path {
+            mutation |= FILE_WRITE_DATA | FILE_APPEND_DATA;
+        }
+        for index in 0..unsafe { (*dacl).AceCount } {
+            let mut raw = std::ptr::null_mut();
+            if unsafe { GetAce(dacl, u32::from(index), &mut raw) } == 0 || raw.is_null() {
+                return Err(format!("Read ACL entry of '{}': {}", part.display(), io::Error::last_os_error()));
             }
-        };
-        unsafe {
-            if !sd.is_null() {
-                LocalFree(sd as _);
+            let header = unsafe { &*raw.cast::<ACE_HEADER>() };
+            // Inherit-only entries do not grant rights to the checked component.
+            if header.AceFlags & 0x08 != 0 {
+                continue;
+            }
+            let unsafe_access = match header.AceType {
+                0 if usize::from(header.AceSize) >= std::mem::size_of::<ACCESS_ALLOWED_ACE>() => {
+                    let ace = unsafe { &*raw.cast::<ACCESS_ALLOWED_ACE>() };
+                    ace.Mask & mutation != 0
+                        && !trusted_sid(std::ptr::addr_of!(ace.SidStart).cast_mut().cast(), installer.0)
+                }
+                1 | 6 | 10 | 12 => false, // Access-denied ACE variants grant no access.
+                _ => true, // Fail closed on allow formats this verifier cannot interpret.
+            };
+            if unsafe_access {
+                return Err(format!("Helper path component '{}' grants unsafe access", part.display()));
             }
         }
-        if !is_admin_owned {
-            return Err(format!(
-                "Helper path component '{}' is not owned by Administrators or SYSTEM",
-                p.display()
-            ));
-        }
-        cur = p.parent().filter(|parent| *parent != p);
+        handles.push(handle);
     }
     Ok(())
 }

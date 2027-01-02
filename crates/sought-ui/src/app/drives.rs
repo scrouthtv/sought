@@ -1,5 +1,5 @@
 use super::message::{LoadMode, Message, Side};
-use super::tasks::spawn_blocking;
+use super::tasks::{spawn_blocking, spawn_blocking_with_failure};
 use super::Sought;
 use iced::futures::channel::mpsc;
 use iced::futures::StreamExt;
@@ -222,15 +222,33 @@ impl Sought {
             return self.navigate_panel_to(side, target, open_new_tab);
         }
 
+        if let Some(DriveTarget::Remote { root, .. }) = drive.target {
+            let saved = sought_config::SavedLocation::Mounted { root, layers: Vec::new(), path: Default::default() };
+            if open_new_tab {
+                let scroll_id = Self::scroll_id_for(side);
+                self.panel_tabs_mut(side).open_saved(saved.clone(), scroll_id);
+            }
+            return self.start_saved_navigation(side, saved, LoadMode::Navigate);
+        }
+
         if !drive.state.is_mounted() && !self.drives.is_busy(&id) {
             self.drives.busy.insert(id.clone());
             let manager = Arc::clone(&self.drives.manager);
-            return spawn_blocking(move || Message::DriveMountFinished {
-                side,
-                id: id.clone(),
-                open_new_tab,
-                result: manager.mount(&id),
-            });
+            let failed_id = id.clone();
+            return spawn_blocking_with_failure(
+                move || Message::DriveMountFinished {
+                    side,
+                    id: id.clone(),
+                    open_new_tab,
+                    result: manager.mount(&id),
+                },
+                move |error| Message::DriveMountFinished {
+                    side,
+                    id: failed_id,
+                    open_new_tab,
+                    result: Err(error.to_string()),
+                },
+            );
         }
 
         Task::none()
@@ -239,13 +257,12 @@ impl Sought {
     fn navigate_panel_to(&mut self, side: Side, target: PathBuf, open_new_tab: bool) -> Task<Message> {
         if open_new_tab {
             let scroll_id = Self::scroll_id_for(side);
-            let tab_id = self.panel_tabs_mut(side).open_path(target.clone(), scroll_id);
+            let tab_id = self.panel_tabs_mut(side).open_local_path(target.clone(), scroll_id);
             let load = self.start_load_tab(side, tab_id, target, LoadMode::Navigate);
-            let save = self.persist_session();
-            return Task::batch([load, save]);
+            return Task::batch([load, self.persist_session()]);
         }
 
-        self.start_load_active(side, target, LoadMode::Navigate)
+        self.start_load_local_active(side, target, LoadMode::Navigate)
     }
 
     pub(super) fn handle_drive_mount_finished(
@@ -280,11 +297,20 @@ impl Sought {
             .and_then(|d| d.local_mount_point().cloned());
         self.drives.busy.insert(id.clone());
         let manager = Arc::clone(&self.drives.manager);
-        spawn_blocking(move || Message::DriveUnmountFinished {
-            id: id.clone(),
-            mount_point,
-            result: manager.unmount(&id),
-        })
+        let failed_id = id.clone();
+        let failed_mount_point = mount_point.clone();
+        spawn_blocking_with_failure(
+            move || Message::DriveUnmountFinished {
+                id: id.clone(),
+                mount_point,
+                result: manager.unmount(&id),
+            },
+            move |error| Message::DriveUnmountFinished {
+                id: failed_id,
+                mount_point: failed_mount_point,
+                result: Err(error.to_string()),
+            },
+        )
     }
 
     pub(super) fn handle_drive_unmount_finished(
@@ -318,11 +344,20 @@ impl Sought {
             .and_then(|d| d.local_mount_point().cloned());
         self.drives.busy.insert(id.clone());
         let manager = Arc::clone(&self.drives.manager);
-        spawn_blocking(move || Message::DriveEjectFinished {
-            id: id.clone(),
-            mount_point,
-            result: manager.eject(&id),
-        })
+        let failed_id = id.clone();
+        let failed_mount_point = mount_point.clone();
+        spawn_blocking_with_failure(
+            move || Message::DriveEjectFinished {
+                id: id.clone(),
+                mount_point,
+                result: manager.eject(&id),
+            },
+            move |error| Message::DriveEjectFinished {
+                id: failed_id,
+                mount_point: failed_mount_point,
+                result: Err(error.to_string()),
+            },
+        )
     }
 
     pub(super) fn handle_drive_eject_finished(
