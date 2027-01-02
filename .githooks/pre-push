@@ -1,7 +1,45 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cargo test --workspace --quiet
-cargo clippy --workspace --quiet
+failed=0
 
-python3 docs/screenshots/verify.py
+if ! cargo test --workspace --quiet; then
+    echo "pre-push: cargo test failed" >&2
+    failed=1
+fi
+
+if ! cargo clippy --workspace --quiet --all-targets --no-deps; then
+    echo "pre-push: cargo clippy failed" >&2
+    failed=1
+fi
+
+# verify.py regenerates PNGs in place in docs/screenshots/. Snapshot and restore
+# them so a failed screenshot check cannot leave modified files behind and cause
+# a subsequent `git push` to falsely pass against the regenerated output.
+tmp_screenshots="$(mktemp -d -t sought-pre-push-screenshots-XXXXXX)"
+cleanup() {
+    if [[ -d "$tmp_screenshots" ]]; then
+        cp -a "$tmp_screenshots"/. docs/screenshots/
+        # Remove any newly generated PNGs that were not present before verification.
+        for png in docs/screenshots/*.png; do
+            [[ -e "$png" ]] || continue
+            base="$(basename "$png")"
+            if [[ ! -e "$tmp_screenshots/$base" ]]; then
+                rm -f "$png"
+            fi
+        done
+        rm -rf "$tmp_screenshots"
+    fi
+}
+trap cleanup EXIT
+
+cp -a docs/screenshots/. "$tmp_screenshots"/
+if ! python3 docs/screenshots/verify.py; then
+    echo "pre-push: screenshot verification failed" >&2
+    failed=1
+fi
+
+if [[ "$failed" -ne 0 ]]; then
+    echo "pre-push: aborting push due to failed checks above." >&2
+    exit 1
+fi
